@@ -87,6 +87,14 @@ fn numeric_defaults_agree_between_json_and_yaml() {
 }
 
 #[test]
+fn wide_decimal_defaults_are_rejected_in_both_inputs() {
+    let text = v2_steps().replace(r#""default": "a task""#, r#""default": 9007199254740993.0"#);
+    assert!(Definition::decode_json(text.as_bytes()).is_err());
+    let yaml = "schema: dim.workflow/v2\nname: review\ndescription: Analyze and review\nparameters:\n  - name: task\n    default: 9007199254740993.0\nexecution:\n  kind: steps\n  steps:\n    - stage:\n        id: analyze\n        prompt: \"Analyze {{params.task}}\"\n";
+    assert!(Definition::decode_yaml(yaml.as_bytes()).is_err());
+}
+
+#[test]
 fn out_of_range_integers_are_rejected_in_both_inputs() {
     for value in [
         "9223372036854775808",
