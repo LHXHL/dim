@@ -12,7 +12,7 @@ use dim_app_server::settings::workflow_files::{
     WorkflowDirectoryRequest, WorkflowFileEntry, WorkflowFilesError, WorkflowReadRequest,
     WorkflowReplaceRequest, WorkflowRoot,
 };
-use dim_app_server::settings::{SettingsError, SettingsService, WorkflowFiles};
+use dim_app_server::settings::{BusinessDocument, Settings, SettingsError, WorkflowFiles};
 use rutis::Ctx;
 use rutis::host::CtxHost;
 use serde_json::{Map, Value, json};
@@ -26,7 +26,7 @@ const ISSUE_PREVIEW_BYTES: usize = 1024;
 const MAX_ISSUES: usize = 10;
 
 pub struct Catalog {
-    settings: Arc<SettingsService>,
+    settings: Arc<Settings>,
     files: Arc<WorkflowFiles>,
     ctx: Ctx,
 }
@@ -38,7 +38,7 @@ pub struct Loaded {
 }
 
 impl Catalog {
-    pub fn new(settings: Arc<SettingsService>, files: Arc<WorkflowFiles>, ctx: Ctx) -> Self {
+    pub fn new(settings: Arc<Settings>, files: Arc<WorkflowFiles>, ctx: Ctx) -> Self {
         Self {
             settings,
             files,
@@ -49,10 +49,16 @@ impl Catalog {
     pub async fn load(&self, cwd: &str) -> Result<Loaded, CatalogError> {
         let snapshot = self
             .settings
-            .read::<WorkflowDocument>(SettingsScope::User, &self.ctx.cancellation_token())
+            .read(
+                "workflow",
+                SettingsScope::User,
+                &self.ctx.cancellation_token(),
+            )
             .await
             .map_err(CatalogError::settings)?;
-        let document = snapshot.document;
+        let document: WorkflowDocument = serde_json::from_value(snapshot.document)
+            .map_err(|error| CatalogError::source(error.to_string()))?;
+        document.validate().map_err(CatalogError::settings)?;
         let mut entries = Vec::new();
         for (name, value) in &document.definitions {
             entries.push(DefinitionEntry::decode(
@@ -125,11 +131,26 @@ impl Catalog {
                 .await
             {
                 Ok(bytes) => bytes,
+                Err(WorkflowFilesError::InvalidData { message })
+                | Err(WorkflowFilesError::NotFound { message }) => {
+                    entries.push(DefinitionEntry {
+                        name: stem,
+                        source: DefinitionSource::Project,
+                        package_id: None,
+                        enabled,
+                        definition: None,
+                        issues: vec![message],
+                    });
+                    continue;
+                }
                 Err(error) => return Err(CatalogError::source(error.to_string())),
             };
             match Definition::decode_yaml_unchecked(&bytes) {
                 Ok(definition) => {
-                    let issues = definition.issues();
+                    let mut issues = definition.issues();
+                    if definition.name != stem {
+                        issues.push(format!("Document name must match {stem}"));
+                    }
                     entries.push(DefinitionEntry {
                         name: stem,
                         source: DefinitionSource::Project,
@@ -216,10 +237,15 @@ impl Catalog {
             DefinitionSource::User => {
                 let snapshot = self
                     .settings
-                    .read::<WorkflowDocument>(SettingsScope::User, &self.ctx.cancellation_token())
+                    .read(
+                        "workflow",
+                        SettingsScope::User,
+                        &self.ctx.cancellation_token(),
+                    )
                     .await
                     .map_err(CatalogError::settings)?;
-                let mut document = snapshot.document;
+                let mut document: WorkflowDocument = serde_json::from_value(snapshot.document)
+                    .map_err(|error| CatalogError::source(error.to_string()))?;
                 let value = serde_json::to_value(&definition)
                     .map_err(|error| CatalogError::source(error.to_string()))?;
                 document.definitions.insert(definition.name.clone(), value);
@@ -236,11 +262,14 @@ impl Catalog {
                     .expected_revision
                     .as_deref()
                     .unwrap_or(&snapshot.revision);
+                let value = serde_json::to_value(&document)
+                    .map_err(|error| CatalogError::source(error.to_string()))?;
                 self.settings
                     .update(
+                        "workflow",
                         SettingsScope::User,
                         expected,
-                        document,
+                        value,
                         &self.ctx.cancellation_token(),
                     )
                     .await
@@ -314,7 +343,7 @@ impl CatalogError {
     pub fn definition(error: DefinitionError) -> Self {
         Self {
             code: error.code(),
-            message: error.message().to_string(),
+            message: crate::definition::bounded_message(error.message().to_string()),
         }
     }
 

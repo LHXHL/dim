@@ -6,7 +6,7 @@
 //! as invalid without making the whole source unreadable.
 
 use crate::definition::Definition;
-use dim_app_server::settings::{BusinessDocument, SettingsError};
+use dim_app_server::settings::{BusinessDocument, SettingsError, SourceDeclaration};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -15,15 +15,19 @@ pub const DEFAULT_MAX_CONCURRENT_RUNS: u32 = 4;
 pub const DEFAULT_MAX_CONCURRENT_STAGES: u32 = 4;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, default)]
+#[serde(deny_unknown_fields)]
 pub struct WorkflowDocument {
     /// Entry name to its committed definition object. The value is decoded
     /// by Workflow at use time; Settings does not reinterpret it.
+    #[serde(default)]
     pub definitions: BTreeMap<String, Value>,
     /// Project cwd to file basename to enablement. Only the user source may
     /// write this table.
+    #[serde(default, rename = "projectEnabled")]
     pub project_enabled: BTreeMap<String, BTreeMap<String, bool>>,
+    #[serde(default = "default_max_concurrent_runs")]
     pub max_concurrent_runs: u32,
+    #[serde(default = "default_max_concurrent_stages")]
     pub max_concurrent_stages: u32,
 }
 
@@ -35,6 +39,51 @@ impl Default for WorkflowDocument {
             max_concurrent_runs: DEFAULT_MAX_CONCURRENT_RUNS,
             max_concurrent_stages: DEFAULT_MAX_CONCURRENT_STAGES,
         }
+    }
+}
+
+fn default_max_concurrent_runs() -> u32 {
+    DEFAULT_MAX_CONCURRENT_RUNS
+}
+
+fn default_max_concurrent_stages() -> u32 {
+    DEFAULT_MAX_CONCURRENT_STAGES
+}
+
+/// The declared source the owner registers. It is the same `workflow` source
+/// the protected `settings.read`/`settings.update` clients use, with
+/// `projectEnabled` user-only; Workflow decodes each definition at use time.
+pub fn declaration() -> SourceDeclaration {
+    SourceDeclaration {
+        source: WorkflowDocument::NAMESPACE.into(),
+        user_file: WorkflowDocument::USER_FILE.into(),
+        project_file: None,
+        schema: serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+                "definitions", "projectEnabled", "max_concurrent_runs",
+                "max_concurrent_stages"
+            ],
+            "properties": {
+                "definitions": {
+                    "type": "object",
+                    "default": {},
+                    "additionalProperties": {"type": "object"}
+                },
+                "projectEnabled": {
+                    "type": "object",
+                    "default": {},
+                    "additionalProperties": {
+                        "type": "object",
+                        "additionalProperties": {"type": "boolean"}
+                    }
+                },
+                "max_concurrent_runs": {"type": "integer", "minimum": 1, "default": 4},
+                "max_concurrent_stages": {"type": "integer", "minimum": 1, "default": 4}
+            }
+        }),
+        user_only: vec!["/projectEnabled".into()],
     }
 }
 
@@ -113,7 +162,10 @@ impl DefinitionEntry {
     ) -> Self {
         match Definition::decode_value_unchecked(value) {
             Ok(definition) => {
-                let issues = definition.issues();
+                let mut issues = definition.issues();
+                if definition.name != name {
+                    issues.push(format!("Document name must match {name}"));
+                }
                 Self {
                     name,
                     source,
@@ -239,6 +291,26 @@ mod tests {
         );
         assert!(semantic.definition.is_some());
         assert!(!semantic.valid());
+    }
+
+    #[test]
+    fn an_entry_name_must_match_its_document_name() {
+        let entry = DefinitionEntry::decode(
+            "entry".into(),
+            DefinitionSource::User,
+            None,
+            true,
+            definition(),
+        );
+        assert!(!entry.valid());
+        assert!(
+            entry
+                .issues
+                .iter()
+                .any(|issue| issue.contains("must match entry")),
+            "{:?}",
+            entry.issues
+        );
     }
 
     #[test]

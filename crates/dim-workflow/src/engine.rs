@@ -575,7 +575,7 @@ async fn execute(shared: &Shared, run_id: &str, stage_id: &str, prompt: String) 
                 input_id = Some(answer.input_id.clone());
                 break;
             }
-            Err(error) if error.code == "publication_unknown" || error.code == "reloading" => {
+            Err(error) if publication_unknown(&error.code) || reloading(&error.code) => {
                 if shared.paused() {
                     return;
                 }
@@ -585,7 +585,7 @@ async fn execute(shared: &Shared, run_id: &str, stage_id: &str, prompt: String) 
                         break;
                     }
                     Ok(None) => {}
-                    Err(error) if error.code == "reloading" => {}
+                    Err(error) if reloading(&error.code) => {}
                     Err(error) => {
                         fail_stage(shared, run_id, stage_id, &error.code).await;
                         return;
@@ -673,7 +673,7 @@ async fn execute(shared: &Shared, run_id: &str, stage_id: &str, prompt: String) 
                         return;
                     }
                     Ok(false) => {}
-                    Err(error) if error.code == "reloading" => {}
+                    Err(error) if reloading(&error.code) => {}
                     Err(error) => {
                         fail_stage(shared, run_id, stage_id, &error.code).await;
                         return;
@@ -682,7 +682,7 @@ async fn execute(shared: &Shared, run_id: &str, stage_id: &str, prompt: String) 
             } else if !stop_sent {
                 match stop_line(shared, &session_id, DEFAULT_BRANCH_ID, "workflow stopping").await {
                     Ok(()) => stop_sent = true,
-                    Err(error) if error.code == "reloading" => {}
+                    Err(error) if reloading(&error.code) => {}
                     Err(error) => {
                         fail_stage(shared, run_id, stage_id, &error.code).await;
                         return;
@@ -853,7 +853,7 @@ impl History {
                         "history answered nothing",
                     ));
                 }
-                Ok(Err(refusal)) if refusal.code == "reloading" => return Ok(false),
+                Ok(Err(refusal)) if reloading(&refusal.code) => return Ok(false),
                 Ok(Err(refusal)) => {
                     let code = refusal.recorded();
                     if matches!(code.as_str(), "session_closed" | "branch_missing") {
@@ -1127,6 +1127,14 @@ fn refusal(error: ReplyError) -> WorkflowError {
     WorkflowError::new(&error.recorded(), "the line refused the operation")
 }
 
+fn reloading(code: &str) -> bool {
+    matches!(code, "reloading" | "session_reloading" | "Reloading")
+}
+
+fn publication_unknown(code: &str) -> bool {
+    matches!(code, "publication_unknown" | "PublicationUnknown")
+}
+
 fn failed(run: &Run) -> bool {
     run.stages.iter().any(|stage| {
         matches!(
@@ -1254,7 +1262,7 @@ pub async fn report(shared: &Shared, run_id: &str) {
                 .await;
                 false
             }
-            Err(error) if error.code == "publication_unknown" => true,
+            Err(error) if publication_unknown(&error.code) => true,
             Err(error)
                 if matches!(
                     error.code.as_str(),
@@ -1292,7 +1300,7 @@ pub async fn report(shared: &Shared, run_id: &str) {
                     Ok(())
                 })
                 .await;
-                error.code == "reloading"
+                reloading(&error.code)
             }
         };
         if !retry {

@@ -7,7 +7,7 @@ use dim_agent_capabilities::prompt_guide::{GuideEntries, GuideEntry, GuideScope}
 use dim_agent_capabilities::tool_registry::{
     ToolContribution, ToolHandler, ToolRegistry, definition,
 };
-use dim_agent_runtime::{CollaborationRole, Names, SessionConfig, SessionScope};
+use dim_agent_runtime::{Names, SessionConfig, SessionScope};
 use dim_agent_types::{ToolCall, ToolDefinition, ToolResult, ToolSource};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
@@ -15,7 +15,7 @@ use serde_json::Value;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
-const UNAVAILABLE: &str = "workflow is available only in interactive leader Sessions.";
+const UNAVAILABLE: &str = "workflow is available only in interactive Sessions.";
 const UNLOADING_BEFORE_CALL: &str = "tool provider generation is unloading; this call was not made. The tool is offered again once its provider is active; a later request uses the current provider.";
 const UNLOADING_AFTER_CALL: &str = "tool provider generation is unloading; this call may already have taken effect. Check the operation's state before repeating it with the current provider.";
 const CANCELLED_BEFORE_HANDOVER: &str = "workflow: cancelled before handover";
@@ -140,9 +140,7 @@ impl ToolHandler for WorkflowTool {
             if self.closing.is_cancelled() {
                 return Ok(ToolResult::error(UNLOADING_BEFORE_CALL));
             }
-            if !self.config.interactive
-                || self.config.collaboration_role == CollaborationRole::Member
-            {
+            if !self.config.interactive {
                 return Ok(ToolResult::error(UNAVAILABLE));
             }
             let mut input = call.input.clone();
@@ -171,7 +169,7 @@ impl ToolHandler for WorkflowTool {
                 return Ok(ToolResult::error(CANCELLED_BEFORE_HANDOVER));
             }
             let reply = self.runs.call(request).await;
-            if self.closing.is_cancelled() {
+            if self.closing.is_cancelled() && reply.is_err() {
                 return Ok(ToolResult::error(UNLOADING_AFTER_CALL));
             }
             Ok(match reply {

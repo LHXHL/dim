@@ -87,6 +87,45 @@ async fn management_start_runs_one_declarative_stage() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_workflow_settings_source_keeps_project_enablement() {
+    let home = home();
+    let server = start(home.path()).await;
+    let mut client = connect(&server).await;
+    let read: Value = client
+        .rpc(
+            "settings.read",
+            json!({"source": "workflow", "scope": "user"}),
+        )
+        .await
+        .unwrap();
+    assert!(read["document"]["projectEnabled"].is_object(), "{read}");
+    let project = home.path().to_string_lossy().to_string();
+    let document = json!({
+        "definitions": {},
+        "projectEnabled": {project.clone(): {"review": true}},
+        "max_concurrent_runs": 4,
+        "max_concurrent_stages": 4
+    });
+    let updated: Value = client
+        .rpc(
+            "settings.update",
+            json!({
+                "source": "workflow",
+                "scope": "user",
+                "expectedRevision": read["revision"],
+                "document": document
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        updated["document"]["projectEnabled"][&project]["review"],
+        json!(true)
+    );
+    server.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_parallel_step_uses_earlier_results() {
     let home = home();
     let server = start(home.path()).await;

@@ -5,7 +5,7 @@
 //! the persistence boundary: malformed JSON, unknown versions, unknown fields
 //! and inconsistent records fail as `invalid_data` without changing bytes.
 
-use crate::definition::{Definition, Parameters, Schema};
+use crate::definition::{Definition, Parameters, Schema, Step};
 use dim_agent_types::PermissionPolicy;
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, Deserializer, MapAccess, Visitor};
@@ -297,12 +297,53 @@ impl RunStore {
             runs: &self.runs,
         })
         .map_err(|error| StoreError::invalid_data(error.to_string()))?;
-        if text.len() > MAX_STORE_BYTES {
+        if committed_bytes(&text) > MAX_STORE_BYTES {
             return Err(StoreError::invalid_data(
                 "run store exceeds the 8 MiB payload",
             ));
         }
         Ok(text)
+    }
+
+    /// The text a start must fit, including every active run's remaining
+    /// result, log and admitted-field allowance (A.4/A.18). The store text is
+    /// measured as the JSON string the file service carries.
+    pub fn projected_bytes(&self) -> usize {
+        let text = serde_json::to_string(&Version3Ref {
+            version: INNER_VERSION,
+            runs: &self.runs,
+        })
+        .unwrap_or_default();
+        let mut total = committed_bytes(&text);
+        for run in self.runs.iter().filter(|run| !run.state.is_terminal()) {
+            let agents: usize = run
+                .definition
+                .steps()
+                .iter()
+                .flat_map(Step::stages)
+                .filter_map(|stage| stage.agent.as_deref())
+                .map(committed_bytes)
+                .sum();
+            total = total.saturating_add(2 * (192 * 1024 + agents));
+            let results: usize = run
+                .stages
+                .iter()
+                .filter_map(|stage| stage.result_text.as_deref())
+                .map(committed_bytes)
+                .sum();
+            total = total.saturating_add(2 * MAX_STAGE_RESULTS_BYTES.saturating_sub(results));
+            let logs: usize = run
+                .log
+                .iter()
+                .map(|entry| committed_bytes(&entry.message))
+                .sum();
+            total = total.saturating_add(
+                2 * MAX_LOGS
+                    .saturating_mul(MAX_LOG_MESSAGE_BYTES)
+                    .saturating_sub(logs),
+            );
+        }
+        total
     }
 
     /// Checks every record at the persistence boundary. Producers guarantee
@@ -319,6 +360,24 @@ impl RunStore {
             run.validate()?;
         }
         Ok(())
+    }
+
+    /// Terminal runs whose work is settled and whose report is not pending,
+    /// oldest first. A start may expire these for space.
+    pub fn settled_terminals(&self) -> Vec<&Run> {
+        let mut runs: Vec<&Run> = self
+            .runs
+            .iter()
+            .filter(|run| run.state.is_terminal() && !matches!(run.report, Report::Pending { .. }))
+            .collect();
+        runs.sort_by(|a, b| {
+            a.ended_at
+                .as_deref()
+                .unwrap_or_default()
+                .cmp(b.ended_at.as_deref().unwrap_or_default())
+                .then_with(|| a.run_id.cmp(&b.run_id))
+        });
+        runs
     }
 
     /// The runs a retention pass may remove, oldest first: terminal runs with

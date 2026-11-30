@@ -6,9 +6,9 @@
 
 use crate::catalog::{Catalog, CatalogError, SaveRequest, listing};
 use crate::definition::{Definition, DefinitionError, Policy};
-use crate::document::{DefinitionSource, WorkflowDocument};
+use crate::document::DefinitionSource;
 use crate::engine;
-use crate::store::{CHANGE_TOKEN_FILE, ReportTo, Run, RunStore, STORE_FILE, StartedBy, StoreError};
+use crate::store::{ReportTo, Run, RunStore, STORE_FILE, StartedBy, StoreError};
 use dim_agent_capabilities::methods::{
     Handler, Interruption, MethodCall, MethodDecl, RpcError, params,
 };
@@ -19,7 +19,7 @@ use dim_agent_types::{PermissionPolicy, PermissionPreset};
 use dim_app_server::ProcessActivity;
 use dim_app_server::methods::ManagementMethods;
 use dim_app_server::plugin_files::{FileScope, PluginFileError, PluginFiles};
-use dim_app_server::settings::{SettingsService, WorkflowFiles};
+use dim_app_server::settings::{Settings, WorkflowFiles};
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
 use rutis_bridge::session::{HostDispatch, host_key};
@@ -65,7 +65,10 @@ impl WorkflowError {
 
 impl From<DefinitionError> for WorkflowError {
     fn from(error: DefinitionError) -> Self {
-        Self::new(error.code(), error.message())
+        Self::new(
+            error.code(),
+            crate::definition::bounded_message(error.message().to_string()),
+        )
     }
 }
 
@@ -164,17 +167,25 @@ pub struct Shared {
 }
 
 impl Shared {
-    pub fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
+    pub fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) -> bool {
         if self.closing.is_cancelled() {
-            return;
+            return false;
         }
         let Some(hold) = self.activity.take_hold() else {
-            return;
+            return false;
         };
         self.tasks.spawn(async move {
             let _hold = hold;
             task.await;
         });
+        true
+    }
+
+    /// Spawns long-lived timer work that takes its own admission per pass.
+    pub fn spawn_unheld(&self, task: impl Future<Output = ()> + Send + 'static) {
+        if !self.closing.is_cancelled() {
+            self.tasks.spawn(task);
+        }
     }
 
     pub async fn activated(&self) -> bool {
@@ -203,7 +214,11 @@ impl Shared {
     }
 
     pub fn paused(&self) -> bool {
-        self.closing.is_cancelled() || self.fault.lock().expect("workflow fault").is_some()
+        self.closing.is_cancelled() || self.faulted()
+    }
+
+    pub fn faulted(&self) -> bool {
+        self.fault.lock().expect("workflow fault").is_some()
     }
 }
 
@@ -275,7 +290,10 @@ impl WorkflowRuns {
                 let runs = read_store(shared).await?;
                 let run = need(&runs, &run_id, Some(&request.caller))?;
                 let value = engine::status_value(run, true);
-                Ok(RunReply::with_structured(value.to_string(), value))
+                Ok(RunReply::with_structured(
+                    value.to_string(),
+                    json!({"run": run}),
+                ))
             }
             RunAction::Stop => {
                 let run_id = request
@@ -283,7 +301,10 @@ impl WorkflowRuns {
                     .ok_or_else(|| WorkflowError::new("invalid_params", "run_id is required"))?;
                 let run = engine::stop(shared, &run_id, Some(&request.caller)).await?;
                 let value = engine::status_value(&run, true);
-                Ok(RunReply::with_structured(value.to_string(), value))
+                Ok(RunReply::with_structured(
+                    value.to_string(),
+                    json!({"run": run}),
+                ))
             }
         }
     }
@@ -291,7 +312,7 @@ impl WorkflowRuns {
 
 pub struct WorkflowPlugin {
     activity: Key<ProcessActivity>,
-    settings: Key<SettingsService>,
+    settings: Key<Settings>,
     files: Key<PluginFiles>,
     workflow_files: Key<WorkflowFiles>,
     methods: Key<ManagementMethods>,
@@ -344,7 +365,7 @@ impl DynPlugin for WorkflowPlugin {
             let methods = ctx.require_at(&self.methods)?;
             let sessions = ctx.require_at(&self.sessions)?;
             let parts = ctx.require_at(&self.parts)?;
-            settings.register::<WorkflowDocument>(ctx)?;
+            settings.register(ctx, crate::document::declaration())?;
             let catalog = Catalog::new(settings, workflow_files, ctx.clone());
             let shared = Arc::new(Shared {
                 ctx: ctx.clone(),
@@ -396,12 +417,15 @@ impl DynPlugin for WorkflowPlugin {
                 handler(shared.clone()),
             )?;
             let startup_owner = shared.clone();
-            shared.spawn(async move {
+            shared.spawn_unheld(async move {
                 if !startup_owner.activated().await {
                     return;
                 }
                 for run_id in pending {
-                    engine::report(&startup_owner, &run_id).await;
+                    let report_owner = startup_owner.clone();
+                    startup_owner.spawn(async move {
+                        engine::report(&report_owner, &run_id).await;
+                    });
                 }
                 startup_owner
                     .restoring
@@ -410,7 +434,11 @@ impl DynPlugin for WorkflowPlugin {
                     if startup_owner.closing.is_cancelled() {
                         return;
                     }
+                    let Some(hold) = startup_owner.activity.take_hold() else {
+                        return;
+                    };
                     engine::retain(&startup_owner).await;
+                    drop(hold);
                     tokio::select! {
                         _ = startup_owner.closing.cancelled() => return,
                         _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {}
@@ -447,7 +475,7 @@ pub async fn update_store<T: Send + 'static>(
     shared: &Shared,
     change: impl FnOnce(&mut RunStore) -> Result<T, WorkflowError> + Send + 'static,
 ) -> Result<T, WorkflowError> {
-    let result = shared
+    shared
         .store
         .with_lock(STORE_FILE, move |text| {
             let mut store = match text {
@@ -467,20 +495,7 @@ pub async fn update_store<T: Send + 'static>(
             }
         })
         .await
-        .map_err(WorkflowError::from)?;
-    let value = result?;
-    commit_token(shared).await?;
-    Ok(value)
-}
-
-async fn commit_token(shared: &Shared) -> Result<(), WorkflowError> {
-    let token = uuid::Uuid::new_v4().to_string();
-    shared
-        .store
-        .with_lock(CHANGE_TOKEN_FILE, move |_| (Some(token), ()))
-        .await
-        .map_err(WorkflowError::from)?;
-    Ok(())
+        .map_err(WorkflowError::from)?
 }
 
 pub fn now() -> String {

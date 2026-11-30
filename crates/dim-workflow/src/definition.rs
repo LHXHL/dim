@@ -276,7 +276,10 @@ impl Definition {
                     .as_ref()
                     .is_some_and(|default| !default.is_string())
             {
-                issues.push(format!("parameter {} must be a string in v1", parameter.name));
+                issues.push(format!(
+                    "parameter {} must be a string in v1",
+                    parameter.name
+                ));
             }
         }
 
@@ -516,8 +519,10 @@ impl Definition {
 pub struct Parameters(Map<String, Value>);
 
 impl Parameters {
-    pub(crate) fn from_map(map: Map<String, Value>) -> Self {
-        Self(map)
+    /// Rebuilds records already accepted by [`Definition::accept_parameters`],
+    /// such as an inner-v2 run's string parameters.
+    pub(crate) fn from_map(values: Map<String, Value>) -> Self {
+        Self(values)
     }
 
     pub fn get(&self, name: &str) -> Option<&Value> {
@@ -568,7 +573,7 @@ impl DefinitionError {
     }
 }
 
-fn bounded_message(mut message: String) -> String {
+pub(crate) fn bounded_message(mut message: String) -> String {
     if message.len() <= MAX_DIAGNOSTIC_BYTES {
         return message;
     }
