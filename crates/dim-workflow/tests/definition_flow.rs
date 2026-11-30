@@ -71,6 +71,17 @@ fn rendered(definition: &Definition, results: &[(&str, &str)]) -> String {
 }
 
 #[test]
+fn v1_round_trips_through_its_wire_shape() {
+    let definition = Definition::decode_yaml(V1_YAML.as_bytes()).unwrap();
+    let encoded = serde_json::to_string(&definition).unwrap();
+    assert!(encoded.contains("\"steps\":[{\"stage\":{"), "{encoded}");
+    assert_eq!(
+        Definition::decode_json(encoded.as_bytes()).unwrap(),
+        definition
+    );
+}
+
+#[test]
 fn v1_yaml_and_json_produce_the_same_definition() {
     let yaml = Definition::decode_yaml(V1_YAML.as_bytes()).unwrap();
     let json = Definition::decode_json(V1_JSON.as_bytes()).unwrap();

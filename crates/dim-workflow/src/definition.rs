@@ -159,7 +159,7 @@ impl Stage {
 
 /// One declarative step: one stage or a parallel group.
 #[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(untagged)]
 pub enum Step {
     Stage { stage: Stage },
     Parallel { parallel: Vec<Stage> },
@@ -529,6 +529,10 @@ impl Definition {
 pub struct Parameters(Map<String, Value>);
 
 impl Parameters {
+    pub fn from_map(values: Map<String, Value>) -> Self {
+        Self(values)
+    }
+
     pub fn get(&self, name: &str) -> Option<&Value> {
         self.0.get(name)
     }
