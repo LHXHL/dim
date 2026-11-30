@@ -263,6 +263,25 @@ fn yaml_aliases_within_budget_are_expanded() {
 }
 
 #[test]
+fn yaml_merge_keys_inherit_and_override() {
+    let text = "schema: dim.workflow/v2\nname: merge\ndescription: merge\nparameters:\n  - name: base\n    default: &base {x: 1, y: 2}\n  - name: merged\n    default:\n      <<: *base\n      y: 3\nexecution: {kind: script, language: javascript, source: \"\"}\n";
+    let definition = Definition::decode_yaml(text.as_bytes()).unwrap();
+    assert_eq!(
+        definition.parameters[1].default,
+        Some(json!({"x": 1, "y": 3}))
+    );
+}
+
+#[test]
+fn yaml_requires_exactly_one_document_before_loading() {
+    let text = "schema: dim.workflow/v2\nname: one\ndescription: one\nexecution: {kind: script, language: javascript, source: \"\"}\n---\nschema: dim.workflow/v2\nname: two\ndescription: two\nexecution: {kind: script, language: javascript, source: \"\"}\n";
+    assert!(matches!(
+        Definition::decode_yaml(text.as_bytes()),
+        Err(DefinitionError::InvalidDefinition(message)) if message.contains("exactly one")
+    ));
+}
+
+#[test]
 fn yaml_aliases_are_bounded() {
     let mut text = String::from(
         "schema: dim.workflow/v2\nname: alias\ndescription: alias\nparameters: []\nexecution: {kind: script, language: javascript, source: \"\"}\na0: &a0 [0,0,0,0,0,0,0,0,0,0]\n",

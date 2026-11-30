@@ -1327,8 +1327,17 @@ fn yaml_budget(text: &str) -> Result<(), DefinitionError> {
     let mut anchors: BTreeMap<usize, Budget> = BTreeMap::new();
     let mut stack: Vec<Frame> = Vec::new();
     let mut root: Option<Budget> = None;
+    let mut documents = 0usize;
     while let Some(event) = parser.next_event() {
         match event {
+            Ok((Event::DocumentStart(_), _)) => {
+                documents += 1;
+                if documents > 1 {
+                    return Err(DefinitionError::invalid_definition(
+                        "a definition file must contain exactly one YAML document",
+                    ));
+                }
+            }
             Ok((Event::Alias(id), _)) => {
                 let expanded = anchors.get(&id).copied().ok_or_else(|| {
                     DefinitionError::invalid_definition(format!("YAML alias {id} has no anchor"))
@@ -1409,7 +1418,8 @@ fn yaml_budget(text: &str) -> Result<(), DefinitionError> {
 fn scalar_budget(value: &str) -> Result<Budget, DefinitionError> {
     let bytes = serde_json::to_string(value)
         .map_err(|error| DefinitionError::invalid_definition(error.to_string()))?
-        .len();
+        .len()
+        .max(4);
     if bytes > MAX_DEFINITION_BYTES {
         return Err(DefinitionError::invalid_definition(
             "definition exceeds 1 MiB of compact JSON",
@@ -1526,7 +1536,8 @@ fn yaml_to_value(
             Ok(Value::Array(output))
         }
         Yaml::Mapping(values) => {
-            let mut output = Map::new();
+            let mut merged = Vec::new();
+            let mut explicit = Map::new();
             for (key, value) in values {
                 *nodes = nodes.saturating_add(1);
                 if *nodes > MAX_NODES {
@@ -1542,12 +1553,42 @@ fn yaml_to_value(
                         ));
                     }
                 };
-                if output.contains_key(&key) {
+                if key == "<<" {
+                    match yaml_to_value(value, depth + 1, nodes)? {
+                        Value::Object(map) => merged.push(map),
+                        Value::Array(items) => {
+                            for item in items {
+                                let Value::Object(map) = item else {
+                                    return Err(DefinitionError::invalid_definition(
+                                        "YAML merge value must be a mapping",
+                                    ));
+                                };
+                                merged.push(map);
+                            }
+                        }
+                        _ => {
+                            return Err(DefinitionError::invalid_definition(
+                                "YAML merge value must be a mapping",
+                            ));
+                        }
+                    }
+                    continue;
+                }
+                if explicit.contains_key(&key) {
                     return Err(DefinitionError::invalid_definition(format!(
                         "duplicate key {key:?}"
                     )));
                 }
-                output.insert(key, yaml_to_value(value, depth + 1, nodes)?);
+                explicit.insert(key, yaml_to_value(value, depth + 1, nodes)?);
+            }
+            let mut output = Map::new();
+            for map in merged {
+                for (key, value) in map {
+                    output.entry(key).or_insert(value);
+                }
+            }
+            for (key, value) in explicit {
+                output.insert(key, value);
             }
             Ok(Value::Object(output))
         }
