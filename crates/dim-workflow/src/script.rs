@@ -96,16 +96,36 @@ pub(crate) async fn execute(
     };
     runtime.set_memory_limit(MAX_MEMORY_BYTES).await;
     runtime.set_max_stack_size(MAX_STACK_BYTES).await;
+    let elapsed = run
+        .created_at
+        .parse::<jiff::Timestamp>()
+        .map(|started| {
+            jiff::Timestamp::now()
+                .as_millisecond()
+                .saturating_sub(started.as_millisecond())
+                .max(0) as u64
+        })
+        .unwrap_or(0);
+    let run_deadline = Instant::now() + Duration::from_millis(max_run_ms.saturating_sub(elapsed));
+    let run_hit = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let budget = CancellationToken::new();
     let interrupt_clock = clock.clone();
     let interrupt_token = token.clone();
     let interrupt_budget = budget.clone();
+    let interrupt_closing = shared.closing.clone();
+    let interrupt_run = run_hit.clone();
     runtime
         .set_interrupt_handler(Some(Box::new(move || {
             if interrupt_clock.tick() {
                 interrupt_budget.cancel();
             }
-            interrupt_budget.is_cancelled() || interrupt_token.is_cancelled()
+            if Instant::now() >= run_deadline {
+                interrupt_run.store(true, Ordering::Release);
+                interrupt_budget.cancel();
+            }
+            interrupt_budget.is_cancelled()
+                || interrupt_token.is_cancelled()
+                || interrupt_closing.is_cancelled()
         })))
         .await;
     let context = match AsyncContext::full(&runtime).await {
@@ -122,6 +142,7 @@ pub(crate) async fn execute(
         outstanding_count: Arc::new(AtomicUsize::new(0)),
         first: Arc::new(AsyncMutex::new(false)),
         policy_failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        active: Arc::new(AsyncMutex::new(Vec::new())),
         clock: clock.clone(),
         max_stage_ms,
         max_run_ms,
@@ -171,18 +192,9 @@ pub(crate) async fn execute(
             }
         })
     };
-    let elapsed = run
-        .created_at
-        .parse::<jiff::Timestamp>()
-        .map(|started| {
-            jiff::Timestamp::now()
-                .as_millisecond()
-                .saturating_sub(started.as_millisecond())
-                .max(0) as u64
-        })
-        .unwrap_or(0);
-    let remaining = max_run_ms.saturating_sub(elapsed);
-    let mut run_timer = Box::pin(tokio::time::sleep(Duration::from_millis(remaining)));
+    let mut run_timer = Box::pin(tokio::time::sleep_until(tokio::time::Instant::from_std(
+        run_deadline,
+    )));
     let mut run_timed_out = false;
     let evaluated = tokio::select! {
         biased;
@@ -197,34 +209,46 @@ pub(crate) async fn execute(
     };
     watchdog.abort();
     clock.finish();
-    if token.is_cancelled() {
+    let run_timed_out = run_timed_out
+        || run_hit.load(Ordering::Acquire)
+        || std::time::Instant::now() >= run_deadline;
+    let stopped = token.is_cancelled();
+    let closing = shared.closing.is_cancelled();
+    let unsettled = host.outstanding_count.load(Ordering::Acquire) > 0;
+    let policy_failed = host
+        .policy_failed
+        .load(std::sync::atomic::Ordering::Acquire);
+    if stopped
+        || closing
+        || run_timed_out
+        || budget.is_cancelled()
+        || clock.expired()
+        || shared.faulted()
+        || unsettled
+        || policy_failed
+    {
+        token.cancel();
+    }
+    host.join_stages().await;
+    if stopped {
         return outcome(RunState::Stopped, "stopped");
     }
-    if shared.closing.is_cancelled() {
+    if closing {
         return outcome(RunState::Interrupted, "owner_interrupted");
     }
     if run_timed_out {
-        token.cancel();
         return outcome(RunState::Failed, "limit_exceeded: max_run_ms");
     }
     if budget.is_cancelled() || clock.expired() {
-        token.cancel();
         return outcome(RunState::Failed, "limit_exceeded: max_script_ms");
     }
     if shared.faulted() {
-        token.cancel();
         return outcome(RunState::Failed, "storage_failure");
     }
-    if host
-        .policy_failed
-        .load(std::sync::atomic::Ordering::Acquire)
-    {
-        token.cancel();
+    if policy_failed {
         return outcome(RunState::Failed, "policy_unavailable");
     }
-    let outstanding = host.outstanding_count.load(Ordering::Acquire);
-    if outstanding > 0 {
-        token.cancel();
+    if unsettled {
         return outcome(RunState::Failed, "unsettled_calls");
     }
     let envelope = match evaluated {
@@ -368,18 +392,26 @@ struct ScriptHost {
     outstanding_count: Arc<AtomicUsize>,
     first: Arc<AsyncMutex<bool>>,
     policy_failed: Arc<std::sync::atomic::AtomicBool>,
+    active: Arc<AsyncMutex<Vec<tokio::task::JoinHandle<()>>>>,
     clock: Arc<Clock>,
     max_stage_ms: u64,
     max_run_ms: u64,
 }
 
 impl ScriptHost {
+    async fn join_stages(&self) {
+        let mut active = self.active.lock().await;
+        for handle in active.drain(..) {
+            let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+        }
+    }
+
     async fn stage(&self, request: &str) -> String {
         if self.shared.faulted() {
             return error_json("workflow_fault", "the owner recorded a fault");
         }
-        if request.len() > 64 * 1024 {
-            return error_json("prompt_too_large", "stage request exceeds 64 KiB");
+        if request.len() > 256 * 1024 {
+            return error_json("prompt_too_large", "stage request exceeds 256 KiB");
         }
         let request: StageRequest = match serde_json::from_str(request) {
             Ok(request) => request,
@@ -484,7 +516,15 @@ impl ScriptHost {
                 }
                 false
             } else {
-                engine::admit(&self.shared, &self.run_id, &definition, true).await;
+                engine::admit(
+                    &self.shared,
+                    &self.run_id,
+                    &definition,
+                    true,
+                    self.max_run_ms,
+                    &self.token,
+                )
+                .await;
                 *seen = true;
                 if !has_policy(&self.shared, &self.run_id).await {
                     self.policy_failed
@@ -495,18 +535,46 @@ impl ScriptHost {
             }
         };
         if !first {
-            engine::admit(&self.shared, &self.run_id, &definition, false).await;
+            engine::admit(
+                &self.shared,
+                &self.run_id,
+                &definition,
+                false,
+                self.max_run_ms,
+                &self.token,
+            )
+            .await;
         }
-        engine::execute(
-            &self.shared,
-            &self.run_id,
-            &id,
-            definition.prompt,
-            self.max_stage_ms,
-            self.max_run_ms,
-            &self.token,
-        )
-        .await;
+        let execute_shared = self.shared.clone();
+        let execute_run = self.run_id.clone();
+        let execute_id = id.clone();
+        let execute_prompt = definition.prompt;
+        let execute_token = self.token.clone();
+        let max_stage_ms = self.max_stage_ms;
+        let max_run_ms = self.max_run_ms;
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let Some(handle) = self.shared.spawn_stage(async move {
+            engine::execute(
+                &execute_shared,
+                &execute_run,
+                &execute_id,
+                execute_prompt,
+                max_stage_ms,
+                max_run_ms,
+                &execute_token,
+            )
+            .await;
+            let _ = done_tx.send(());
+        }) else {
+            return error_json("stopped", "the owner is closing");
+        };
+        self.active.lock().await.push(handle);
+        tokio::select! {
+            _ = self.token.cancelled() => {
+                return error_json("stopped", "the run is stopping");
+            }
+            _ = done_rx => {}
+        }
         let runs = match read_store(&self.shared).await {
             Ok(runs) => runs,
             Err(error) => return store_or_stage_error(&self.shared, &error),

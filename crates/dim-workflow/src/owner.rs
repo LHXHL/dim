@@ -186,6 +186,22 @@ impl Shared {
         true
     }
 
+    /// Spawns stage execution owned by the run; dropping the caller's
+    /// handle detaches it instead of cancelling the stage task.
+    pub fn spawn_stage(
+        &self,
+        task: impl Future<Output = ()> + Send + 'static,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        if self.closing.is_cancelled() {
+            return None;
+        }
+        let hold = self.activity.take_hold()?;
+        Some(self.tasks.spawn(async move {
+            let _hold = hold;
+            task.await;
+        }))
+    }
+
     /// Spawns long-lived timer work that takes its own admission per pass.
     pub fn spawn_unheld(&self, task: impl Future<Output = ()> + Send + 'static) {
         if !self.closing.is_cancelled() {

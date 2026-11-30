@@ -502,7 +502,7 @@ async fn drive(
         }
         if definitions.len() == 1 {
             let stage = &definitions[0];
-            admit(&shared, run_id, stage, true).await;
+            admit(&shared, run_id, stage, true, max_run_ms, &cancel).await;
             execute(
                 &shared,
                 run_id,
@@ -515,7 +515,7 @@ async fn drive(
             .await;
         } else {
             let first = &definitions[0];
-            admit(&shared, run_id, first, true).await;
+            admit(&shared, run_id, first, true, max_run_ms, &cancel).await;
             let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(max_stages));
             let mut tasks = tokio::task::JoinSet::new();
             for (index, stage) in definitions.iter().cloned().enumerate() {
@@ -527,7 +527,7 @@ async fn drive(
                 tasks.spawn(async move {
                     let _permit = permits.acquire().await.expect("stage permit");
                     if index != 0 {
-                        admit(&owner, &run_id, &stage, false).await;
+                        admit(&owner, &run_id, &stage, false, max_run_ms, &cancel).await;
                     }
                     execute(
                         &owner,
@@ -641,8 +641,10 @@ pub(crate) async fn admit(
     run_id: &str,
     stage: &crate::definition::Stage,
     first: bool,
+    max_run_ms: u64,
+    cancel: &tokio_util::sync::CancellationToken,
 ) {
-    if shared.paused() {
+    if shared.paused() || cancel.is_cancelled() {
         return;
     }
     let definition = stage.clone();
@@ -678,6 +680,15 @@ pub(crate) async fn admit(
             return;
         }
     };
+
+    if cancel.is_cancelled() || shared.paused() {
+        set_lost(shared, run_id, &stage.id).await;
+        return;
+    }
+    if std::time::Instant::now() >= run_deadline(&run, max_run_ms) {
+        fail_stage(shared, run_id, &stage.id, "limit_exceeded: max_run_ms").await;
+        return;
+    }
 
     let starter = if !first || run.policy_cap.is_some() {
         None
@@ -814,13 +825,14 @@ pub(crate) async fn execute(
         Ok(run) => run.clone(),
         Err(_) => return,
     };
+    let run_deadline = run_deadline(&run, max_run_ms);
     let Some(stage) = run.stages.iter().find(|stage| stage.id == stage_id) else {
         return;
     };
     if stage.state.is_terminal() {
         return;
     }
-    if shared.paused() || run.state == RunState::Stopping || failed(&run) {
+    if cancel.is_cancelled() || shared.paused() || run.state == RunState::Stopping || failed(&run) {
         set_stopped(shared, run_id, stage_id).await;
         return;
     }
@@ -884,13 +896,26 @@ pub(crate) async fn execute(
     let mut receipt = deliver(shared, &session_id, DEFAULT_BRANCH_ID, input.clone()).await;
     let input_id;
     loop {
+        if cancel.is_cancelled() {
+            set_stopped(shared, run_id, stage_id).await;
+            return;
+        }
+        if std::time::Instant::now() >= run_deadline {
+            fail_stage(shared, run_id, stage_id, "limit_exceeded: max_run_ms").await;
+            return;
+        }
         match &receipt {
             Ok(answer) => {
                 input_id = Some(answer.input_id.clone());
                 break;
             }
             Err(error) if publication_unknown(&error.code) || reloading(&error.code) => {
-                if shared.paused() {
+                if cancel.is_cancelled() || shared.paused() {
+                    set_stopped(shared, run_id, stage_id).await;
+                    return;
+                }
+                if std::time::Instant::now() >= run_deadline {
+                    fail_stage(shared, run_id, stage_id, "limit_exceeded: max_run_ms").await;
                     return;
                 }
                 match lookup(shared, &session_id, DEFAULT_BRANCH_ID, &submission_id).await {
@@ -963,29 +988,33 @@ pub(crate) async fn execute(
     let deadline = std::time::Instant::now()
         .checked_add(std::time::Duration::from_millis(max_stage_ms))
         .unwrap_or_else(std::time::Instant::now);
-    let run_deadline = run_deadline(&run, max_run_ms);
+    let run_deadline = crate::engine::run_deadline(&run, max_run_ms);
     loop {
         let run_timed_out = std::time::Instant::now() >= run_deadline;
-        if cancel.is_cancelled() || shared.paused() || run_timed_out {
-            if !history.consumed {
-                let _ = withdraw(shared, &session_id, DEFAULT_BRANCH_ID, &input_id).await;
-            } else {
-                let _ = stop_line(shared, &session_id, DEFAULT_BRANCH_ID, "workflow closing").await;
+        if cancel.is_cancelled() || shared.closing.is_cancelled() || shared.paused() {
+            if reconcile_stage(shared, run_id, stage_id, &mut history).await {
+                return;
             }
-            if run_timed_out {
-                fail_stage(shared, run_id, stage_id, "limit_exceeded: max_run_ms").await;
-            } else {
+            if stop_stage_wait(shared, &mut history, &session_id, &input_id).await {
                 set_stopped(shared, run_id, stage_id).await;
+            } else {
+                set_lost(shared, run_id, stage_id).await;
             }
             return;
         }
-        if std::time::Instant::now() >= deadline {
-            if !history.consumed {
-                let _ = withdraw(shared, &session_id, DEFAULT_BRANCH_ID, &input_id).await;
-            } else {
-                let _ =
-                    stop_line(shared, &session_id, DEFAULT_BRANCH_ID, "workflow deadline").await;
+        if run_timed_out {
+            if reconcile_stage(shared, run_id, stage_id, &mut history).await {
+                return;
             }
+            let _ = stop_stage_wait(shared, &mut history, &session_id, &input_id).await;
+            fail_stage(shared, run_id, stage_id, "limit_exceeded: max_run_ms").await;
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            if reconcile_stage(shared, run_id, stage_id, &mut history).await {
+                return;
+            }
+            let _ = stop_stage_wait(shared, &mut history, &session_id, &input_id).await;
             fail_stage(shared, run_id, stage_id, "limit_exceeded: max_stage_ms").await;
             return;
         }
@@ -1055,6 +1084,44 @@ pub(crate) async fn execute(
         }
         sleep(POLL).await;
     }
+}
+
+async fn reconcile_stage(
+    shared: &Shared,
+    run_id: &str,
+    stage_id: &str,
+    history: &mut History,
+) -> bool {
+    match history.read(shared).await {
+        Ok(true) if history.outcome.is_some() => {
+            persist_outcome(shared, run_id, stage_id, history).await;
+            true
+        }
+        Ok(_) => false,
+        Err(error) => {
+            shared.fail(error.message);
+            false
+        }
+    }
+}
+
+async fn stop_stage_wait(
+    shared: &Shared,
+    history: &mut History,
+    session_id: &str,
+    input_id: &str,
+) -> bool {
+    if !history.consumed {
+        match withdraw(shared, session_id, DEFAULT_BRANCH_ID, input_id).await {
+            Ok(true) => return true,
+            Ok(false) => {}
+            Err(error) if reloading(&error.code) => {}
+            Err(_) => return false,
+        }
+    }
+    stop_line(shared, session_id, DEFAULT_BRANCH_ID, "workflow closing")
+        .await
+        .is_ok()
 }
 
 async fn persist_outcome(shared: &Shared, run_id: &str, stage_id: &str, history: &History) {
@@ -1157,6 +1224,11 @@ async fn settle_unfinished_stages(shared: &Shared, run_id: &str) {
         }
         let mut settled = false;
         if let Some(input_id) = input_id.as_deref() {
+            let mut history = History::new(session_id.to_string(), input_id.to_string());
+            if matches!(history.read(shared).await, Ok(true)) && history.outcome.is_some() {
+                persist_outcome(shared, run_id, &stage.id, &history).await;
+                continue;
+            }
             settled = matches!(
                 withdraw(shared, session_id, DEFAULT_BRANCH_ID, input_id).await,
                 Ok(true)

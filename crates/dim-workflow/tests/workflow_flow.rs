@@ -700,6 +700,69 @@ async fn a_run_deadline_stops_a_held_stage() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_synchronous_script_stops_at_the_run_deadline() {
+    let home = home();
+    let server = start(home.path()).await;
+    let mut client = connect(&server).await;
+    let _ = create_session(&mut client, home.path()).await;
+    let read: Value = client
+        .rpc(
+            "settings.read",
+            json!({"source": "workflow", "scope": "user"}),
+        )
+        .await
+        .unwrap();
+    client
+        .rpc(
+            "settings.update",
+            json!({
+                "source": "workflow",
+                "scope": "user",
+                "expectedRevision": read["revision"],
+                "document": {
+                    "definitions": {},
+                    "projectEnabled": {},
+                    "max_concurrent_runs": 4,
+                    "max_concurrent_stages": 4,
+                    "max_run_ms": 300,
+                    "max_stage_ms": 7200000
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    let definition = json!({
+        "schema": "dim.workflow/v2",
+        "name": "loop",
+        "description": "Loop",
+        "execution": {"kind": "script", "language": "javascript", "source": "const end = Date.now() + 3000; while (Date.now() < end) {} return 1"}
+    });
+    let _: Value = client
+        .typed(
+            "workflow.save",
+            json!({"source": "user", "document": definition}),
+        )
+        .await
+        .unwrap();
+    let started_at = std::time::Instant::now();
+    let started: Value = client
+        .typed(
+            "workflow.start",
+            json!({"name": "loop", "cwd": home.path(), "params": {}}),
+        )
+        .await
+        .unwrap();
+    let run_id = started["run_id"].as_str().unwrap();
+    let run = wait_for(&mut client, run_id, |status| {
+        status["state"] == json!("failed")
+    })
+    .await;
+    assert!(started_at.elapsed() < Duration::from_secs(2));
+    assert!(run["log"].to_string().contains("max_run_ms"));
+    server.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_script_result_over_the_bound_fails() {
     let home = home();
     let server = start(home.path()).await;
