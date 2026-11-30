@@ -502,35 +502,30 @@ async fn drive(
         }
         if definitions.len() == 1 {
             let stage = &definitions[0];
-            admit(
-                &shared,
-                run_id,
-                stage,
-                true,
-                max_run_ms,
-                max_stage_ms,
-                &cancel,
-            )
-            .await;
+            let deadline =
+                std::time::Instant::now() + std::time::Duration::from_millis(max_stage_ms);
+            admit(&shared, run_id, stage, true, max_run_ms, deadline, &cancel).await;
             execute(
                 &shared,
                 run_id,
                 &stage.id,
                 prompts.remove(&stage.id).unwrap_or_default(),
-                max_stage_ms,
+                deadline,
                 max_run_ms,
                 &cancel,
             )
             .await;
         } else {
             let first = &definitions[0];
+            let first_deadline =
+                std::time::Instant::now() + std::time::Duration::from_millis(max_stage_ms);
             admit(
                 &shared,
                 run_id,
                 first,
                 true,
                 max_run_ms,
-                max_stage_ms,
+                first_deadline,
                 &cancel,
             )
             .await;
@@ -544,26 +539,19 @@ async fn drive(
                 let cancel = cancel.clone();
                 tasks.spawn(async move {
                     let _permit = permits.acquire().await.expect("stage permit");
+                    let deadline = if index == 0 {
+                        first_deadline
+                    } else {
+                        std::time::Instant::now() + std::time::Duration::from_millis(max_stage_ms)
+                    };
                     if index != 0 {
                         admit(
-                            &owner,
-                            &run_id,
-                            &stage,
-                            false,
-                            max_run_ms,
-                            max_stage_ms,
-                            &cancel,
+                            &owner, &run_id, &stage, false, max_run_ms, deadline, &cancel,
                         )
                         .await;
                     }
                     execute(
-                        &owner,
-                        &run_id,
-                        &stage.id,
-                        prompt,
-                        max_stage_ms,
-                        max_run_ms,
-                        &cancel,
+                        &owner, &run_id, &stage.id, prompt, deadline, max_run_ms, &cancel,
                     )
                     .await;
                 });
@@ -669,7 +657,7 @@ pub(crate) async fn admit(
     stage: &crate::definition::Stage,
     first: bool,
     max_run_ms: u64,
-    max_stage_ms: u64,
+    deadline: std::time::Instant,
     cancel: &tokio_util::sync::CancellationToken,
 ) {
     if shared.paused() || cancel.is_cancelled() {
@@ -744,6 +732,7 @@ pub(crate) async fn admit(
     if let Some(model) = &stage.model {
         args["model"] = serde_json::to_value(model).unwrap_or(Value::Null);
     }
+    let _admission = shared.admission.lock().await;
     let fault_guard = shared.fault_lock.read().await;
     if shared.faulted() {
         drop(fault_guard);
@@ -764,7 +753,7 @@ pub(crate) async fn admit(
             return;
         }
         reply = tokio::time::timeout(
-            std::time::Duration::from_millis(max_stage_ms),
+            deadline.saturating_duration_since(std::time::Instant::now()),
             sessions(shared.sessions.as_ref(), "launch", args),
         ) => match reply {
             Ok(reply) => reply,
@@ -860,7 +849,7 @@ pub(crate) async fn execute(
     run_id: &str,
     stage_id: &str,
     prompt: String,
-    max_stage_ms: u64,
+    deadline: std::time::Instant,
     max_run_ms: u64,
     cancel: &tokio_util::sync::CancellationToken,
 ) {
@@ -876,10 +865,7 @@ pub(crate) async fn execute(
         Err(_) => return,
     };
     let run_deadline = run_deadline(&run, max_run_ms);
-    let deadline = std::time::Instant::now()
-        .checked_add(std::time::Duration::from_millis(max_stage_ms))
-        .unwrap_or_else(std::time::Instant::now)
-        .min(run_deadline);
+    let deadline = deadline.min(run_deadline);
     let Some(stage) = run.stages.iter().find(|stage| stage.id == stage_id) else {
         return;
     };
@@ -1043,9 +1029,6 @@ pub(crate) async fn execute(
             return;
         }
     };
-    let deadline = std::time::Instant::now()
-        .checked_add(std::time::Duration::from_millis(max_stage_ms))
-        .unwrap_or_else(std::time::Instant::now);
     let run_deadline = crate::engine::run_deadline(&run, max_run_ms);
     loop {
         let run_timed_out = std::time::Instant::now() >= run_deadline;

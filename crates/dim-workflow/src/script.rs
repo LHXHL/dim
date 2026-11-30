@@ -506,6 +506,7 @@ impl ScriptHost {
         {
             return error_json("policy_unavailable", "the run has no captured policy");
         }
+        let stage_deadline = Instant::now() + Duration::from_millis(self.max_stage_ms);
         let first = {
             let mut seen = self.first.lock().await;
             if *seen {
@@ -522,7 +523,7 @@ impl ScriptHost {
                     &definition,
                     true,
                     self.max_run_ms,
-                    self.max_stage_ms,
+                    stage_deadline,
                     &self.token,
                 )
                 .await;
@@ -542,7 +543,7 @@ impl ScriptHost {
                 &definition,
                 false,
                 self.max_run_ms,
-                self.max_stage_ms,
+                stage_deadline,
                 &self.token,
             )
             .await;
@@ -552,7 +553,6 @@ impl ScriptHost {
         let execute_id = id.clone();
         let execute_prompt = definition.prompt;
         let execute_token = self.token.clone();
-        let max_stage_ms = self.max_stage_ms;
         let max_run_ms = self.max_run_ms;
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         let Some(handle) = self.shared.spawn_stage(async move {
@@ -561,7 +561,7 @@ impl ScriptHost {
                 &execute_run,
                 &execute_id,
                 execute_prompt,
-                max_stage_ms,
+                stage_deadline,
                 max_run_ms,
                 &execute_token,
             )
