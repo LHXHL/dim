@@ -88,19 +88,27 @@ fn numeric_defaults_agree_between_json_and_yaml() {
 
 #[test]
 fn out_of_range_integers_are_rejected_in_both_inputs() {
-    let text = v2_steps().replace(
-        r#""default": "a task""#,
-        r#""default": 18446744073709551615"#,
-    );
-    assert!(matches!(
-        Definition::decode_json(text.as_bytes()),
-        Err(DefinitionError::InvalidDefinition(message)) if message.contains("i64")
-    ));
-    let yaml = "schema: dim.workflow/v2\nname: review\ndescription: Analyze and review\nparameters:\n  - name: task\n    default: 18446744073709551615\nexecution:\n  kind: steps\n  steps:\n    - stage:\n        id: analyze\n        prompt: \"Analyze {{params.task}}\"\n";
-    assert!(matches!(
-        Definition::decode_yaml(yaml.as_bytes()),
-        Err(DefinitionError::InvalidDefinition(message)) if message.contains("i64")
-    ));
+    for value in [
+        "9223372036854775808",
+        "9223372036854775809",
+        "-9223372036854775809",
+        "18446744073709551615",
+    ] {
+        let text = v2_steps().replace(r#""default": "a task""#, &format!(r#""default": {value}"#));
+        assert!(Definition::decode_json(text.as_bytes()).is_err(), "{value}");
+        let yaml = format!(
+            "schema: dim.workflow/v2\nname: review\ndescription: Analyze and review\nparameters:\n  - name: task\n    default: {value}\nexecution:\n  kind: steps\n  steps:\n    - stage:\n        id: analyze\n        prompt: \"Analyze {{params.task}}\"\n"
+        );
+        assert!(Definition::decode_yaml(yaml.as_bytes()).is_err(), "{value}");
+    }
+    let value = json!({
+        "schema": "dim.workflow/v2",
+        "name": "review",
+        "description": "review",
+        "parameters": [{"name": "task", "default": u64::MAX}],
+        "execution": {"kind": "script", "language": "javascript", "source": ""}
+    });
+    assert!(Definition::decode_value(value).is_err());
 }
 
 #[test]
@@ -216,6 +224,14 @@ fn yaml_nesting_is_bounded() {
         Definition::decode_yaml(text.as_bytes()),
         Err(DefinitionError::InvalidDefinition(message)) if message.contains("64 levels")
     ));
+}
+
+#[test]
+fn yaml_aliases_within_budget_are_expanded() {
+    let text = "schema: dim.workflow/v2\nname: alias\ndescription: alias\nparameters:\n  - name: first\n    default: &shared \"value\"\n  - name: second\n    default: *shared\nexecution: {kind: script, language: javascript, source: \"\"}\n";
+    let definition = Definition::decode_yaml(text.as_bytes()).unwrap();
+    assert_eq!(definition.parameters[0].default, Some(json!("value")));
+    assert_eq!(definition.parameters[1].default, Some(json!("value")));
 }
 
 #[test]

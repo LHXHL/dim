@@ -224,7 +224,7 @@ impl Definition {
         let text = std::str::from_utf8(bytes).map_err(|error| {
             DefinitionError::invalid_definition(format!("definition is not UTF-8: {error}"))
         })?;
-        reject_yaml_anchors(text)?;
+        yaml_budget(text)?;
         // Saphyr's loader rejects duplicate mapping keys by default.
         let documents = Yaml::load_from_str(text).map_err(|error| {
             DefinitionError::invalid_definition(format!("invalid YAML: {error}"))
@@ -1145,7 +1145,7 @@ impl<'de, 'a> Visitor<'de> for StrictVisitor<'a> {
     where
         E: de::Error,
     {
-        if value.fract() == 0.0 && (value > i64::MAX as f64 || value < i64::MIN as f64) {
+        if !value.is_finite() || integral_out_of_range(value) {
             return Err(E::custom("integer outside the supported i64 range"));
         }
         Number::from_f64(value)
@@ -1240,6 +1240,7 @@ fn check_value_bounds(value: &Value) -> Result<(), DefinitionError> {
             ));
         }
         match value {
+            Value::Number(number) => check_number(number)?,
             Value::Array(items) => {
                 for item in items {
                     stack.push((item, depth + 1));
@@ -1262,17 +1263,116 @@ fn check_value_bounds(value: &Value) -> Result<(), DefinitionError> {
     Ok(())
 }
 
-fn reject_yaml_anchors(text: &str) -> Result<(), DefinitionError> {
+fn check_number(number: &Number) -> Result<(), DefinitionError> {
+    if number.as_i64().is_some() {
+        return Ok(());
+    }
+    if number.as_u64().is_some() {
+        return Err(DefinitionError::invalid_definition(
+            "integer outside the supported i64 range",
+        ));
+    }
+    if let Some(value) = number.as_f64() {
+        if !value.is_finite() || integral_out_of_range(value) {
+            return Err(DefinitionError::invalid_definition(
+                "integer outside the supported i64 range",
+            ));
+        }
+        return Ok(());
+    }
+    Err(DefinitionError::invalid_definition(
+        "number is outside the supported range",
+    ))
+}
+
+fn integral_out_of_range(value: f64) -> bool {
+    value.fract() == 0.0
+        && (value >= 9_223_372_036_854_775_808.0 || value <= -9_223_372_036_854_775_808.0)
+}
+
+#[derive(Clone, Copy)]
+struct Budget {
+    nodes: usize,
+    bytes: usize,
+}
+
+enum FrameKind {
+    Sequence,
+    Mapping,
+}
+
+struct Frame {
+    kind: FrameKind,
+    anchor: usize,
+    entries: Vec<Budget>,
+    key: Option<Budget>,
+    pairs: usize,
+}
+
+fn yaml_budget(text: &str) -> Result<(), DefinitionError> {
     let mut parser = Parser::new_from_str(text);
+    let mut anchors: BTreeMap<usize, Budget> = BTreeMap::new();
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut root: Option<Budget> = None;
     while let Some(event) = parser.next_event() {
         match event {
-            Ok((Event::Alias(_), _)) => return Err(anchor_error()),
-            Ok((Event::Scalar(_, _, anchor, _), _))
-            | Ok((Event::SequenceStart(anchor, _), _))
-            | Ok((Event::MappingStart(anchor, _), _))
-                if anchor > 0 =>
-            {
-                return Err(anchor_error());
+            Ok((Event::Alias(id), _)) => {
+                let expanded = anchors.get(&id).copied().ok_or_else(|| {
+                    DefinitionError::invalid_definition(format!("YAML alias {id} has no anchor"))
+                })?;
+                add_budget(&mut stack, &mut root, expanded)?;
+            }
+            Ok((Event::Scalar(value, _, anchor, _), _)) => {
+                let budget = scalar_budget(&value)?;
+                if anchor > 0 {
+                    anchors.insert(anchor, budget);
+                }
+                add_budget(&mut stack, &mut root, budget)?;
+            }
+            Ok((Event::SequenceStart(anchor, _), _)) => {
+                let depth = stack.len() + 1;
+                if depth > MAX_NESTING {
+                    return Err(DefinitionError::invalid_definition(
+                        "definition exceeds 64 levels of nesting",
+                    ));
+                }
+                stack.push(Frame {
+                    kind: FrameKind::Sequence,
+                    anchor,
+                    entries: Vec::new(),
+                    key: None,
+                    pairs: 0,
+                });
+            }
+            Ok((Event::MappingStart(anchor, _), _)) => {
+                let depth = stack.len() + 1;
+                if depth > MAX_NESTING {
+                    return Err(DefinitionError::invalid_definition(
+                        "definition exceeds 64 levels of nesting",
+                    ));
+                }
+                stack.push(Frame {
+                    kind: FrameKind::Mapping,
+                    anchor,
+                    entries: Vec::new(),
+                    key: None,
+                    pairs: 0,
+                });
+            }
+            Ok((Event::SequenceEnd | Event::MappingEnd, _)) => {
+                let frame = stack.pop().ok_or_else(|| {
+                    DefinitionError::invalid_definition("unexpected YAML collection end")
+                })?;
+                if matches!(frame.kind, FrameKind::Mapping) && frame.key.is_some() {
+                    return Err(DefinitionError::invalid_definition(
+                        "YAML mapping has a key without a value",
+                    ));
+                }
+                let budget = frame_budget(&frame);
+                if frame.anchor > 0 {
+                    anchors.insert(frame.anchor, budget);
+                }
+                add_budget(&mut stack, &mut root, budget)?;
             }
             Ok(_) => {}
             Err(error) => {
@@ -1282,11 +1382,87 @@ fn reject_yaml_anchors(text: &str) -> Result<(), DefinitionError> {
             }
         }
     }
+    if !stack.is_empty() {
+        return Err(DefinitionError::invalid_definition(
+            "YAML ended inside a collection",
+        ));
+    }
+    root.ok_or_else(|| {
+        DefinitionError::invalid_definition("a definition file must contain one YAML document")
+    })?;
     Ok(())
 }
 
-fn anchor_error() -> DefinitionError {
-    DefinitionError::invalid_definition("YAML anchors and aliases are not supported")
+fn scalar_budget(value: &str) -> Result<Budget, DefinitionError> {
+    let bytes = serde_json::to_string(value)
+        .map_err(|error| DefinitionError::invalid_definition(error.to_string()))?
+        .len();
+    if bytes > MAX_DEFINITION_BYTES {
+        return Err(DefinitionError::invalid_definition(
+            "definition exceeds 1 MiB of compact JSON",
+        ));
+    }
+    Ok(Budget { nodes: 1, bytes })
+}
+
+fn frame_budget(frame: &Frame) -> Budget {
+    let nodes = frame
+        .entries
+        .iter()
+        .fold(1usize, |total, entry| total.saturating_add(entry.nodes));
+    let payload = frame
+        .entries
+        .iter()
+        .fold(0usize, |total, entry| total.saturating_add(entry.bytes));
+    let bytes = match frame.kind {
+        FrameKind::Sequence => 2usize
+            .saturating_add(payload)
+            .saturating_add(frame.entries.len().saturating_sub(1)),
+        FrameKind::Mapping => 2usize
+            .saturating_add(payload)
+            .saturating_add(frame.pairs)
+            .saturating_add(frame.pairs.saturating_sub(1)),
+    };
+    Budget { nodes, bytes }
+}
+
+fn add_budget(
+    stack: &mut [Frame],
+    root: &mut Option<Budget>,
+    budget: Budget,
+) -> Result<(), DefinitionError> {
+    let total = if let Some(frame) = stack.last_mut() {
+        match frame.kind {
+            FrameKind::Sequence => {
+                frame.entries.push(budget);
+            }
+            FrameKind::Mapping => {
+                if frame.key.is_none() {
+                    frame.key = Some(budget);
+                } else if frame.key.take().is_some() {
+                    frame.entries.push(budget);
+                    frame.pairs += 1;
+                }
+            }
+        }
+        None
+    } else {
+        *root = Some(budget);
+        Some(budget)
+    };
+    if let Some(total) = total {
+        check_budget(total)?;
+    }
+    Ok(())
+}
+
+fn check_budget(total: Budget) -> Result<(), DefinitionError> {
+    if total.nodes > MAX_NODES || total.bytes > MAX_DEFINITION_BYTES {
+        return Err(DefinitionError::invalid_definition(
+            "definition exceeds 100,000 nodes or 1 MiB of compact JSON after alias expansion",
+        ));
+    }
+    Ok(())
 }
 
 fn yaml_to_value(
@@ -1361,7 +1537,7 @@ fn scalar_to_value(scalar: &Scalar<'_>) -> Result<Value, DefinitionError> {
         Scalar::Boolean(value) => Ok(Value::Bool(*value)),
         Scalar::Integer(value) => Ok(Value::Number(Number::from(*value))),
         Scalar::FloatingPoint(value) => {
-            if value.0.fract() == 0.0 && (value.0 > i64::MAX as f64 || value.0 < i64::MIN as f64) {
+            if !value.0.is_finite() || integral_out_of_range(value.0) {
                 return Err(DefinitionError::invalid_definition(
                     "integer outside the supported i64 range",
                 ));
