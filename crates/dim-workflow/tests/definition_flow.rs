@@ -87,6 +87,26 @@ fn numeric_defaults_agree_between_json_and_yaml() {
 }
 
 #[test]
+fn decimal_defaults_below_2_53_agree_between_json_and_yaml() {
+    for literal in ["9007199254740991.0", "4503599627370495.5"] {
+        let text = v2_steps().replace(
+            r#""default": "a task""#,
+            &format!(r#""default": {literal}"#),
+        );
+        let json = Definition::decode_json(text.as_bytes()).unwrap();
+        let yaml = format!(
+            "schema: dim.workflow/v2\nname: review\ndescription: Analyze and review\nparameters:\n  - name: task\n    default: {literal}\nexecution:\n  kind: steps\n  steps:\n    - stage:\n        id: analyze\n        prompt: \"Analyze {{params.task}}\"\n"
+        );
+        let yaml = Definition::decode_yaml(yaml.as_bytes()).unwrap();
+        assert_eq!(
+            serde_json::to_value(json.parameters[0].default.clone()).unwrap(),
+            serde_json::to_value(yaml.parameters[0].default.clone()).unwrap(),
+            "{literal}"
+        );
+    }
+}
+
+#[test]
 fn wide_decimal_defaults_are_rejected_in_both_inputs() {
     let text = v2_steps().replace(r#""default": "a task""#, r#""default": 9007199254740993.0"#);
     assert!(Definition::decode_json(text.as_bytes()).is_err());

@@ -43,7 +43,7 @@ dim-acp = { path = "crates/dim-acp" }
 tokio = { version = "1.53.3", features = ["rt-multi-thread", "sync", "macros", "time", "net", "process", "io-util", "signal", "fs"] }
 tokio-util = { version = "0.7.19", features = ["rt"] }
 serde = { version = "1.0", features = ["derive", "rc"] }
-serde_json = { version = "1.0", features = ["raw_value"] }
+serde_json = { version = "1.0", features = ["raw_value", "float_roundtrip"] }
 saphyr = "0.4.1"
 saphyr-parser = "0.4.1"
 thiserror = "2.0.20"
