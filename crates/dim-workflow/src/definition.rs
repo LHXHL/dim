@@ -893,7 +893,7 @@ fn parameter_bytes(value: &Value) -> usize {
     }
 }
 
-fn json_depth_within(value: &Value, limit: usize) -> bool {
+pub(crate) fn json_depth_within(value: &Value, limit: usize) -> bool {
     let mut stack = vec![(value, 1usize)];
     while let Some((value, depth)) = stack.pop() {
         if depth > limit {

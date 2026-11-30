@@ -530,10 +530,8 @@ impl Run {
     }
 
     fn validate_stages(&self, check_result_size: bool) -> Result<(), StoreError> {
-        if self.stages.is_empty() || self.stages.len() > MAX_STAGES {
-            return Err(StoreError::invalid_data(
-                "a run must contain 1 to 256 stages",
-            ));
+        if self.stages.len() > MAX_STAGES {
+            return Err(StoreError::invalid_data("a run exceeds 256 stages"));
         }
         let mut ids = BTreeSet::new();
         let mut result_bytes = 0usize;

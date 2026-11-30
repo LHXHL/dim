@@ -13,6 +13,10 @@ use std::collections::BTreeMap;
 
 pub const DEFAULT_MAX_CONCURRENT_RUNS: u32 = 4;
 pub const DEFAULT_MAX_CONCURRENT_STAGES: u32 = 4;
+pub const DEFAULT_MAX_RUN_MS: u64 = 86_400_000;
+pub const MAX_RUN_MS: u64 = 604_800_000;
+pub const DEFAULT_MAX_STAGE_MS: u64 = 7_200_000;
+pub const MAX_STAGE_MS: u64 = 86_400_000;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -29,6 +33,10 @@ pub struct WorkflowDocument {
     pub max_concurrent_runs: u32,
     #[serde(default = "default_max_concurrent_stages")]
     pub max_concurrent_stages: u32,
+    #[serde(default = "default_max_run_ms")]
+    pub max_run_ms: u64,
+    #[serde(default = "default_max_stage_ms")]
+    pub max_stage_ms: u64,
 }
 
 impl Default for WorkflowDocument {
@@ -38,6 +46,8 @@ impl Default for WorkflowDocument {
             project_enabled: BTreeMap::new(),
             max_concurrent_runs: DEFAULT_MAX_CONCURRENT_RUNS,
             max_concurrent_stages: DEFAULT_MAX_CONCURRENT_STAGES,
+            max_run_ms: DEFAULT_MAX_RUN_MS,
+            max_stage_ms: DEFAULT_MAX_STAGE_MS,
         }
     }
 }
@@ -48,6 +58,14 @@ fn default_max_concurrent_runs() -> u32 {
 
 fn default_max_concurrent_stages() -> u32 {
     DEFAULT_MAX_CONCURRENT_STAGES
+}
+
+fn default_max_run_ms() -> u64 {
+    DEFAULT_MAX_RUN_MS
+}
+
+fn default_max_stage_ms() -> u64 {
+    DEFAULT_MAX_STAGE_MS
 }
 
 /// The declared source the owner registers. It is the same `workflow` source
@@ -74,7 +92,7 @@ pub fn declaration() -> SourceDeclaration {
             "additionalProperties": false,
             "required": [
                 "definitions", "projectEnabled", "max_concurrent_runs",
-                "max_concurrent_stages"
+                "max_concurrent_stages", "max_run_ms", "max_stage_ms"
             ],
             "properties": {
                 "definitions": {
@@ -91,7 +109,9 @@ pub fn declaration() -> SourceDeclaration {
                     }
                 },
                 "max_concurrent_runs": {"type": "integer", "minimum": 1, "default": 4},
-                "max_concurrent_stages": {"type": "integer", "minimum": 1, "default": 4}
+                "max_concurrent_stages": {"type": "integer", "minimum": 1, "default": 4},
+                "max_run_ms": {"type": "integer", "minimum": 1, "maximum": 604800000, "default": 86400000},
+                "max_stage_ms": {"type": "integer", "minimum": 1, "maximum": 86400000, "default": 7200000}
             }
         }),
         user_only: vec!["/projectEnabled".into()],
@@ -111,6 +131,16 @@ impl BusinessDocument for WorkflowDocument {
         if self.max_concurrent_stages == 0 {
             return Err(SettingsError::Invalid(
                 "max_concurrent_stages must be at least 1",
+            ));
+        }
+        if self.max_run_ms == 0 || self.max_run_ms > MAX_RUN_MS {
+            return Err(SettingsError::Invalid(
+                "max_run_ms must be between 1 and 604800000",
+            ));
+        }
+        if self.max_stage_ms == 0 || self.max_stage_ms > MAX_STAGE_MS {
+            return Err(SettingsError::Invalid(
+                "max_stage_ms must be between 1 and 86400000",
             ));
         }
         for (cwd, files) in &self.project_enabled {
@@ -258,10 +288,24 @@ mod tests {
         let document = WorkflowDocument::default();
         assert_eq!(document.max_concurrent_runs, 4);
         assert_eq!(document.max_concurrent_stages, 4);
+        assert_eq!(document.max_run_ms, DEFAULT_MAX_RUN_MS);
+        assert_eq!(document.max_stage_ms, DEFAULT_MAX_STAGE_MS);
         assert!(document.validate().is_ok());
 
         let document = WorkflowDocument {
             max_concurrent_runs: 0,
+            ..WorkflowDocument::default()
+        };
+        assert!(document.validate().is_err());
+
+        let document = WorkflowDocument {
+            max_run_ms: 0,
+            ..WorkflowDocument::default()
+        };
+        assert!(document.validate().is_err());
+
+        let document = WorkflowDocument {
+            max_stage_ms: MAX_STAGE_MS + 1,
             ..WorkflowDocument::default()
         };
         assert!(document.validate().is_err());

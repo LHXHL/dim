@@ -9,6 +9,7 @@ pub mod definition;
 pub mod document;
 pub mod engine;
 pub mod owner;
+pub mod script;
 pub mod session;
 pub mod store;
 

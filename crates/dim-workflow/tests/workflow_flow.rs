@@ -336,6 +336,505 @@ async fn a_member_target_is_rejected_before_persistence() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_script_uses_its_intermediate_results() {
+    let home = home();
+    let server = start(home.path()).await;
+    let mut client = connect(&server).await;
+    let _ = create_session(&mut client, home.path()).await;
+    let source = r#"
+const draft = await workflow.stage({id: "draft", prompt: "draft"});
+const reviews = await Promise.all(
+  [1, 2, 3].map((index) =>
+    workflow.stage({id: `review-${index}`, prompt: draft.result})
+  )
+);
+const joined = reviews.map((review) => review.result).join(",");
+if (joined.length > 0) {
+  const summary = await workflow.stage({id: "summary", prompt: joined});
+  return {draft: draft.result, summary: summary.result};
+}
+return {draft: draft.result};
+"#;
+    let definition = json!({
+        "schema": "dim.workflow/v2",
+        "name": "dynamic",
+        "description": "Dynamic",
+        "execution": {"kind": "script", "language": "javascript", "source": source}
+    });
+    let _: Value = client
+        .typed(
+            "workflow.save",
+            json!({"source": "user", "document": definition}),
+        )
+        .await
+        .unwrap();
+    let started: Value = client
+        .typed(
+            "workflow.start",
+            json!({"name": "dynamic", "cwd": home.path(), "params": {}}),
+        )
+        .await
+        .unwrap();
+    let run_id = started["run_id"].as_str().unwrap();
+    let run = wait_for(&mut client, run_id, |status| {
+        status["state"] == json!("completed")
+    })
+    .await;
+    let result: Value = serde_json::from_str(run["result_text"].as_str().unwrap()).unwrap();
+    assert_eq!(result, json!({"draft": "done", "summary": "done"}));
+    let stages = run["stages"].as_array().unwrap();
+    assert_eq!(stages.len(), 5);
+    assert!(stages.iter().all(|stage| stage["step"] == json!(0)));
+    assert!(
+        stages
+            .iter()
+            .all(|stage| stage["state"] == json!("completed"))
+    );
+    server.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_sees_bounded_json_parameters() {
+    let home = home();
+    let server = start(home.path()).await;
+    let mut client = connect(&server).await;
+    let _ = create_session(&mut client, home.path()).await;
+    let definition = json!({
+        "schema": "dim.workflow/v2",
+        "name": "params",
+        "description": "Params",
+        "parameters": [{"name": "task", "required": true}, {"name": "count", "required": true}],
+        "execution": {"kind": "script", "language": "javascript", "source": "return {task: input.task, count: input.count}"}
+    });
+    let _: Value = client
+        .typed(
+            "workflow.save",
+            json!({"source": "user", "document": definition}),
+        )
+        .await
+        .unwrap();
+    let started: Value = client
+        .typed(
+            "workflow.start",
+            json!({"name": "params", "cwd": home.path(), "params": {"task": "x", "count": 2}}),
+        )
+        .await
+        .unwrap();
+    let run_id = started["run_id"].as_str().unwrap();
+    let run = wait_for(&mut client, run_id, |status| {
+        status["state"] == json!("completed")
+    })
+    .await;
+    let result: Value = serde_json::from_str(run["result_text"].as_str().unwrap()).unwrap();
+    assert_eq!(result, json!({"task": "x", "count": 2}));
+    server.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_can_catch_a_duplicate_stage_and_a_member_target() {
+    let home = home();
+    let server = start(home.path()).await;
+    let mut client = connect(&server).await;
+    let _ = create_session(&mut client, home.path()).await;
+    let source = r#"
+const first = await workflow.stage({id: "same", prompt: "one"});
+let duplicate = "none";
+try { await workflow.stage({id: "same", prompt: "two"}); } catch (error) { duplicate = error.code; }
+let member = "none";
+try { await workflow.stage({id: "remote", prompt: "x", target: {kind: "member", node: "peer"}}); } catch (error) { member = error.code; }
+return {first: first.result, duplicate, member};
+"#;
+    let definition = json!({
+        "schema": "dim.workflow/v2",
+        "name": "errors",
+        "description": "Errors",
+        "execution": {"kind": "script", "language": "javascript", "source": source}
+    });
+    let _: Value = client
+        .typed(
+            "workflow.save",
+            json!({"source": "user", "document": definition}),
+        )
+        .await
+        .unwrap();
+    let started: Value = client
+        .typed(
+            "workflow.start",
+            json!({"name": "errors", "cwd": home.path(), "params": {}}),
+        )
+        .await
+        .unwrap();
+    let run_id = started["run_id"].as_str().unwrap();
+    let run = wait_for(&mut client, run_id, |status| {
+        status["state"] == json!("completed")
+    })
+    .await;
+    let result: Value = serde_json::from_str(run["result_text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        result,
+        json!({"first": "done", "duplicate": "stage_id_duplicate", "member": "member_target_unavailable"})
+    );
+    assert_eq!(run["stages"].as_array().unwrap().len(), 1);
+    server.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_that_returns_with_an_unsettled_call_fails() {
+    let home = home();
+    let server = start(home.path()).await;
+    let mut client = connect(&server).await;
+    let _ = create_session(&mut client, home.path()).await;
+    let source = r#"
+workflow.stage({id: "late", prompt: "late"});
+return {ok: true};
+"#;
+    let definition = json!({
+        "schema": "dim.workflow/v2",
+        "name": "unsettled",
+        "description": "Unsettled",
+        "execution": {"kind": "script", "language": "javascript", "source": source}
+    });
+    let _: Value = client
+        .typed(
+            "workflow.save",
+            json!({"source": "user", "document": definition}),
+        )
+        .await
+        .unwrap();
+    let started: Value = client
+        .typed(
+            "workflow.start",
+            json!({"name": "unsettled", "cwd": home.path(), "params": {}}),
+        )
+        .await
+        .unwrap();
+    let run_id = started["run_id"].as_str().unwrap();
+    let run = wait_for(&mut client, run_id, |status| {
+        status["state"] == json!("failed")
+    })
+    .await;
+    assert!(run["result_text"].is_null());
+    assert!(run["log"].to_string().contains("unsettled_calls"));
+    server.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_throw_fails_the_run() {
+    let home = home();
+    let server = start(home.path()).await;
+    let mut client = connect(&server).await;
+    let _ = create_session(&mut client, home.path()).await;
+    let definition = json!({
+        "schema": "dim.workflow/v2",
+        "name": "throw",
+        "description": "Throw",
+        "execution": {"kind": "script", "language": "javascript", "source": "throw new Error('boom')"}
+    });
+    let _: Value = client
+        .typed(
+            "workflow.save",
+            json!({"source": "user", "document": definition}),
+        )
+        .await
+        .unwrap();
+    let started: Value = client
+        .typed(
+            "workflow.start",
+            json!({"name": "throw", "cwd": home.path(), "params": {}}),
+        )
+        .await
+        .unwrap();
+    let run_id = started["run_id"].as_str().unwrap();
+    let run = wait_for(&mut client, run_id, |status| {
+        status["state"] == json!("failed")
+    })
+    .await;
+    assert!(run["result_text"].is_null());
+    let log = run["log"].to_string();
+    assert!(log.contains("script_error"), "{log}");
+    assert!(log.contains("boom"), "{log}");
+    server.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_suspended_script_is_stopped() {
+    let home = home();
+    let server = start(home.path()).await;
+    let mut client = connect(&server).await;
+    let _ = create_session(&mut client, home.path()).await;
+    let definition = json!({
+        "schema": "dim.workflow/v2",
+        "name": "suspended",
+        "description": "Suspended",
+        "execution": {"kind": "script", "language": "javascript", "source": "await new Promise(() => {}); return 1"}
+    });
+    let _: Value = client
+        .typed(
+            "workflow.save",
+            json!({"source": "user", "document": definition}),
+        )
+        .await
+        .unwrap();
+    let started: Value = client
+        .typed(
+            "workflow.start",
+            json!({"name": "suspended", "cwd": home.path(), "params": {}}),
+        )
+        .await
+        .unwrap();
+    let run_id = started["run_id"].as_str().unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let stopped: Value = client
+        .typed("workflow.stop", json!({"run_id": run_id}))
+        .await
+        .unwrap();
+    assert_eq!(stopped["state"], json!("stopped"));
+    assert!(stopped["result_text"].is_null());
+    server.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_non_json_script_result_fails() {
+    let home = home();
+    let server = start(home.path()).await;
+    let mut client = connect(&server).await;
+    let _ = create_session(&mut client, home.path()).await;
+    let definition = json!({
+        "schema": "dim.workflow/v2",
+        "name": "nan",
+        "description": "NaN",
+        "execution": {"kind": "script", "language": "javascript", "source": "return {ratio: NaN}"}
+    });
+    let _: Value = client
+        .typed(
+            "workflow.save",
+            json!({"source": "user", "document": definition}),
+        )
+        .await
+        .unwrap();
+    let started: Value = client
+        .typed(
+            "workflow.start",
+            json!({"name": "nan", "cwd": home.path(), "params": {}}),
+        )
+        .await
+        .unwrap();
+    let run_id = started["run_id"].as_str().unwrap();
+    let run = wait_for(&mut client, run_id, |status| {
+        status["state"] == json!("failed")
+    })
+    .await;
+    assert!(run["result_text"].is_null());
+    assert!(run["log"].to_string().contains("not JSON"));
+    server.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_deadline_stops_a_held_stage() {
+    let home = home();
+    let script = script();
+    script.hold("hold");
+    let server = start_with(home.path(), script.clone()).await;
+    let mut client = connect(&server).await;
+    let _ = create_session(&mut client, home.path()).await;
+    let read: Value = client
+        .rpc(
+            "settings.read",
+            json!({"source": "workflow", "scope": "user"}),
+        )
+        .await
+        .unwrap();
+    client
+        .rpc(
+            "settings.update",
+            json!({
+                "source": "workflow",
+                "scope": "user",
+                "expectedRevision": read["revision"],
+                "document": {
+                    "definitions": {},
+                    "projectEnabled": {},
+                    "max_concurrent_runs": 4,
+                    "max_concurrent_stages": 4,
+                    "max_run_ms": 300,
+                    "max_stage_ms": 7200000
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    let definition = json!({
+        "schema": "dim.workflow/v1",
+        "name": "deadline",
+        "description": "Deadline",
+        "steps": [{"stage": {"id": "hold", "prompt": "hold"}}]
+    });
+    let _: Value = client
+        .typed(
+            "workflow.save",
+            json!({"source": "user", "document": definition}),
+        )
+        .await
+        .unwrap();
+    let started: Value = client
+        .typed(
+            "workflow.start",
+            json!({"name": "deadline", "cwd": home.path(), "params": {}}),
+        )
+        .await
+        .unwrap();
+    let run_id = started["run_id"].as_str().unwrap();
+    let run = wait_for(&mut client, run_id, |status| {
+        status["state"] == json!("failed")
+    })
+    .await;
+    assert!(
+        run["stages"][0]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("max_run_ms"),
+        "{run}"
+    );
+    script.release();
+    server.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_result_over_the_bound_fails() {
+    let home = home();
+    let server = start(home.path()).await;
+    let mut client = connect(&server).await;
+    let _ = create_session(&mut client, home.path()).await;
+    let definition = json!({
+        "schema": "dim.workflow/v2",
+        "name": "large",
+        "description": "Large",
+        "execution": {"kind": "script", "language": "javascript", "source": "return 'x'.repeat(70000)"}
+    });
+    let _: Value = client
+        .typed(
+            "workflow.save",
+            json!({"source": "user", "document": definition}),
+        )
+        .await
+        .unwrap();
+    let started: Value = client
+        .typed(
+            "workflow.start",
+            json!({"name": "large", "cwd": home.path(), "params": {}}),
+        )
+        .await
+        .unwrap();
+    let run_id = started["run_id"].as_str().unwrap();
+    let run = wait_for(&mut client, run_id, |status| {
+        status["state"] == json!("failed")
+    })
+    .await;
+    assert!(run["result_text"].is_null());
+    assert!(run["log"].to_string().contains("limit_exceeded"));
+    server.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_interrupts_a_running_script() {
+    let home = home();
+    let script = script();
+    script.hold("hold");
+    let server = start_with(home.path(), script.clone()).await;
+    let mut client = connect(&server).await;
+    let _ = create_session(&mut client, home.path()).await;
+    let definition = json!({
+        "schema": "dim.workflow/v2",
+        "name": "stop-script",
+        "description": "Stop",
+        "execution": {"kind": "script", "language": "javascript", "source": "await workflow.stage({id: 'a', prompt: 'hold'}); return {done: true}"}
+    });
+    let _: Value = client
+        .typed(
+            "workflow.save",
+            json!({"source": "user", "document": definition}),
+        )
+        .await
+        .unwrap();
+    let started: Value = client
+        .typed(
+            "workflow.start",
+            json!({"name": "stop-script", "cwd": home.path(), "params": {}}),
+        )
+        .await
+        .unwrap();
+    let run_id = started["run_id"].as_str().unwrap();
+    wait_for(&mut client, run_id, |status| {
+        status["stages"][0]["state"] == json!("running")
+    })
+    .await;
+    let stopped: Value = client
+        .typed("workflow.stop", json!({"run_id": run_id}))
+        .await
+        .unwrap();
+    assert_eq!(stopped["state"], json!("stopped"));
+    assert!(stopped["result_text"].is_null());
+    assert!(
+        stopped["stages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|stage| { stage["state"] == json!("stopped") })
+    );
+    script.release();
+    server.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_result_reports_to_its_starter() {
+    let home = home();
+    let server = start(home.path()).await;
+    let mut client = connect(&server).await;
+    let session = create_session(&mut client, home.path()).await;
+    let definition = json!({
+        "schema": "dim.workflow/v2",
+        "name": "report-script",
+        "description": "Report",
+        "execution": {"kind": "script", "language": "javascript", "source": "return {answer: 42}"}
+    });
+    let _: Value = client
+        .typed(
+            "workflow.save",
+            json!({"source": "user", "document": definition}),
+        )
+        .await
+        .unwrap();
+    let started: Value = client
+        .typed(
+            "workflow.start",
+            json!({
+                "name": "report-script",
+                "cwd": home.path(),
+                "params": {},
+                "report_to": {"session_id": session, "branch_id": "main"}
+            }),
+        )
+        .await
+        .unwrap();
+    let run_id = started["run_id"].as_str().unwrap();
+    wait_for(&mut client, run_id, |status| {
+        status["report"]["state"] == json!("delivered")
+    })
+    .await;
+    let page: Value = client
+        .typed(
+            "session.history",
+            json!({"sessionId": session, "branchId": "main", "after": 0, "limit": 256}),
+        )
+        .await
+        .unwrap();
+    let text = page.to_string();
+    assert!(text.contains("dim-workflow kind=\\\"report\\\""));
+    assert!(text.contains("&quot;answer&quot;:42"));
+    server.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn stop_interrupts_a_running_stage() {
     let home = home();
     let script = script();
@@ -435,7 +934,7 @@ async fn restart_settles_a_running_run_as_interrupted() {
             .as_array()
             .unwrap()
             .iter()
-            .all(|stage| { stage["state"] == json!("lost") }),
+            .all(|stage| { matches!(stage["state"].as_str(), Some("lost" | "stopped")) }),
         "{status}"
     );
     restarted.shutdown();

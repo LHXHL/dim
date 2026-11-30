@@ -1618,6 +1618,7 @@ dependencies = [
  "dim-workflow",
  "futures-util",
  "jiff",
+ "rquickjs",
  "rutis",
  "rutis-bridge",
  "saphyr",

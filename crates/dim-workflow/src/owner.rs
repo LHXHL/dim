@@ -167,6 +167,8 @@ pub struct Shared {
     pub fault: std::sync::Mutex<Option<String>>,
     pub fault_lock: tokio::sync::RwLock<()>,
     pub restoring: std::sync::atomic::AtomicBool,
+    pub script_memory: Arc<tokio::sync::Semaphore>,
+    pub run_tokens: std::sync::Mutex<std::collections::HashMap<String, CancellationToken>>,
 }
 
 impl Shared {
@@ -223,6 +225,29 @@ impl Shared {
 
     pub fn faulted(&self) -> bool {
         self.fault.lock().expect("workflow fault").is_some()
+    }
+
+    pub fn run_token(&self, run_id: &str) -> CancellationToken {
+        let mut tokens = self.run_tokens.lock().expect("workflow run tokens");
+        tokens.entry(run_id.to_string()).or_default().clone()
+    }
+
+    pub fn cancel_run(&self, run_id: &str) {
+        if let Some(token) = self
+            .run_tokens
+            .lock()
+            .expect("workflow run tokens")
+            .get(run_id)
+        {
+            token.cancel();
+        }
+    }
+
+    pub fn remove_run(&self, run_id: &str) {
+        self.run_tokens
+            .lock()
+            .expect("workflow run tokens")
+            .remove(run_id);
     }
 }
 
@@ -402,6 +427,8 @@ impl DynPlugin for WorkflowPlugin {
                 fault: std::sync::Mutex::new(None),
                 fault_lock: tokio::sync::RwLock::new(()),
                 restoring: std::sync::atomic::AtomicBool::new(true),
+                script_memory: Arc::new(tokio::sync::Semaphore::new(8)),
+                run_tokens: std::sync::Mutex::new(std::collections::HashMap::new()),
             });
             let cleanup = shared.clone();
             ctx.effect(move || async move {

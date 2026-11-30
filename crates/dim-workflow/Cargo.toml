@@ -23,6 +23,7 @@ dim-agent-runtime.workspace = true
 dim-agent-types.workspace = true
 dim-app-server.workspace = true
 jiff.workspace = true
+rquickjs.workspace = true
 rutis.workspace = true
 rutis-bridge.workspace = true
 saphyr.workspace = true

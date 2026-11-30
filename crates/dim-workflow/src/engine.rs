@@ -94,12 +94,6 @@ pub async fn start(
         .definition
         .clone()
         .ok_or_else(|| WorkflowError::invalid_definition("definition is invalid"))?;
-    if definition.is_script() {
-        return Err(WorkflowError::new(
-            "invalid_definition",
-            "script execution is not available in the declarative owner",
-        ));
-    }
     for step in definition.steps() {
         for stage in step.stages() {
             if !stage.is_local() {
@@ -155,6 +149,8 @@ pub async fn start(
     };
     let max_runs = loaded.document.max_concurrent_runs as usize;
     let max_stages = loaded.document.max_concurrent_stages as usize;
+    let max_stage_ms = loaded.document.max_stage_ms;
+    let max_run_ms = loaded.document.max_run_ms;
     if shared.closing.is_cancelled() {
         return Err(WorkflowError::service_reloading());
     }
@@ -199,10 +195,11 @@ pub async fn start(
         Ok(())
     })
     .await?;
+    shared.run_token(&run.run_id);
     let owner = shared.clone();
     let id = run.run_id.clone();
     if !shared.spawn(async move {
-        drive(owner, &id, max_stages).await;
+        drive(owner, &id, max_stages, max_stage_ms, max_run_ms).await;
     }) {
         let id = run.run_id.clone();
         return match update_store(shared, move |store| {
@@ -343,8 +340,16 @@ async fn delete_run_sessions(shared: &Shared, run: &Run) -> bool {
     true
 }
 
-async fn drive(shared: std::sync::Arc<Shared>, run_id: &str, max_stages: usize) {
+async fn drive(
+    shared: std::sync::Arc<Shared>,
+    run_id: &str,
+    max_stages: usize,
+    max_stage_ms: u64,
+    max_run_ms: u64,
+) {
+    let cancel = shared.run_token(run_id);
     let mut step = 0usize;
+    let mut timed_out = false;
     loop {
         let runs = match read_store(&shared).await {
             Ok(runs) => runs,
@@ -357,6 +362,80 @@ async fn drive(shared: std::sync::Arc<Shared>, run_id: &str, max_stages: usize) 
             Ok(run) => run.clone(),
             Err(_) => return,
         };
+        if run_expired(&run, max_run_ms) {
+            timed_out = true;
+            break;
+        }
+        if run.definition.is_script() {
+            let outcome = crate::script::execute(
+                shared.clone(),
+                run_id,
+                max_stages,
+                max_stage_ms,
+                max_run_ms,
+            )
+            .await;
+            let mut state = outcome.state;
+            if shared.closing.is_cancelled() {
+                state = RunState::Interrupted;
+            }
+            let id = run_id.to_string();
+            let result = outcome.result;
+            let reason = outcome.reason;
+            settle_unfinished_stages(&shared, run_id).await;
+            if let Err(error) = update_store(&shared, move |store| {
+                let run = store
+                    .runs
+                    .iter_mut()
+                    .find(|run| run.run_id == id)
+                    .ok_or_else(WorkflowError::run_not_found)?;
+                let state = if run.state == RunState::Stopping {
+                    RunState::Stopped
+                } else {
+                    state
+                };
+                for stage in &mut run.stages {
+                    if stage.state.is_terminal() {
+                        continue;
+                    }
+                    match state {
+                        RunState::Stopped => stage.state = StageState::Stopped,
+                        RunState::Interrupted => {
+                            stage.state = StageState::Lost;
+                            stage.reason = Some("owner_interrupted".into());
+                        }
+                        _ => stage.state = StageState::Lost,
+                    }
+                }
+                run.result_text = if state == RunState::Completed {
+                    result
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    run.log.push(crate::store::LogEntry {
+                        at: now(),
+                        message: bounded_encoded(&reason, MAX_STAGE_REASON_BYTES),
+                    });
+                    if run.log.len() > crate::store::MAX_LOGS {
+                        let excess = run.log.len() - crate::store::MAX_LOGS;
+                        run.log.drain(..excess);
+                    }
+                }
+                finish(run, state);
+                Ok(())
+            })
+            .await
+            {
+                shared.fail(error.message);
+                return;
+            }
+            shared.remove_run(run_id);
+            if !shared.paused() {
+                report(&shared, run_id).await;
+            }
+            return;
+        }
         if shared.paused() || run.state == RunState::Stopping || failed(&run) {
             break;
         }
@@ -429,6 +508,9 @@ async fn drive(shared: std::sync::Arc<Shared>, run_id: &str, max_stages: usize) 
                 run_id,
                 &stage.id,
                 prompts.remove(&stage.id).unwrap_or_default(),
+                max_stage_ms,
+                max_run_ms,
+                &cancel,
             )
             .await;
         } else {
@@ -441,12 +523,22 @@ async fn drive(shared: std::sync::Arc<Shared>, run_id: &str, max_stages: usize) 
                 let run_id = run_id.to_string();
                 let prompt = prompts.remove(&stage.id).unwrap_or_default();
                 let permits = permits.clone();
+                let cancel = cancel.clone();
                 tasks.spawn(async move {
                     let _permit = permits.acquire().await.expect("stage permit");
                     if index != 0 {
                         admit(&owner, &run_id, &stage, false).await;
                     }
-                    execute(&owner, &run_id, &stage.id, prompt).await;
+                    execute(
+                        &owner,
+                        &run_id,
+                        &stage.id,
+                        prompt,
+                        max_stage_ms,
+                        max_run_ms,
+                        &cancel,
+                    )
+                    .await;
                 });
             }
             while tasks.join_next().await.is_some() {}
@@ -465,7 +557,7 @@ async fn drive(shared: std::sync::Arc<Shared>, run_id: &str, max_stages: usize) 
             return;
         }
     };
-    let finishing = if shared.faulted() {
+    let finishing = if timed_out || shared.faulted() {
         RunState::Failed
     } else if shared.closing.is_cancelled() {
         RunState::Interrupted
@@ -527,6 +619,9 @@ async fn drive(shared: std::sync::Arc<Shared>, run_id: &str, max_stages: usize) 
         if finishing != RunState::Completed {
             run.result_text = None;
         }
+        if timed_out {
+            log(run, "limit_exceeded: max_run_ms");
+        }
         finish(run, finishing);
         Ok(())
     })
@@ -535,12 +630,21 @@ async fn drive(shared: std::sync::Arc<Shared>, run_id: &str, max_stages: usize) 
         shared.fail(error.message).await;
         return;
     }
+    shared.remove_run(run_id);
     if !shared.paused() {
         report(&shared, run_id).await;
     }
 }
 
-async fn admit(shared: &Shared, run_id: &str, stage: &crate::definition::Stage, first: bool) {
+pub(crate) async fn admit(
+    shared: &Shared,
+    run_id: &str,
+    stage: &crate::definition::Stage,
+    first: bool,
+) {
+    if shared.paused() {
+        return;
+    }
     let definition = stage.clone();
     let id = run_id.to_string();
     let run = match update_store(shared, move |store| {
@@ -690,7 +794,15 @@ async fn fail_stage(shared: &Shared, run_id: &str, stage_id: &str, reason: &str)
     }
 }
 
-async fn execute(shared: &Shared, run_id: &str, stage_id: &str, prompt: String) {
+pub(crate) async fn execute(
+    shared: &Shared,
+    run_id: &str,
+    stage_id: &str,
+    prompt: String,
+    max_stage_ms: u64,
+    max_run_ms: u64,
+    cancel: &tokio_util::sync::CancellationToken,
+) {
     let runs = match read_store(shared).await {
         Ok(runs) => runs,
         Err(error) => {
@@ -848,8 +960,33 @@ async fn execute(shared: &Shared, run_id: &str, stage_id: &str, prompt: String) 
             return;
         }
     };
+    let deadline = std::time::Instant::now()
+        .checked_add(std::time::Duration::from_millis(max_stage_ms))
+        .unwrap_or_else(std::time::Instant::now);
+    let run_deadline = run_deadline(&run, max_run_ms);
     loop {
-        if shared.paused() {
+        let run_timed_out = std::time::Instant::now() >= run_deadline;
+        if cancel.is_cancelled() || shared.paused() || run_timed_out {
+            if !history.consumed {
+                let _ = withdraw(shared, &session_id, DEFAULT_BRANCH_ID, &input_id).await;
+            } else {
+                let _ = stop_line(shared, &session_id, DEFAULT_BRANCH_ID, "workflow closing").await;
+            }
+            if run_timed_out {
+                fail_stage(shared, run_id, stage_id, "limit_exceeded: max_run_ms").await;
+            } else {
+                set_stopped(shared, run_id, stage_id).await;
+            }
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            if !history.consumed {
+                let _ = withdraw(shared, &session_id, DEFAULT_BRANCH_ID, &input_id).await;
+            } else {
+                let _ =
+                    stop_line(shared, &session_id, DEFAULT_BRANCH_ID, "workflow deadline").await;
+            }
+            fail_stage(shared, run_id, stage_id, "limit_exceeded: max_stage_ms").await;
             return;
         }
         let complete = match history.read(shared).await {
@@ -993,6 +1130,49 @@ fn floor_boundary(text: &str, mut end: usize) -> usize {
         end -= 1;
     }
     end
+}
+
+async fn settle_unfinished_stages(shared: &Shared, run_id: &str) {
+    let Ok(runs) = read_store(shared).await else {
+        return;
+    };
+    let Some(run) = runs.runs.iter().find(|run| run.run_id == run_id) else {
+        return;
+    };
+    for stage in &run.stages {
+        if stage.state.is_terminal() {
+            continue;
+        }
+        let Some(session_id) = stage.session_id.as_deref() else {
+            set_lost(shared, run_id, &stage.id).await;
+            continue;
+        };
+        let mut input_id = stage.input_event_id.clone();
+        if input_id.is_none()
+            && let Some(submission_id) = stage.submission_id.as_deref()
+            && let Ok(Some(found)) =
+                lookup(shared, session_id, DEFAULT_BRANCH_ID, submission_id).await
+        {
+            input_id = Some(found);
+        }
+        let mut settled = false;
+        if let Some(input_id) = input_id.as_deref() {
+            settled = matches!(
+                withdraw(shared, session_id, DEFAULT_BRANCH_ID, input_id).await,
+                Ok(true)
+            );
+        }
+        if !settled {
+            settled = stop_line(shared, session_id, DEFAULT_BRANCH_ID, "workflow closing")
+                .await
+                .is_ok();
+        }
+        if settled {
+            set_stopped(shared, run_id, &stage.id).await;
+        } else {
+            set_lost(shared, run_id, &stage.id).await;
+        }
+    }
 }
 
 async fn set_stopped(shared: &Shared, run_id: &str, stage_id: &str) {
@@ -1378,13 +1558,42 @@ fn publication_unknown(code: &str) -> bool {
     matches!(code, "publication_unknown" | "PublicationUnknown")
 }
 
+fn run_deadline(run: &Run, max_run_ms: u64) -> std::time::Instant {
+    let elapsed = run
+        .created_at
+        .parse::<jiff::Timestamp>()
+        .map(|started| {
+            jiff::Timestamp::now()
+                .as_millisecond()
+                .saturating_sub(started.as_millisecond())
+                .max(0) as u64
+        })
+        .unwrap_or(0);
+    std::time::Instant::now()
+        .checked_add(std::time::Duration::from_millis(
+            max_run_ms.saturating_sub(elapsed),
+        ))
+        .unwrap_or_else(std::time::Instant::now)
+}
+
+pub(crate) fn run_expired(run: &Run, max_run_ms: u64) -> bool {
+    let Ok(started) = run.created_at.parse::<jiff::Timestamp>() else {
+        return false;
+    };
+    jiff::Timestamp::now()
+        .as_millisecond()
+        .saturating_sub(started.as_millisecond())
+        >= max_run_ms as i64
+}
+
 fn failed(run: &Run) -> bool {
-    run.stages.iter().any(|stage| {
-        matches!(
-            stage.state,
-            StageState::Failed | StageState::Stopped | StageState::Lost
-        )
-    })
+    !run.definition.is_script()
+        && run.stages.iter().any(|stage| {
+            matches!(
+                stage.state,
+                StageState::Failed | StageState::Stopped | StageState::Lost
+            )
+        })
 }
 
 pub(crate) fn log(run: &mut Run, message: &str) {
@@ -1442,6 +1651,7 @@ pub async fn stop(
     })
     .await?;
     if active {
+        shared.cancel_run(run_id);
         for _ in 0..300 {
             let runs = read_store(shared).await?;
             let run = need(&runs, run_id, caller)?;
@@ -1617,24 +1827,27 @@ async fn close_report_attempt(shared: &Shared, run_id: &str, code: &str) -> bool
 }
 
 fn report_text(run: &Run) -> String {
-    let last = run.definition.steps().len().saturating_sub(1);
-    let preview = run
-        .stages
-        .iter()
-        .filter(|stage| stage.step as usize == last)
-        .map(|stage| {
-            format!(
-                "{}: {}",
-                stage.id,
-                stage
-                    .result_text
-                    .as_deref()
-                    .or(stage.reason.as_deref())
-                    .unwrap_or(stage.state_name())
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    let preview = if run.definition.is_script() {
+        run.result_text.clone().unwrap_or_default()
+    } else {
+        let last = run.definition.steps().len().saturating_sub(1);
+        run.stages
+            .iter()
+            .filter(|stage| stage.step as usize == last)
+            .map(|stage| {
+                format!(
+                    "{}: {}",
+                    stage.id,
+                    stage
+                        .result_text
+                        .as_deref()
+                        .or(stage.reason.as_deref())
+                        .unwrap_or(stage.state_name())
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
     let preview = truncate(&preview, REPORT_PREVIEW_BYTES);
     let text = format!(
         "Workflow {}: {}.\n{}\n{preview}\nUse workflow status with run_id {} for stored stage results.",
@@ -1656,24 +1869,27 @@ fn report_text(run: &Run) -> String {
 }
 
 pub fn status_value(run: &Run, tool: bool) -> Value {
-    let last = run.definition.steps().len().saturating_sub(1);
-    let preview = run
-        .stages
-        .iter()
-        .filter(|stage| stage.step as usize == last)
-        .map(|stage| {
-            format!(
-                "{}: {}",
-                stage.id,
-                stage
-                    .result_text
-                    .as_deref()
-                    .or(stage.reason.as_deref())
-                    .unwrap_or(stage.state_name())
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    let preview = if run.definition.is_script() {
+        run.result_text.clone().unwrap_or_default()
+    } else {
+        let last = run.definition.steps().len().saturating_sub(1);
+        run.stages
+            .iter()
+            .filter(|stage| stage.step as usize == last)
+            .map(|stage| {
+                format!(
+                    "{}: {}",
+                    stage.id,
+                    stage
+                        .result_text
+                        .as_deref()
+                        .or(stage.reason.as_deref())
+                        .unwrap_or(stage.state_name())
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
     if !tool {
         return serde_json::to_value(run).unwrap_or(Value::Null);
     }
