@@ -4,8 +4,9 @@
 use crate::document::DefinitionSource;
 use crate::owner::{Caller, Shared, WorkflowError, need, now, policy, read_store, update_store};
 use crate::store::{
-    MAX_STAGE_REASON_BYTES, MAX_STAGE_RESULT_BYTES, MAX_STAGE_RESULTS_BYTES, Report, ReportTo, Run,
-    RunSource, RunState, Stage, StageState, StartedBy, committed_bytes,
+    MAX_LOG_MESSAGE_BYTES, MAX_LOGS, MAX_STAGE_REASON_BYTES, MAX_STAGE_RESULT_BYTES,
+    MAX_STAGE_RESULTS_BYTES, MAX_STORE_BYTES, Report, ReportTo, Run, RunSource, RunState, RunStore,
+    Stage, StageState, StartedBy, committed_bytes,
 };
 use dim_agent_types::markup::escaped;
 use dim_agent_types::{
@@ -52,6 +53,8 @@ pub async fn restore(
             }
         }
         finish(run, RunState::Interrupted);
+    }
+    for run in &store.runs {
         if matches!(run.report, Report::Pending { .. }) {
             pending.push(run.run_id.clone());
         }
@@ -144,6 +147,10 @@ pub async fn start(
     };
     let max_runs = loaded.document.max_concurrent_runs as usize;
     let max_stages = loaded.document.max_concurrent_stages as usize;
+    if shared.closing.is_cancelled() {
+        return Err(WorkflowError::service_reloading());
+    }
+    ensure_room(shared, &run).await?;
     let stored = run.clone();
     update_store(shared, move |store| {
         let active = store
@@ -157,16 +164,128 @@ pub async fn start(
                 "max_concurrent_runs is reached",
             ));
         }
+        let mut stored = stored;
+        log(&mut stored, "Run accepted");
         store.runs.push(stored);
+        if store.projected_bytes() > MAX_STORE_BYTES {
+            return Err(WorkflowError::new(
+                "limit_exceeded",
+                "the run store has no room for this run",
+            ));
+        }
         Ok(())
     })
     .await?;
     let owner = shared.clone();
     let id = run.run_id.clone();
-    shared.spawn(async move {
+    if !shared.spawn(async move {
         drive(owner, &id, max_stages).await;
-    });
+    }) {
+        let id = run.run_id.clone();
+        let _ = update_store(shared, move |store| {
+            if let Some(run) = store.runs.iter_mut().find(|run| run.run_id == id) {
+                for stage in &mut run.stages {
+                    if !stage.state.is_terminal() {
+                        stage.state = StageState::Lost;
+                        stage.reason = Some("owner_interrupted".into());
+                    }
+                }
+                finish(run, RunState::Interrupted);
+            }
+            Ok(())
+        })
+        .await;
+        return Err(WorkflowError::service_reloading());
+    }
     Ok(run)
+}
+
+async fn ensure_room(shared: &Shared, new_run: &Run) -> Result<(), WorkflowError> {
+    let store = read_store(shared).await?;
+    let mut projected = store.runs.clone();
+    projected.push(new_run.clone());
+    if (RunStore { runs: projected }).projected_bytes() <= MAX_STORE_BYTES {
+        return Ok(());
+    }
+    let candidates: Vec<String> = store
+        .settled_terminals()
+        .into_iter()
+        .map(|run| run.run_id.clone())
+        .collect();
+    let mut remaining = store.runs.clone();
+    for candidate in candidates {
+        let Some(run) = remaining
+            .iter()
+            .find(|run| run.run_id == candidate)
+            .cloned()
+        else {
+            continue;
+        };
+        let referenced: BTreeSet<String> = remaining
+            .iter()
+            .filter(|run| run.run_id != candidate)
+            .flat_map(|run| {
+                run.stages
+                    .iter()
+                    .filter_map(|stage| stage.session_id.clone())
+            })
+            .collect();
+        if run
+            .stages
+            .iter()
+            .filter_map(|stage| stage.session_id.as_deref())
+            .any(|session| referenced.contains(session))
+        {
+            continue;
+        }
+        if !delete_run_sessions(shared, &run).await {
+            continue;
+        }
+        remaining.retain(|run| run.run_id != candidate);
+        let mut projected = remaining.clone();
+        projected.push(new_run.clone());
+        if (RunStore { runs: projected }).projected_bytes() <= MAX_STORE_BYTES {
+            break;
+        }
+    }
+    let mut projected = remaining.clone();
+    projected.push(new_run.clone());
+    if (RunStore { runs: projected }).projected_bytes() > MAX_STORE_BYTES {
+        return Err(WorkflowError::new(
+            "limit_exceeded",
+            "the run store has no room for this run",
+        ));
+    }
+    if remaining.len() != store.runs.len() {
+        update_store(shared, move |store| {
+            store.runs = remaining;
+            Ok(())
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+async fn delete_run_sessions(shared: &Shared, run: &Run) -> bool {
+    for session_id in run
+        .stages
+        .iter()
+        .filter_map(|stage| stage.session_id.clone())
+        .collect::<BTreeSet<_>>()
+    {
+        match sessions(
+            shared.sessions.as_ref(),
+            "delete",
+            json!({"sessionId": session_id}),
+        )
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) if error.recorded() == "session_closed" => {}
+            _ => return false,
+        }
+    }
+    true
 }
 
 async fn drive(shared: std::sync::Arc<Shared>, run_id: &str, max_stages: usize) {
@@ -291,7 +410,9 @@ async fn drive(shared: std::sync::Arc<Shared>, run_id: &str, max_stages: usize) 
             return;
         }
     };
-    let finishing = if shared.paused() && shared.closing.is_cancelled() {
+    let finishing = if shared.faulted() {
+        RunState::Failed
+    } else if shared.closing.is_cancelled() {
         RunState::Interrupted
     } else {
         match read_store(&shared).await {
@@ -333,11 +454,16 @@ async fn drive(shared: std::sync::Arc<Shared>, run_id: &str, max_stages: usize) 
                 _ => stage.state = StageState::Lost,
             }
         }
-        let finishing = if finishing == RunState::Completed && failed(run) {
+        let finishing = if run.state == RunState::Stopping {
+            RunState::Stopped
+        } else if finishing == RunState::Completed && failed(run) {
             RunState::Failed
         } else {
             finishing
         };
+        if finishing != RunState::Completed {
+            run.result_text = None;
+        }
         finish(run, finishing);
         Ok(())
     })
@@ -744,14 +870,29 @@ fn bounded_encoded(text: &str, limit: usize) -> String {
     if committed_bytes(text) <= limit {
         return text.to_string();
     }
-    let mut end = text.len().min(limit);
-    while end > 0 && committed_bytes(&text[..end]) > limit {
-        end -= 1;
+    let mut low = 0usize;
+    let mut high = text.len().min(limit);
+    while low < high {
+        let middle = (low + high).div_ceil(2);
+        let middle = floor_boundary(text, middle);
+        if middle <= low {
+            break;
+        }
+        if committed_bytes(&text[..middle]) <= limit {
+            low = middle;
+        } else {
+            high = middle.saturating_sub(1);
+        }
     }
+    text[..low].to_string()
+}
+
+fn floor_boundary(text: &str, mut end: usize) -> usize {
+    end = end.min(text.len());
     while end > 0 && !text.is_char_boundary(end) {
         end -= 1;
     }
-    text[..end].to_string()
+    end
 }
 
 async fn set_stopped(shared: &Shared, run_id: &str, stage_id: &str) {
@@ -853,7 +994,11 @@ impl History {
                         "history answered nothing",
                     ));
                 }
-                Ok(Err(refusal)) if reloading(&refusal.code) => return Ok(false),
+                Ok(Err(refusal))
+                    if refusal.retryable && reloading(&refusal.recorded()) =>
+                {
+                    return Ok(false);
+                }
                 Ok(Err(refusal)) => {
                     let code = refusal.recorded();
                     if matches!(code.as_str(), "session_closed" | "branch_missing") {
@@ -1144,9 +1289,21 @@ fn failed(run: &Run) -> bool {
     })
 }
 
+pub(crate) fn log(run: &mut Run, message: &str) {
+    run.log.push(crate::store::LogEntry {
+        at: now(),
+        message: bounded_encoded(message, MAX_LOG_MESSAGE_BYTES),
+    });
+    if run.log.len() > MAX_LOGS {
+        let excess = run.log.len() - MAX_LOGS;
+        run.log.drain(..excess);
+    }
+}
+
 fn finish(run: &mut Run, state: RunState) {
     run.state = state;
     run.ended_at = Some(now());
+    log(run, &format!("Run {}", state.state_name()));
     run.report = if run.report_to.is_some() && state != RunState::Stopped {
         Report::Pending {
             submission_id: format!("workflow:{}", uuid::Uuid::new_v4()),
@@ -1177,6 +1334,7 @@ pub async fn stop(
             return Ok(false);
         }
         run.state = RunState::Stopping;
+        log(run, "Stop requested");
         for stage in &mut run.stages {
             if stage.state == StageState::Waiting {
                 stage.state = StageState::Skipped;
@@ -1247,26 +1405,34 @@ pub async fn report(shared: &Shared, run_id: &str) {
             handover: None,
         };
         let reply = deliver(shared, &address.session_id, &address.branch_id, input).await;
-        let id = run_id.to_string();
         let retry = match reply {
             Ok(_) => {
-                let _ = update_store(shared, move |store| {
-                    let run = store
-                        .runs
-                        .iter_mut()
-                        .find(|run| run.run_id == id)
-                        .ok_or_else(WorkflowError::run_not_found)?;
-                    run.report = Report::Delivered;
-                    Ok(())
-                })
+                if settle_report(shared, run_id, Report::Delivered, "Report delivered").await {
+                    false
+                } else {
+                    return;
+                }
+            }
+            Err(error) if publication_unknown(&error.code) => true,
+            Err(error)
+                if matches!(error.code.as_str(), "AmbiguousSubmission" | "ambiguous") =>
+            {
+                settle_report(
+                    shared,
+                    run_id,
+                    Report::Delivered,
+                    "Duplicate report violation: input ambiguous",
+                )
                 .await;
                 false
             }
-            Err(error) if publication_unknown(&error.code) => true,
             Err(error)
                 if matches!(
                     error.code.as_str(),
                     "InvalidInput"
+                        | "rejected"
+                        | "session_closed"
+                        | "branch_missing"
                         | "no_session"
                         | "no_line"
                         | "Closed"
@@ -1274,32 +1440,26 @@ pub async fn report(shared: &Shared, run_id: &str) {
                         | "BranchEnded"
                 ) =>
             {
-                let id = run_id.to_string();
-                let _ = update_store(shared, move |store| {
-                    let run = store
-                        .runs
-                        .iter_mut()
-                        .find(|run| run.run_id == id)
-                        .ok_or_else(WorkflowError::run_not_found)?;
-                    run.report = Report::Undeliverable {
-                        reason: error.message.clone(),
-                    };
-                    Ok(())
-                })
+                let reason = if matches!(error.code.as_str(), "InvalidInput" | "rejected") {
+                    "rejected".to_string()
+                } else {
+                    error.code.clone()
+                };
+                settle_report(
+                    shared,
+                    run_id,
+                    Report::Undeliverable {
+                        reason: reason.clone(),
+                    },
+                    &format!("Report undeliverable: {reason}"),
+                )
                 .await;
                 false
             }
             Err(error) => {
-                let id = run_id.to_string();
-                let _ = update_store(shared, move |store| {
-                    if let Some(run) = store.runs.iter_mut().find(|run| run.run_id == id)
-                        && let Report::Pending { attempt_open, .. } = &mut run.report
-                    {
-                        *attempt_open = false;
-                    }
-                    Ok(())
-                })
-                .await;
+                if !close_report_attempt(shared, run_id, &error.code).await {
+                    return;
+                }
                 reloading(&error.code)
             }
         };
@@ -1307,6 +1467,56 @@ pub async fn report(shared: &Shared, run_id: &str) {
             return;
         }
         sleep(POLL).await;
+    }
+}
+
+async fn settle_report(
+    shared: &Shared,
+    run_id: &str,
+    report: Report,
+    message: &str,
+) -> bool {
+    let id = run_id.to_string();
+    let message = message.to_string();
+    match update_store(shared, move |store| {
+        let run = store
+            .runs
+            .iter_mut()
+            .find(|run| run.run_id == id)
+            .ok_or_else(WorkflowError::run_not_found)?;
+        run.report = report;
+        log(run, &message);
+        Ok(())
+    })
+    .await
+    {
+        Ok(()) => true,
+        Err(error) => {
+            shared.fail(error.message);
+            false
+        }
+    }
+}
+
+async fn close_report_attempt(shared: &Shared, run_id: &str, code: &str) -> bool {
+    let id = run_id.to_string();
+    let code = code.to_string();
+    match update_store(shared, move |store| {
+        if let Some(run) = store.runs.iter_mut().find(|run| run.run_id == id) {
+            if let Report::Pending { attempt_open, .. } = &mut run.report {
+                *attempt_open = false;
+            }
+            log(run, &format!("Report input failed: {code}"));
+        }
+        Ok(())
+    })
+    .await
+    {
+        Ok(()) => true,
+        Err(error) => {
+            shared.fail(error.message);
+            false
+        }
     }
 }
 
