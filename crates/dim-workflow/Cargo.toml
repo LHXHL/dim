@@ -16,6 +16,7 @@ path = "tests/definition_flow.rs"
 [dependencies]
 dim-agent-types.workspace = true
 saphyr.workspace = true
+saphyr-parser.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

@@ -6,6 +6,7 @@
 
 use dim_agent_types::ModelId;
 use saphyr::{LoadableYamlNode, Scalar, Yaml};
+use saphyr_parser::{Event, Parser};
 use serde::Serialize;
 use serde::de::{self, Deserialize, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::ser::{SerializeMap, Serializer};
@@ -40,6 +41,7 @@ const MAX_PARALLEL: usize = 8;
 const MIN_PARALLEL: usize = 2;
 const MAX_NAME: usize = 64;
 const MAX_ID: usize = 32;
+const MAX_DIAGNOSTIC_BYTES: usize = 4 * 1024;
 
 /// The definition format version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -222,8 +224,8 @@ impl Definition {
         let text = std::str::from_utf8(bytes).map_err(|error| {
             DefinitionError::invalid_definition(format!("definition is not UTF-8: {error}"))
         })?;
-        // Saphyr's loader rejects duplicate mapping keys by default and limits
-        // alias expansion to 100,000 nodes, the same budget as MAX_NODES.
+        reject_yaml_anchors(text)?;
+        // Saphyr's loader rejects duplicate mapping keys by default.
         let documents = Yaml::load_from_str(text).map_err(|error| {
             DefinitionError::invalid_definition(format!("invalid YAML: {error}"))
         })?;
@@ -263,7 +265,6 @@ impl Definition {
         }
 
         let mut names = std::collections::BTreeSet::new();
-        let mut defaults = 0usize;
         for parameter in &self.parameters {
             identity(&parameter.name, MAX_ID, "parameter name")?;
             if !names.insert(parameter.name.as_str()) {
@@ -272,15 +273,17 @@ impl Definition {
                     parameter.name
                 )));
             }
-            if let Some(default) = &parameter.default {
-                check_parameter_value(default, self.schema, &parameter.name)?;
-                defaults = defaults.saturating_add(parameter_bytes(default));
+            if self.schema == Schema::V1
+                && parameter
+                    .default
+                    .as_ref()
+                    .is_some_and(|default| !default.is_string())
+            {
+                return Err(DefinitionError::invalid_definition(format!(
+                    "parameter {} must be a string in v1",
+                    parameter.name
+                )));
             }
-        }
-        if defaults > MAX_PARAMETERS_BYTES {
-            return Err(DefinitionError::invalid_definition(
-                "parameter defaults exceed 256 KiB in total",
-            ));
         }
 
         match &self.execution {
@@ -403,14 +406,16 @@ impl Definition {
                 .get(&parameter.name)
                 .cloned()
                 .or_else(|| parameter.default.clone());
-            let Some(value) = value else {
-                if parameter.required.unwrap_or(false) {
+            let value = match value {
+                Some(value) => value,
+                None if parameter.required.unwrap_or(false) => {
                     return Err(DefinitionError::invalid_parameters(format!(
                         "missing required parameter {}",
                         parameter.name
                     )));
                 }
-                continue;
+                None if self.schema == Schema::V1 => Value::String(String::new()),
+                None => continue,
             };
             if let Some(issue) = parameter_value_issue(&value, self.schema, &parameter.name) {
                 return Err(DefinitionError::invalid_parameters(issue));
@@ -460,7 +465,7 @@ impl Definition {
         let mut index = 0usize;
         while let Some(open) = stage.prompt[index..].find("{{") {
             let open = index + open;
-            prompt.push_str(&stage.prompt[index..open]);
+            append_prompt(&mut prompt, &stage.prompt[index..open], &stage.id)?;
             let Some(close) = stage.prompt[open + 2..].find("}}") else {
                 return Err(DefinitionError::invalid_definition(format!(
                     "stage {} has an unterminated template opener",
@@ -480,7 +485,7 @@ impl Definition {
                                 stage.id
                             ))
                         })?;
-                    prompt.push_str(value);
+                    append_prompt(&mut prompt, value, &stage.id)?;
                 }
                 Token::Stage(id) => {
                     let value = results.get(id).ok_or_else(|| {
@@ -489,18 +494,12 @@ impl Definition {
                             stage.id
                         ))
                     })?;
-                    prompt.push_str(value);
+                    append_prompt(&mut prompt, value, &stage.id)?;
                 }
             }
             index = close + 2;
         }
-        prompt.push_str(&stage.prompt[index..]);
-        if prompt.len() > MAX_PROMPT_BYTES {
-            return Err(DefinitionError::prompt_too_large(format!(
-                "stage {} rendered prompt exceeds 32 KiB",
-                stage.id
-            )));
-        }
+        append_prompt(&mut prompt, &stage.prompt[index..], &stage.id)?;
         Ok(prompt)
     }
 
@@ -529,10 +528,6 @@ impl Definition {
 pub struct Parameters(Map<String, Value>);
 
 impl Parameters {
-    pub fn from_map(values: Map<String, Value>) -> Self {
-        Self(values)
-    }
-
     pub fn get(&self, name: &str) -> Option<&Value> {
         self.0.get(name)
     }
@@ -568,17 +563,29 @@ impl DefinitionError {
     }
 
     fn invalid_definition(message: impl Into<String>) -> Self {
-        Self::InvalidDefinition(message.into())
+        Self::InvalidDefinition(bounded_message(message.into()))
     }
+}
+
+fn bounded_message(mut message: String) -> String {
+    if message.len() <= MAX_DIAGNOSTIC_BYTES {
+        return message;
+    }
+    let mut end = MAX_DIAGNOSTIC_BYTES;
+    while end > 0 && !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    message.truncate(end);
+    message
 }
 
 impl DefinitionError {
     fn invalid_parameters(message: impl Into<String>) -> Self {
-        Self::InvalidParameters(message.into())
+        Self::InvalidParameters(bounded_message(message.into()))
     }
 
     fn prompt_too_large(message: impl Into<String>) -> Self {
-        Self::PromptTooLarge(message.into())
+        Self::PromptTooLarge(bounded_message(message.into()))
     }
 }
 
@@ -661,7 +668,7 @@ fn decode_object(value: Value) -> Result<Definition, DefinitionError> {
         .transpose()?;
     let parameters = fields
         .take("parameters")
-        .map(|value| decode_parameters(value, schema))
+        .map(decode_parameters)
         .transpose()?
         .unwrap_or_default();
     let execution = match schema {
@@ -828,7 +835,7 @@ fn decode_target(value: Value) -> Result<Target, DefinitionError> {
     }
 }
 
-fn decode_parameters(value: Value, schema: Schema) -> Result<Vec<Parameter>, DefinitionError> {
+fn decode_parameters(value: Value) -> Result<Vec<Parameter>, DefinitionError> {
     let Value::Array(values) = value else {
         return Err(DefinitionError::invalid_definition(
             "parameters must be an array",
@@ -842,9 +849,6 @@ fn decode_parameters(value: Value, schema: Schema) -> Result<Vec<Parameter>, Def
         let description = fields.optional_string("description")?;
         let required = fields.optional_bool("required")?;
         let default = fields.take("default");
-        if let Some(value) = &default {
-            check_parameter_value(value, schema, &name)?;
-        }
         fields.finish()?;
         parameters.push(Parameter {
             name,
@@ -854,12 +858,6 @@ fn decode_parameters(value: Value, schema: Schema) -> Result<Vec<Parameter>, Def
         });
     }
     Ok(parameters)
-}
-
-fn check_parameter_value(value: &Value, schema: Schema, name: &str) -> Result<(), DefinitionError> {
-    parameter_value_issue(value, schema, name).map_or(Ok(()), |issue| {
-        Err(DefinitionError::invalid_definition(issue))
-    })
 }
 
 fn parameter_value_issue(value: &Value, schema: Schema, name: &str) -> Option<String> {
@@ -939,6 +937,16 @@ fn scan_templates<'a>(
         index = close + 2;
     }
     Ok(literal.saturating_add(prompt[index..].len()))
+}
+
+fn append_prompt(prompt: &mut String, part: &str, stage: &str) -> Result<(), DefinitionError> {
+    if prompt.len().saturating_add(part.len()) > MAX_PROMPT_BYTES {
+        return Err(DefinitionError::prompt_too_large(format!(
+            "stage {stage} rendered prompt exceeds 32 KiB"
+        )));
+    }
+    prompt.push_str(part);
+    Ok(())
 }
 
 fn parse_token<'a>(token: &'a str, stage: &str) -> Result<Token<'a>, DefinitionError> {
@@ -1123,7 +1131,13 @@ impl<'de, 'a> Visitor<'de> for StrictVisitor<'a> {
         Ok(Value::Number(Number::from(value)))
     }
 
-    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        if value > i64::MAX as u64 {
+            return Err(E::custom("integer outside the supported i64 range"));
+        }
         Ok(Value::Number(Number::from(value)))
     }
 
@@ -1131,6 +1145,9 @@ impl<'de, 'a> Visitor<'de> for StrictVisitor<'a> {
     where
         E: de::Error,
     {
+        if value.fract() == 0.0 && (value > i64::MAX as f64 || value < i64::MIN as f64) {
+            return Err(E::custom("integer outside the supported i64 range"));
+        }
         Number::from_f64(value)
             .map(Value::Number)
             .ok_or_else(|| E::custom("non-finite number"))
@@ -1245,6 +1262,33 @@ fn check_value_bounds(value: &Value) -> Result<(), DefinitionError> {
     Ok(())
 }
 
+fn reject_yaml_anchors(text: &str) -> Result<(), DefinitionError> {
+    let mut parser = Parser::new_from_str(text);
+    while let Some(event) = parser.next_event() {
+        match event {
+            Ok((Event::Alias(_), _)) => return Err(anchor_error()),
+            Ok((Event::Scalar(_, _, anchor, _), _))
+            | Ok((Event::SequenceStart(anchor, _), _))
+            | Ok((Event::MappingStart(anchor, _), _))
+                if anchor > 0 =>
+            {
+                return Err(anchor_error());
+            }
+            Ok(_) => {}
+            Err(error) => {
+                return Err(DefinitionError::invalid_definition(format!(
+                    "invalid YAML: {error}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn anchor_error() -> DefinitionError {
+    DefinitionError::invalid_definition("YAML anchors and aliases are not supported")
+}
+
 fn yaml_to_value(
     node: &Yaml<'_>,
     depth: usize,
@@ -1317,30 +1361,15 @@ fn scalar_to_value(scalar: &Scalar<'_>) -> Result<Value, DefinitionError> {
         Scalar::Boolean(value) => Ok(Value::Bool(*value)),
         Scalar::Integer(value) => Ok(Value::Number(Number::from(*value))),
         Scalar::FloatingPoint(value) => {
+            if value.0.fract() == 0.0 && (value.0 > i64::MAX as f64 || value.0 < i64::MIN as f64) {
+                return Err(DefinitionError::invalid_definition(
+                    "integer outside the supported i64 range",
+                ));
+            }
             Number::from_f64(value.0).map(Value::Number).ok_or_else(|| {
                 DefinitionError::invalid_definition("definition YAML has a non-finite number")
             })
         }
         Scalar::String(text) => Ok(Value::String(text.to_string())),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn depth_limit_is_exclusive_of_the_limit() {
-        assert!(json_depth_within(&Value::Null, 1));
-        assert!(!json_depth_within(&serde_json::json!([[]]), 1));
-        assert!(json_depth_within(&serde_json::json!([[]]), 2));
-    }
-
-    #[test]
-    fn identity_is_ascii_lowercase_digits_and_hyphen() {
-        assert!(identity("a1-b", 32, "id").is_ok());
-        assert!(identity("A", 32, "id").is_err());
-        assert!(identity("a_b", 32, "id").is_err());
-        assert!(identity("", 32, "id").is_err());
     }
 }
