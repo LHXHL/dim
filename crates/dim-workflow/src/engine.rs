@@ -257,8 +257,14 @@ async fn ensure_room(shared: &Shared, new_run: &Run) -> Result<(), WorkflowError
         ));
     }
     if remaining.len() != store.runs.len() {
+        let removed: BTreeSet<String> = store
+            .runs
+            .iter()
+            .filter(|run| !remaining.iter().any(|kept| kept.run_id == run.run_id))
+            .map(|run| run.run_id.clone())
+            .collect();
         update_store(shared, move |store| {
-            store.runs = remaining;
+            store.runs.retain(|run| !removed.contains(&run.run_id));
             Ok(())
         })
         .await?;
@@ -599,13 +605,19 @@ async fn fail_stage(shared: &Shared, run_id: &str, stage_id: &str, reason: &str)
             .iter_mut()
             .find(|run| run.run_id == id)
             .ok_or_else(WorkflowError::run_not_found)?;
+        let stopping = run.state == RunState::Stopping;
         let stage = run
             .stages
             .iter_mut()
             .find(|stage| stage.id == stage_id)
             .ok_or_else(|| WorkflowError::new("invalid_data", "stage is missing"))?;
-        stage.state = StageState::Failed;
-        stage.reason = Some(bounded_encoded(&reason, MAX_STAGE_REASON_BYTES));
+        if stopping {
+            stage.state = StageState::Stopped;
+            stage.reason = None;
+        } else {
+            stage.state = StageState::Failed;
+            stage.reason = Some(bounded_encoded(&reason, MAX_STAGE_REASON_BYTES));
+        }
         Ok(())
     })
     .await
