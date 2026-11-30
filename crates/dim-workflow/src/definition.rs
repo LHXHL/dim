@@ -41,7 +41,7 @@ const MAX_PARALLEL: usize = 8;
 const MIN_PARALLEL: usize = 2;
 const MAX_NAME: usize = 64;
 const MAX_ID: usize = 32;
-const MAX_DIAGNOSTIC_BYTES: usize = 4 * 1024;
+const MAX_DIAGNOSTIC_BYTES: usize = 4 * 1024 - 64;
 
 /// The definition format version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

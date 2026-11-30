@@ -644,7 +644,7 @@ fn diagnostics_are_bounded() {
     );
     let error = Definition::decode_json(text.as_bytes()).unwrap_err();
     assert!(
-        error.to_string().len() <= 4 * 1024 + 64,
+        error.to_string().len() <= 4 * 1024,
         "{}",
         error.to_string().len()
     );
