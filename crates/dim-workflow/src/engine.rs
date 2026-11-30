@@ -994,9 +994,7 @@ impl History {
                         "history answered nothing",
                     ));
                 }
-                Ok(Err(refusal))
-                    if refusal.retryable && reloading(&refusal.recorded()) =>
-                {
+                Ok(Err(refusal)) if refusal.retryable && reloading(&refusal.recorded()) => {
                     return Ok(false);
                 }
                 Ok(Err(refusal)) => {
@@ -1414,9 +1412,7 @@ pub async fn report(shared: &Shared, run_id: &str) {
                 }
             }
             Err(error) if publication_unknown(&error.code) => true,
-            Err(error)
-                if matches!(error.code.as_str(), "AmbiguousSubmission" | "ambiguous") =>
-            {
+            Err(error) if matches!(error.code.as_str(), "AmbiguousSubmission" | "ambiguous") => {
                 settle_report(
                     shared,
                     run_id,
@@ -1470,12 +1466,7 @@ pub async fn report(shared: &Shared, run_id: &str) {
     }
 }
 
-async fn settle_report(
-    shared: &Shared,
-    run_id: &str,
-    report: Report,
-    message: &str,
-) -> bool {
+async fn settle_report(shared: &Shared, run_id: &str, report: Report, message: &str) -> bool {
     let id = run_id.to_string();
     let message = message.to_string();
     match update_store(shared, move |store| {
