@@ -427,7 +427,7 @@ async fn drive(
             })
             .await
             {
-                shared.fail(error.message);
+                shared.fail(error.message).await;
                 return;
             }
             shared.remove_run(run_id);
@@ -502,7 +502,16 @@ async fn drive(
         }
         if definitions.len() == 1 {
             let stage = &definitions[0];
-            admit(&shared, run_id, stage, true, max_run_ms, &cancel).await;
+            admit(
+                &shared,
+                run_id,
+                stage,
+                true,
+                max_run_ms,
+                max_stage_ms,
+                &cancel,
+            )
+            .await;
             execute(
                 &shared,
                 run_id,
@@ -515,7 +524,16 @@ async fn drive(
             .await;
         } else {
             let first = &definitions[0];
-            admit(&shared, run_id, first, true, max_run_ms, &cancel).await;
+            admit(
+                &shared,
+                run_id,
+                first,
+                true,
+                max_run_ms,
+                max_stage_ms,
+                &cancel,
+            )
+            .await;
             let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(max_stages));
             let mut tasks = tokio::task::JoinSet::new();
             for (index, stage) in definitions.iter().cloned().enumerate() {
@@ -527,7 +545,16 @@ async fn drive(
                 tasks.spawn(async move {
                     let _permit = permits.acquire().await.expect("stage permit");
                     if index != 0 {
-                        admit(&owner, &run_id, &stage, false, max_run_ms, &cancel).await;
+                        admit(
+                            &owner,
+                            &run_id,
+                            &stage,
+                            false,
+                            max_run_ms,
+                            max_stage_ms,
+                            &cancel,
+                        )
+                        .await;
                     }
                     execute(
                         &owner,
@@ -642,6 +669,7 @@ pub(crate) async fn admit(
     stage: &crate::definition::Stage,
     first: bool,
     max_run_ms: u64,
+    max_stage_ms: u64,
     cancel: &tokio_util::sync::CancellationToken,
 ) {
     if shared.paused() || cancel.is_cancelled() {
@@ -722,10 +750,32 @@ pub(crate) async fn admit(
         fail_stage(shared, run_id, &stage.id, "service_unavailable").await;
         return;
     }
-    let reply = sessions(shared.sessions.as_ref(), "launch", args).await;
-    drop(fault_guard);
+    if cancel.is_cancelled() {
+        drop(fault_guard);
+        set_stopped(shared, run_id, &stage.id).await;
+        return;
+    }
     let id = run_id.to_string();
     let stage_id = stage.id.clone();
+    let reply = tokio::select! {
+        _ = cancel.cancelled() => {
+            drop(fault_guard);
+            set_stopped(shared, &id, &stage_id).await;
+            return;
+        }
+        reply = tokio::time::timeout(
+            std::time::Duration::from_millis(max_stage_ms),
+            sessions(shared.sessions.as_ref(), "launch", args),
+        ) => match reply {
+            Ok(reply) => reply,
+            Err(_) => {
+                drop(fault_guard);
+                fail_stage(shared, &id, &stage_id, "limit_exceeded: max_stage_ms").await;
+                return;
+            }
+        },
+    };
+    drop(fault_guard);
     let update = match reply {
         Ok(Ok(Some(value))) => {
             let Some(session_id) = value["sessionId"].as_str() else {
@@ -826,6 +876,10 @@ pub(crate) async fn execute(
         Err(_) => return,
     };
     let run_deadline = run_deadline(&run, max_run_ms);
+    let deadline = std::time::Instant::now()
+        .checked_add(std::time::Duration::from_millis(max_stage_ms))
+        .unwrap_or_else(std::time::Instant::now)
+        .min(run_deadline);
     let Some(stage) = run.stages.iter().find(|stage| stage.id == stage_id) else {
         return;
     };
@@ -902,6 +956,10 @@ pub(crate) async fn execute(
         }
         if std::time::Instant::now() >= run_deadline {
             fail_stage(shared, run_id, stage_id, "limit_exceeded: max_run_ms").await;
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            fail_stage(shared, run_id, stage_id, "limit_exceeded: max_stage_ms").await;
             return;
         }
         match &receipt {
@@ -1099,7 +1157,7 @@ async fn reconcile_stage(
         }
         Ok(_) => false,
         Err(error) => {
-            shared.fail(error.message);
+            shared.fail(error.message).await;
             false
         }
     }

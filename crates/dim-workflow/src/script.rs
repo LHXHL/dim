@@ -413,6 +413,14 @@ impl ScriptHost {
         if request.len() > 256 * 1024 {
             return error_json("prompt_too_large", "stage request exceeds 256 KiB");
         }
+        let _wait = WaitGuard::new(self.clock.clone());
+        let _outstanding = tokio::select! {
+            _ = self.token.cancelled() => return error_json("stopped", "the run is stopping"),
+            permit = self.outstanding.clone().acquire_owned() => match permit {
+                Ok(permit) => permit,
+                Err(_) => return error_json("service_unavailable", "stage admission is closed"),
+            },
+        };
         let request: StageRequest = match serde_json::from_str(request) {
             Ok(request) => request,
             Err(error) => {
@@ -430,14 +438,6 @@ impl ScriptHost {
         {
             return error_json(error.0, error.1);
         }
-        let _wait = WaitGuard::new(self.clock.clone());
-        let _outstanding = tokio::select! {
-            _ = self.token.cancelled() => return error_json("stopped", "the run is stopping"),
-            permit = self.outstanding.clone().acquire_owned() => match permit {
-                Ok(permit) => permit,
-                Err(_) => return error_json("service_unavailable", "stage admission is closed"),
-            },
-        };
         let _count = Outstanding::new(self.outstanding_count.clone());
         let id = request.id.clone();
         let prompt = request.prompt.clone();
@@ -484,7 +484,7 @@ impl ScriptHost {
         })
         .await;
         if let Err(error) = accepted {
-            return store_or_stage_error(&self.shared, &error);
+            return store_or_stage_error(&self.shared, &error).await;
         }
         let _slot = tokio::select! {
             _ = self.token.cancelled() => return error_json("stopped", "the run is stopping"),
@@ -522,6 +522,7 @@ impl ScriptHost {
                     &definition,
                     true,
                     self.max_run_ms,
+                    self.max_stage_ms,
                     &self.token,
                 )
                 .await;
@@ -541,6 +542,7 @@ impl ScriptHost {
                 &definition,
                 false,
                 self.max_run_ms,
+                self.max_stage_ms,
                 &self.token,
             )
             .await;
@@ -577,7 +579,7 @@ impl ScriptHost {
         }
         let runs = match read_store(&self.shared).await {
             Ok(runs) => runs,
-            Err(error) => return store_or_stage_error(&self.shared, &error),
+            Err(error) => return store_or_stage_error(&self.shared, &error).await,
         };
         let Some(stage) = runs
             .runs
@@ -599,12 +601,12 @@ impl ScriptHost {
     }
 }
 
-fn store_or_stage_error(shared: &Shared, error: &crate::owner::WorkflowError) -> String {
+async fn store_or_stage_error(shared: &Shared, error: &crate::owner::WorkflowError) -> String {
     if matches!(
         error.code.as_str(),
         "io" | "locked" | "invalid_data" | "service_unavailable"
     ) {
-        shared.fail(error.message.clone());
+        shared.fail(error.message.clone()).await;
         return error_json("workflow_fault", "the run store could not be written");
     }
     error_json(&error.code, &error.message)
@@ -710,7 +712,7 @@ fn error_json(code: &str, message: &str) -> String {
 
 struct Clock {
     last: Mutex<Instant>,
-    elapsed_ms: AtomicU64,
+    elapsed_ns: AtomicU64,
     waiting: AtomicUsize,
 }
 
@@ -718,7 +720,7 @@ impl Clock {
     fn new() -> Self {
         Self {
             last: Mutex::new(Instant::now()),
-            elapsed_ms: AtomicU64::new(0),
+            elapsed_ns: AtomicU64::new(0),
             waiting: AtomicUsize::new(0),
         }
     }
@@ -731,23 +733,25 @@ impl Clock {
         let now = Instant::now();
         let delta = now.saturating_duration_since(*last);
         *last = now;
-        self.elapsed_ms.fetch_add(
-            delta.as_millis().min(u128::from(u64::MAX)) as u64,
+        self.elapsed_ns.fetch_add(
+            delta.as_nanos().min(u128::from(u64::MAX)) as u64,
             Ordering::AcqRel,
         );
-        self.elapsed_ms.load(Ordering::Acquire) > MAX_SCRIPT_MS
+        self.elapsed_ns.load(Ordering::Acquire) > MAX_SCRIPT_MS.saturating_mul(1_000_000)
     }
 
     /// Starts one host wait. Time between host calls is charged; the wait
     /// itself is skipped when the host future settles.
     fn begin_wait(&self) {
-        let _ = self.tick();
-        self.waiting.fetch_add(1, Ordering::AcqRel);
+        if self.waiting.fetch_add(1, Ordering::AcqRel) == 0 {
+            let _ = self.tick();
+        }
     }
 
     fn end_wait(&self) {
-        self.waiting.fetch_sub(1, Ordering::AcqRel);
-        *self.last.lock().expect("script clock") = Instant::now();
+        if self.waiting.fetch_sub(1, Ordering::AcqRel) == 1 {
+            *self.last.lock().expect("script clock") = Instant::now();
+        }
     }
 
     fn finish(&self) {
@@ -755,18 +759,18 @@ impl Clock {
     }
 
     fn expired(&self) -> bool {
-        let elapsed = self.elapsed_ms.load(Ordering::Acquire);
+        let elapsed = self.elapsed_ns.load(Ordering::Acquire);
         let idle = if self.waiting.load(Ordering::Acquire) == 0 {
             self.last
                 .lock()
                 .expect("script clock")
                 .elapsed()
-                .as_millis()
+                .as_nanos()
                 .min(u128::from(u64::MAX)) as u64
         } else {
             0
         };
-        elapsed.saturating_add(idle) > MAX_SCRIPT_MS
+        elapsed.saturating_add(idle) > MAX_SCRIPT_MS.saturating_mul(1_000_000)
     }
 }
 
