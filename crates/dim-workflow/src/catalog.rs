@@ -5,7 +5,7 @@
 //! definitions are not configured by this row yet.
 
 use crate::definition::{Definition, DefinitionError};
-use crate::document::{DefinitionEntry, DefinitionSource, WorkflowDocument, select};
+use crate::document::{DefinitionEntry, DefinitionSource, WorkflowDocument};
 use dim_agent_capabilities::file_storage::EntryKind;
 use dim_agent_capabilities::settings::SettingsScope;
 use dim_app_server::settings::workflow_files::{
@@ -158,17 +158,52 @@ impl Catalog {
         name: &str,
         source: Option<DefinitionSource>,
     ) -> Result<&'a Definition, DefinitionError> {
-        select(&loaded.entries, name, source).map_err(|error| match error {
-            DefinitionError::InvalidDefinition(message) if message.ends_with("was not found") => {
-                DefinitionError::InvalidDefinition("definition_not_found".into())
-            }
-            error => error,
+        self.select_entry(loaded, name, source).map(|entry| {
+            entry
+                .definition
+                .as_ref()
+                .expect("valid entry has a definition")
         })
+    }
+
+    pub fn select_entry<'a>(
+        &self,
+        loaded: &'a Loaded,
+        name: &str,
+        source: Option<DefinitionSource>,
+    ) -> Result<&'a DefinitionEntry, DefinitionError> {
+        let sources = match source {
+            Some(source) => vec![source],
+            None => vec![
+                DefinitionSource::Project,
+                DefinitionSource::User,
+                DefinitionSource::Plugin,
+            ],
+        };
+        for source in sources {
+            let Some(entry) = loaded
+                .entries
+                .iter()
+                .find(|entry| entry.name == name && entry.source == source && entry.enabled)
+            else {
+                continue;
+            };
+            if !entry.valid() {
+                return Err(DefinitionError::InvalidDefinition(format!(
+                    "definition {name} is invalid: {}",
+                    entry.issues.join("; ")
+                )));
+            }
+            return Ok(entry);
+        }
+        Err(DefinitionError::InvalidDefinition(format!(
+            "definition_not_found: {name}"
+        )))
     }
 
     /// Saves one definition. A user save replaces the entry in the user
     /// document; a project save writes `<cwd>/.dimcode/workflows/<name>.yaml`.
-    pub async fn save(&self, request: SaveRequest) -> Result<(), CatalogError> {
+    pub async fn save(&self, request: SaveRequest) -> Result<String, CatalogError> {
         let definition =
             Definition::decode_value(request.document).map_err(CatalogError::definition)?;
         let issues = definition.issues();
@@ -220,8 +255,9 @@ impl Catalog {
                 let root = WorkflowRoot::Project {
                     project: PathBuf::from(&cwd),
                 };
-                let text = serde_json::to_vec(&definition)
+                let value = serde_json::to_value(&definition)
                     .map_err(|error| CatalogError::source(error.to_string()))?;
+                let text = yaml(&value).into_bytes();
                 if text.len() > 8 * 1024 * 1024 {
                     return Err(CatalogError::definition(
                         DefinitionError::InvalidDefinition("definition file exceeds 8 MiB".into()),
@@ -249,7 +285,7 @@ impl Catalog {
                 ));
             }
         }
-        Ok(())
+        Ok(definition.name)
     }
 }
 
@@ -397,6 +433,57 @@ fn preview(text: &str, limit: usize) -> String {
     format!("{}…", &text[..end])
 }
 
+fn yaml(value: &Value) -> String {
+    let mut output = String::new();
+    write_yaml(value, 0, &mut output);
+    output
+}
+
+fn write_yaml(value: &Value, indent: usize, output: &mut String) {
+    match value {
+        Value::Object(fields) if !fields.is_empty() => {
+            for (key, value) in fields {
+                output.push_str(&"  ".repeat(indent));
+                output.push_str(&serde_json::to_string(key).unwrap_or_else(|_| "key".into()));
+                output.push(':');
+                write_child(value, indent, output);
+            }
+        }
+        Value::Array(items) if !items.is_empty() => {
+            for item in items {
+                output.push_str(&"  ".repeat(indent));
+                output.push('-');
+                write_child(item, indent, output);
+            }
+        }
+        other => {
+            output.push_str(&"  ".repeat(indent));
+            output.push_str(&scalar(other));
+            output.push('\n');
+        }
+    }
+}
+
+fn write_child(value: &Value, indent: usize, output: &mut String) {
+    match value {
+        Value::Object(fields) if fields.is_empty() => output.push_str(" {}\n"),
+        Value::Array(items) if items.is_empty() => output.push_str(" []\n"),
+        Value::Object(_) | Value::Array(_) => {
+            output.push('\n');
+            write_yaml(value, indent + 1, output);
+        }
+        other => {
+            output.push(' ');
+            output.push_str(&scalar(other));
+            output.push('\n');
+        }
+    }
+}
+
+fn scalar(value: &Value) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| "null".into())
+}
+
 fn is_identity(text: &str) -> bool {
     !text.is_empty()
         && text.len() <= 64
@@ -442,6 +529,20 @@ mod tests {
         disabled.enabled = false;
         let listing = listing(&[entry(true), disabled], true);
         assert_eq!(listing["definitions"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn project_yaml_round_trips() {
+        let definition = crate::definition::Definition::decode_json(
+            br#"{"schema":"dim.workflow/v1","name":"review","description":"d","steps":[{"stage":{"id":"s","prompt":"p"}}]}"#,
+        )
+        .unwrap();
+        let value = serde_json::to_value(&definition).unwrap();
+        let text = yaml(&value);
+        assert_eq!(
+            crate::definition::Definition::decode_yaml(text.as_bytes()).unwrap(),
+            definition
+        );
     }
 
     #[test]

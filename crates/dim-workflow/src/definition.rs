@@ -254,29 +254,21 @@ impl Definition {
     /// The semantic issues a listing shows. Structural issues never reach a
     /// [`Definition`]; they are reported by the decode error instead.
     pub fn issues(&self) -> Vec<String> {
-        match self.validate() {
-            Ok(()) => Vec::new(),
-            Err(error) => vec![error.message().to_string()],
+        let mut issues = Vec::new();
+        if let Some(issue) = identity_issue(&self.name, MAX_NAME, "definition name") {
+            issues.push(issue);
         }
-    }
-
-    /// Applies the semantic rules of A.1 and §10.2. Called once at the boundary.
-    pub fn validate(&self) -> Result<(), DefinitionError> {
-        identity(&self.name, MAX_NAME, "definition name")?;
         if self.schema == Schema::V1 && matches!(self.execution, Execution::Script { .. }) {
-            return Err(DefinitionError::invalid_definition(
-                "v1 definitions cannot contain a script",
-            ));
+            issues.push("v1 definitions cannot contain a script".into());
         }
 
         let mut names = std::collections::BTreeSet::new();
         for parameter in &self.parameters {
-            identity(&parameter.name, MAX_ID, "parameter name")?;
+            if let Some(issue) = identity_issue(&parameter.name, MAX_ID, "parameter name") {
+                issues.push(issue);
+            }
             if !names.insert(parameter.name.as_str()) {
-                return Err(DefinitionError::invalid_definition(format!(
-                    "duplicate parameter {}",
-                    parameter.name
-                )));
+                issues.push(format!("duplicate parameter {}", parameter.name));
             }
             if self.schema == Schema::V1
                 && parameter
@@ -284,31 +276,32 @@ impl Definition {
                     .as_ref()
                     .is_some_and(|default| !default.is_string())
             {
-                return Err(DefinitionError::invalid_definition(format!(
-                    "parameter {} must be a string in v1",
-                    parameter.name
-                )));
+                issues.push(format!("parameter {} must be a string in v1", parameter.name));
             }
         }
 
         match &self.execution {
-            Execution::Steps { steps } => self.validate_steps(steps),
+            Execution::Steps { steps } => self.step_issues(steps, &mut issues),
             Execution::Script { source, .. } => {
                 if source.len() > MAX_SCRIPT_BYTES {
-                    return Err(DefinitionError::invalid_definition(
-                        "script source exceeds 256 KiB",
-                    ));
+                    issues.push("script source exceeds 256 KiB".into());
                 }
-                Ok(())
             }
+        }
+        issues
+    }
+
+    /// Applies the semantic rules of A.1 and §10.2. Called once at the boundary.
+    pub fn validate(&self) -> Result<(), DefinitionError> {
+        match self.issues().into_iter().next() {
+            Some(issue) => Err(DefinitionError::invalid_definition(issue)),
+            None => Ok(()),
         }
     }
 
-    fn validate_steps(&self, steps: &[Step]) -> Result<(), DefinitionError> {
+    fn step_issues(&self, steps: &[Step], issues: &mut Vec<String>) {
         if steps.is_empty() || steps.len() > MAX_STEPS {
-            return Err(DefinitionError::invalid_definition(format!(
-                "steps must contain 1 to {MAX_STEPS} entries"
-            )));
+            issues.push(format!("steps must contain 1 to {MAX_STEPS} entries"));
         }
 
         let parameters: std::collections::BTreeSet<&str> = self
@@ -323,38 +316,29 @@ impl Definition {
             if let Step::Parallel { parallel: _ } = step
                 && !(MIN_PARALLEL..=MAX_PARALLEL).contains(&stages.len())
             {
-                return Err(DefinitionError::invalid_definition(format!(
+                issues.push(format!(
                     "parallel must contain {MIN_PARALLEL} to {MAX_PARALLEL} stages"
-                )));
+                ));
             }
             for stage in stages {
-                identity(&stage.id, MAX_ID, "stage id")?;
+                if let Some(issue) = identity_issue(&stage.id, MAX_ID, "stage id") {
+                    issues.push(issue);
+                }
                 if stage.agent.as_deref() == Some("") {
-                    return Err(DefinitionError::invalid_definition(format!(
-                        "stage {} has an empty agent",
-                        stage.id
-                    )));
+                    issues.push(format!("stage {} has an empty agent", stage.id));
                 }
                 if let Some(model) = &stage.model
                     && (model.provider_id.is_empty() || model.model_id.is_empty())
                 {
-                    return Err(DefinitionError::invalid_definition(format!(
-                        "stage {} has an empty model id",
-                        stage.id
-                    )));
+                    issues.push(format!("stage {} has an empty model id", stage.id));
                 }
                 if self.schema == Schema::V1 && !stage.target.is_local() {
-                    return Err(DefinitionError::invalid_definition(
-                        "v1 stages cannot have a target",
-                    ));
+                    issues.push("v1 stages cannot have a target".into());
                 }
                 if !all.insert(stage.id.as_str()) {
-                    return Err(DefinitionError::invalid_definition(format!(
-                        "duplicate stage {}",
-                        stage.id
-                    )));
+                    issues.push(format!("duplicate stage {}", stage.id));
                 }
-                let literal = scan_templates(&stage.prompt, &stage.id, |token| match token {
+                match scan_templates(&stage.prompt, &stage.id, |token| match token {
                     Token::Parameter(name) if !parameters.contains(name) => {
                         Err(DefinitionError::invalid_definition(format!(
                             "stage {} references undeclared parameter {name}",
@@ -368,19 +352,18 @@ impl Definition {
                         )))
                     }
                     _ => Ok(()),
-                })?;
-                if literal > MAX_PROMPT_BYTES {
-                    return Err(DefinitionError::invalid_definition(format!(
-                        "stage {} literal prompt exceeds 32 KiB",
-                        stage.id
-                    )));
+                }) {
+                    Ok(literal) if literal > MAX_PROMPT_BYTES => {
+                        issues.push(format!("stage {} literal prompt exceeds 32 KiB", stage.id));
+                    }
+                    Ok(_) => {}
+                    Err(error) => issues.push(error.message().to_string()),
                 }
             }
             for stage in stages {
                 previous.insert(stage.id.as_str());
             }
         }
-        Ok(())
     }
 
     /// Accepts parameter values and applies declared defaults. For a steps
@@ -863,7 +846,6 @@ fn decode_parameters(value: Value) -> Result<Vec<Parameter>, DefinitionError> {
     for (index, value) in values.into_iter().enumerate() {
         let mut fields = Fields::new(value, &format!("parameters[{index}]"))?;
         let name = fields.required_string("name")?;
-        identity(&name, MAX_ID, "parameter name")?;
         let description = fields.optional_string("description")?;
         let required = fields.optional_bool("required")?;
         let default = fields.take("default");
@@ -983,18 +965,24 @@ fn parse_token<'a>(token: &'a str, stage: &str) -> Result<Token<'a>, DefinitionE
     )))
 }
 
-fn identity(text: &str, max: usize, what: &str) -> Result<(), DefinitionError> {
+fn identity_issue(text: &str, max: usize, what: &str) -> Option<String> {
     if text.is_empty()
         || text.len() > max
         || !text
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
     {
-        return Err(DefinitionError::invalid_definition(format!(
+        return Some(format!(
             "{what} must match [a-z0-9-]{{1,{max}}}, got {text:?}"
-        )));
+        ));
     }
-    Ok(())
+    None
+}
+
+fn identity(text: &str, max: usize, what: &str) -> Result<(), DefinitionError> {
+    identity_issue(text, max, what).map_or(Ok(()), |issue| {
+        Err(DefinitionError::invalid_definition(issue))
+    })
 }
 
 struct Fields {

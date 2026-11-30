@@ -1,0 +1,1526 @@
+//! Declarative run execution: admission, stage launch, input delivery,
+//! history polling, stop and reporting.
+
+use crate::document::DefinitionSource;
+use crate::owner::{Caller, Shared, WorkflowError, need, now, policy, read_store, update_store};
+use crate::store::{
+    MAX_STAGE_REASON_BYTES, MAX_STAGE_RESULT_BYTES, MAX_STAGE_RESULTS_BYTES, Report, ReportTo, Run,
+    RunSource, RunState, Stage, StageState, StartedBy, committed_bytes,
+};
+use dim_agent_types::markup::escaped;
+use dim_agent_types::{
+    ContentBlock, DEFAULT_BRANCH_ID, InputBlock, InputMessageData, InputMode, PermissionPolicy,
+    UserInput,
+};
+use rutis_bridge::session::{HostDispatch, settle};
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+use tokio::time::sleep;
+
+const POLL: Duration = Duration::from_secs(1);
+const CLOSE_GRACE: Duration = Duration::from_secs(10);
+const REPORT_PREVIEW_BYTES: usize = 4 * 1024;
+
+pub struct StartRequest {
+    pub name: String,
+    pub source: Option<DefinitionSource>,
+    pub cwd: String,
+    pub params: Map<String, Value>,
+    pub report_to: Option<ReportTo>,
+    pub started_by: StartedBy,
+}
+
+pub async fn restore(
+    shared: &Shared,
+    runs: crate::store::RunStore,
+) -> Result<Vec<String>, WorkflowError> {
+    let mut store = runs;
+    let mut pending = Vec::new();
+    for run in &mut store.runs {
+        if run.state.is_terminal() {
+            continue;
+        }
+        for stage in &mut run.stages {
+            match stage.state {
+                StageState::Launching | StageState::Running => {
+                    stage.state = StageState::Lost;
+                    stage.reason = Some("owner_interrupted".into());
+                }
+                StageState::Waiting => stage.state = StageState::Skipped,
+                _ => {}
+            }
+        }
+        finish(run, RunState::Interrupted);
+        if matches!(run.report, Report::Pending { .. }) {
+            pending.push(run.run_id.clone());
+        }
+    }
+    update_store(shared, move |current| {
+        *current = store;
+        Ok(())
+    })
+    .await?;
+    Ok(pending)
+}
+
+pub async fn start(
+    shared: &std::sync::Arc<Shared>,
+    request: StartRequest,
+) -> Result<Run, WorkflowError> {
+    shared.available()?;
+    let loaded = shared.catalog.load(&request.cwd).await?;
+    let entry = shared
+        .catalog
+        .select_entry(&loaded, &request.name, request.source)
+        .map_err(|error| {
+            if error.message().starts_with("definition_not_found") {
+                WorkflowError::new("definition_not_found", error.message())
+            } else {
+                error.into()
+            }
+        })?;
+    let definition = entry
+        .definition
+        .clone()
+        .ok_or_else(|| WorkflowError::invalid_definition("definition is invalid"))?;
+    if definition.is_script() {
+        return Err(WorkflowError::new(
+            "invalid_definition",
+            "script execution is not available in the declarative owner",
+        ));
+    }
+    for step in definition.steps() {
+        for stage in step.stages() {
+            if !stage.is_local() {
+                return Err(WorkflowError::new(
+                    "member_target_unavailable",
+                    "no member target provider is installed",
+                ));
+            }
+        }
+    }
+    let params = definition.accept_parameters(Some(&request.params))?;
+    let stages: Vec<Stage> = definition
+        .steps()
+        .iter()
+        .enumerate()
+        .flat_map(|(index, step)| {
+            step.stages().iter().map(move |stage| Stage {
+                id: stage.id.clone(),
+                step: index as u32,
+                state: StageState::Waiting,
+                session_id: None,
+                agent_id: None,
+                submission_id: None,
+                input_event_id: None,
+                result_text: None,
+                reason: None,
+            })
+        })
+        .collect();
+    let run = Run {
+        run_id: uuid::Uuid::new_v4().to_string(),
+        name: definition.name.clone(),
+        source: match entry.source {
+            DefinitionSource::User => RunSource::User,
+            DefinitionSource::Project => RunSource::Project,
+            DefinitionSource::Plugin => RunSource::Plugin,
+        },
+        definition,
+        params,
+        cwd: request.cwd,
+        resource_node: None,
+        policy_cap: None,
+        report_to: request.report_to,
+        started_by: request.started_by,
+        created_at: now(),
+        ended_at: None,
+        state: RunState::Running,
+        stages,
+        log: Vec::new(),
+        report: Report::None,
+        result_text: None,
+    };
+    let max_runs = loaded.document.max_concurrent_runs as usize;
+    let max_stages = loaded.document.max_concurrent_stages as usize;
+    let stored = run.clone();
+    update_store(shared, move |store| {
+        let active = store
+            .runs
+            .iter()
+            .filter(|run| !run.state.is_terminal())
+            .count();
+        if active >= max_runs {
+            return Err(WorkflowError::new(
+                "limit_exceeded",
+                "max_concurrent_runs is reached",
+            ));
+        }
+        store.runs.push(stored);
+        Ok(())
+    })
+    .await?;
+    let owner = shared.clone();
+    let id = run.run_id.clone();
+    shared.spawn(async move {
+        drive(owner, &id, max_stages).await;
+    });
+    Ok(run)
+}
+
+async fn drive(shared: std::sync::Arc<Shared>, run_id: &str, max_stages: usize) {
+    let mut step = 0usize;
+    loop {
+        let runs = match read_store(&shared).await {
+            Ok(runs) => runs,
+            Err(error) => {
+                shared.fail(error.message);
+                return;
+            }
+        };
+        let run = match need(&runs, run_id, None) {
+            Ok(run) => run.clone(),
+            Err(_) => return,
+        };
+        if shared.paused() || run.state == RunState::Stopping || failed(&run) {
+            break;
+        }
+        if step >= run.definition.steps().len() {
+            break;
+        }
+        let results: BTreeMap<String, String> = run
+            .stages
+            .iter()
+            .filter(|stage| stage.state == StageState::Completed)
+            .filter_map(|stage| {
+                stage
+                    .result_text
+                    .clone()
+                    .map(|text| (stage.id.clone(), text))
+            })
+            .collect();
+        let definitions = run.definition.steps()[step].stages();
+        let mut prompts = BTreeMap::new();
+        let mut oversized = BTreeSet::new();
+        for stage in definitions {
+            match run.definition.render(stage, &run.params, &results) {
+                Ok(prompt) => {
+                    prompts.insert(stage.id.clone(), prompt);
+                }
+                Err(error) if error.code() == "prompt_too_large" => {
+                    oversized.insert(stage.id.clone());
+                }
+                Err(error) => {
+                    shared.fail(error.message());
+                    return;
+                }
+            }
+        }
+        if !oversized.is_empty() {
+            let ids = oversized.clone();
+            let step_index = step as u32;
+            let id = run_id.to_string();
+            if let Err(error) = update_store(&shared, move |store| {
+                let run = store
+                    .runs
+                    .iter_mut()
+                    .find(|run| run.run_id == id)
+                    .ok_or_else(WorkflowError::run_not_found)?;
+                for stage in run
+                    .stages
+                    .iter_mut()
+                    .filter(|stage| stage.step == step_index)
+                {
+                    if ids.contains(&stage.id) {
+                        stage.state = StageState::Failed;
+                        stage.reason = Some("prompt_too_large".into());
+                    } else {
+                        stage.state = StageState::Skipped;
+                    }
+                }
+                Ok(())
+            })
+            .await
+            {
+                shared.fail(error.message);
+            }
+            break;
+        }
+        if definitions.len() == 1 {
+            let stage = &definitions[0];
+            admit(&shared, run_id, stage, true).await;
+            execute(
+                &shared,
+                run_id,
+                &stage.id,
+                prompts.remove(&stage.id).unwrap_or_default(),
+            )
+            .await;
+        } else {
+            let first = &definitions[0];
+            admit(&shared, run_id, first, true).await;
+            let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(max_stages));
+            let mut tasks = tokio::task::JoinSet::new();
+            for (index, stage) in definitions.iter().cloned().enumerate() {
+                let owner = shared.clone();
+                let run_id = run_id.to_string();
+                let prompt = prompts.remove(&stage.id).unwrap_or_default();
+                let permits = permits.clone();
+                tasks.spawn(async move {
+                    let _permit = permits.acquire().await.expect("stage permit");
+                    if index != 0 {
+                        admit(&owner, &run_id, &stage, false).await;
+                    }
+                    execute(&owner, &run_id, &stage.id, prompt).await;
+                });
+            }
+            while tasks.join_next().await.is_some() {}
+        }
+        step += 1;
+    }
+    let failed_run = match read_store(&shared).await {
+        Ok(runs) => runs
+            .runs
+            .iter()
+            .find(|run| run.run_id == run_id)
+            .map(failed)
+            .unwrap_or(false),
+        Err(error) => {
+            shared.fail(error.message);
+            return;
+        }
+    };
+    let finishing = if shared.paused() && shared.closing.is_cancelled() {
+        RunState::Interrupted
+    } else {
+        match read_store(&shared).await {
+            Ok(runs) => {
+                let Some(run) = runs.runs.iter().find(|run| run.run_id == run_id) else {
+                    return;
+                };
+                if run.state == RunState::Stopping {
+                    RunState::Stopped
+                } else if failed_run {
+                    RunState::Failed
+                } else {
+                    RunState::Completed
+                }
+            }
+            Err(error) => {
+                shared.fail(error.message);
+                return;
+            }
+        }
+    };
+    let id = run_id.to_string();
+    if let Err(error) = update_store(&shared, move |store| {
+        let run = store
+            .runs
+            .iter_mut()
+            .find(|run| run.run_id == id)
+            .ok_or_else(WorkflowError::run_not_found)?;
+        for stage in &mut run.stages {
+            if stage.state.is_terminal() {
+                continue;
+            }
+            match finishing {
+                RunState::Stopped => stage.state = StageState::Stopped,
+                RunState::Interrupted => {
+                    stage.state = StageState::Lost;
+                    stage.reason = Some("owner_interrupted".into());
+                }
+                _ => stage.state = StageState::Lost,
+            }
+        }
+        let finishing = if finishing == RunState::Completed && failed(run) {
+            RunState::Failed
+        } else {
+            finishing
+        };
+        finish(run, finishing);
+        Ok(())
+    })
+    .await
+    {
+        shared.fail(error.message);
+        return;
+    }
+    if !shared.paused() {
+        report(&shared, run_id).await;
+    }
+}
+
+async fn admit(shared: &Shared, run_id: &str, stage: &crate::definition::Stage, first: bool) {
+    let definition = stage.clone();
+    let id = run_id.to_string();
+    let run = match update_store(shared, move |store| {
+        let run = store
+            .runs
+            .iter_mut()
+            .find(|run| run.run_id == id)
+            .ok_or_else(WorkflowError::run_not_found)?;
+        let blocked = run.state != RunState::Running || failed(run);
+        let stage = run
+            .stages
+            .iter_mut()
+            .find(|entry| entry.id == definition.id)
+            .ok_or_else(|| WorkflowError::new("invalid_data", "stage is missing"))?;
+        if blocked {
+            stage.state = StageState::Skipped;
+            return Ok(None);
+        }
+        stage.state = StageState::Launching;
+        if let Some(agent) = &definition.agent {
+            stage.agent_id = Some(agent.clone());
+        }
+        Ok(Some(run.clone()))
+    })
+    .await
+    {
+        Ok(Some(run)) => run,
+        Ok(None) => return,
+        Err(error) => {
+            shared.fail(error.message);
+            return;
+        }
+    };
+
+    let starter = if !first || run.policy_cap.is_some() {
+        None
+    } else {
+        match &run.started_by {
+            StartedBy::Tool {
+                session_id,
+                branch_id,
+                ..
+            } => Some(json!({"sessionId": session_id, "branchId": branch_id})),
+            StartedBy::Management => None,
+        }
+    };
+    let requested = run.policy_cap.clone().or_else(|| policy(&run.definition));
+    let mut args = json!({"cwd": run.cwd});
+    if let Some(starter) = starter {
+        args["starter"] = starter;
+    }
+    if let Some(policy) = requested {
+        args["policy"] = serde_json::to_value(policy).unwrap_or(Value::Null);
+    }
+    if let Some(agent) = &stage.agent {
+        args["agent"] = json!(agent);
+    }
+    if let Some(model) = &stage.model {
+        args["model"] = serde_json::to_value(model).unwrap_or(Value::Null);
+    }
+    let reply = sessions(shared.sessions.as_ref(), "launch", args).await;
+    let id = run_id.to_string();
+    let stage_id = stage.id.clone();
+    let update = match reply {
+        Ok(Ok(Some(value))) => {
+            let Some(session_id) = value["sessionId"].as_str() else {
+                return fail_stage(shared, &id, &stage_id, "launch_reply_unknown").await;
+            };
+            let policy: PermissionPolicy = match serde_json::from_value(value["policy"].clone()) {
+                Ok(policy) => policy,
+                Err(_) => {
+                    return fail_stage(shared, &id, &stage_id, "launch_reply_unknown").await;
+                }
+            };
+            (Some(session_id.to_string()), Some(policy))
+        }
+        Ok(Ok(None)) => {
+            return fail_stage(shared, &id, &stage_id, "launch_reply_unknown").await;
+        }
+        Ok(Err(refusal)) => {
+            return fail_stage(shared, &id, &stage_id, &refusal.recorded()).await;
+        }
+        Err(_) => {
+            return fail_stage(shared, &id, &stage_id, "launch_reply_unknown").await;
+        }
+    };
+    if let Err(error) = update_store(shared, move |store| {
+        let run = store
+            .runs
+            .iter_mut()
+            .find(|run| run.run_id == id)
+            .ok_or_else(WorkflowError::run_not_found)?;
+        let stage = run
+            .stages
+            .iter_mut()
+            .find(|stage| stage.id == stage_id)
+            .ok_or_else(|| WorkflowError::new("invalid_data", "stage is missing"))?;
+        if let Some(session_id) = update.0 {
+            stage.session_id = Some(session_id);
+        }
+        if run.policy_cap.is_none() {
+            run.policy_cap = update.1;
+        }
+        Ok(())
+    })
+    .await
+    {
+        shared.fail(error.message);
+    }
+}
+
+async fn fail_stage(shared: &Shared, run_id: &str, stage_id: &str, reason: &str) {
+    let id = run_id.to_string();
+    let reason = reason.to_string();
+    let stage_id = stage_id.to_string();
+    if let Err(error) = update_store(shared, move |store| {
+        let run = store
+            .runs
+            .iter_mut()
+            .find(|run| run.run_id == id)
+            .ok_or_else(WorkflowError::run_not_found)?;
+        let stage = run
+            .stages
+            .iter_mut()
+            .find(|stage| stage.id == stage_id)
+            .ok_or_else(|| WorkflowError::new("invalid_data", "stage is missing"))?;
+        stage.state = StageState::Failed;
+        stage.reason = Some(bounded_encoded(&reason, MAX_STAGE_REASON_BYTES));
+        Ok(())
+    })
+    .await
+    {
+        shared.fail(error.message);
+    }
+}
+
+async fn execute(shared: &Shared, run_id: &str, stage_id: &str, prompt: String) {
+    let runs = match read_store(shared).await {
+        Ok(runs) => runs,
+        Err(error) => {
+            shared.fail(error.message);
+            return;
+        }
+    };
+    let run = match need(&runs, run_id, None) {
+        Ok(run) => run.clone(),
+        Err(_) => return,
+    };
+    let Some(stage) = run.stages.iter().find(|stage| stage.id == stage_id) else {
+        return;
+    };
+    if stage.state.is_terminal() {
+        return;
+    }
+    if shared.paused() || run.state == RunState::Stopping || failed(&run) {
+        set_stopped(shared, run_id, stage_id).await;
+        return;
+    }
+    let Some(session_id) = stage.session_id.clone() else {
+        fail_stage(shared, run_id, stage_id, "launch_reply_unknown").await;
+        return;
+    };
+    let submission_id = format!("workflow:{}", uuid::Uuid::new_v4());
+    let accepted = match update_store(shared, {
+        let id = run_id.to_string();
+        let stage_id = stage_id.to_string();
+        let submission_id = submission_id.clone();
+        move |store| {
+            let run = store
+                .runs
+                .iter_mut()
+                .find(|run| run.run_id == id)
+                .ok_or_else(WorkflowError::run_not_found)?;
+            let blocked = run.state != RunState::Running || failed(run);
+            let stage = run
+                .stages
+                .iter_mut()
+                .find(|stage| stage.id == stage_id)
+                .ok_or_else(|| WorkflowError::new("invalid_data", "stage is missing"))?;
+            if blocked {
+                stage.state = StageState::Stopped;
+                return Ok(false);
+            }
+            stage.submission_id = Some(submission_id);
+            Ok(true)
+        }
+    })
+    .await
+    {
+        Ok(accepted) => accepted,
+        Err(error) => {
+            shared.fail(error.message);
+            return;
+        }
+    };
+    if !accepted {
+        return;
+    }
+    let input = InputMessageData {
+        submission_id: Some(submission_id.clone()),
+        mode: Some(InputMode::Queue),
+        blocks: vec![InputBlock::Raw {
+            text: format!(
+                "<dim-workflow kind=\"stage\" run=\"{}\" stage=\"{}\"></dim-workflow>",
+                escaped(run_id),
+                escaped(stage_id)
+            ),
+            key: None,
+            retire: false,
+        }],
+        user: Some(UserInput {
+            content: vec![ContentBlock::Text { text: prompt }],
+        }),
+        handover: None,
+    };
+    let mut receipt = deliver(shared, &session_id, DEFAULT_BRANCH_ID, input.clone()).await;
+    let input_id;
+    loop {
+        match &receipt {
+            Ok(answer) => {
+                input_id = Some(answer.input_id.clone());
+                break;
+            }
+            Err(error) if error.code == "publication_unknown" || error.code == "reloading" => {
+                if shared.paused() {
+                    return;
+                }
+                match lookup(shared, &session_id, DEFAULT_BRANCH_ID, &submission_id).await {
+                    Ok(Some(id)) => {
+                        input_id = Some(id);
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(error) if error.code == "reloading" => {}
+                    Err(error) => {
+                        fail_stage(shared, run_id, stage_id, &error.code).await;
+                        return;
+                    }
+                }
+                receipt = deliver(shared, &session_id, DEFAULT_BRANCH_ID, input.clone()).await;
+                sleep(POLL).await;
+            }
+            Err(error) => {
+                fail_stage(shared, run_id, stage_id, &error.code).await;
+                return;
+            }
+        }
+    }
+    let Some(input_id) = input_id else {
+        return;
+    };
+    let event_id = input_id.clone();
+    if let Err(error) = update_store(shared, {
+        let id = run_id.to_string();
+        let stage_id = stage_id.to_string();
+        move |store| {
+            let run = store
+                .runs
+                .iter_mut()
+                .find(|run| run.run_id == id)
+                .ok_or_else(WorkflowError::run_not_found)?;
+            let stage = run
+                .stages
+                .iter_mut()
+                .find(|stage| stage.id == stage_id)
+                .ok_or_else(|| WorkflowError::new("invalid_data", "stage is missing"))?;
+            stage.input_event_id = Some(event_id);
+            stage.state = StageState::Running;
+            Ok(())
+        }
+    })
+    .await
+    {
+        shared.fail(error.message);
+        return;
+    }
+
+    let mut history = History::new(session_id.clone(), input_id.clone());
+    let mut stop_sent = false;
+    let mut closing_since = None;
+    loop {
+        if shared.paused() {
+            return;
+        }
+        let complete = match history.read(shared).await {
+            Ok(complete) => complete,
+            Err(error) => {
+                shared.fail(error.message);
+                return;
+            }
+        };
+        if complete && history.outcome.is_some() {
+            persist_outcome(shared, run_id, stage_id, &history).await;
+            return;
+        }
+        let runs = match read_store(shared).await {
+            Ok(runs) => runs,
+            Err(error) => {
+                shared.fail(error.message);
+                return;
+            }
+        };
+        let run = match need(&runs, run_id, None) {
+            Ok(run) => run.clone(),
+            Err(_) => return,
+        };
+        if shared.closing.is_cancelled() {
+            let since = closing_since.get_or_insert_with(std::time::Instant::now);
+            if since.elapsed() >= CLOSE_GRACE {
+                set_lost(shared, run_id, stage_id).await;
+                return;
+            }
+        }
+        if complete && (shared.paused() || run.state == RunState::Stopping || failed(&run)) {
+            if !history.consumed {
+                match withdraw(shared, &session_id, DEFAULT_BRANCH_ID, &input_id).await {
+                    Ok(true) => {
+                        set_stopped(shared, run_id, stage_id).await;
+                        return;
+                    }
+                    Ok(false) => {}
+                    Err(error) if error.code == "reloading" => {}
+                    Err(error) => {
+                        fail_stage(shared, run_id, stage_id, &error.code).await;
+                        return;
+                    }
+                }
+            } else if !stop_sent {
+                match stop_line(shared, &session_id, DEFAULT_BRANCH_ID, "workflow stopping").await {
+                    Ok(()) => stop_sent = true,
+                    Err(error) if error.code == "reloading" => {}
+                    Err(error) => {
+                        fail_stage(shared, run_id, stage_id, &error.code).await;
+                        return;
+                    }
+                }
+            }
+        }
+        sleep(POLL).await;
+    }
+}
+
+async fn persist_outcome(shared: &Shared, run_id: &str, stage_id: &str, history: &History) {
+    let Some((state, result, reason)) = history.outcome.clone() else {
+        return;
+    };
+    let id = run_id.to_string();
+    let stage_id = stage_id.to_string();
+    if let Err(error) = update_store(shared, move |store| {
+        let run = store
+            .runs
+            .iter_mut()
+            .find(|run| run.run_id == id)
+            .ok_or_else(WorkflowError::run_not_found)?;
+        let stored = result.map(|text| stored_result(run, &stage_id, &text));
+        let stage = run
+            .stages
+            .iter_mut()
+            .find(|stage| stage.id == stage_id)
+            .ok_or_else(|| WorkflowError::new("invalid_data", "stage is missing"))?;
+        stage.state = state;
+        if let Some(text) = stored {
+            stage.result_text = Some(text);
+        }
+        if let Some(reason) = reason {
+            stage.reason = Some(bounded_encoded(&reason, MAX_STAGE_REASON_BYTES));
+        }
+        Ok(())
+    })
+    .await
+    {
+        shared.fail(error.message);
+    }
+}
+
+fn stored_result(run: &Run, stage_id: &str, text: &str) -> String {
+    let used: usize = run
+        .stages
+        .iter()
+        .filter(|stage| stage.id != stage_id)
+        .map(|stage| stage.result_text.as_deref().map_or(0, committed_bytes))
+        .sum();
+    let limit = MAX_STAGE_RESULTS_BYTES
+        .saturating_sub(used)
+        .min(MAX_STAGE_RESULT_BYTES);
+    bounded_encoded(text, limit)
+}
+
+fn bounded_encoded(text: &str, limit: usize) -> String {
+    if committed_bytes(text) <= limit {
+        return text.to_string();
+    }
+    let mut end = text.len().min(limit);
+    while end > 0 && committed_bytes(&text[..end]) > limit {
+        end -= 1;
+    }
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
+async fn set_stopped(shared: &Shared, run_id: &str, stage_id: &str) {
+    set_stage(shared, run_id, stage_id, StageState::Stopped, None).await;
+}
+
+async fn set_lost(shared: &Shared, run_id: &str, stage_id: &str) {
+    set_stage(
+        shared,
+        run_id,
+        stage_id,
+        StageState::Lost,
+        Some("owner_interrupted"),
+    )
+    .await;
+}
+
+async fn set_stage(
+    shared: &Shared,
+    run_id: &str,
+    stage_id: &str,
+    state: StageState,
+    reason: Option<&str>,
+) {
+    let id = run_id.to_string();
+    let stage_id = stage_id.to_string();
+    let reason = reason.map(str::to_string);
+    if let Err(error) = update_store(shared, move |store| {
+        let run = store
+            .runs
+            .iter_mut()
+            .find(|run| run.run_id == id)
+            .ok_or_else(WorkflowError::run_not_found)?;
+        let stage = run
+            .stages
+            .iter_mut()
+            .find(|stage| stage.id == stage_id)
+            .ok_or_else(|| WorkflowError::new("invalid_data", "stage is missing"))?;
+        stage.state = state;
+        if let Some(reason) = reason {
+            stage.reason = Some(bounded_encoded(&reason, MAX_STAGE_REASON_BYTES));
+        }
+        Ok(())
+    })
+    .await
+    {
+        shared.fail(error.message);
+    }
+}
+
+struct History {
+    session_id: String,
+    input_id: String,
+    after: u64,
+    through: Option<u64>,
+    applied: bool,
+    consumed: bool,
+    deleted: bool,
+    interrupted: bool,
+    turn: Option<String>,
+    text: String,
+    outcome: Option<(StageState, Option<String>, Option<String>)>,
+}
+
+impl History {
+    fn new(session_id: String, input_id: String) -> Self {
+        Self {
+            session_id,
+            input_id,
+            after: 0,
+            through: None,
+            applied: false,
+            consumed: false,
+            deleted: false,
+            interrupted: false,
+            turn: None,
+            text: String::new(),
+            outcome: None,
+        }
+    }
+
+    async fn read(&mut self, shared: &Shared) -> Result<bool, WorkflowError> {
+        loop {
+            let mut args = json!({
+                "sessionId": self.session_id,
+                "branchId": DEFAULT_BRANCH_ID,
+                "after": self.after,
+                "limit": 256,
+            });
+            if let Some(through) = self.through {
+                args["through"] = json!(through);
+            }
+            let reply = sessions(shared.sessions.as_ref(), "history", args).await;
+            let page = match reply {
+                Ok(Ok(Some(page))) => page,
+                Ok(Ok(None)) => {
+                    return Err(WorkflowError::new(
+                        "invalid_data",
+                        "history answered nothing",
+                    ));
+                }
+                Ok(Err(refusal)) if refusal.code == "reloading" => return Ok(false),
+                Ok(Err(refusal)) => {
+                    let code = refusal.recorded();
+                    if matches!(code.as_str(), "session_closed" | "branch_missing") {
+                        self.outcome =
+                            Some((StageState::Failed, None, Some("session_closed".into())));
+                    } else {
+                        self.outcome = Some((StageState::Failed, None, Some(code)));
+                    }
+                    return Ok(true);
+                }
+                Err(message) => {
+                    return Err(WorkflowError::new("service_unavailable", message));
+                }
+            };
+            let through = page["through"].as_u64().unwrap_or(self.after);
+            self.through = Some(through);
+            let events = page["events"].as_array().cloned().unwrap_or_default();
+            for event in &events {
+                let sequence = event["sequence"].as_u64().unwrap_or(self.after);
+                self.after = sequence;
+                let kind = event["type"].as_str().unwrap_or_default();
+                let name = event["name"].as_str().unwrap_or_default();
+                let data = &event["data"];
+                if kind == "input" && data["input_id"].as_str() == Some(&self.input_id) {
+                    match name {
+                        "applied" => self.applied = true,
+                        "consumed" => self.consumed = true,
+                        "deleted" => self.deleted = true,
+                        _ => {}
+                    }
+                }
+                if self.applied && !self.consumed && kind == "stop" && name == "interrupt" {
+                    self.interrupted = true;
+                }
+                if !self.consumed || self.outcome.is_some() {
+                    continue;
+                }
+                if kind == "step" && name == "model-start" {
+                    self.turn = data["turn_id"].as_str().map(str::to_string);
+                    self.text.clear();
+                }
+                if kind == "step"
+                    && name == "text"
+                    && data["turn_id"].as_str() == self.turn.as_deref()
+                    && let Some(delta) = data["delta"].as_str()
+                {
+                    self.text.push_str(delta);
+                    if self.text.len() > MAX_STAGE_RESULT_BYTES {
+                        self.text = bounded_encoded(&self.text, MAX_STAGE_RESULT_BYTES);
+                    }
+                }
+                if kind == "turn" && name == "end" {
+                    match data["status"].as_str() {
+                        Some("completed") => {
+                            self.outcome =
+                                Some((StageState::Completed, Some(self.text.clone()), None));
+                        }
+                        Some("failed") => {
+                            self.outcome = Some((
+                                StageState::Failed,
+                                None,
+                                data["error"].as_str().map(str::to_string),
+                            ));
+                        }
+                        _ => {
+                            self.outcome = Some((
+                                StageState::Stopped,
+                                None,
+                                data["reason"].as_str().map(str::to_string),
+                            ));
+                        }
+                    }
+                }
+            }
+            if events.is_empty() || self.after >= through {
+                self.after = through;
+                self.through = None;
+                if !self.consumed && (self.deleted || (self.applied && self.interrupted)) {
+                    self.outcome = Some((StageState::Stopped, None, None));
+                }
+                return Ok(true);
+            }
+        }
+    }
+}
+
+struct ReplyError {
+    code: String,
+    retryable: bool,
+    owner_code: Option<String>,
+}
+
+impl ReplyError {
+    fn recorded(&self) -> String {
+        self.owner_code.clone().unwrap_or_else(|| self.code.clone())
+    }
+}
+
+async fn sessions(
+    service: &dyn HostDispatch,
+    method: &str,
+    args: Value,
+) -> Result<Result<Option<Value>, ReplyError>, String> {
+    let call = service
+        .invoke(method, json!([args]).into())
+        .map_err(|error| error.to_string())?;
+    let envelope = settle(call)
+        .await
+        .map_err(|error| error.to_string())?
+        .json()
+        .map_err(|error| error.to_string())?;
+    if envelope["ok"] == json!(true) {
+        return Ok(Ok(envelope.get("value").cloned()));
+    }
+    let error = &envelope["error"];
+    Ok(Err(ReplyError {
+        code: error["code"].as_str().unwrap_or("unknown").to_owned(),
+        retryable: error["retryable"] == json!(true),
+        owner_code: error["owner_code"].as_str().map(str::to_owned),
+    }))
+}
+
+async fn line(
+    shared: &Shared,
+    session_id: &str,
+    line_id: &str,
+    method: &str,
+    args: Vec<Value>,
+) -> Result<Result<Option<Value>, ReplyError>, String> {
+    sessions(
+        shared.sessions.as_ref(),
+        "call",
+        json!({
+            "sessionId": session_id,
+            "lineId": line_id,
+            "service": "timelineContext",
+            "method": method,
+            "args": args,
+        }),
+    )
+    .await
+}
+
+struct Answer {
+    input_id: String,
+}
+
+async fn deliver(
+    shared: &Shared,
+    session_id: &str,
+    branch_id: &str,
+    input: InputMessageData,
+) -> Result<Answer, WorkflowError> {
+    let written = line(
+        shared,
+        session_id,
+        branch_id,
+        "input",
+        vec![serde_json::to_value(input).unwrap_or(Value::Null)],
+    )
+    .await
+    .map_err(|message| WorkflowError::new("service_unavailable", message))?;
+    let event = match written {
+        Ok(Some(value)) => value["event"].clone(),
+        Ok(None) => {
+            return Err(WorkflowError::new("invalid_data", "input answered nothing"));
+        }
+        Err(error) => return Err(refusal(error)),
+    };
+    let Some(input_id) = event["id"].as_str() else {
+        return Err(WorkflowError::new("invalid_data", "input has no id"));
+    };
+    let Some(sequence) = event["sequence"].as_u64() else {
+        return Err(WorkflowError::new("invalid_data", "input has no sequence"));
+    };
+    loop {
+        let published = line(
+            shared,
+            session_id,
+            branch_id,
+            "waitPublished",
+            vec![json!(sequence)],
+        )
+        .await
+        .map_err(|message| WorkflowError::new("service_unavailable", message))?;
+        match published {
+            Ok(_) => {
+                return Ok(Answer {
+                    input_id: input_id.to_string(),
+                });
+            }
+            Err(error) => {
+                let code = error.recorded();
+                if matches!(
+                    code.as_str(),
+                    "no_session" | "no_line" | "Closed" | "UnknownBranch" | "BranchEnded"
+                ) {
+                    return Err(refusal(error));
+                }
+                if error.retryable {
+                    sleep(POLL).await;
+                    continue;
+                }
+                return Err(WorkflowError::new(
+                    "publication_unknown",
+                    "publication is unknown",
+                ));
+            }
+        }
+    }
+}
+
+async fn lookup(
+    shared: &Shared,
+    session_id: &str,
+    branch_id: &str,
+    submission_id: &str,
+) -> Result<Option<String>, WorkflowError> {
+    let reply = line(
+        shared,
+        session_id,
+        branch_id,
+        "lookup",
+        vec![json!(submission_id)],
+    )
+    .await
+    .map_err(|message| WorkflowError::new("service_unavailable", message))?;
+    match reply {
+        Ok(Some(value)) => Ok(value["id"].as_str().map(str::to_string)),
+        Ok(None) => Ok(None),
+        Err(error) => Err(refusal(error)),
+    }
+}
+
+async fn withdraw(
+    shared: &Shared,
+    session_id: &str,
+    branch_id: &str,
+    input_id: &str,
+) -> Result<bool, WorkflowError> {
+    let reply = sessions(
+        shared.sessions.as_ref(),
+        "withdraw",
+        json!({"sessionId": session_id, "branchId": branch_id, "inputId": input_id, "reason": "workflow stopping"}),
+    )
+    .await
+    .map_err(|message| WorkflowError::new("service_unavailable", message))?;
+    match reply {
+        Ok(Some(value)) => Ok(value["status"].as_str() == Some("deleted")),
+        Ok(None) => Ok(false),
+        Err(error) => Err(refusal(error)),
+    }
+}
+
+async fn stop_line(
+    shared: &Shared,
+    session_id: &str,
+    branch_id: &str,
+    reason: &str,
+) -> Result<(), WorkflowError> {
+    let reply = line(shared, session_id, branch_id, "stop", vec![json!(reason)])
+        .await
+        .map_err(|message| WorkflowError::new("service_unavailable", message))?;
+    match reply {
+        Ok(_) => Ok(()),
+        Err(error) => Err(refusal(error)),
+    }
+}
+
+fn refusal(error: ReplyError) -> WorkflowError {
+    WorkflowError::new(&error.recorded(), "the line refused the operation")
+}
+
+fn failed(run: &Run) -> bool {
+    run.stages.iter().any(|stage| {
+        matches!(
+            stage.state,
+            StageState::Failed | StageState::Stopped | StageState::Lost
+        )
+    })
+}
+
+fn finish(run: &mut Run, state: RunState) {
+    run.state = state;
+    run.ended_at = Some(now());
+    run.report = if run.report_to.is_some() && state != RunState::Stopped {
+        Report::Pending {
+            submission_id: format!("workflow:{}", uuid::Uuid::new_v4()),
+            attempt_open: false,
+        }
+    } else {
+        Report::None
+    };
+}
+
+pub async fn stop(
+    shared: &Shared,
+    run_id: &str,
+    caller: Option<&Caller>,
+) -> Result<Run, WorkflowError> {
+    let id = run_id.to_string();
+    let caller_owned = caller.cloned();
+    let active = update_store(shared, move |store| {
+        if let Some(caller) = &caller_owned {
+            let _ = need(store, &id, Some(caller))?;
+        }
+        let run = store
+            .runs
+            .iter_mut()
+            .find(|run| run.run_id == id)
+            .ok_or_else(WorkflowError::run_not_found)?;
+        if run.state.is_terminal() {
+            return Ok(false);
+        }
+        run.state = RunState::Stopping;
+        for stage in &mut run.stages {
+            if stage.state == StageState::Waiting {
+                stage.state = StageState::Skipped;
+            }
+        }
+        Ok(true)
+    })
+    .await?;
+    if active {
+        for _ in 0..300 {
+            let runs = read_store(shared).await?;
+            let run = need(&runs, run_id, caller)?;
+            if run.state.is_terminal() {
+                return Ok(run.clone());
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    }
+    let runs = read_store(shared).await?;
+    Ok(need(&runs, run_id, caller)?.clone())
+}
+
+pub async fn report(shared: &Shared, run_id: &str) {
+    loop {
+        if shared.closing.is_cancelled() || shared.paused() {
+            return;
+        }
+        let runs = match read_store(shared).await {
+            Ok(runs) => runs,
+            Err(error) => {
+                shared.fail(error.message);
+                return;
+            }
+        };
+        let Some(run) = runs.runs.iter().find(|run| run.run_id == run_id) else {
+            return;
+        };
+        let Report::Pending { submission_id, .. } = run.report.clone() else {
+            return;
+        };
+        let Some(address) = run.report_to.clone() else {
+            return;
+        };
+        let text = report_text(run);
+        let id = run_id.to_string();
+        if let Err(error) = update_store(shared, move |store| {
+            if let Some(run) = store.runs.iter_mut().find(|run| run.run_id == id)
+                && let Report::Pending { attempt_open, .. } = &mut run.report
+            {
+                *attempt_open = true;
+            }
+            Ok(())
+        })
+        .await
+        {
+            shared.fail(error.message);
+            return;
+        }
+        let input = InputMessageData {
+            submission_id: Some(submission_id.clone()),
+            mode: Some(InputMode::Steer),
+            blocks: vec![InputBlock::Raw {
+                text,
+                key: None,
+                retire: false,
+            }],
+            user: None,
+            handover: None,
+        };
+        let reply = deliver(shared, &address.session_id, &address.branch_id, input).await;
+        let id = run_id.to_string();
+        let retry = match reply {
+            Ok(_) => {
+                let _ = update_store(shared, move |store| {
+                    let run = store
+                        .runs
+                        .iter_mut()
+                        .find(|run| run.run_id == id)
+                        .ok_or_else(WorkflowError::run_not_found)?;
+                    run.report = Report::Delivered;
+                    Ok(())
+                })
+                .await;
+                false
+            }
+            Err(error) if error.code == "publication_unknown" => true,
+            Err(error)
+                if matches!(
+                    error.code.as_str(),
+                    "InvalidInput"
+                        | "no_session"
+                        | "no_line"
+                        | "Closed"
+                        | "UnknownBranch"
+                        | "BranchEnded"
+                ) =>
+            {
+                let id = run_id.to_string();
+                let _ = update_store(shared, move |store| {
+                    let run = store
+                        .runs
+                        .iter_mut()
+                        .find(|run| run.run_id == id)
+                        .ok_or_else(WorkflowError::run_not_found)?;
+                    run.report = Report::Undeliverable {
+                        reason: error.message.clone(),
+                    };
+                    Ok(())
+                })
+                .await;
+                false
+            }
+            Err(error) => {
+                let id = run_id.to_string();
+                let _ = update_store(shared, move |store| {
+                    if let Some(run) = store.runs.iter_mut().find(|run| run.run_id == id)
+                        && let Report::Pending { attempt_open, .. } = &mut run.report
+                    {
+                        *attempt_open = false;
+                    }
+                    Ok(())
+                })
+                .await;
+                error.code == "reloading"
+            }
+        };
+        if !retry {
+            return;
+        }
+        sleep(POLL).await;
+    }
+}
+
+fn report_text(run: &Run) -> String {
+    let last = run.definition.steps().len().saturating_sub(1);
+    let preview = run
+        .stages
+        .iter()
+        .filter(|stage| stage.step as usize == last)
+        .map(|stage| {
+            format!(
+                "{}: {}",
+                stage.id,
+                stage
+                    .result_text
+                    .as_deref()
+                    .or(stage.reason.as_deref())
+                    .unwrap_or(stage.state_name())
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let preview = truncate(&preview, REPORT_PREVIEW_BYTES);
+    let text = format!(
+        "Workflow {}: {}.\n{}\n{preview}\nUse workflow status with run_id {} for stored stage results.",
+        run.run_id,
+        run.state.state_name(),
+        run.stages
+            .iter()
+            .map(|stage| format!("{}: {}", stage.id, stage.state_name()))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        run.run_id
+    );
+    format!(
+        "<dim-workflow kind=\"report\" run=\"{}\" status=\"{}\">{}</dim-workflow>",
+        escaped(&run.run_id),
+        escaped(run.state.state_name()),
+        escaped(&text)
+    )
+}
+
+pub fn status_value(run: &Run, tool: bool) -> Value {
+    let last = run.definition.steps().len().saturating_sub(1);
+    let preview = run
+        .stages
+        .iter()
+        .filter(|stage| stage.step as usize == last)
+        .map(|stage| {
+            format!(
+                "{}: {}",
+                stage.id,
+                stage
+                    .result_text
+                    .as_deref()
+                    .or(stage.reason.as_deref())
+                    .unwrap_or(stage.state_name())
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if !tool {
+        return serde_json::to_value(run).unwrap_or(Value::Null);
+    }
+    json!({
+        "run_id": run.run_id,
+        "state": run.state,
+        "stages": run.stages.iter().map(|stage| json!({
+            "id": stage.id,
+            "state": stage.state,
+            "session_id": stage.session_id,
+        })).collect::<Vec<_>>(),
+        "result_preview": truncate(&preview, REPORT_PREVIEW_BYTES),
+        "log": run.log.iter().rev().take(10).rev().map(|entry| json!({
+            "at": entry.at,
+            "message": truncate(&entry.message, 512),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+fn truncate(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_string();
+    }
+    let mut end = limit;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
+}
+
+pub async fn retain(shared: &Shared) {
+    let runs = match read_store(shared).await {
+        Ok(runs) => runs,
+        Err(error) => {
+            shared.fail(error.message);
+            return;
+        }
+    };
+    let candidates: Vec<String> = runs
+        .retention_candidates()
+        .into_iter()
+        .map(|run| run.run_id.clone())
+        .collect();
+    if candidates.is_empty() {
+        return;
+    }
+    let referenced: BTreeSet<String> = runs
+        .runs
+        .iter()
+        .filter(|run| !candidates.contains(&run.run_id))
+        .flat_map(|run| {
+            run.stages
+                .iter()
+                .filter_map(|stage| stage.session_id.clone())
+        })
+        .collect();
+    let mut removed = Vec::new();
+    for run_id in candidates {
+        let Some(run) = runs.runs.iter().find(|run| run.run_id == run_id) else {
+            continue;
+        };
+        if run
+            .stages
+            .iter()
+            .filter_map(|stage| stage.session_id.as_deref())
+            .any(|session| referenced.contains(session))
+        {
+            continue;
+        }
+        let mut ok = true;
+        for session_id in run
+            .stages
+            .iter()
+            .filter_map(|stage| stage.session_id.clone())
+            .collect::<BTreeSet<_>>()
+        {
+            let reply = sessions(
+                shared.sessions.as_ref(),
+                "delete",
+                json!({"sessionId": session_id}),
+            )
+            .await;
+            match reply {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) if error.recorded() == "session_closed" => {}
+                Ok(Err(error)) => {
+                    let _ = update_store(shared, {
+                        let run_id = run_id.clone();
+                        let code = error.recorded();
+                        move |store| {
+                            if let Some(run) =
+                                store.runs.iter_mut().find(|run| run.run_id == run_id)
+                            {
+                                run.log.push(crate::store::LogEntry {
+                                    at: now(),
+                                    message: format!("Retention delete failed: {code}"),
+                                });
+                                if run.log.len() > crate::store::MAX_LOGS {
+                                    let excess = run.log.len() - crate::store::MAX_LOGS;
+                                    run.log.drain(..excess);
+                                }
+                            }
+                            Ok(())
+                        }
+                    })
+                    .await;
+                    ok = false;
+                    break;
+                }
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            removed.push(run_id);
+        }
+    }
+    if removed.is_empty() {
+        return;
+    }
+    let _ = update_store(shared, move |store| {
+        store.runs.retain(|run| !removed.contains(&run.run_id));
+        Ok(())
+    })
+    .await;
+}
+
+trait StageName {
+    fn state_name(&self) -> &'static str;
+}
+
+impl StageName for Stage {
+    fn state_name(&self) -> &'static str {
+        match self.state {
+            StageState::Waiting => "waiting",
+            StageState::Launching => "launching",
+            StageState::Running => "running",
+            StageState::Completed => "completed",
+            StageState::Failed => "failed",
+            StageState::Stopped => "stopped",
+            StageState::Skipped => "skipped",
+            StageState::Lost => "lost",
+        }
+    }
+}
+
+trait RunName {
+    fn state_name(&self) -> &'static str;
+}
+
+impl RunName for RunState {
+    fn state_name(&self) -> &'static str {
+        match self {
+            RunState::Running => "running",
+            RunState::Stopping => "stopping",
+            RunState::Completed => "completed",
+            RunState::Failed => "failed",
+            RunState::Stopped => "stopped",
+            RunState::Interrupted => "interrupted",
+        }
+    }
+}
