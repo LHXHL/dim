@@ -33,7 +33,7 @@ export function Composer({ session, connected, branchId, readOnly = false, actio
     newSession: () => void
     scheduled: () => void
     branch?: (words: string) => Promise<void>
-    fork?: () => void
+    fork?: (onApply: () => void) => void
   }
   ref?: Ref<ComposerHandle>
 }) {
@@ -143,6 +143,10 @@ export function Composer({ session, connected, branchId, readOnly = false, actio
     }
   }
 
+  function commandApplied() {
+    if (store.read().draft === draft) updateDraft("")
+  }
+
   async function runCommand(name: CommandName, words: string): Promise<void> {
     if (!available.has(name)) {
       throw new Error(translate(name === "branch" ? "composer.branchUnavailable" : "command.failed"))
@@ -150,9 +154,9 @@ export function Composer({ session, connected, branchId, readOnly = false, actio
     switch (name) {
       case "new": actions.newSession(); break
       case "scheduled": actions.scheduled(); break
-      case "fork": actions.fork?.(); break
-      case "models": modelPicker.current?.open(); break
-      case "permissions": permissionPicker.current?.open(); break
+      case "fork": actions.fork?.(commandApplied); return
+      case "models": modelPicker.current?.open(commandApplied); return
+      case "permissions": permissionPicker.current?.open(commandApplied); return
       case "branch": await actions.branch?.(words); break
       case "compact":
       case "usage": setNotice(await contextCommand(name, session.sessionId, branchId)); break
@@ -350,7 +354,10 @@ export function Composer({ session, connected, branchId, readOnly = false, actio
           if (event.key === "Escape" && draft.startsWith("/") && !literalSlash) {
             event.preventDefault()
             event.stopPropagation()
-            store.write({ literalSlash: true })
+            if (menuOpen && draft !== "/") {
+              updateDraft("/")
+              setSelectedCommand(0)
+            } else store.write({ literalSlash: true })
             return
           }
           if (menuOpen && (event.key === "ArrowDown" || event.key === "ArrowUp")) {

@@ -336,12 +336,13 @@ Each editable composer opens a command menu for a leading `/` followed by an opt
 command-name prefix, not for a slash inside ordinary prose. Search filters the
 available commands; categories and canonical English command names follow the
 repository menu ordering convention. Arrow keys move selection, Enter executes,
-and Tab fills the selected command or Skill. Escape steps back one level, as the native menu does
-([CLI command menu](cli-commands.md#command-menu)): it clears a narrowed command
-filter, returns from a picker or panel the menu opened (the model picker's
-search clears before the picker closes), and dismisses the menu only at its
-unfiltered root, without sending or deleting the draft. Mouse selection has
-the same behavior.
+and Tab fills the selected command or Skill. Escape steps back one level, as in
+the [CLI command menu](cli-commands.md#command-menu). A model search clears and
+a permission confirmation returns to its choices before the picker closes.
+Escape from a picker or panel opened by a command returns focus to the composer
+with its command query and selected row intact. In the command list, Escape
+clears a matching filter to `/`, then dismisses the unfiltered list without
+sending the draft. Mouse selection opens the same command path.
 Command handling does not run during IME composition. Known commands are
 handled locally rather than submitted as model input.
 
@@ -395,11 +396,17 @@ preserves its text, including after the menu closes while typing
 │ model     /models             Choose a model      │
 │ session   /branch <prompt>    Open a line here    │
 │           /new               New Session         │
-│ ↑↓ select · Enter confirm · Esc back · / closes  │
+│ ↑ ↓ · Enter · Tab · Esc                          │
 ├──────────────────────────────────────────────────┤
 │ /branch review the patch                         │
 │                                 [model] [send]   │
 └──────────────────────────────────────────────────┘
+```
+
+```text
+Model search --Esc--> Model picker --Esc--> /mo (same row) --Esc--> / --Esc--> Literal /
+Permission confirmation --Esc--> Permission picker --Esc--> /per (same row)
+Fork confirmation --Esc--> /fo (same row)
 ```
 
 This reuses existing catalog reads, the model picker, routing, branch and fork methods and the Session context methods (`session.context.compact`, `session.context.usage`); it adds no new RPC, catalog cache or general management access.

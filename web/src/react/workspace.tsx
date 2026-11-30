@@ -610,7 +610,7 @@ function ConversationSurface({ slot, children }: { slot: HTMLDivElement | null; 
   return createPortal(children, surface)
 }
 
-type ConversationAction = { kind: "fork" | "branch"; cut: number; text: string }
+type ConversationAction = { kind: "fork" | "branch"; cut: number; text: string; onApply?: () => void }
 
 function BranchConversation({ session, branchId, active, memberReadOnly, slot, connected, openLine, openSession, newSession, scheduled }: {
   session: SessionView
@@ -670,7 +670,7 @@ function BranchConversation({ session, branchId, active, memberReadOnly, slot, c
         openLine(await chat.createLine(session.sessionId, branchId, branch.lastTurnEnd, words))
       } : undefined,
       fork: forkCut !== undefined && branchId === ROOT_BRANCH_ID && connection.supports("session.fork")
-        ? () => setAction({ kind: "fork", cut: forkCut, text: "" })
+        ? (onApply) => setAction({ kind: "fork", cut: forkCut, text: "", onApply })
         : undefined,
     }} />}
   </Timeline>
@@ -693,8 +693,10 @@ function ConversationActionDialog({ action, close, run }: {
     if (busy || (branch && !prompt.trim())) return
     setBusy(true)
     setError("")
-    try { await run(action, prompt.trim()) }
-    catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
+    try {
+      await run(action, prompt.trim())
+      action.onApply?.()
+    } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
     finally { setBusy(false) }
   }
 
