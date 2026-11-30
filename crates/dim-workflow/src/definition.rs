@@ -1148,6 +1148,9 @@ impl<'de, 'a> Visitor<'de> for StrictVisitor<'a> {
         if !value.is_finite() || integral_out_of_range(value) {
             return Err(E::custom("integer outside the supported i64 range"));
         }
+        if decimal_out_of_range(value) {
+            return Err(E::custom("decimal outside the exact f64 range"));
+        }
         Number::from_f64(value)
             .map(Value::Number)
             .ok_or_else(|| E::custom("non-finite number"))
@@ -1278,6 +1281,11 @@ fn check_number(number: &Number) -> Result<(), DefinitionError> {
                 "integer outside the supported i64 range",
             ));
         }
+        if decimal_out_of_range(value) {
+            return Err(DefinitionError::invalid_definition(
+                "decimal outside the exact f64 range",
+            ));
+        }
         return Ok(());
     }
     Err(DefinitionError::invalid_definition(
@@ -1290,10 +1298,15 @@ fn integral_out_of_range(value: f64) -> bool {
         && (value >= 9_223_372_036_854_775_808.0 || value <= -9_223_372_036_854_775_808.0)
 }
 
+fn decimal_out_of_range(value: f64) -> bool {
+    value.abs() >= 9_007_199_254_740_992.0
+}
+
 #[derive(Clone, Copy)]
 struct Budget {
     nodes: usize,
     bytes: usize,
+    depth: usize,
 }
 
 enum FrameKind {
@@ -1402,7 +1415,11 @@ fn scalar_budget(value: &str) -> Result<Budget, DefinitionError> {
             "definition exceeds 1 MiB of compact JSON",
         ));
     }
-    Ok(Budget { nodes: 1, bytes })
+    Ok(Budget {
+        nodes: 1,
+        bytes,
+        depth: 1,
+    })
 }
 
 fn frame_budget(frame: &Frame) -> Budget {
@@ -1423,7 +1440,14 @@ fn frame_budget(frame: &Frame) -> Budget {
             .saturating_add(frame.pairs)
             .saturating_add(frame.pairs.saturating_sub(1)),
     };
-    Budget { nodes, bytes }
+    let depth = frame.entries.iter().fold(1usize, |total, entry| {
+        total.max(entry.depth.saturating_add(1))
+    });
+    Budget {
+        nodes,
+        bytes,
+        depth,
+    }
 }
 
 fn add_budget(
@@ -1439,7 +1463,8 @@ fn add_budget(
             FrameKind::Mapping => {
                 if frame.key.is_none() {
                     frame.key = Some(budget);
-                } else if frame.key.take().is_some() {
+                } else if let Some(key) = frame.key.take() {
+                    frame.entries.push(key);
                     frame.entries.push(budget);
                     frame.pairs += 1;
                 }
@@ -1450,6 +1475,11 @@ fn add_budget(
         *root = Some(budget);
         Some(budget)
     };
+    if budget.depth.saturating_add(stack.len()) > MAX_NESTING {
+        return Err(DefinitionError::invalid_definition(
+            "definition exceeds 64 levels of nesting after alias expansion",
+        ));
+    }
     if let Some(total) = total {
         check_budget(total)?;
     }
@@ -1460,6 +1490,11 @@ fn check_budget(total: Budget) -> Result<(), DefinitionError> {
     if total.nodes > MAX_NODES || total.bytes > MAX_DEFINITION_BYTES {
         return Err(DefinitionError::invalid_definition(
             "definition exceeds 100,000 nodes or 1 MiB of compact JSON after alias expansion",
+        ));
+    }
+    if total.depth > MAX_NESTING {
+        return Err(DefinitionError::invalid_definition(
+            "definition exceeds 64 levels of nesting after alias expansion",
         ));
     }
     Ok(())
@@ -1540,6 +1575,11 @@ fn scalar_to_value(scalar: &Scalar<'_>) -> Result<Value, DefinitionError> {
             if !value.0.is_finite() || integral_out_of_range(value.0) {
                 return Err(DefinitionError::invalid_definition(
                     "integer outside the supported i64 range",
+                ));
+            }
+            if decimal_out_of_range(value.0) {
+                return Err(DefinitionError::invalid_definition(
+                    "decimal outside the exact f64 range",
                 ));
             }
             Number::from_f64(value.0).map(Value::Number).ok_or_else(|| {
