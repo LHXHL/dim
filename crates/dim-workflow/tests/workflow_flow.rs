@@ -795,6 +795,45 @@ async fn a_synchronous_script_stops_on_owner_close() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_stage_prompt_at_the_limit_passes_the_json_bound() {
+    let home = home();
+    let server = start(home.path()).await;
+    let mut client = connect(&server).await;
+    let _ = create_session(&mut client, home.path()).await;
+    let prompt = serde_json::to_string(&"x".repeat(32 * 1024)).unwrap();
+    let source =
+        format!("await workflow.stage({{id: 'q', prompt: {prompt}}}); return {{ok: true}}");
+    let definition = json!({
+        "schema": "dim.workflow/v2",
+        "name": "prompt-limit",
+        "description": "Prompt limit",
+        "execution": {"kind": "script", "language": "javascript", "source": source}
+    });
+    let _: Value = client
+        .typed(
+            "workflow.save",
+            json!({"source": "user", "document": definition}),
+        )
+        .await
+        .unwrap();
+    let started: Value = client
+        .typed(
+            "workflow.start",
+            json!({"name": "prompt-limit", "cwd": home.path(), "params": {}}),
+        )
+        .await
+        .unwrap();
+    let run_id = started["run_id"].as_str().unwrap();
+    let run = wait_for(&mut client, run_id, |status| {
+        status["state"] != json!("running")
+    })
+    .await;
+    assert_eq!(run["state"], json!("completed"), "{run}");
+    assert_eq!(run["stages"][0]["state"], json!("completed"), "{run}");
+    server.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_script_result_over_the_bound_fails() {
     let home = home();
     let server = start(home.path()).await;
