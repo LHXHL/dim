@@ -1,0 +1,24 @@
+[package]
+name = "dim-workflow"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Workflow definitions and run records for the native Workflow owner"
+autotests = false
+
+[[test]]
+name = "definition_flow"
+path = "tests/definition_flow.rs"
+
+[dependencies]
+dim-agent-types.workspace = true
+saphyr.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,1342 @@
+//! The `dim.workflow/v1` and `dim.workflow/v2` definition boundary.
+//!
+//! A user Settings entry is a JSON object; a project or package file is YAML.
+//! Both are decoded into the same [`Definition`] here, before defaults or
+//! execution. No later layer re-parses, re-validates or fills fields.
+
+use dim_agent_types::ModelId;
+use saphyr::{LoadableYamlNode, Scalar, Yaml};
+use serde::Serialize;
+use serde::de::{self, Deserialize, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::ser::{SerializeMap, Serializer};
+use serde_json::{Map, Number, Value};
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::fmt;
+
+/// One project or package definition file at the `workflowFiles` boundary.
+pub const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
+/// One decoded definition's compact JSON (A.18).
+pub const MAX_DEFINITION_BYTES: usize = 1024 * 1024;
+/// YAML/JSON nesting admitted at the definition boundary.
+pub const MAX_NESTING: usize = 64;
+/// Values a definition may contain after alias expansion.
+pub const MAX_NODES: usize = 100_000;
+/// One script source.
+pub const MAX_SCRIPT_BYTES: usize = 256 * 1024;
+/// A stage prompt after rendering (A.6).
+pub const MAX_PROMPT_BYTES: usize = 32 * 1024;
+/// One accepted parameter value.
+pub const MAX_PARAMETER_BYTES: usize = 32 * 1024;
+/// All accepted parameter values of one run.
+pub const MAX_PARAMETERS_BYTES: usize = 256 * 1024;
+/// A v2 parameter value's nesting.
+pub const MAX_PARAMETER_DEPTH: usize = 32;
+
+const V1: &str = "dim.workflow/v1";
+const V2: &str = "dim.workflow/v2";
+const MAX_STEPS: usize = 32;
+const MAX_PARALLEL: usize = 8;
+const MIN_PARALLEL: usize = 2;
+const MAX_NAME: usize = 64;
+const MAX_ID: usize = 32;
+
+/// The definition format version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Schema {
+    V1,
+    V2,
+}
+
+impl Schema {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::V1 => V1,
+            Self::V2 => V2,
+        }
+    }
+
+    fn parse(text: &str) -> Result<Self, DefinitionError> {
+        match text {
+            V1 => Ok(Self::V1),
+            V2 => Ok(Self::V2),
+            _ => Err(DefinitionError::invalid_definition(format!(
+                "unsupported schema {text:?}; expected {V1} or {V2}"
+            ))),
+        }
+    }
+}
+
+/// The definition's optional narrowing of the Session policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Policy {
+    ReadOnly,
+    WorkspaceWrite,
+    FullAccess,
+}
+
+impl Policy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::WorkspaceWrite => "workspace_write",
+            Self::FullAccess => "full_access",
+        }
+    }
+
+    fn parse(text: &str) -> Result<Self, DefinitionError> {
+        match text {
+            "read_only" => Ok(Self::ReadOnly),
+            "workspace_write" => Ok(Self::WorkspaceWrite),
+            "full_access" => Ok(Self::FullAccess),
+            _ => Err(DefinitionError::invalid_definition(format!(
+                "unsupported policy {text:?}"
+            ))),
+        }
+    }
+}
+
+/// The only script language admitted by v2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScriptLanguage {
+    JavaScript,
+}
+
+/// A stage destination. Member fields belong to the provider contract (#2382);
+/// this boundary keeps the tagged value and does not interpret it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Target {
+    Local,
+    Member(Map<String, Value>),
+}
+
+impl Target {
+    pub fn is_local(&self) -> bool {
+        matches!(self, Self::Local)
+    }
+
+    pub fn member(&self) -> Option<&Map<String, Value>> {
+        match self {
+            Self::Local => None,
+            Self::Member(fields) => Some(fields),
+        }
+    }
+}
+
+/// One declared parameter. `default` is an explicit value, not a schema default;
+/// v1 admits strings and v2 admits bounded JSON.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Parameter {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub required: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default: Option<Value>,
+}
+
+/// One stage of a declarative definition.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Stage {
+    pub id: String,
+    pub prompt: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<ModelId>,
+    #[serde(skip_serializing_if = "Target::is_local")]
+    pub target: Target,
+}
+
+impl Stage {
+    pub fn is_local(&self) -> bool {
+        self.target.is_local()
+    }
+}
+
+/// One declarative step: one stage or a parallel group.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Step {
+    Stage { stage: Stage },
+    Parallel { parallel: Vec<Stage> },
+}
+
+impl Step {
+    pub fn stages(&self) -> &[Stage] {
+        match self {
+            Self::Stage { stage } => std::slice::from_ref(stage),
+            Self::Parallel { parallel } => parallel,
+        }
+    }
+}
+
+/// The execution model. `Steps` is the A.1 model; `Script` is v2's dynamic
+/// program.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Execution {
+    Steps {
+        steps: Vec<Step>,
+    },
+    Script {
+        language: ScriptLanguage,
+        source: String,
+    },
+}
+
+/// One admitted definition.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Definition {
+    pub schema: Schema,
+    pub name: String,
+    pub description: String,
+    pub policy: Option<Policy>,
+    pub parameters: Vec<Parameter>,
+    pub execution: Execution,
+}
+
+impl Definition {
+    /// Decodes one user-source JSON object. The file bound and the compact
+    /// definition bound both apply here; the caller does not pre-size the text.
+    pub fn decode_json(bytes: &[u8]) -> Result<Self, DefinitionError> {
+        if bytes.len() > MAX_FILE_BYTES {
+            return Err(DefinitionError::invalid_definition(
+                "definition exceeds 8 MiB",
+            ));
+        }
+        let value = parse_json(bytes)?;
+        Self::decode_value(value)
+    }
+
+    /// Decodes one project or package YAML file.
+    pub fn decode_yaml(bytes: &[u8]) -> Result<Self, DefinitionError> {
+        if bytes.len() > MAX_FILE_BYTES {
+            return Err(DefinitionError::invalid_definition(
+                "definition file exceeds 8 MiB",
+            ));
+        }
+        let text = std::str::from_utf8(bytes).map_err(|error| {
+            DefinitionError::invalid_definition(format!("definition is not UTF-8: {error}"))
+        })?;
+        // Saphyr's loader rejects duplicate mapping keys by default and limits
+        // alias expansion to 100,000 nodes, the same budget as MAX_NODES.
+        let documents = Yaml::load_from_str(text).map_err(|error| {
+            DefinitionError::invalid_definition(format!("invalid YAML: {error}"))
+        })?;
+        let [document] = documents.as_slice() else {
+            return Err(DefinitionError::invalid_definition(
+                "a definition file must contain exactly one YAML document",
+            ));
+        };
+        let mut nodes = 0;
+        let value = yaml_to_value(document, 1, &mut nodes)?;
+        Self::decode_value(value)
+    }
+
+    /// Decodes an already materialized JSON value, such as a Settings entry.
+    pub fn decode_value(value: Value) -> Result<Self, DefinitionError> {
+        check_value_bounds(&value)?;
+        let definition = decode_object(value)?;
+        definition.validate()?;
+        let compact = serde_json::to_vec(&definition).map_err(|error| {
+            DefinitionError::invalid_definition(format!("cannot serialize definition: {error}"))
+        })?;
+        if compact.len() > MAX_DEFINITION_BYTES {
+            return Err(DefinitionError::invalid_definition(
+                "definition exceeds 1 MiB of compact JSON",
+            ));
+        }
+        Ok(definition)
+    }
+
+    /// Applies the semantic rules of A.1 and §10.2. Called once at the boundary.
+    pub fn validate(&self) -> Result<(), DefinitionError> {
+        identity(&self.name, MAX_NAME, "definition name")?;
+        if self.schema == Schema::V1 && matches!(self.execution, Execution::Script { .. }) {
+            return Err(DefinitionError::invalid_definition(
+                "v1 definitions cannot contain a script",
+            ));
+        }
+
+        let mut names = std::collections::BTreeSet::new();
+        let mut defaults = 0usize;
+        for parameter in &self.parameters {
+            identity(&parameter.name, MAX_ID, "parameter name")?;
+            if !names.insert(parameter.name.as_str()) {
+                return Err(DefinitionError::invalid_definition(format!(
+                    "duplicate parameter {}",
+                    parameter.name
+                )));
+            }
+            if let Some(default) = &parameter.default {
+                check_parameter_value(default, self.schema, &parameter.name)?;
+                defaults = defaults.saturating_add(parameter_bytes(default));
+            }
+        }
+        if defaults > MAX_PARAMETERS_BYTES {
+            return Err(DefinitionError::invalid_definition(
+                "parameter defaults exceed 256 KiB in total",
+            ));
+        }
+
+        match &self.execution {
+            Execution::Steps { steps } => self.validate_steps(steps),
+            Execution::Script { source, .. } => {
+                if source.len() > MAX_SCRIPT_BYTES {
+                    return Err(DefinitionError::invalid_definition(
+                        "script source exceeds 256 KiB",
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn validate_steps(&self, steps: &[Step]) -> Result<(), DefinitionError> {
+        if steps.is_empty() || steps.len() > MAX_STEPS {
+            return Err(DefinitionError::invalid_definition(format!(
+                "steps must contain 1 to {MAX_STEPS} entries"
+            )));
+        }
+
+        let parameters: std::collections::BTreeSet<&str> = self
+            .parameters
+            .iter()
+            .map(|parameter| parameter.name.as_str())
+            .collect();
+        let mut all = std::collections::BTreeSet::new();
+        let mut previous = std::collections::BTreeSet::new();
+        for step in steps {
+            let stages = step.stages();
+            if let Step::Parallel { parallel: _ } = step
+                && !(MIN_PARALLEL..=MAX_PARALLEL).contains(&stages.len())
+            {
+                return Err(DefinitionError::invalid_definition(format!(
+                    "parallel must contain {MIN_PARALLEL} to {MAX_PARALLEL} stages"
+                )));
+            }
+            for stage in stages {
+                identity(&stage.id, MAX_ID, "stage id")?;
+                if stage.agent.as_deref() == Some("") {
+                    return Err(DefinitionError::invalid_definition(format!(
+                        "stage {} has an empty agent",
+                        stage.id
+                    )));
+                }
+                if let Some(model) = &stage.model
+                    && (model.provider_id.is_empty() || model.model_id.is_empty())
+                {
+                    return Err(DefinitionError::invalid_definition(format!(
+                        "stage {} has an empty model id",
+                        stage.id
+                    )));
+                }
+                if self.schema == Schema::V1 && !stage.target.is_local() {
+                    return Err(DefinitionError::invalid_definition(
+                        "v1 stages cannot have a target",
+                    ));
+                }
+                if !all.insert(stage.id.as_str()) {
+                    return Err(DefinitionError::invalid_definition(format!(
+                        "duplicate stage {}",
+                        stage.id
+                    )));
+                }
+                let literal = scan_templates(&stage.prompt, &stage.id, |token| match token {
+                    Token::Parameter(name) if !parameters.contains(name) => {
+                        Err(DefinitionError::invalid_definition(format!(
+                            "stage {} references undeclared parameter {name}",
+                            stage.id
+                        )))
+                    }
+                    Token::Stage(id) if !previous.contains(id) => {
+                        Err(DefinitionError::invalid_definition(format!(
+                            "stage {} references stage {id} before it",
+                            stage.id
+                        )))
+                    }
+                    _ => Ok(()),
+                })?;
+                if literal > MAX_PROMPT_BYTES {
+                    return Err(DefinitionError::invalid_definition(format!(
+                        "stage {} literal prompt exceeds 32 KiB",
+                        stage.id
+                    )));
+                }
+            }
+            for stage in stages {
+                previous.insert(stage.id.as_str());
+            }
+        }
+        Ok(())
+    }
+
+    /// Accepts parameter values and applies declared defaults. For a steps
+    /// definition every parameter a template references must be a string.
+    pub fn accept_parameters(
+        &self,
+        supplied: Option<&Map<String, Value>>,
+    ) -> Result<Parameters, DefinitionError> {
+        let supplied = supplied.cloned().unwrap_or_default();
+        let declared: std::collections::BTreeSet<&str> = self
+            .parameters
+            .iter()
+            .map(|parameter| parameter.name.as_str())
+            .collect();
+        if let Some(name) = supplied
+            .keys()
+            .find(|name| !declared.contains(name.as_str()))
+        {
+            return Err(DefinitionError::invalid_parameters(format!(
+                "unknown parameter {name}"
+            )));
+        }
+
+        let mut values = Map::new();
+        let mut total = 0usize;
+        for parameter in &self.parameters {
+            let value = supplied
+                .get(&parameter.name)
+                .cloned()
+                .or_else(|| parameter.default.clone());
+            let Some(value) = value else {
+                if parameter.required.unwrap_or(false) {
+                    return Err(DefinitionError::invalid_parameters(format!(
+                        "missing required parameter {}",
+                        parameter.name
+                    )));
+                }
+                continue;
+            };
+            if let Some(issue) = parameter_value_issue(&value, self.schema, &parameter.name) {
+                return Err(DefinitionError::invalid_parameters(issue));
+            }
+            total = total.saturating_add(parameter_bytes(&value));
+            if total > MAX_PARAMETERS_BYTES {
+                return Err(DefinitionError::invalid_parameters(
+                    "parameters exceed 256 KiB in total",
+                ));
+            }
+            values.insert(parameter.name.clone(), value);
+        }
+
+        if let Execution::Steps { steps } = &self.execution {
+            for step in steps {
+                for stage in step.stages() {
+                    scan_templates(&stage.prompt, &stage.id, |token| {
+                        let Token::Parameter(name) = token else {
+                            return Ok(());
+                        };
+                        match values.get(name) {
+                            Some(Value::String(_)) => Ok(()),
+                            Some(_) => Err(DefinitionError::invalid_parameters(format!(
+                                "stage {} uses non-string parameter {name} in a template",
+                                stage.id
+                            ))),
+                            None => Err(DefinitionError::invalid_parameters(format!(
+                                "stage {} references parameter {name} without a value",
+                                stage.id
+                            ))),
+                        }
+                    })?;
+                }
+            }
+        }
+        Ok(Parameters(values))
+    }
+
+    /// Renders one stage prompt from the accepted parameters and settled results.
+    pub fn render(
+        &self,
+        stage: &Stage,
+        parameters: &Parameters,
+        results: &BTreeMap<String, String>,
+    ) -> Result<String, DefinitionError> {
+        let mut prompt = String::new();
+        let mut index = 0usize;
+        while let Some(open) = stage.prompt[index..].find("{{") {
+            let open = index + open;
+            prompt.push_str(&stage.prompt[index..open]);
+            let Some(close) = stage.prompt[open + 2..].find("}}") else {
+                return Err(DefinitionError::invalid_definition(format!(
+                    "stage {} has an unterminated template opener",
+                    stage.id
+                )));
+            };
+            let close = open + 2 + close;
+            let token = parse_token(&stage.prompt[open + 2..close], &stage.id)?;
+            match token {
+                Token::Parameter(name) => {
+                    let value = parameters
+                        .get(name)
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            DefinitionError::invalid_parameters(format!(
+                                "stage {} parameter {name} is not a string",
+                                stage.id
+                            ))
+                        })?;
+                    prompt.push_str(value);
+                }
+                Token::Stage(id) => {
+                    let value = results.get(id).ok_or_else(|| {
+                        DefinitionError::invalid_parameters(format!(
+                            "stage {} references unsettled stage {id}",
+                            stage.id
+                        ))
+                    })?;
+                    prompt.push_str(value);
+                }
+            }
+            index = close + 2;
+        }
+        prompt.push_str(&stage.prompt[index..]);
+        if prompt.len() > MAX_PROMPT_BYTES {
+            return Err(DefinitionError::prompt_too_large(format!(
+                "stage {} rendered prompt exceeds 32 KiB",
+                stage.id
+            )));
+        }
+        Ok(prompt)
+    }
+
+    pub fn steps(&self) -> &[Step] {
+        match &self.execution {
+            Execution::Steps { steps } => steps,
+            Execution::Script { .. } => &[],
+        }
+    }
+
+    pub fn script(&self) -> Option<&str> {
+        match &self.execution {
+            Execution::Steps { .. } => None,
+            Execution::Script { source, .. } => Some(source),
+        }
+    }
+
+    pub fn is_script(&self) -> bool {
+        matches!(self.execution, Execution::Script { .. })
+    }
+}
+
+/// The accepted parameter values of one run.
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct Parameters(Map<String, Value>);
+
+impl Parameters {
+    pub fn get(&self, name: &str) -> Option<&Value> {
+        self.0.get(name)
+    }
+
+    pub fn map(&self) -> &Map<String, Value> {
+        &self.0
+    }
+
+    pub fn into_map(self) -> Map<String, Value> {
+        self.0
+    }
+}
+
+/// A definition-boundary failure. `code` is the stable code the tool and
+/// management faces return.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DefinitionError {
+    #[error("invalid definition: {0}")]
+    InvalidDefinition(String),
+    #[error("invalid parameters: {0}")]
+    InvalidParameters(String),
+    #[error("prompt_too_large: {0}")]
+    PromptTooLarge(String),
+}
+
+impl DefinitionError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidDefinition(_) => "invalid_definition",
+            Self::InvalidParameters(_) => "invalid_parameters",
+            Self::PromptTooLarge(_) => "prompt_too_large",
+        }
+    }
+
+    fn invalid_definition(message: impl Into<String>) -> Self {
+        Self::InvalidDefinition(message.into())
+    }
+}
+
+impl DefinitionError {
+    fn invalid_parameters(message: impl Into<String>) -> Self {
+        Self::InvalidParameters(message.into())
+    }
+
+    fn prompt_too_large(message: impl Into<String>) -> Self {
+        Self::PromptTooLarge(message.into())
+    }
+}
+
+impl Serialize for Definition {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("schema", self.schema.as_str())?;
+        map.serialize_entry("name", &self.name)?;
+        map.serialize_entry("description", &self.description)?;
+        if let Some(policy) = self.policy {
+            map.serialize_entry("policy", &policy)?;
+        }
+        if !self.parameters.is_empty() {
+            map.serialize_entry("parameters", &self.parameters)?;
+        }
+        match (&self.schema, &self.execution) {
+            (Schema::V1, Execution::Steps { steps }) => {
+                map.serialize_entry("steps", steps)?;
+            }
+            (Schema::V1, Execution::Script { .. }) => {
+                return Err(serde::ser::Error::custom(
+                    "v1 definitions cannot contain a script",
+                ));
+            }
+            (Schema::V2, execution) => {
+                map.serialize_entry("execution", execution)?;
+            }
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for Definition {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let depth = Cell::new(0usize);
+        let nodes = Cell::new(0usize);
+        let value = StrictSeed {
+            depth: &depth,
+            nodes: &nodes,
+        }
+        .deserialize(deserializer)
+        .map_err(de::Error::custom)?;
+        Self::decode_value(value).map_err(de::Error::custom)
+    }
+}
+
+impl Serialize for Target {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match self {
+            Self::Local => serializer.serialize_none(),
+            Self::Member(fields) => {
+                let mut map = serializer.serialize_map(Some(fields.len() + 1))?;
+                map.serialize_entry("kind", "member")?;
+                for (key, value) in fields {
+                    map.serialize_entry(key, value)?;
+                }
+                map.end()
+            }
+        }
+    }
+}
+
+fn decode_object(value: Value) -> Result<Definition, DefinitionError> {
+    let mut fields = Fields::new(value, "definition")?;
+    let schema = Schema::parse(&fields.required_string("schema")?)?;
+    let name = fields.required_string("name")?;
+    let description = fields.required_string("description")?;
+    let policy = fields
+        .optional_string("policy")?
+        .map(|policy| Policy::parse(&policy))
+        .transpose()?;
+    let parameters = fields
+        .take("parameters")
+        .map(|value| decode_parameters(value, schema))
+        .transpose()?
+        .unwrap_or_default();
+    let execution = match schema {
+        Schema::V1 => {
+            let steps = fields.required_array("steps")?;
+            Execution::Steps {
+                steps: decode_steps(steps, false)?,
+            }
+        }
+        Schema::V2 => {
+            let execution = fields.required("execution")?;
+            decode_execution(execution)?
+        }
+    };
+    fields.finish()?;
+    Ok(Definition {
+        schema,
+        name,
+        description,
+        policy,
+        parameters,
+        execution,
+    })
+}
+
+fn decode_execution(value: Value) -> Result<Execution, DefinitionError> {
+    let mut fields = Fields::new(value, "execution")?;
+    let kind = fields.required_string("kind")?;
+    match kind.as_str() {
+        "steps" => {
+            let steps = fields.required_array("steps")?;
+            fields.finish()?;
+            Ok(Execution::Steps {
+                steps: decode_steps(steps, true)?,
+            })
+        }
+        "script" => {
+            let language = fields.required_string("language")?;
+            if language != "javascript" {
+                return Err(DefinitionError::invalid_definition(format!(
+                    "unsupported script language {language:?}; expected javascript"
+                )));
+            }
+            let source = fields.required_string("source")?;
+            if source.len() > MAX_SCRIPT_BYTES {
+                return Err(DefinitionError::invalid_definition(
+                    "script source exceeds 256 KiB",
+                ));
+            }
+            fields.finish()?;
+            Ok(Execution::Script {
+                language: ScriptLanguage::JavaScript,
+                source,
+            })
+        }
+        other => Err(DefinitionError::invalid_definition(format!(
+            "unsupported execution kind {other:?}"
+        ))),
+    }
+}
+
+fn decode_steps(values: Vec<Value>, v2: bool) -> Result<Vec<Step>, DefinitionError> {
+    if values.is_empty() || values.len() > MAX_STEPS {
+        return Err(DefinitionError::invalid_definition(format!(
+            "steps must contain 1 to {MAX_STEPS} entries"
+        )));
+    }
+    let mut steps = Vec::with_capacity(values.len());
+    for (index, value) in values.into_iter().enumerate() {
+        let mut fields = Fields::new(value, &format!("steps[{index}]"))?;
+        let stage = fields.take("stage");
+        let parallel = fields.take("parallel");
+        let step = match (stage, parallel) {
+            (Some(stage), None) => Step::Stage {
+                stage: decode_stage(stage, v2)?,
+            },
+            (None, Some(Value::Array(values))) => {
+                if !(MIN_PARALLEL..=MAX_PARALLEL).contains(&values.len()) {
+                    return Err(DefinitionError::invalid_definition(format!(
+                        "parallel must contain {MIN_PARALLEL} to {MAX_PARALLEL} stages"
+                    )));
+                }
+                let mut stages = Vec::with_capacity(values.len());
+                for value in values {
+                    stages.push(decode_stage(value, v2)?);
+                }
+                Step::Parallel { parallel: stages }
+            }
+            (None, Some(_)) => {
+                return Err(DefinitionError::invalid_definition(
+                    "parallel must be an array of stages",
+                ));
+            }
+            (Some(_), Some(_)) => {
+                return Err(DefinitionError::invalid_definition(
+                    "a step must be either a stage or a parallel group",
+                ));
+            }
+            (None, None) => {
+                return Err(DefinitionError::invalid_definition(
+                    "a step must contain stage or parallel",
+                ));
+            }
+        };
+        fields.finish()?;
+        steps.push(step);
+    }
+    Ok(steps)
+}
+
+fn decode_stage(value: Value, v2: bool) -> Result<Stage, DefinitionError> {
+    let mut fields = Fields::new(value, "stage")?;
+    let id = fields.required_string("id")?;
+    let prompt = fields.required_string("prompt")?;
+    let agent = fields.optional_string("agent")?;
+    let model = fields.take("model").map(decode_model).transpose()?;
+    let target = match fields.take("target") {
+        Some(value) if v2 => decode_target(value)?,
+        Some(_) => {
+            return Err(DefinitionError::invalid_definition(
+                "v1 stages cannot have a target",
+            ));
+        }
+        None => Target::Local,
+    };
+    fields.finish()?;
+    Ok(Stage {
+        id,
+        prompt,
+        agent,
+        model,
+        target,
+    })
+}
+
+fn decode_model(value: Value) -> Result<ModelId, DefinitionError> {
+    let mut fields = Fields::new(value, "model")?;
+    let provider_id = fields.required_string("providerId")?;
+    let model_id = fields.required_string("modelId")?;
+    if provider_id.is_empty() || model_id.is_empty() {
+        return Err(DefinitionError::invalid_definition(
+            "model providerId and modelId must be nonempty",
+        ));
+    }
+    fields.finish()?;
+    Ok(ModelId {
+        provider_id,
+        model_id,
+    })
+}
+
+fn decode_target(value: Value) -> Result<Target, DefinitionError> {
+    let mut fields = Fields::new(value, "target")?;
+    let kind = fields.required_string("kind")?;
+    match kind.as_str() {
+        "local" => {
+            fields.finish()?;
+            Ok(Target::Local)
+        }
+        "member" => Ok(Target::Member(fields.into_remaining())),
+        other => Err(DefinitionError::invalid_definition(format!(
+            "unsupported stage target {other:?}"
+        ))),
+    }
+}
+
+fn decode_parameters(value: Value, schema: Schema) -> Result<Vec<Parameter>, DefinitionError> {
+    let Value::Array(values) = value else {
+        return Err(DefinitionError::invalid_definition(
+            "parameters must be an array",
+        ));
+    };
+    let mut parameters = Vec::with_capacity(values.len());
+    for (index, value) in values.into_iter().enumerate() {
+        let mut fields = Fields::new(value, &format!("parameters[{index}]"))?;
+        let name = fields.required_string("name")?;
+        identity(&name, MAX_ID, "parameter name")?;
+        let description = fields.optional_string("description")?;
+        let required = fields.optional_bool("required")?;
+        let default = fields.take("default");
+        if let Some(value) = &default {
+            check_parameter_value(value, schema, &name)?;
+        }
+        fields.finish()?;
+        parameters.push(Parameter {
+            name,
+            description,
+            required,
+            default,
+        });
+    }
+    Ok(parameters)
+}
+
+fn check_parameter_value(value: &Value, schema: Schema, name: &str) -> Result<(), DefinitionError> {
+    parameter_value_issue(value, schema, name).map_or(Ok(()), |issue| {
+        Err(DefinitionError::invalid_definition(issue))
+    })
+}
+
+fn parameter_value_issue(value: &Value, schema: Schema, name: &str) -> Option<String> {
+    match schema {
+        Schema::V1 => match value {
+            Value::String(text) if text.len() <= MAX_PARAMETER_BYTES => None,
+            Value::String(_) => Some(format!("parameter {name} exceeds 32 KiB")),
+            _ => Some(format!("parameter {name} must be a string in v1")),
+        },
+        Schema::V2 => {
+            if !json_depth_within(value, MAX_PARAMETER_DEPTH) {
+                return Some(format!("parameter {name} exceeds 32 levels of nesting"));
+            }
+            if parameter_bytes(value) > MAX_PARAMETER_BYTES {
+                return Some(format!("parameter {name} exceeds 32 KiB"));
+            }
+            None
+        }
+    }
+}
+
+/// The bytes a parameter occupies: a string's UTF-8 bytes, or a non-string
+/// value's compact JSON.
+fn parameter_bytes(value: &Value) -> usize {
+    match value {
+        Value::String(text) => text.len(),
+        _ => serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len()),
+    }
+}
+
+fn json_depth_within(value: &Value, limit: usize) -> bool {
+    let mut stack = vec![(value, 1usize)];
+    while let Some((value, depth)) = stack.pop() {
+        if depth > limit {
+            return false;
+        }
+        match value {
+            Value::Array(items) => {
+                for item in items {
+                    stack.push((item, depth + 1));
+                }
+            }
+            Value::Object(fields) => {
+                for item in fields.values() {
+                    stack.push((item, depth + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Token<'a> {
+    Parameter(&'a str),
+    Stage(&'a str),
+}
+
+fn scan_templates<'a>(
+    prompt: &'a str,
+    stage: &str,
+    mut on_token: impl FnMut(Token<'a>) -> Result<(), DefinitionError>,
+) -> Result<usize, DefinitionError> {
+    let mut literal = 0usize;
+    let mut index = 0usize;
+    while let Some(open) = prompt[index..].find("{{") {
+        let open = index + open;
+        literal = literal.saturating_add(prompt[index..open].len());
+        let Some(close) = prompt[open + 2..].find("}}") else {
+            return Err(DefinitionError::invalid_definition(
+                "unterminated template opener",
+            ));
+        };
+        let close = open + 2 + close;
+        on_token(parse_token(&prompt[open + 2..close], stage)?)?;
+        index = close + 2;
+    }
+    Ok(literal.saturating_add(prompt[index..].len()))
+}
+
+fn parse_token<'a>(token: &'a str, stage: &str) -> Result<Token<'a>, DefinitionError> {
+    if let Some(name) = token.strip_prefix("params.") {
+        identity(name, MAX_ID, "parameter reference")?;
+        return Ok(Token::Parameter(name));
+    }
+    if let Some(rest) = token.strip_prefix("stages.")
+        && let Some(id) = rest.strip_suffix(".result")
+    {
+        identity(id, MAX_ID, "stage reference")?;
+        return Ok(Token::Stage(id));
+    }
+    Err(DefinitionError::invalid_definition(format!(
+        "stage {stage}: invalid template token {{{{{token}}}}}"
+    )))
+}
+
+fn identity(text: &str, max: usize, what: &str) -> Result<(), DefinitionError> {
+    if text.is_empty()
+        || text.len() > max
+        || !text
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    {
+        return Err(DefinitionError::invalid_definition(format!(
+            "{what} must match [a-z0-9-]{{1,{max}}}, got {text:?}"
+        )));
+    }
+    Ok(())
+}
+
+struct Fields {
+    what: String,
+    values: Map<String, Value>,
+}
+
+impl Fields {
+    fn new(value: Value, what: &str) -> Result<Self, DefinitionError> {
+        match value {
+            Value::Object(values) => Ok(Self {
+                what: what.to_string(),
+                values,
+            }),
+            _ => Err(DefinitionError::invalid_definition(format!(
+                "{what} must be an object"
+            ))),
+        }
+    }
+
+    fn take(&mut self, key: &str) -> Option<Value> {
+        self.values.remove(key)
+    }
+
+    fn required(&mut self, key: &str) -> Result<Value, DefinitionError> {
+        self.take(key).ok_or_else(|| {
+            DefinitionError::invalid_definition(format!("{} is missing {key}", self.what))
+        })
+    }
+
+    fn required_string(&mut self, key: &str) -> Result<String, DefinitionError> {
+        match self.required(key)? {
+            Value::String(text) => Ok(text),
+            _ => Err(DefinitionError::invalid_definition(format!(
+                "{} field {key} must be a string",
+                self.what
+            ))),
+        }
+    }
+
+    fn optional_string(&mut self, key: &str) -> Result<Option<String>, DefinitionError> {
+        match self.take(key) {
+            None => Ok(None),
+            Some(Value::String(text)) => Ok(Some(text)),
+            Some(_) => Err(DefinitionError::invalid_definition(format!(
+                "{} field {key} must be a string",
+                self.what
+            ))),
+        }
+    }
+
+    fn optional_bool(&mut self, key: &str) -> Result<Option<bool>, DefinitionError> {
+        match self.take(key) {
+            None => Ok(None),
+            Some(Value::Bool(value)) => Ok(Some(value)),
+            Some(_) => Err(DefinitionError::invalid_definition(format!(
+                "{} field {key} must be a boolean",
+                self.what
+            ))),
+        }
+    }
+
+    fn required_array(&mut self, key: &str) -> Result<Vec<Value>, DefinitionError> {
+        match self.required(key)? {
+            Value::Array(values) => Ok(values),
+            _ => Err(DefinitionError::invalid_definition(format!(
+                "{} field {key} must be an array",
+                self.what
+            ))),
+        }
+    }
+
+    fn into_remaining(self) -> Map<String, Value> {
+        self.values
+    }
+
+    fn finish(self) -> Result<(), DefinitionError> {
+        if let Some(key) = self.values.keys().next() {
+            return Err(DefinitionError::invalid_definition(format!(
+                "{} has unknown field {key}",
+                self.what
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn parse_json(bytes: &[u8]) -> Result<Value, DefinitionError> {
+    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+    let depth = Cell::new(0usize);
+    let nodes = Cell::new(0usize);
+    let value = StrictSeed {
+        depth: &depth,
+        nodes: &nodes,
+    }
+    .deserialize(&mut deserializer)
+    .map_err(|error| DefinitionError::invalid_definition(format!("invalid JSON: {error}")))?;
+    deserializer
+        .end()
+        .map_err(|error| DefinitionError::invalid_definition(format!("invalid JSON: {error}")))?;
+    Ok(value)
+}
+
+struct StrictSeed<'a> {
+    depth: &'a Cell<usize>,
+    nodes: &'a Cell<usize>,
+}
+
+impl<'de, 'a> DeserializeSeed<'de> for StrictSeed<'a> {
+    type Value = Value;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let depth = self.depth.get() + 1;
+        if depth > MAX_NESTING {
+            return Err(de::Error::custom("definition exceeds 64 levels of nesting"));
+        }
+        let nodes = self.nodes.get() + 1;
+        if nodes > MAX_NODES {
+            return Err(de::Error::custom("definition exceeds 100,000 nodes"));
+        }
+        self.depth.set(depth);
+        self.nodes.set(nodes);
+        let value = deserializer.deserialize_any(StrictVisitor {
+            depth: self.depth,
+            nodes: self.nodes,
+        })?;
+        self.depth.set(depth - 1);
+        Ok(value)
+    }
+}
+
+struct StrictVisitor<'a> {
+    depth: &'a Cell<usize>,
+    nodes: &'a Cell<usize>,
+}
+
+impl<'de, 'a> Visitor<'de> for StrictVisitor<'a> {
+    type Value = Value;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON value")
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+        Ok(Value::Bool(value))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+        Ok(Value::Number(Number::from(value)))
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(Value::Number(Number::from(value)))
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Number::from_f64(value)
+            .map(Value::Number)
+            .ok_or_else(|| E::custom("non-finite number"))
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(Value::String(value.to_string()))
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+        Ok(Value::String(value))
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(StrictVisitor {
+            depth: self.depth,
+            nodes: self.nodes,
+        })
+    }
+
+    fn visit_newtype_struct<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let mut values = Vec::new();
+        while let Some(value) = seq.next_element_seed(StrictSeed {
+            depth: self.depth,
+            nodes: self.nodes,
+        })? {
+            values.push(value);
+        }
+        Ok(Value::Array(values))
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut values = Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            let nodes = self.nodes.get() + 1;
+            if nodes > MAX_NODES {
+                return Err(de::Error::custom("definition exceeds 100,000 nodes"));
+            }
+            self.nodes.set(nodes);
+            if values.contains_key(&key) {
+                return Err(de::Error::custom(format!("duplicate key {key:?}")));
+            }
+            let value = map.next_value_seed(StrictSeed {
+                depth: self.depth,
+                nodes: self.nodes,
+            })?;
+            values.insert(key, value);
+        }
+        Ok(Value::Object(values))
+    }
+}
+
+fn check_value_bounds(value: &Value) -> Result<(), DefinitionError> {
+    let mut nodes = 0usize;
+    let mut stack = vec![(value, 1usize)];
+    while let Some((value, depth)) = stack.pop() {
+        nodes = nodes.saturating_add(1);
+        if nodes > MAX_NODES {
+            return Err(DefinitionError::invalid_definition(
+                "definition exceeds 100,000 nodes",
+            ));
+        }
+        if depth > MAX_NESTING {
+            return Err(DefinitionError::invalid_definition(
+                "definition exceeds 64 levels of nesting",
+            ));
+        }
+        match value {
+            Value::Array(items) => {
+                for item in items {
+                    stack.push((item, depth + 1));
+                }
+            }
+            Value::Object(fields) => {
+                nodes = nodes.saturating_add(fields.len());
+                if nodes > MAX_NODES {
+                    return Err(DefinitionError::invalid_definition(
+                        "definition exceeds 100,000 nodes",
+                    ));
+                }
+                for item in fields.values() {
+                    stack.push((item, depth + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn yaml_to_value(
+    node: &Yaml<'_>,
+    depth: usize,
+    nodes: &mut usize,
+) -> Result<Value, DefinitionError> {
+    *nodes = nodes.saturating_add(1);
+    if *nodes > MAX_NODES {
+        return Err(DefinitionError::invalid_definition(
+            "definition exceeds 100,000 nodes after alias expansion",
+        ));
+    }
+    if depth > MAX_NESTING {
+        return Err(DefinitionError::invalid_definition(
+            "definition exceeds 64 levels of nesting",
+        ));
+    }
+    match node {
+        Yaml::Value(scalar) => scalar_to_value(scalar),
+        Yaml::Sequence(values) => {
+            let mut output = Vec::with_capacity(values.len());
+            for value in values {
+                output.push(yaml_to_value(value, depth + 1, nodes)?);
+            }
+            Ok(Value::Array(output))
+        }
+        Yaml::Mapping(values) => {
+            let mut output = Map::new();
+            for (key, value) in values {
+                *nodes = nodes.saturating_add(1);
+                if *nodes > MAX_NODES {
+                    return Err(DefinitionError::invalid_definition(
+                        "definition exceeds 100,000 nodes after alias expansion",
+                    ));
+                }
+                let key = match key {
+                    Yaml::Value(Scalar::String(text)) => text.to_string(),
+                    _ => {
+                        return Err(DefinitionError::invalid_definition(
+                            "definition mapping keys must be strings",
+                        ));
+                    }
+                };
+                if output.contains_key(&key) {
+                    return Err(DefinitionError::invalid_definition(format!(
+                        "duplicate key {key:?}"
+                    )));
+                }
+                output.insert(key, yaml_to_value(value, depth + 1, nodes)?);
+            }
+            Ok(Value::Object(output))
+        }
+        Yaml::Tagged(..) => Err(DefinitionError::invalid_definition(
+            "definition YAML cannot contain tags",
+        )),
+        Yaml::Alias(_) => Err(DefinitionError::invalid_definition(
+            "definition YAML contains an unresolved alias",
+        )),
+        Yaml::Representation(..) => Err(DefinitionError::invalid_definition(
+            "definition YAML contains an unresolved scalar",
+        )),
+        Yaml::BadValue => Err(DefinitionError::invalid_definition(
+            "definition YAML contains an invalid value",
+        )),
+    }
+}
+
+fn scalar_to_value(scalar: &Scalar<'_>) -> Result<Value, DefinitionError> {
+    match scalar {
+        Scalar::Null => Ok(Value::Null),
+        Scalar::Boolean(value) => Ok(Value::Bool(*value)),
+        Scalar::Integer(value) => Ok(Value::Number(Number::from(*value))),
+        Scalar::FloatingPoint(value) => {
+            Number::from_f64(value.0).map(Value::Number).ok_or_else(|| {
+                DefinitionError::invalid_definition("definition YAML has a non-finite number")
+            })
+        }
+        Scalar::String(text) => Ok(Value::String(text.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn depth_limit_is_exclusive_of_the_limit() {
+        assert!(json_depth_within(&Value::Null, 1));
+        assert!(!json_depth_within(&serde_json::json!([[]]), 1));
+        assert!(json_depth_within(&serde_json::json!([[]]), 2));
+    }
+
+    #[test]
+    fn identity_is_ascii_lowercase_digits_and_hyphen() {
+        assert!(identity("a1-b", 32, "id").is_ok());
+        assert!(identity("A", 32, "id").is_err());
+        assert!(identity("a_b", 32, "id").is_err());
+        assert!(identity("", 32, "id").is_err());
+    }
+}
