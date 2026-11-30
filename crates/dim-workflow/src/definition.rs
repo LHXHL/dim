@@ -206,35 +206,40 @@ impl Definition {
     /// Decodes one user-source JSON object. The file bound and the compact
     /// definition bound both apply here; the caller does not pre-size the text.
     pub fn decode_json(bytes: &[u8]) -> Result<Self, DefinitionError> {
-        if bytes.len() > MAX_FILE_BYTES {
-            return Err(DefinitionError::invalid_definition(
-                "definition exceeds 8 MiB",
-            ));
-        }
-        let value = parse_json(bytes)?;
+        let value = parse_json_bytes(bytes)?;
         Self::decode_value(value)
+    }
+
+    /// Structural decode for listing: semantic issues are left for
+    /// [`Definition::issues`]. Bounds and field shapes are still enforced.
+    pub fn decode_json_unchecked(bytes: &[u8]) -> Result<Self, DefinitionError> {
+        let value = parse_json_bytes(bytes)?;
+        Self::decode_value_unchecked(value)
     }
 
     /// Decodes one project or package YAML file.
     pub fn decode_yaml(bytes: &[u8]) -> Result<Self, DefinitionError> {
-        if bytes.len() > MAX_FILE_BYTES {
-            return Err(DefinitionError::invalid_definition(
-                "definition file exceeds 8 MiB",
-            ));
-        }
-        let text = std::str::from_utf8(bytes).map_err(|error| {
-            DefinitionError::invalid_definition(format!("definition is not UTF-8: {error}"))
-        })?;
-        yaml_budget(text)?;
-        let value = yaml_events_to_value(text)?;
+        let value = parse_yaml_bytes(bytes)?;
         Self::decode_value(value)
+    }
+
+    /// Structural decode for project/package listing.
+    pub fn decode_yaml_unchecked(bytes: &[u8]) -> Result<Self, DefinitionError> {
+        let value = parse_yaml_bytes(bytes)?;
+        Self::decode_value_unchecked(value)
     }
 
     /// Decodes an already materialized JSON value, such as a Settings entry.
     pub fn decode_value(value: Value) -> Result<Self, DefinitionError> {
+        let definition = Self::decode_value_unchecked(value)?;
+        definition.validate()?;
+        Ok(definition)
+    }
+
+    /// Structural decode that keeps semantic issues for listing.
+    pub fn decode_value_unchecked(value: Value) -> Result<Self, DefinitionError> {
         check_value_bounds(&value)?;
         let definition = decode_object(value)?;
-        definition.validate()?;
         let compact = serde_json::to_vec(&definition).map_err(|error| {
             DefinitionError::invalid_definition(format!("cannot serialize definition: {error}"))
         })?;
@@ -244,6 +249,15 @@ impl Definition {
             ));
         }
         Ok(definition)
+    }
+
+    /// The semantic issues a listing shows. Structural issues never reach a
+    /// [`Definition`]; they are reported by the decode error instead.
+    pub fn issues(&self) -> Vec<String> {
+        match self.validate() {
+            Ok(()) => Vec::new(),
+            Err(error) => vec![error.message().to_string()],
+        }
     }
 
     /// Applies the semantic rules of A.1 and §10.2. Called once at the boundary.
@@ -519,6 +533,10 @@ impl Definition {
 pub struct Parameters(Map<String, Value>);
 
 impl Parameters {
+    pub(crate) fn from_map(map: Map<String, Value>) -> Self {
+        Self(map)
+    }
+
     pub fn get(&self, name: &str) -> Option<&Value> {
         self.0.get(name)
     }
@@ -550,6 +568,15 @@ impl DefinitionError {
             Self::InvalidDefinition(_) => "invalid_definition",
             Self::InvalidParameters(_) => "invalid_parameters",
             Self::PromptTooLarge(_) => "prompt_too_large",
+        }
+    }
+
+    /// The diagnostic without the error-code prefix.
+    pub fn message(&self) -> &str {
+        match self {
+            Self::InvalidDefinition(message)
+            | Self::InvalidParameters(message)
+            | Self::PromptTooLarge(message) => message,
         }
     }
 
@@ -1053,6 +1080,28 @@ impl Fields {
         }
         Ok(())
     }
+}
+
+fn parse_json_bytes(bytes: &[u8]) -> Result<Value, DefinitionError> {
+    if bytes.len() > MAX_FILE_BYTES {
+        return Err(DefinitionError::invalid_definition(
+            "definition exceeds 8 MiB",
+        ));
+    }
+    parse_json(bytes)
+}
+
+fn parse_yaml_bytes(bytes: &[u8]) -> Result<Value, DefinitionError> {
+    if bytes.len() > MAX_FILE_BYTES {
+        return Err(DefinitionError::invalid_definition(
+            "definition file exceeds 8 MiB",
+        ));
+    }
+    let text = std::str::from_utf8(bytes).map_err(|error| {
+        DefinitionError::invalid_definition(format!("definition is not UTF-8: {error}"))
+    })?;
+    yaml_budget(text)?;
+    yaml_events_to_value(text)
 }
 
 fn parse_json(bytes: &[u8]) -> Result<Value, DefinitionError> {

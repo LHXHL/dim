@@ -50,7 +50,7 @@ impl WorkflowPackages {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum WorkflowRoot {
     Project { project: PathBuf },
@@ -157,22 +157,28 @@ impl WorkflowFiles {
                 message: "calling row is unloading".into(),
             });
         }
-        let packages = caller
-            .require_at(&Key::<WorkflowPackages>::of().instance(caller.instance()))
-            .map_err(|_| {
-                WorkflowFilesError::invalid("workflow files require a configured process row")
-            })?;
         match selector {
             WorkflowRoot::Project { project } => self
                 .0
                 .project_root(project)
                 .map(|root| (root, ".dimcode/workflows"))
                 .ok_or_else(|| WorkflowFilesError::invalid("unauthorized project")),
-            WorkflowRoot::Package { package } if !write => packages
-                .0
-                .get(package)
-                .map(|root| (*root, "workflows"))
-                .ok_or_else(|| WorkflowFilesError::invalid("package is not declared by this row")),
+            WorkflowRoot::Package { package } if !write => {
+                let packages = caller
+                    .require_at(&Key::<WorkflowPackages>::of().instance(caller.instance()))
+                    .map_err(|_| {
+                        WorkflowFilesError::invalid(
+                            "package reads require a configured workflow process row",
+                        )
+                    })?;
+                packages
+                    .0
+                    .get(package)
+                    .map(|root| (*root, "workflows"))
+                    .ok_or_else(|| {
+                        WorkflowFilesError::invalid("package is not declared by this row")
+                    })
+            }
             WorkflowRoot::Package { .. } => Err(WorkflowFilesError::invalid(
                 "package definitions are read-only",
             )),

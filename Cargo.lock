@@ -1610,12 +1610,22 @@ dependencies = [
 name = "dim-workflow"
 version = "0.1.0-alpha.30"
 dependencies = [
+ "dim-agent-capabilities",
+ "dim-agent-runtime",
  "dim-agent-types",
+ "dim-app-server",
+ "jiff",
+ "rutis",
+ "rutis-bridge",
  "saphyr",
  "saphyr-parser",
  "serde",
  "serde_json",
  "thiserror 2.0.20",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

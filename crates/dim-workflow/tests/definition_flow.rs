@@ -115,6 +115,21 @@ fn wide_decimal_defaults_are_rejected_in_both_inputs() {
 }
 
 #[test]
+fn unchecked_decode_keeps_semantic_issues_for_listing() {
+    let text = v2_steps().replace("{{params.task}}", "{{stages.later.result}}");
+    assert!(Definition::decode_json(text.as_bytes()).is_err());
+    let definition = Definition::decode_json_unchecked(text.as_bytes()).unwrap();
+    assert!(
+        definition
+            .issues()
+            .iter()
+            .any(|issue| issue.contains("before it")),
+        "{:?}",
+        definition.issues()
+    );
+}
+
+#[test]
 fn out_of_range_integers_are_rejected_in_both_inputs() {
     for value in [
         "9223372036854775808",

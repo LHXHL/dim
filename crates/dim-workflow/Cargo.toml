@@ -14,12 +14,22 @@ name = "definition_flow"
 path = "tests/definition_flow.rs"
 
 [dependencies]
+dim-agent-capabilities.workspace = true
+dim-agent-runtime.workspace = true
 dim-agent-types.workspace = true
+dim-app-server.workspace = true
+jiff.workspace = true
+rutis.workspace = true
+rutis-bridge.workspace = true
 saphyr.workspace = true
 saphyr-parser.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true
 
 [lints]
 workspace = true
