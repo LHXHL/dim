@@ -763,6 +763,38 @@ async fn a_synchronous_script_stops_at_the_run_deadline() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_synchronous_script_stops_on_owner_close() {
+    let home = home();
+    let server = start(home.path()).await;
+    let mut client = connect(&server).await;
+    let _ = create_session(&mut client, home.path()).await;
+    let definition = json!({
+        "schema": "dim.workflow/v2",
+        "name": "close-loop",
+        "description": "Close loop",
+        "execution": {"kind": "script", "language": "javascript", "source": "const end = Date.now() + 3000; while (Date.now() < end) {} return 1"}
+    });
+    let _: Value = client
+        .typed(
+            "workflow.save",
+            json!({"source": "user", "document": definition}),
+        )
+        .await
+        .unwrap();
+    let _: Value = client
+        .typed(
+            "workflow.start",
+            json!({"name": "close-loop", "cwd": home.path(), "params": {}}),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let started = std::time::Instant::now();
+    server.shutdown();
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_script_result_over_the_bound_fails() {
     let home = home();
     let server = start(home.path()).await;
