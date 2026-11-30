@@ -402,7 +402,7 @@ impl ScriptHost {
     async fn join_stages(&self) {
         let mut active = self.active.lock().await;
         for handle in active.drain(..) {
-            let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+            let _ = handle.await;
         }
     }
 
