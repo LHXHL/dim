@@ -1359,7 +1359,12 @@ fn yaml_budget(text: &str) -> Result<(), DefinitionError> {
                 }
                 add_budget(&mut stack, &mut root, budget)?;
             }
-            Ok((Event::SequenceStart(anchor, _), _)) => {
+            Ok((Event::SequenceStart(anchor, tag), _)) => {
+                if tag.is_some() {
+                    return Err(DefinitionError::invalid_definition(
+                        "definition YAML cannot contain tags",
+                    ));
+                }
                 let depth = stack.len() + 1;
                 if depth > MAX_NESTING {
                     return Err(DefinitionError::invalid_definition(
@@ -1375,7 +1380,12 @@ fn yaml_budget(text: &str) -> Result<(), DefinitionError> {
                     pairs: 0,
                 });
             }
-            Ok((Event::MappingStart(anchor, _), _)) => {
+            Ok((Event::MappingStart(anchor, tag), _)) => {
+                if tag.is_some() {
+                    return Err(DefinitionError::invalid_definition(
+                        "definition YAML cannot contain tags",
+                    ));
+                }
                 let depth = stack.len() + 1;
                 if depth > MAX_NESTING {
                     return Err(DefinitionError::invalid_definition(
@@ -1710,7 +1720,12 @@ fn yaml_events_to_value(text: &str) -> Result<Value, DefinitionError> {
                 })?;
                 yaml_add_value(&mut stack, &mut root, value)?;
             }
-            Ok((Event::SequenceStart(anchor, _), _)) => {
+            Ok((Event::SequenceStart(anchor, tag), _)) => {
+                if tag.is_some() {
+                    return Err(DefinitionError::invalid_definition(
+                        "definition YAML cannot contain tags",
+                    ));
+                }
                 if stack.last().is_some_and(|frame| {
                     matches!(&frame.node, YamlFrame::Mapping { pending: None, .. })
                 }) {
@@ -1723,7 +1738,12 @@ fn yaml_events_to_value(text: &str) -> Result<Value, DefinitionError> {
                     anchor,
                 });
             }
-            Ok((Event::MappingStart(anchor, _), _)) => {
+            Ok((Event::MappingStart(anchor, tag), _)) => {
+                if tag.is_some() {
+                    return Err(DefinitionError::invalid_definition(
+                        "definition YAML cannot contain tags",
+                    ));
+                }
                 if stack.last().is_some_and(|frame| {
                     matches!(&frame.node, YamlFrame::Mapping { pending: None, .. })
                 }) {

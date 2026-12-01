@@ -302,6 +302,11 @@ fn yaml_explicit_tags_are_strings_or_rejected() {
         Definition::decode_yaml(text.as_bytes()),
         Err(DefinitionError::InvalidDefinition(message)) if message.contains("cannot contain tags")
     ));
+    let text = text.replace("!foo bar", "!foo {x: 1}");
+    assert!(matches!(
+        Definition::decode_yaml(text.as_bytes()),
+        Err(DefinitionError::InvalidDefinition(message)) if message.contains("cannot contain tags")
+    ));
 }
 
 #[test]
