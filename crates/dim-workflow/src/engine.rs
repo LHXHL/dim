@@ -1436,7 +1436,12 @@ pub async fn report(shared: &Shared, run_id: &str) {
                     return;
                 }
             }
-            Err(error) if publication_unknown(&error.code) => true,
+            Err(error) if publication_unknown(&error.code) => {
+                if !record_report_unknown(shared, run_id, &error.code).await {
+                    return;
+                }
+                true
+            }
             Err(error) if matches!(error.code.as_str(), "AmbiguousSubmission" | "ambiguous") => {
                 settle_report(
                     shared,
@@ -1488,6 +1493,31 @@ pub async fn report(shared: &Shared, run_id: &str) {
             return;
         }
         sleep(POLL).await;
+    }
+}
+
+async fn record_report_unknown(shared: &Shared, run_id: &str, code: &str) -> bool {
+    let id = run_id.to_string();
+    let code = code.to_string();
+    match update_store(shared, move |store| {
+        let run = store
+            .runs
+            .iter_mut()
+            .find(|run| run.run_id == id)
+            .ok_or_else(WorkflowError::run_not_found)?;
+        if let Report::Pending { attempt_open, .. } = &mut run.report {
+            *attempt_open = true;
+        }
+        log(run, &format!("Report attempt outcome unknown: {code}"));
+        Ok(())
+    })
+    .await
+    {
+        Ok(()) => true,
+        Err(error) => {
+            shared.fail(error.message);
+            false
+        }
     }
 }
 

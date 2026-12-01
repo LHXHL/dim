@@ -102,6 +102,19 @@ impl BusinessDocument for WorkflowDocument {
                 "max_concurrent_stages must be at least 1",
             ));
         }
+        for (name, value) in &self.definitions {
+            let definition = crate::definition::Definition::decode_value(value.clone())
+                .map_err(|error| SettingsError::Document(error.message().to_owned()))?;
+            if definition.name != *name {
+                return Err(SettingsError::Document(format!(
+                    "definition {name} must keep its name"
+                )));
+            }
+            let issues = definition.issues();
+            if !issues.is_empty() {
+                return Err(SettingsError::Document(issues.join("; ")));
+            }
+        }
         for (cwd, files) in &self.project_enabled {
             if cwd.is_empty() {
                 return Err(SettingsError::Invalid("project cwd must be nonempty"));
