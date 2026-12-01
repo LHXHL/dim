@@ -960,13 +960,20 @@ pub(crate) async fn execute(
         }),
         handover: None,
     };
+    let delivered_id = std::sync::Arc::new(std::sync::Mutex::new(None));
     let deliver_deadline = deadline.min(run_deadline);
     let mut receipt = tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(WorkflowError::new("cancelled", "stage delivery was cancelled")),
         result = tokio::time::timeout_at(
             tokio::time::Instant::from_std(deliver_deadline),
-            deliver(shared, &session_id, DEFAULT_BRANCH_ID, input.clone()),
+            deliver(
+                        shared,
+                        &session_id,
+                        DEFAULT_BRANCH_ID,
+                        input.clone(),
+                        Some(&delivered_id),
+                    ),
         ) => result.unwrap_or_else(|_| {
             Err(WorkflowError::new(
                 "limit_exceeded",
@@ -997,6 +1004,16 @@ pub(crate) async fn execute(
                     fail_stage(shared, run_id, stage_id, &error.code).await;
                     return;
                 }
+            }
+        }
+        if cancel.is_cancelled()
+            || std::time::Instant::now() >= run_deadline
+            || std::time::Instant::now() >= deadline
+        {
+            let written = delivered_id.lock().expect("delivery id").take();
+            if let Some(input_id) = written {
+                record_input_event(shared, run_id, stage_id, input_id).await;
+                return;
             }
         }
         if cancel.is_cancelled() {
@@ -1049,7 +1066,13 @@ pub(crate) async fn execute(
                     _ = cancel.cancelled() => Err(WorkflowError::new("cancelled", "stage delivery was cancelled")),
                     result = tokio::time::timeout_at(
                         tokio::time::Instant::from_std(deliver_deadline),
-                        deliver(shared, &session_id, DEFAULT_BRANCH_ID, input.clone()),
+                        deliver(
+                            shared,
+                            &session_id,
+                            DEFAULT_BRANCH_ID,
+                            input.clone(),
+                            Some(&delivered_id),
+                        ),
                     ) => result.unwrap_or_else(|_| {
                         Err(WorkflowError::new(
                             "limit_exceeded",
@@ -1624,6 +1647,7 @@ async fn deliver(
     session_id: &str,
     branch_id: &str,
     input: InputMessageData,
+    delivered_slot: Option<&std::sync::Arc<std::sync::Mutex<Option<String>>>>,
 ) -> Result<Answer, WorkflowError> {
     let written = line(
         shared,
@@ -1647,6 +1671,9 @@ async fn deliver(
     let Some(sequence) = event["sequence"].as_u64() else {
         return Err(WorkflowError::new("invalid_data", "input has no sequence"));
     };
+    if let Some(slot) = delivered_slot {
+        *slot.lock().expect("delivery id") = Some(input_id.to_string());
+    }
     loop {
         let published = line(
             shared,
@@ -1682,6 +1709,20 @@ async fn deliver(
             }
         }
     }
+}
+
+async fn record_input_event(shared: &Shared, run_id: &str, stage_id: &str, input_id: String) {
+    let id = run_id.to_string();
+    let stage_id = stage_id.to_string();
+    let _ = update_store(shared, move |store| {
+        if let Some(run) = store.runs.iter_mut().find(|run| run.run_id == id)
+            && let Some(stage) = run.stages.iter_mut().find(|stage| stage.id == stage_id)
+        {
+            stage.input_event_id = Some(input_id);
+        }
+        Ok(())
+    })
+    .await;
 }
 
 async fn lookup(
@@ -1907,7 +1948,7 @@ pub async fn report(shared: &Shared, run_id: &str) {
             user: None,
             handover: None,
         };
-        let reply = deliver(shared, &address.session_id, &address.branch_id, input).await;
+        let reply = deliver(shared, &address.session_id, &address.branch_id, input, None).await;
         let retry = match reply {
             Ok(_) => {
                 if settle_report(shared, run_id, Report::Delivered, "Report delivered").await {
