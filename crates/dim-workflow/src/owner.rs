@@ -22,7 +22,7 @@ use dim_app_server::plugin_files::{FileScope, PluginFileError, PluginFiles};
 use dim_app_server::settings::{Settings, WorkflowFiles};
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
-use rutis_bridge::session::{HostDispatch, host_key};
+use rutis_bridge::session::{Error as BridgeError, HostDispatch, Value as BridgeValue, host_key};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
@@ -230,6 +230,69 @@ pub struct WorkflowRuns {
 }
 
 impl PublicService for WorkflowRuns {}
+
+impl HostDispatch for WorkflowRuns {
+    fn methods(&self) -> Option<Value> {
+        Some(json!({ "call": "async" }))
+    }
+
+    fn invoke(&self, method: &str, args: BridgeValue) -> rutis_bridge::session::Reply {
+        if method != "call" {
+            return Err(BridgeError::value(format!(
+                "unknown workflowRuns method {method}"
+            )));
+        }
+        let mut args = args
+            .list()
+            .map_err(|error| BridgeError::value(error.to_string()))?
+            .into_iter();
+        let request = args
+            .next()
+            .ok_or_else(|| BridgeError::value("request is required"))?
+            .json()
+            .map_err(|error| BridgeError::value(error.to_string()))?;
+        let request: RunRequest = serde_json::from_value(request)
+            .map_err(|error| BridgeError::value(error.to_string()))?;
+        let cancelled = match args.next() {
+            None | Some(BridgeValue::Signal) => None,
+            Some(BridgeValue::Reference(reference)) if reference.is_future() => Some(reference),
+            Some(_) => {
+                return Err(BridgeError::value(
+                    "expected a cancellation signal or promise",
+                ));
+            }
+        };
+        if args.next().is_some() {
+            return Err(BridgeError::value("too many arguments"));
+        }
+        let owner = self.shared.clone();
+        let _ = owner;
+        let shared = self.shared.clone();
+        Ok(BridgeValue::cancellable_future(async move {
+            let owner = WorkflowRuns { shared };
+            let call = owner.call(request);
+            let result = match cancelled {
+                Some(reference) => tokio::select! {
+                    _ = reference.wait_async() => Err(WorkflowError::new("cancelled", "call cancelled")),
+                    result = call => result,
+                },
+                None => call.await,
+            };
+            match result {
+                Ok(reply) => Ok(json!({
+                    "content": reply.content,
+                    "structured": reply.structured,
+                })
+                .into()),
+                Err(error) => Err(BridgeError::Remote {
+                    name: error.code,
+                    message: error.message,
+                    graph: None,
+                }),
+            }
+        }))
+    }
+}
 
 #[rutis::service]
 impl WorkflowRuns {
