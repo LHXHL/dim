@@ -283,6 +283,18 @@ fn quoted_yaml_merge_key_stays_data() {
 }
 
 #[test]
+fn yaml_explicit_tags_are_strings_or_rejected() {
+    let text = "schema: dim.workflow/v2\nname: tagged\ndescription: tagged\nparameters:\n  - name: value\n    default: !!str 1\nexecution: {kind: script, language: javascript, source: \"\"}\n";
+    let definition = Definition::decode_yaml(text.as_bytes()).unwrap();
+    assert_eq!(definition.parameters[0].default, Some(json!("1")));
+    let text = text.replace("!!str 1", "!foo bar");
+    assert!(matches!(
+        Definition::decode_yaml(text.as_bytes()),
+        Err(DefinitionError::InvalidDefinition(message)) if message.contains("cannot contain tags")
+    ));
+}
+
+#[test]
 fn yaml_requires_exactly_one_document_before_loading() {
     let text = "schema: dim.workflow/v2\nname: one\ndescription: one\nexecution: {kind: script, language: javascript, source: \"\"}\n---\nschema: dim.workflow/v2\nname: two\ndescription: two\nexecution: {kind: script, language: javascript, source: \"\"}\n";
     assert!(matches!(

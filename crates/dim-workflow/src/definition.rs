@@ -1418,8 +1418,7 @@ fn scalar_budget(value: &str, style: ScalarStyle, is_key: bool) -> Result<Budget
     let value = scalar_to_value(&scalar)?;
     let bytes = serde_json::to_string(&value)
         .map_err(|error| DefinitionError::invalid_definition(error.to_string()))?
-        .len()
-        .max(4);
+        .len();
     if bytes > MAX_DEFINITION_BYTES {
         return Err(DefinitionError::invalid_definition(
             "definition exceeds 1 MiB of compact JSON",
@@ -1611,7 +1610,16 @@ fn yaml_events_to_value(text: &str) -> Result<Value, DefinitionError> {
     let mut nodes = 0usize;
     while let Some(event) = parser.next_event() {
         match event {
-            Ok((Event::Scalar(value, style, anchor, _), _)) => {
+            Ok((Event::Scalar(value, style, anchor, tag), _)) => {
+                let forced_string = match tag.as_ref() {
+                    None => false,
+                    Some(tag) if tag.is_yaml_core_schema() && tag.suffix == "str" => true,
+                    Some(_) => {
+                        return Err(DefinitionError::invalid_definition(
+                            "definition YAML cannot contain tags",
+                        ));
+                    }
+                };
                 nodes = nodes.saturating_add(1);
                 if nodes > MAX_NODES {
                     return Err(DefinitionError::invalid_definition(
@@ -1622,10 +1630,15 @@ fn yaml_events_to_value(text: &str) -> Result<Value, DefinitionError> {
                     matches!(&frame.node, YamlFrame::Mapping { pending: None, .. })
                 });
                 if is_key {
-                    let Scalar::String(key) = yaml_scalar(&value, style) else {
-                        return Err(DefinitionError::invalid_definition(
-                            "definition mapping keys must be strings",
-                        ));
+                    let key = if forced_string {
+                        value.to_string()
+                    } else {
+                        let Scalar::String(key) = yaml_scalar(&value, style) else {
+                            return Err(DefinitionError::invalid_definition(
+                                "definition mapping keys must be strings",
+                            ));
+                        };
+                        key.to_string()
                     };
                     stack
                         .last_mut()
@@ -1643,7 +1656,11 @@ fn yaml_events_to_value(text: &str) -> Result<Value, DefinitionError> {
                         })?;
                     continue;
                 }
-                let value = scalar_to_value(&yaml_scalar(&value, style))?;
+                let value = if forced_string {
+                    Value::String(value.to_string())
+                } else {
+                    scalar_to_value(&yaml_scalar(&value, style))?
+                };
                 if anchor > 0 {
                     anchors.insert(anchor, value.clone());
                 }
