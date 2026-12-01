@@ -169,7 +169,7 @@ pub async fn start(
     let stored = run.clone();
     let closing = shared.closing.clone();
     let cancel = request.cancel.clone();
-    update_store(shared, move |store| {
+    if let Err(error) = update_store(shared, move |store| {
         if closing.is_cancelled() {
             return Err(WorkflowError::service_reloading());
         }
@@ -198,7 +198,25 @@ pub async fn start(
         }
         Ok(())
     })
-    .await?;
+    .await
+    {
+        let admitted = read_store(shared).await.ok().is_some_and(|store| {
+            store
+                .runs
+                .iter()
+                .any(|candidate| candidate.run_id == run.run_id)
+        });
+        if admitted {
+            return Err(WorkflowError::new(
+                "storage_failure",
+                format!(
+                    "run {} was admitted but its store publication failed: {}",
+                    run.run_id, error.message
+                ),
+            ));
+        }
+        return Err(error);
+    }
     let owner = shared.clone();
     let id = run.run_id.clone();
     if !shared.spawn(async move {
