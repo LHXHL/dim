@@ -613,6 +613,10 @@ async fn drive(
                     stage.state = StageState::Lost;
                     stage.reason = Some("owner_interrupted".into());
                 }
+                _ if timed_out => {
+                    stage.state = StageState::Failed;
+                    stage.reason = Some("limit_exceeded: max_run_ms".into());
+                }
                 _ => stage.state = StageState::Lost,
             }
         }
