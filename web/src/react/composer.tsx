@@ -2,6 +2,7 @@ import { Button } from "@heroui/react"
 import { ArrowUp, Paperclip, Square, X } from "lucide-react"
 import { useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState, type FormEvent, type Ref } from "react"
 import { alwaysCommand, fileGrant } from "../approvals"
+import { RpcError } from "../rpc/client"
 import { quoteInto } from "../features/chat/quote"
 import { moveImageOffsets, restoreQueuedContent, type RecalledImage } from "../features/chat/recall"
 import { translate } from "./i18n"
@@ -321,8 +322,13 @@ export function Composer({ session, connected, branchId, readOnly = false, actio
     {(error || failure) && <p className="rw-error" role="alert">{error || failure}</p>}
     {notice && <p className="rw-command-result" role="status">{notice}</p>}
     {branch?.running && destination && <p className="rw-muted" role="status">{translate(destination.mode === "steer" ? "composer.sentIntoRun" : "composer.heldForNextTurn")}</p>}
-    {approval && <Approval key={approval.requestId} request={approval} sessionId={session.sessionId} enabled={enabled} />}
-    {!approval && questions.map((question) => <Question key={`${question.requestId}:${question.callId}`} question={question} sessionId={session.sessionId} enabled={enabled} />)}
+    {approval && <Approval key={approval.requestId} request={approval} sessionId={session.sessionId} enabled={enabled && !readOnly} methods={session.methods} />}
+    {!approval && questions.map((question) => <Question key={`${question.requestId}:${question.callId}`} question={question} sessionId={session.sessionId} enabled={enabled && !readOnly} />)}
+    {prompt && branch?.running && <div className="rw-prompt-stop">
+      <Button size="sm" variant="tertiary" isDisabled={!enabled || stopping || branch.stopping} onPress={() => { void stopRun() }}>
+        <Square size={13} />{translate(stopping || branch.stopping ? "composer.stoppingResponse" : "composer.stopResponse")}
+      </Button>
+    </div>}
     {readOnly && !prompt && <p className="rw-notice">This line has ended.</p>}
     <form className="rw-composer" hidden={prompt || readOnly} onDragOver={(event) => {
       if (hasAttachment && enabled && !store.read().busy && event.dataTransfer.types.includes("Files")) event.preventDefault()
@@ -475,7 +481,7 @@ export function Composer({ session, connected, branchId, readOnly = false, actio
   </>
 }
 
-function Approval({ request, sessionId, enabled }: { request: ApprovalRequest; sessionId: string; enabled: boolean }) {
+function Approval({ request, sessionId, enabled, methods }: { request: ApprovalRequest; sessionId: string; enabled: boolean; methods: readonly string[] }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
   const [member, setMember] = useState<MemberApprovalDescriptor>()
@@ -483,13 +489,18 @@ function Approval({ request, sessionId, enabled }: { request: ApprovalRequest; s
   const memberRequest = request.call.name === "member_approval_allow"
   const permanent = !memberRequest && alwaysCommand(request) !== undefined
     && connection.supports("permission.rules") && connection.supports("permission.set_rules")
-  const sessionGrant = !memberRequest && fileGrant(request) !== undefined
+  const sessionGrant = !memberRequest && fileGrant(request) !== undefined && methods.includes("session.grants.add")
 
+  const [unsupported, setUnsupported] = useState(false)
+  /** Each read is asked for once: an earlier reply cannot describe the newest one. */
+  const reading_ = useRef(0)
   const loadMember = useCallback(async () => {
+    const attempt = ++reading_.current
     setReading(true)
     setError("")
     try {
       const detail = await chat.memberApproval(sessionId, request)
+      if (attempt !== reading_.current) return false
       if (detail.state === "ended") {
         await chat.respond(sessionId, request, "deny")
         return false
@@ -497,11 +508,14 @@ function Approval({ request, sessionId, enabled }: { request: ApprovalRequest; s
       setMember(detail.descriptor)
       return true
     } catch (cause) {
+      if (attempt !== reading_.current) return false
       setMember(undefined)
-      setError(cause instanceof Error ? cause.message : String(cause))
+      // A server that does not serve the read will not serve a retry either.
+      if (cause instanceof RpcError && cause.code === -32601) setUnsupported(true)
+      else setError(cause instanceof Error ? cause.message : String(cause))
       return false
     } finally {
-      setReading(false)
+      if (attempt === reading_.current) setReading(false)
     }
   }, [request, sessionId])
 
@@ -535,7 +549,7 @@ function Approval({ request, sessionId, enabled }: { request: ApprovalRequest; s
     {(!memberRequest || member !== undefined) && <pre>{JSON.stringify(call.input, null, 2)}</pre>}
     {error && <p className="rw-error" role="alert">{error}</p>}
     <div>
-      {memberRequest && !member && !reading && <Button size="sm" variant="tertiary" isDisabled={!enabled || busy}
+      {memberRequest && !member && !reading && !unsupported && <Button size="sm" variant="tertiary" isDisabled={!enabled || busy}
         onPress={() => { void loadMember() }}>Retry reading member action</Button>}
       <Button size="sm" variant="tertiary" isDisabled={!enabled || busy} onPress={() => { void decide("deny") }}>Deny</Button>
       {sessionGrant && <Button size="sm" variant="secondary" isDisabled={!enabled || busy}
@@ -551,7 +565,8 @@ function Approval({ request, sessionId, enabled }: { request: ApprovalRequest; s
 function Question({ question, sessionId, enabled }: { question: PendingQuestion; sessionId: string; enabled: boolean }) {
   const [answers, setAnswers] = useState<Record<string, QuestionAnswer>>({})
   const [busy, setBusy] = useState(false)
-  const [sent, setSent] = useState(false)
+  /** How it was answered: one answer per prompt, whichever control sent it. */
+  const [submitted, setSubmitted] = useState<"answered" | "declined">()
   const [error, setError] = useState("")
   const id = useId()
   const complete = question.questions.every(({ id }) => {
@@ -567,6 +582,7 @@ function Question({ question, sessionId, enabled }: { question: PendingQuestion;
   }
 
   async function send(declined: boolean) {
+    if (!enabled || busy || submitted !== undefined) return
     setBusy(true)
     setError("")
     try {
@@ -575,7 +591,7 @@ function Question({ question, sessionId, enabled }: { question: PendingQuestion;
         const custom = answer.custom?.trim()
         return { questionId: id, selected: answer.selected, ...(custom ? { custom } : {}) }
       }))
-      setSent(true)
+      setSubmitted(declined ? "declined" : "answered")
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause))
     } finally {
@@ -583,8 +599,11 @@ function Question({ question, sessionId, enabled }: { question: PendingQuestion;
     }
   }
 
-  return <section className="rw-prompt" aria-label="Questions">
-    {question.questions.map((item) => <fieldset key={item.id} disabled={!enabled || busy || sent}>
+  return <section className="rw-prompt" aria-label="Questions" onSubmit={(event) => {
+    event.preventDefault()
+    if (complete) void send(false)
+  }}>
+    {question.questions.map((item) => <fieldset key={item.id} disabled={!enabled || busy || submitted !== undefined}>
       <legend>{item.question}</legend>
       {item.options.map((option) => <label key={option.label}>
         <input type={item.multiSelect ? "checkbox" : "radio"} name={`${id}-${item.id}`}
@@ -592,6 +611,12 @@ function Question({ question, sessionId, enabled }: { question: PendingQuestion;
         <span>{option.label}{option.description && <small>{option.description}</small>}</span>
       </label>)}
       {item.allowCustom && <input aria-label="Custom answer" placeholder="Custom answer" value={answers[item.id]?.custom ?? ""}
+        onKeyDown={(event) => {
+          // Enter in the free-text box answers when the answers are complete.
+          if (event.key !== "Enter" || event.nativeEvent.isComposing || event.keyCode === 229) return
+          event.preventDefault()
+          if (complete) void send(false)
+        }}
         onChange={(event) => {
           const custom = event.target.value
           const selected = item.multiSelect || !custom.trim() ? answers[item.id]?.selected ?? [] : []
@@ -600,8 +625,12 @@ function Question({ question, sessionId, enabled }: { question: PendingQuestion;
     </fieldset>)}
     {error && <p className="rw-error" role="alert">{error}</p>}
     <div>
-      <Button size="sm" variant="tertiary" isDisabled={!enabled || busy || sent} onPress={() => { void send(true) }}>Decline</Button>
-      <Button size="sm" isDisabled={!enabled || !complete || busy || sent} onPress={() => { void send(false) }}>{sent ? "Sent" : "Send answers"}</Button>
+      <Button size="sm" variant="tertiary" isDisabled={!enabled || busy || submitted !== undefined} onPress={() => { void send(true) }}>
+        {submitted === "declined" ? "Declined" : "Decline"}
+      </Button>
+      <Button size="sm" isDisabled={!enabled || !complete || busy || submitted !== undefined} onPress={() => { void send(false) }}>
+        {submitted === "answered" ? "Sent" : "Send answers"}
+      </Button>
     </div>
   </section>
 }

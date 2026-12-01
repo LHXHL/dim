@@ -1177,7 +1177,15 @@ function uploadReason(body: string): string {
     const rule = alwaysRule(command)
     const rules = await client().call("permission.rules", {}, readRules)
     if (!rules.commandRules.some((existing) => sameRule(existing, rule))) {
+      // The rules are the user's own, saved globally: a rule written elsewhere
+      // since this read means the allow was not written, and the approval stands.
       await client().call("permission.set_rules", { expectedRevision: rules.revision, commandRules: [...rules.commandRules, rule] }, readRevision)
+        .catch((cause: unknown) => {
+          if (cause instanceof RpcError && cause.appError === "permission_rules_conflict") {
+            throw new Error("Command rules changed elsewhere. Allowing once instead; the rule was not saved.")
+          }
+          throw cause
+        })
     }
     await respond(sessionId, approval, "allow")
   }
