@@ -6,11 +6,12 @@
 
 use dim_agent_types::ModelId;
 use saphyr::{LoadableYamlNode, Scalar, Yaml};
-use saphyr_parser::{Event, Parser};
+use saphyr_parser::{Event, Parser, ScalarStyle};
 use serde::Serialize;
 use serde::de::{self, Deserialize, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::ser::{SerializeMap, Serializer};
 use serde_json::{Map, Number, Value};
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -1344,8 +1345,11 @@ fn yaml_budget(text: &str) -> Result<(), DefinitionError> {
                 })?;
                 add_budget(&mut stack, &mut root, expanded)?;
             }
-            Ok((Event::Scalar(value, _, anchor, _), _)) => {
-                let budget = scalar_budget(&value)?;
+            Ok((Event::Scalar(value, style, anchor, _), _)) => {
+                let is_key = stack.last().is_some_and(|frame| {
+                    matches!(frame.kind, FrameKind::Mapping) && frame.key.is_none()
+                });
+                let budget = scalar_budget(&value, style, is_key)?;
                 if anchor > 0 {
                     anchors.insert(anchor, budget);
                 }
@@ -1415,8 +1419,14 @@ fn yaml_budget(text: &str) -> Result<(), DefinitionError> {
     Ok(())
 }
 
-fn scalar_budget(value: &str) -> Result<Budget, DefinitionError> {
-    let bytes = serde_json::to_string(value)
+fn scalar_budget(value: &str, style: ScalarStyle, is_key: bool) -> Result<Budget, DefinitionError> {
+    let scalar = if is_key || style != ScalarStyle::Plain {
+        Scalar::String(Cow::Owned(value.to_string()))
+    } else {
+        Scalar::parse_from_cow(Cow::Owned(value.to_string()))
+    };
+    let value = scalar_to_value(&scalar)?;
+    let bytes = serde_json::to_string(&value)
         .map_err(|error| DefinitionError::invalid_definition(error.to_string()))?
         .len()
         .max(4);
