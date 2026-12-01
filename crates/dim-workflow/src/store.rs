@@ -510,7 +510,7 @@ impl Run {
                 "run result exceeds 64 KiB of committed JSON",
             ));
         }
-        self.validate_stages()?;
+        self.validate_stages(check_result_size)?;
         if self.log.len() > MAX_LOGS {
             return Err(StoreError::invalid_data("run log exceeds 500 entries"));
         }
@@ -527,7 +527,7 @@ impl Run {
         Ok(())
     }
 
-    fn validate_stages(&self) -> Result<(), StoreError> {
+    fn validate_stages(&self, check_result_size: bool) -> Result<(), StoreError> {
         if self.stages.is_empty() || self.stages.len() > MAX_STAGES {
             return Err(StoreError::invalid_data(
                 "a run must contain 1 to 256 stages",
@@ -555,6 +555,9 @@ impl Run {
                 ));
             }
             if let Some(text) = &stage.result_text {
+                if !check_result_size {
+                    continue;
+                }
                 let bytes = committed_bytes(text);
                 if bytes > MAX_STAGE_RESULT_BYTES {
                     return Err(StoreError::invalid_data(
