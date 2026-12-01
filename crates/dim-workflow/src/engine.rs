@@ -152,7 +152,11 @@ pub async fn start(
     }
     ensure_room(shared, &run).await?;
     let stored = run.clone();
+    let closing = shared.closing.clone();
     update_store(shared, move |store| {
+        if closing.is_cancelled() {
+            return Err(WorkflowError::service_reloading());
+        }
         let active = store
             .runs
             .iter()
@@ -195,7 +199,7 @@ pub async fn start(
             Ok(())
         })
         .await;
-        return Err(WorkflowError::service_reloading());
+        return Ok(run);
     }
     Ok(run)
 }
