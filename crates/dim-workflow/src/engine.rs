@@ -603,6 +603,7 @@ async fn admit(shared: &Shared, run_id: &str, stage: &crate::definition::Stage, 
     }
     let fault_guard = shared.fault_lock.read().await;
     if shared.faulted() {
+        drop(fault_guard);
         fail_stage(shared, run_id, &stage.id, "service_unavailable").await;
         return;
     }
