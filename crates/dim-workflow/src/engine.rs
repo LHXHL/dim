@@ -601,7 +601,13 @@ async fn admit(shared: &Shared, run_id: &str, stage: &crate::definition::Stage, 
     if let Some(model) = &stage.model {
         args["model"] = serde_json::to_value(model).unwrap_or(Value::Null);
     }
+    let fault_guard = shared.fault_lock.read().await;
+    if shared.faulted() {
+        fail_stage(shared, run_id, &stage.id, "service_unavailable").await;
+        return;
+    }
     let reply = sessions(shared.sessions.as_ref(), "launch", args).await;
+    drop(fault_guard);
     let id = run_id.to_string();
     let stage_id = stage.id.clone();
     let update = match reply {
