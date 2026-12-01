@@ -5,7 +5,7 @@
 //! execution. No later layer re-parses, re-validates or fills fields.
 
 use dim_agent_types::ModelId;
-use saphyr::{LoadableYamlNode, Scalar, Yaml};
+use saphyr::Scalar;
 use saphyr_parser::{Event, Parser, ScalarStyle};
 use serde::Serialize;
 use serde::de::{self, Deserialize, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
@@ -226,17 +226,7 @@ impl Definition {
             DefinitionError::invalid_definition(format!("definition is not UTF-8: {error}"))
         })?;
         yaml_budget(text)?;
-        // Saphyr's loader rejects duplicate mapping keys by default.
-        let documents = Yaml::load_from_str(text).map_err(|error| {
-            DefinitionError::invalid_definition(format!("invalid YAML: {error}"))
-        })?;
-        let [document] = documents.as_slice() else {
-            return Err(DefinitionError::invalid_definition(
-                "a definition file must contain exactly one YAML document",
-            ));
-        };
-        let mut nodes = 0;
-        let value = yaml_to_value(document, 1, &mut nodes)?;
+        let value = yaml_events_to_value(text)?;
         Self::decode_value(value)
     }
 
@@ -1520,101 +1510,224 @@ fn check_budget(total: Budget) -> Result<(), DefinitionError> {
     Ok(())
 }
 
-fn yaml_to_value(
-    node: &Yaml<'_>,
-    depth: usize,
-    nodes: &mut usize,
-) -> Result<Value, DefinitionError> {
-    *nodes = nodes.saturating_add(1);
-    if *nodes > MAX_NODES {
-        return Err(DefinitionError::invalid_definition(
-            "definition exceeds 100,000 nodes after alias expansion",
-        ));
+enum YamlFrame {
+    Mapping {
+        pending: Option<(String, ScalarStyle)>,
+        entries: Vec<(String, ScalarStyle, Value)>,
+    },
+    Sequence(Vec<Value>),
+}
+
+struct YamlFrameState {
+    node: YamlFrame,
+    anchor: usize,
+}
+
+fn yaml_scalar(value: &str, style: ScalarStyle) -> Scalar<'static> {
+    if style == ScalarStyle::Plain {
+        Scalar::parse_from_cow(Cow::Owned(value.to_string()))
+    } else {
+        Scalar::String(Cow::Owned(value.to_string()))
     }
-    if depth > MAX_NESTING {
-        return Err(DefinitionError::invalid_definition(
-            "definition exceeds 64 levels of nesting",
-        ));
-    }
-    match node {
-        Yaml::Value(scalar) => scalar_to_value(scalar),
-        Yaml::Sequence(values) => {
-            let mut output = Vec::with_capacity(values.len());
-            for value in values {
-                output.push(yaml_to_value(value, depth + 1, nodes)?);
+}
+
+fn yaml_add_value(
+    stack: &mut [YamlFrameState],
+    root: &mut Option<Value>,
+    value: Value,
+) -> Result<(), DefinitionError> {
+    if let Some(frame) = stack.last_mut() {
+        match &mut frame.node {
+            YamlFrame::Sequence(values) => values.push(value),
+            YamlFrame::Mapping { pending, entries } => {
+                let Some((key, style)) = pending.take() else {
+                    return Err(DefinitionError::invalid_definition(
+                        "YAML mapping value has no key",
+                    ));
+                };
+                entries.push((key, style, value));
             }
-            Ok(Value::Array(output))
         }
-        Yaml::Mapping(values) => {
-            let mut merged = Vec::new();
-            let mut explicit = Map::new();
-            for (key, value) in values {
-                *nodes = nodes.saturating_add(1);
-                if *nodes > MAX_NODES {
+    } else if root.replace(value).is_some() {
+        return Err(DefinitionError::invalid_definition(
+            "a definition file must contain one YAML document",
+        ));
+    }
+    Ok(())
+}
+
+fn yaml_mapping(
+    mut merged: Vec<Map<String, Value>>,
+    explicit: Map<String, Value>,
+    entries: Vec<(String, ScalarStyle, Value)>,
+) -> Result<Value, DefinitionError> {
+    let mut explicit_map = explicit;
+    for (key, style, value) in entries {
+        if key == "<<" && style == ScalarStyle::Plain {
+            match value {
+                Value::Object(map) => merged.push(map),
+                Value::Array(items) => {
+                    for item in items {
+                        let Value::Object(map) = item else {
+                            return Err(DefinitionError::invalid_definition(
+                                "YAML merge value must be a mapping",
+                            ));
+                        };
+                        merged.push(map);
+                    }
+                }
+                _ => {
+                    return Err(DefinitionError::invalid_definition(
+                        "YAML merge value must be a mapping",
+                    ));
+                }
+            }
+            continue;
+        }
+        if explicit_map.contains_key(&key) {
+            return Err(DefinitionError::invalid_definition(format!(
+                "duplicate key {key:?}"
+            )));
+        }
+        explicit_map.insert(key, value);
+    }
+    let mut output = Map::new();
+    for map in merged {
+        for (key, value) in map {
+            output.entry(key).or_insert(value);
+        }
+    }
+    for (key, value) in explicit_map {
+        output.insert(key, value);
+    }
+    Ok(Value::Object(output))
+}
+
+fn yaml_events_to_value(text: &str) -> Result<Value, DefinitionError> {
+    let mut parser = Parser::new_from_str(text);
+    let mut anchors: BTreeMap<usize, Value> = BTreeMap::new();
+    let mut stack: Vec<YamlFrameState> = Vec::new();
+    let mut root = None;
+    let mut nodes = 0usize;
+    while let Some(event) = parser.next_event() {
+        match event {
+            Ok((Event::Scalar(value, style, anchor, _), _)) => {
+                nodes = nodes.saturating_add(1);
+                if nodes > MAX_NODES {
                     return Err(DefinitionError::invalid_definition(
                         "definition exceeds 100,000 nodes after alias expansion",
                     ));
                 }
-                let key = match key {
-                    Yaml::Value(Scalar::String(text)) => text.to_string(),
-                    _ => {
+                let is_key = stack.last().is_some_and(|frame| {
+                    matches!(&frame.node, YamlFrame::Mapping { pending: None, .. })
+                });
+                if is_key {
+                    let Scalar::String(key) = yaml_scalar(&value, style) else {
                         return Err(DefinitionError::invalid_definition(
                             "definition mapping keys must be strings",
                         ));
-                    }
-                };
-                if key == "<<" {
-                    match yaml_to_value(value, depth + 1, nodes)? {
-                        Value::Object(map) => merged.push(map),
-                        Value::Array(items) => {
-                            for item in items {
-                                let Value::Object(map) = item else {
-                                    return Err(DefinitionError::invalid_definition(
-                                        "YAML merge value must be a mapping",
-                                    ));
-                                };
-                                merged.push(map);
+                    };
+                    stack
+                        .last_mut()
+                        .and_then(|frame| match &mut frame.node {
+                            YamlFrame::Mapping { pending, .. } => {
+                                *pending = Some((key.to_string(), style));
+                                Some(())
                             }
-                        }
-                        _ => {
-                            return Err(DefinitionError::invalid_definition(
-                                "YAML merge value must be a mapping",
-                            ));
-                        }
-                    }
+                            YamlFrame::Sequence(_) => None,
+                        })
+                        .ok_or_else(|| {
+                            DefinitionError::invalid_definition(
+                                "definition mapping keys must be strings",
+                            )
+                        })?;
                     continue;
                 }
-                if explicit.contains_key(&key) {
-                    return Err(DefinitionError::invalid_definition(format!(
-                        "duplicate key {key:?}"
-                    )));
+                let value = scalar_to_value(&yaml_scalar(&value, style))?;
+                if anchor > 0 {
+                    anchors.insert(anchor, value.clone());
                 }
-                explicit.insert(key, yaml_to_value(value, depth + 1, nodes)?);
+                yaml_add_value(&mut stack, &mut root, value)?;
             }
-            let mut output = Map::new();
-            for map in merged {
-                for (key, value) in map {
-                    output.entry(key).or_insert(value);
+            Ok((Event::Alias(id), _)) => {
+                if stack.last().is_some_and(|frame| {
+                    matches!(&frame.node, YamlFrame::Mapping { pending: None, .. })
+                }) {
+                    return Err(DefinitionError::invalid_definition(
+                        "definition mapping keys must be strings",
+                    ));
                 }
+                let value = anchors.get(&id).cloned().ok_or_else(|| {
+                    DefinitionError::invalid_definition(format!("YAML alias {id} has no anchor"))
+                })?;
+                yaml_add_value(&mut stack, &mut root, value)?;
             }
-            for (key, value) in explicit {
-                output.insert(key, value);
+            Ok((Event::SequenceStart(anchor, _), _)) => {
+                if stack.last().is_some_and(|frame| {
+                    matches!(&frame.node, YamlFrame::Mapping { pending: None, .. })
+                }) {
+                    return Err(DefinitionError::invalid_definition(
+                        "definition mapping keys must be strings",
+                    ));
+                }
+                stack.push(YamlFrameState {
+                    node: YamlFrame::Sequence(Vec::new()),
+                    anchor,
+                });
             }
-            Ok(Value::Object(output))
+            Ok((Event::MappingStart(anchor, _), _)) => {
+                if stack.last().is_some_and(|frame| {
+                    matches!(&frame.node, YamlFrame::Mapping { pending: None, .. })
+                }) {
+                    return Err(DefinitionError::invalid_definition(
+                        "definition mapping keys must be strings",
+                    ));
+                }
+                stack.push(YamlFrameState {
+                    node: YamlFrame::Mapping {
+                        pending: None,
+                        entries: Vec::new(),
+                    },
+                    anchor,
+                });
+            }
+            Ok((Event::SequenceEnd | Event::MappingEnd, _)) => {
+                let frame = stack.pop().ok_or_else(|| {
+                    DefinitionError::invalid_definition("unexpected YAML collection end")
+                })?;
+                let value = match frame.node {
+                    YamlFrame::Sequence(values) => Value::Array(values),
+                    YamlFrame::Mapping { pending, entries } => {
+                        if pending.is_some() {
+                            return Err(DefinitionError::invalid_definition(
+                                "YAML mapping has a key without a value",
+                            ));
+                        }
+                        yaml_mapping(Vec::new(), Map::new(), entries)?
+                    }
+                };
+                if frame.anchor > 0 {
+                    anchors.insert(frame.anchor, value.clone());
+                }
+                yaml_add_value(&mut stack, &mut root, value)?;
+            }
+            Ok((Event::DocumentStart(_), _)) => {}
+            Ok(_) => {}
+            Err(error) => {
+                return Err(DefinitionError::invalid_definition(format!(
+                    "invalid YAML: {error}"
+                )));
+            }
         }
-        Yaml::Tagged(..) => Err(DefinitionError::invalid_definition(
-            "definition YAML cannot contain tags",
-        )),
-        Yaml::Alias(_) => Err(DefinitionError::invalid_definition(
-            "definition YAML contains an unresolved alias",
-        )),
-        Yaml::Representation(..) => Err(DefinitionError::invalid_definition(
-            "definition YAML contains an unresolved scalar",
-        )),
-        Yaml::BadValue => Err(DefinitionError::invalid_definition(
-            "definition YAML contains an invalid value",
-        )),
     }
+    if !stack.is_empty() {
+        return Err(DefinitionError::invalid_definition(
+            "YAML ended inside a collection",
+        ));
+    }
+    root.ok_or_else(|| {
+        DefinitionError::invalid_definition("a definition file must contain one YAML document")
+    })
 }
 
 fn scalar_to_value(scalar: &Scalar<'_>) -> Result<Value, DefinitionError> {

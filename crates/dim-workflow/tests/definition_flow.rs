@@ -273,6 +273,16 @@ fn yaml_merge_keys_inherit_and_override() {
 }
 
 #[test]
+fn quoted_yaml_merge_key_stays_data() {
+    let text = "schema: dim.workflow/v2\nname: quoted\ndescription: quoted\nparameters:\n  - name: value\n    default: {\"<<\": {x: 1}}\nexecution: {kind: script, language: javascript, source: \"\"}\n";
+    let definition = Definition::decode_yaml(text.as_bytes()).unwrap();
+    assert_eq!(
+        definition.parameters[0].default,
+        Some(json!({"<<": {"x": 1}}))
+    );
+}
+
+#[test]
 fn yaml_requires_exactly_one_document_before_loading() {
     let text = "schema: dim.workflow/v2\nname: one\ndescription: one\nexecution: {kind: script, language: javascript, source: \"\"}\n---\nschema: dim.workflow/v2\nname: two\ndescription: two\nexecution: {kind: script, language: javascript, source: \"\"}\n";
     assert!(matches!(
