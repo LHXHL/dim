@@ -2,7 +2,9 @@
 //! history polling, stop and reporting.
 
 use crate::document::DefinitionSource;
-use crate::owner::{Caller, Shared, WorkflowError, need, now, policy, read_store, update_store};
+use crate::owner::{
+    Caller, Shared, WorkflowError, need, now, policy, read_store, read_token, update_store,
+};
 use crate::store::{
     MAX_LOG_MESSAGE_BYTES, MAX_LOGS, MAX_STAGE_REASON_BYTES, MAX_STAGE_RESULT_BYTES,
     MAX_STAGE_RESULTS_BYTES, MAX_STORE_BYTES, Report, ReportTo, Run, RunSource, RunState, RunStore,
@@ -235,6 +237,7 @@ pub async fn start(
 }
 
 async fn ensure_room(shared: &Shared, new_run: &Run) -> Result<(), WorkflowError> {
+    read_token(shared).await?;
     let store = read_store(shared).await?;
     let mut projected = store.runs.clone();
     projected.push(new_run.clone());
@@ -817,6 +820,20 @@ async fn execute(shared: &Shared, run_id: &str, stage_id: &str, prompt: String) 
     let mut history = History::new(session_id.clone(), input_id.clone());
     let mut stop_sent = false;
     let mut closing_since = None;
+    let mut token = match read_token(shared).await {
+        Ok(token) => token,
+        Err(error) => {
+            shared.fail(error.message);
+            return;
+        }
+    };
+    let mut runs = match read_store(shared).await {
+        Ok(runs) => runs,
+        Err(error) => {
+            shared.fail(error.message);
+            return;
+        }
+    };
     loop {
         if shared.paused() {
             return;
@@ -832,13 +849,23 @@ async fn execute(shared: &Shared, run_id: &str, stage_id: &str, prompt: String) 
             persist_outcome(shared, run_id, stage_id, &history).await;
             return;
         }
-        let runs = match read_store(shared).await {
-            Ok(runs) => runs,
+        match read_token(shared).await {
+            Ok(current) if current != token => {
+                token = current;
+                match read_store(shared).await {
+                    Ok(current) => runs = current,
+                    Err(error) => {
+                        shared.fail(error.message);
+                        return;
+                    }
+                }
+            }
+            Ok(_) => {}
             Err(error) => {
                 shared.fail(error.message);
                 return;
             }
-        };
+        }
         let run = match need(&runs, run_id, None) {
             Ok(run) => run.clone(),
             Err(_) => return,
@@ -1664,6 +1691,10 @@ fn truncate(text: &str, limit: usize) -> String {
 }
 
 pub async fn retain(shared: &Shared) {
+    if let Err(error) = read_token(shared).await {
+        shared.fail(error.message);
+        return;
+    }
     let runs = match read_store(shared).await {
         Ok(runs) => runs,
         Err(error) => {

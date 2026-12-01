@@ -8,7 +8,7 @@ use crate::catalog::{Catalog, CatalogError, SaveRequest, listing};
 use crate::definition::{Definition, DefinitionError, Policy};
 use crate::document::DefinitionSource;
 use crate::engine;
-use crate::store::{ReportTo, Run, RunStore, STORE_FILE, StartedBy, StoreError};
+use crate::store::{CHANGE_TOKEN_FILE, ReportTo, Run, RunStore, STORE_FILE, StartedBy, StoreError};
 use dim_agent_capabilities::methods::{
     Handler, Interruption, MethodCall, MethodDecl, RpcError, params,
 };
@@ -478,11 +478,34 @@ pub async fn read_store(shared: &Shared) -> Result<RunStore, WorkflowError> {
     result.map_err(WorkflowError::from)
 }
 
+pub async fn read_token(shared: &Shared) -> Result<u64, WorkflowError> {
+    match shared.store.read_bytes(CHANGE_TOKEN_FILE).await {
+        Ok(Some(bytes)) => std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+            .ok_or_else(|| WorkflowError::new("invalid_data", "workflow change token is invalid")),
+        Ok(None) => Ok(0),
+        Err(error) => Err(WorkflowError::from(error)),
+    }
+}
+
+async fn bump_token(shared: &Shared) -> Result<(), WorkflowError> {
+    let next = read_token(shared).await?.saturating_add(1);
+    shared
+        .store
+        .write_stream(
+            CHANGE_TOKEN_FILE,
+            std::io::Cursor::new(next.to_string().into_bytes()),
+        )
+        .await
+        .map_err(WorkflowError::from)
+}
+
 pub async fn update_store<T: Send + 'static>(
     shared: &Shared,
     change: impl FnOnce(&mut RunStore) -> Result<T, WorkflowError> + Send + 'static,
 ) -> Result<T, WorkflowError> {
-    shared
+    let value = shared
         .store
         .with_lock(STORE_FILE, move |text| {
             let mut store = match text {
@@ -502,7 +525,9 @@ pub async fn update_store<T: Send + 'static>(
             }
         })
         .await
-        .map_err(WorkflowError::from)?
+        .map_err(WorkflowError::from)??;
+    bump_token(shared).await?;
+    Ok(value)
 }
 
 pub fn now() -> String {
