@@ -349,6 +349,14 @@ impl RunStore {
     /// Checks every record at the persistence boundary. Producers guarantee
     /// these invariants; this rejects a committed document that does not.
     pub fn validate(&self) -> Result<(), StoreError> {
+        self.validate_with(true)
+    }
+
+    fn validate_legacy(&self) -> Result<(), StoreError> {
+        self.validate_with(false)
+    }
+
+    fn validate_with(&self, check_result_size: bool) -> Result<(), StoreError> {
         let mut ids = HashSet::new();
         for run in &self.runs {
             if !ids.insert(run.run_id.as_str()) {
@@ -357,7 +365,7 @@ impl RunStore {
                     run.run_id
                 )));
             }
-            run.validate()?;
+            run.validate_with(check_result_size)?;
         }
         Ok(())
     }
@@ -408,7 +416,12 @@ impl RunStore {
 }
 
 impl Run {
+    #[cfg(test)]
     fn validate(&self) -> Result<(), StoreError> {
+        self.validate_with(true)
+    }
+
+    fn validate_with(&self, check_result_size: bool) -> Result<(), StoreError> {
         if self.run_id.is_empty() || self.name.is_empty() || self.cwd.is_empty() {
             return Err(StoreError::invalid_data(
                 "run id, name and cwd must be nonempty",
@@ -487,10 +500,11 @@ impl Run {
                 "a launched stage requires the run's policy cap",
             ));
         }
-        if self
-            .result_text
-            .as_ref()
-            .is_some_and(|text| committed_bytes(text) > MAX_RUN_RESULT_BYTES)
+        if check_result_size
+            && self
+                .result_text
+                .as_ref()
+                .is_some_and(|text| committed_bytes(text) > MAX_RUN_RESULT_BYTES)
         {
             return Err(StoreError::invalid_data(
                 "run result exceeds 64 KiB of committed JSON",
@@ -640,7 +654,7 @@ impl Version2 {
             runs.push(run.upgrade()?);
         }
         let store = RunStore { runs };
-        store.validate()?;
+        store.validate_legacy()?;
         Ok(store)
     }
 }
