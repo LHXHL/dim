@@ -168,6 +168,8 @@ impl ToolHandler for WorkflowTool {
             if cancel.is_cancelled() {
                 return Ok(ToolResult::error(CANCELLED_BEFORE_HANDOVER));
             }
+            let mut request = request;
+            request.cancel = Some(cancel.clone());
             let reply = self.runs.call(request).await;
             if self.closing.is_cancelled() && reply.is_err() {
                 return Ok(ToolResult::error(UNLOADING_AFTER_CALL));

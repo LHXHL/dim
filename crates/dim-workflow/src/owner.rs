@@ -129,6 +129,8 @@ pub struct RunRequest {
     #[serde(default)]
     pub run_id: Option<String>,
     pub caller: Caller,
+    #[serde(skip)]
+    pub cancel: Option<CancellationToken>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -268,6 +270,7 @@ impl WorkflowRuns {
                             branch_id: request.caller.branch_id.clone(),
                             call_id: request.caller.call_id.clone(),
                         },
+                        cancel: request.cancel.clone(),
                     },
                 )
                 .await?;
@@ -609,6 +612,7 @@ async fn dispatch(
                     params: request.params,
                     report_to: request.report_to,
                     started_by: StartedBy::Management,
+                    cancel: None,
                 },
             )
             .await

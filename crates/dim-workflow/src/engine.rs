@@ -30,6 +30,7 @@ pub struct StartRequest {
     pub params: Map<String, Value>,
     pub report_to: Option<ReportTo>,
     pub started_by: StartedBy,
+    pub cancel: Option<tokio_util::sync::CancellationToken>,
 }
 
 pub async fn restore(
@@ -157,9 +158,13 @@ pub async fn start(
     ensure_room(shared, &run).await?;
     let stored = run.clone();
     let closing = shared.closing.clone();
+    let cancel = request.cancel.clone();
     update_store(shared, move |store| {
         if closing.is_cancelled() {
             return Err(WorkflowError::service_reloading());
+        }
+        if cancel.as_ref().is_some_and(|cancel| cancel.is_cancelled()) {
+            return Err(WorkflowError::new("cancelled", "start was cancelled"));
         }
         let active = store
             .runs
@@ -190,20 +195,24 @@ pub async fn start(
         drive(owner, &id, max_stages).await;
     }) {
         let id = run.run_id.clone();
-        let _ = update_store(shared, move |store| {
-            if let Some(run) = store.runs.iter_mut().find(|run| run.run_id == id) {
-                for stage in &mut run.stages {
-                    if !stage.state.is_terminal() {
-                        stage.state = StageState::Lost;
-                        stage.reason = Some("owner_interrupted".into());
-                    }
+        update_store(shared, move |store| {
+            let run = store
+                .runs
+                .iter_mut()
+                .find(|run| run.run_id == id)
+                .ok_or_else(WorkflowError::run_not_found)?;
+            for stage in &mut run.stages {
+                if !stage.state.is_terminal() {
+                    stage.state = StageState::Lost;
+                    stage.reason = Some("owner_interrupted".into());
                 }
-                finish(run, RunState::Interrupted);
             }
+            finish(run, RunState::Interrupted);
             Ok(())
         })
-        .await;
-        return Ok(run);
+        .await?;
+        let runs = read_store(shared).await?;
+        return Ok(need(&runs, &run.run_id, None)?.clone());
     }
     Ok(run)
 }
