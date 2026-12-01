@@ -768,6 +768,16 @@ pub(crate) async fn admit(
     }
     let id = run_id.to_string();
     let stage_id = stage.id.clone();
+    if std::time::Instant::now() >= launch_deadline {
+        drop(fault_guard);
+        let reason = if run_deadline <= deadline {
+            "limit_exceeded: max_run_ms"
+        } else {
+            "limit_exceeded: max_stage_ms"
+        };
+        fail_stage(shared, &id, &stage_id, reason).await;
+        return;
+    }
     let reply = tokio::select! {
         _ = cancel.cancelled() => {
             drop(fault_guard);
@@ -962,24 +972,31 @@ pub(crate) async fn execute(
     };
     let delivered_id = std::sync::Arc::new(std::sync::Mutex::new(None));
     let deliver_deadline = deadline.min(run_deadline);
-    let mut receipt = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => Err(WorkflowError::new("cancelled", "stage delivery was cancelled")),
-        result = tokio::time::timeout_at(
-            tokio::time::Instant::from_std(deliver_deadline),
-            deliver(
-                        shared,
-                        &session_id,
-                        DEFAULT_BRANCH_ID,
-                        input.clone(),
-                        Some(&delivered_id),
-                    ),
-        ) => result.unwrap_or_else(|_| {
-            Err(WorkflowError::new(
-                "limit_exceeded",
-                "stage delivery reached its deadline",
-            ))
-        }),
+    let mut receipt = if std::time::Instant::now() >= deliver_deadline {
+        Err(WorkflowError::new(
+            "limit_exceeded",
+            "stage delivery reached its deadline",
+        ))
+    } else {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(WorkflowError::new("cancelled", "stage delivery was cancelled")),
+            result = tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deliver_deadline),
+                deliver(
+                    shared,
+                    &session_id,
+                    DEFAULT_BRANCH_ID,
+                    input.clone(),
+                    Some(&delivered_id),
+                ),
+            ) => result.unwrap_or_else(|_| {
+                Err(WorkflowError::new(
+                    "limit_exceeded",
+                    "stage delivery reached its deadline",
+                ))
+            }),
+        }
     };
     let input_id;
     loop {
