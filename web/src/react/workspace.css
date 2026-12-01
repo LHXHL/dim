@@ -247,9 +247,34 @@ button:disabled { cursor: default; }
 .rw-conversation-action label { display: grid; gap: .35rem; }
 .rw-conversation-action textarea { min-height: 5rem; padding: .55rem; border: 1px solid var(--rw-line); border-radius: .5rem; }
 .rw-markdown :where(a) { color: var(--primary-ink); text-decoration: underline; }
+.rw-markdown [data-streamdown="inline-code"] {
+  background: var(--rw-wash);
+  color: var(--rw-ink);
+  padding: .1em .32em;
+  font-size: .92em;
+  box-decoration-break: clone;
+}
+.rw-markdown [data-streamdown="code-block"] {
+  gap: 0;
+  padding: 0;
+  border: 1px solid var(--rw-line);
+  border-radius: .65rem;
+  background: var(--rw-app);
+}
+.rw-markdown [data-streamdown="code-block-header"] {
+  height: auto;
+  padding: .45rem .85rem 0;
+  color: var(--rw-muted);
+}
+.rw-markdown [data-streamdown="code-block-header"][data-language=""] { display: none; }
+.rw-markdown [data-streamdown="code-block-body"] {
+  border: 0;
+  background: transparent;
+  padding: .65rem .85rem;
+}
 .rw-copy-path { color: var(--primary-ink); overflow-wrap: anywhere; text-align: start; }
 .rw-copy-path small { display: inline-flex; align-items: baseline; gap: .15rem; }
-.rw-markdown :where(pre), .rw-tool pre, .rw-prompt pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 17rem; overflow: auto; padding: .6rem; border-radius: .45rem; background: var(--rw-app); }
+.rw-tool pre, .rw-prompt pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 17rem; overflow: auto; padding: .6rem; border-radius: .45rem; background: var(--rw-app); }
 .rw-attachment { max-inline-size: 100%; max-block-size: 28rem; border-radius: .6rem; }
 .rw-reasoning > summary, .rw-execution > summary, .rw-tool > summary {
   display: flex;
