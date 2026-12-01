@@ -1293,11 +1293,21 @@ fn decimal_out_of_range(value: f64) -> bool {
     value.abs() >= 9_007_199_254_740_992.0
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum BudgetKind {
+    Scalar,
+    Sequence,
+    Mapping,
+}
+
 #[derive(Clone, Copy)]
 struct Budget {
     nodes: usize,
     bytes: usize,
     depth: usize,
+    kind: BudgetKind,
+    items: usize,
+    pairs: usize,
 }
 
 enum FrameKind {
@@ -1459,6 +1469,9 @@ fn scalar_budget(
         nodes: 1,
         bytes,
         depth: 1,
+        kind: BudgetKind::Scalar,
+        items: 0,
+        pairs: 0,
     })
 }
 
@@ -1487,6 +1500,18 @@ fn frame_budget(frame: &Frame) -> Budget {
         nodes,
         bytes,
         depth,
+        kind: match frame.kind {
+            FrameKind::Sequence => BudgetKind::Sequence,
+            FrameKind::Mapping => BudgetKind::Mapping,
+        },
+        items: match frame.kind {
+            FrameKind::Sequence => frame.entries.len(),
+            FrameKind::Mapping => 0,
+        },
+        pairs: match frame.kind {
+            FrameKind::Sequence => 0,
+            FrameKind::Mapping => frame.pairs,
+        },
     }
 }
 
@@ -1503,13 +1528,40 @@ fn add_budget(
             FrameKind::Mapping => {
                 if frame.key.is_none() {
                     frame.key = Some(budget);
-                } else if let Some(key) = frame.key.take() {
-                    if !frame.key_is_merge {
-                        frame.entries.push(key);
+                } else if let Some(_key) = frame.key.take() {
+                    if frame.key_is_merge {
+                        frame.key_is_merge = false;
+                        match budget.kind {
+                            BudgetKind::Mapping => {
+                                frame.pairs = frame.pairs.saturating_add(budget.pairs);
+                                frame.entries.push(Budget {
+                                    nodes: budget.nodes.saturating_sub(1),
+                                    bytes: budget.bytes.saturating_sub(2),
+                                    depth: budget.depth,
+                                    ..budget
+                                });
+                            }
+                            BudgetKind::Sequence => {
+                                let items = budget.items;
+                                frame.pairs = frame.pairs.saturating_add(budget.pairs);
+                                frame.entries.push(Budget {
+                                    nodes: budget.nodes.saturating_sub(items),
+                                    bytes: budget
+                                        .bytes
+                                        .saturating_sub(2 + items.saturating_sub(1) + 2 * items),
+                                    depth: budget.depth,
+                                    ..budget
+                                });
+                            }
+                            BudgetKind::Scalar => {
+                                frame.entries.push(budget);
+                            }
+                        }
+                    } else {
+                        frame.entries.push(_key);
                         frame.pairs += 1;
+                        frame.entries.push(budget);
                     }
-                    frame.key_is_merge = false;
-                    frame.entries.push(budget);
                 }
             }
         }
