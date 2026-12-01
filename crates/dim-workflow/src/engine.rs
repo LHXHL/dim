@@ -933,12 +933,42 @@ pub(crate) async fn execute(
         }),
         handover: None,
     };
-    let mut receipt = deliver(shared, &session_id, DEFAULT_BRANCH_ID, input.clone()).await;
+    let deliver_deadline = deadline.min(run_deadline);
+    let mut receipt = tokio::time::timeout_at(
+        tokio::time::Instant::from_std(deliver_deadline),
+        deliver(shared, &session_id, DEFAULT_BRANCH_ID, input.clone()),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        Err(WorkflowError::new(
+            "limit_exceeded",
+            "stage delivery reached its deadline",
+        ))
+    });
     let input_id;
     loop {
         if let Ok(answer) = &receipt {
             input_id = Some(answer.input_id.clone());
             break;
+        }
+        if receipt.is_err()
+            && (cancel.is_cancelled()
+                || shared.paused()
+                || std::time::Instant::now() >= run_deadline
+                || std::time::Instant::now() >= deadline)
+        {
+            match lookup(shared, &session_id, DEFAULT_BRANCH_ID, &submission_id).await {
+                Ok(Some(id)) => {
+                    input_id = Some(id);
+                    break;
+                }
+                Ok(None) => {}
+                Err(error) if reloading(&error.code) => {}
+                Err(error) => {
+                    fail_stage(shared, run_id, stage_id, &error.code).await;
+                    return;
+                }
+            }
         }
         if cancel.is_cancelled() {
             set_stopped(shared, run_id, stage_id).await;
@@ -978,7 +1008,17 @@ pub(crate) async fn execute(
                         return;
                     }
                 }
-                receipt = deliver(shared, &session_id, DEFAULT_BRANCH_ID, input.clone()).await;
+                receipt = tokio::time::timeout_at(
+                    tokio::time::Instant::from_std(deliver_deadline),
+                    deliver(shared, &session_id, DEFAULT_BRANCH_ID, input.clone()),
+                )
+                .await
+                .unwrap_or_else(|_| {
+                    Err(WorkflowError::new(
+                        "limit_exceeded",
+                        "stage delivery reached its deadline",
+                    ))
+                });
                 sleep(POLL).await;
             }
             Err(error) => {

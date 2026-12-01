@@ -28,8 +28,16 @@ const MAX_ERROR_BYTES: usize = 4 * 1024;
 
 const FACTORY: &str = r#"
 (function(__host) {
+  let pending = 0;
   return {
     stage: async (request) => {
+      if (pending >= 16) {
+        const error = new Error("too many pending stage calls");
+        error.code = "limit_exceeded: max_outstanding_host_calls";
+        throw error;
+      }
+      pending += 1;
+      try {
       if (request && typeof request.prompt === "string" && request.prompt.length > 32 * 1024) {
         const error = new Error("stage prompt exceeds 32 KiB");
         error.code = "prompt_too_large";
@@ -41,14 +49,17 @@ const FACTORY: &str = r#"
         error.code = "prompt_too_large";
         throw error;
       }
-      const text = await __host.stage(requestText);
-      const value = JSON.parse(text);
-      if (!value.ok) {
-        const error = new Error(value.message || value.code || "stage failed");
-        error.code = value.code || "stage_error";
-        throw error;
+        const text = await __host.stage(requestText);
+        const value = JSON.parse(text);
+        if (!value.ok) {
+          const error = new Error(value.message || value.code || "stage failed");
+          error.code = value.code || "stage_error";
+          throw error;
+        }
+        return value.value;
+      } finally {
+        pending -= 1;
       }
-      return value.value;
     },
   };
 })
