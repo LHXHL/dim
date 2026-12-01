@@ -1757,7 +1757,7 @@ pub async fn retain(shared: &Shared) {
                 Ok(Ok(_)) => {}
                 Ok(Err(error)) if error.recorded() == "session_closed" => {}
                 Ok(Err(error)) => {
-                    let _ = update_store(shared, {
+                    if let Err(error) = update_store(shared, {
                         let run_id = run_id.clone();
                         let code = error.recorded();
                         move |store| {
@@ -1776,7 +1776,10 @@ pub async fn retain(shared: &Shared) {
                             Ok(())
                         }
                     })
-                    .await;
+                    .await
+                    {
+                        shared.fail(error.message);
+                    }
                     ok = false;
                     break;
                 }
@@ -1793,11 +1796,14 @@ pub async fn retain(shared: &Shared) {
     if removed.is_empty() {
         return;
     }
-    let _ = update_store(shared, move |store| {
+    if let Err(error) = update_store(shared, move |store| {
         store.runs.retain(|run| !removed.contains(&run.run_id));
         Ok(())
     })
-    .await;
+    .await
+    {
+        shared.fail(error.message);
+    }
 }
 
 trait StageName {

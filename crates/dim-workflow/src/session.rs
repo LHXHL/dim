@@ -1,7 +1,7 @@
 //! The Session part: the `workflow` tool, registered in every Session and
 //! refused outside interactive leader Sessions.
 
-use crate::owner::{Caller, RunReply, RunRequest, WorkflowError, WorkflowRuns};
+use crate::owner::{Caller, RunRequest, WorkflowError, WorkflowRuns};
 use dim_agent_capabilities::host::{HostFuture, ToolExecutionContext};
 use dim_agent_capabilities::prompt_guide::{GuideEntries, GuideEntry, GuideScope};
 use dim_agent_capabilities::tool_registry::{
@@ -171,29 +171,24 @@ impl ToolHandler for WorkflowTool {
             let mut request = request;
             request.cancel = Some(cancel.clone());
             let reply = self.runs.call(request).await;
-            if self.closing.is_cancelled()
-                && let Err(error) = &reply
-                && matches!(
-                    error.code.as_str(),
-                    "service_reloading" | "service_unavailable"
-                )
-            {
-                return Ok(ToolResult::error(UNLOADING_AFTER_CALL));
+            if let Some(code) = reply["code"].as_str() {
+                if self.closing.is_cancelled()
+                    && matches!(code, "service_reloading" | "service_unavailable")
+                {
+                    return Ok(ToolResult::error(UNLOADING_AFTER_CALL));
+                }
+                return Ok(error_result(WorkflowError::new(
+                    code,
+                    reply["message"].as_str().unwrap_or_default(),
+                )));
             }
-            Ok(match reply {
-                Ok(reply) => result(reply),
-                Err(error) => error_result(error),
-            })
+            let mut result = ToolResult::text(reply["content"].as_str().unwrap_or_default());
+            if let Some(structured) = reply.get("structured").and_then(Value::as_object) {
+                result.structured_content = Some(structured.clone());
+            }
+            Ok(result)
         })
     }
-}
-
-fn result(reply: RunReply) -> ToolResult {
-    let mut result = ToolResult::text(reply.content);
-    if let Some(Value::Object(structured)) = reply.structured {
-        result.structured_content = Some(structured);
-    }
-    result
 }
 
 fn error_result(error: WorkflowError) -> ToolResult {
