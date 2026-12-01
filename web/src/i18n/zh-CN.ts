@@ -139,6 +139,7 @@ const zhCN: Messages = {
   "composer.notConfigured": "默认模型",
   "composer.loadMoreModels": "加载更多模型",
   "composer.searchModels": "搜索模型...",
+  "composer.searchingFiles": "正在搜索文件……",
   "composer.supportedEfforts": "推理档位",
   "composer.send": "发送",
   "composer.sendMessage": "发送消息...",

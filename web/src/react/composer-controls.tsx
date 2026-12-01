@@ -8,7 +8,7 @@ import { useStoreValue } from "./stores"
 
 const presets: PermissionPreset[] = ["read-only", "workspace-write", "full-access"]
 
-export type PickerHandle = { open: (onApply: () => void) => void }
+export type PickerHandle = { open: (onApply: () => void, onClose?: () => void) => void }
 
 export function ModelPicker({ model, disabled, choose, follow, label = translate("composer.command.models"), placeholder = translate("composer.notConfigured"), ref }: {
   model: ModelId | undefined
@@ -31,14 +31,20 @@ export function ModelPicker({ model, disabled, choose, follow, label = translate
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState("")
   const commandApplied = useRef<() => void>(undefined)
+  const closed = useRef<() => void>(undefined)
   const results = useRef<HTMLDivElement>(null)
   const search = useRef<HTMLInputElement>(null)
   const [browsing, setBrowsing] = useState<ModelId>()
   const target = browsing ?? model
   const preview = catalog.providers?.find(p => p.providerId === target?.providerId)?.models.find(row => row.id === target?.modelId)
     ?? catalog.providers?.[0]?.models[0]
-  const modelName = model === undefined ? placeholder : models.nameOf(model)
-  useImperativeHandle(ref, () => ({ open(onApply) { commandApplied.current = onApply; setOpen(true) } }), [])
+  const key = model === undefined ? undefined : `${model.providerId}/${model.modelId}`
+  const resolved = model === undefined ? undefined : models.nameOf(model)
+  const known = useRef<{ key: string; name: string }>(undefined)
+  if (key !== undefined && resolved !== undefined && resolved !== model?.modelId) known.current = { key, name: resolved }
+  const cached = known.current !== undefined && known.current.key === key ? known.current.name : undefined
+  const modelName = model === undefined ? placeholder : cached ?? resolved ?? model.modelId
+  useImperativeHandle(ref, () => ({ open(onApply, onClose) { commandApplied.current = onApply; closed.current = onClose; setOpen(true) } }), [])
 
   useEffect(() => {
     if (!open) return
@@ -52,10 +58,13 @@ export function ModelPicker({ model, disabled, choose, follow, label = translate
   function changeOpen(next: boolean) {
     setOpen(next)
     if (!next) {
+      const leaving = closed.current
       commandApplied.current = undefined
+      closed.current = undefined
       setQuery("")
       setError("")
       setBrowsing(undefined)
+      if (leaving !== undefined) requestAnimationFrame(leaving)
     }
   }
 
@@ -81,12 +90,17 @@ export function ModelPicker({ model, disabled, choose, follow, label = translate
     <Popover.Content placement="top start" className="rw-controls-menu rw-model-panel">
       <Popover.Dialog aria-label={label} render={(props) =>
         <section {...props} onKeyDownCapture={(event) => {
-          if (event.key !== "Escape" || event.nativeEvent.isComposing || event.keyCode === 229 || !commandApplied.current || query.trim() === "") return
+          if (event.key !== "Escape" || event.nativeEvent.isComposing || event.keyCode === 229) return
           event.preventDefault()
           event.stopPropagation()
-          setQuery("")
-          setBrowsing(undefined)
-          search.current?.focus()
+          if (saving) return
+          if (query.trim() !== "") {
+            setQuery("")
+            setBrowsing(undefined)
+            search.current?.focus()
+            return
+          }
+          changeOpen(false)
         }} />}>
         <label className="rw-model-search">
           <Search size={16} aria-hidden="true" />
@@ -133,10 +147,11 @@ export function ModelPicker({ model, disabled, choose, follow, label = translate
   </Popover>
 }
 
-export function PermissionPicker({ policy, disabled, choose, ref }: {
+export function PermissionPicker({ policy, disabled, choose, openSettings, ref }: {
   policy: PermissionPolicy
   disabled: boolean
   choose: (value: PermissionPreset) => Promise<void>
+  openSettings?: (path: string) => void
   ref?: Ref<PickerHandle>
 }) {
   const [open, setOpen] = useState(false)
@@ -144,17 +159,21 @@ export function PermissionPicker({ policy, disabled, choose, ref }: {
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState("")
   const commandApplied = useRef<() => void>(undefined)
+  const closed = useRef<() => void>(undefined)
   const fullAccess = useRef<HTMLButtonElement>(null)
-  const focusCancel = useCallback((button: HTMLButtonElement | null) => {
-    if (commandApplied.current) button?.focus()
-  }, [])
-  useImperativeHandle(ref, () => ({ open(onApply) { commandApplied.current = onApply; setOpen(true) } }), [])
+  const cancel = useRef<HTMLButtonElement>(null)
+  useImperativeHandle(ref, () => ({ open(onApply, onClose) { commandApplied.current = onApply; closed.current = onClose; setOpen(true) } }), [])
+  useEffect(() => { if (confirming) cancel.current?.focus() }, [confirming])
 
   function changeOpen(next: boolean) {
     setOpen(next)
     if (!next) {
+      const leaving = closed.current
       commandApplied.current = undefined
+      closed.current = undefined
       setConfirming(false)
+      setError("")
+      if (leaving !== undefined) requestAnimationFrame(leaving)
     }
   }
 
@@ -174,24 +193,29 @@ export function PermissionPicker({ policy, disabled, choose, ref }: {
   }
 
   return <Popover isOpen={open} onOpenChange={changeOpen}>
-    <Button size="sm" variant="tertiary" isDisabled={disabled} aria-label={translate("composer.permission.label")}>
-      <Shield size={15} /> {translate(`composer.permission.preset.${policy.preset}`)}
+    <Button size="sm" variant="tertiary" isDisabled={disabled}
+      aria-label={`${translate("composer.permission.label")}: ${translate(`composer.permission.preset.${policy.preset}`)}`}>
+      <Shield size={15} aria-hidden="true" /> {translate(`composer.permission.preset.${policy.preset}`)}
     </Button>
     <Popover.Content placement="top start" className="rw-controls-menu">
       <Popover.Dialog aria-label={translate("composer.permission.label")} render={(props) =>
         <section {...props} onKeyDownCapture={(event) => {
-          if (event.key !== "Escape" || event.nativeEvent.isComposing || event.keyCode === 229 || !commandApplied.current || !confirming) return
+          if (event.key !== "Escape" || event.nativeEvent.isComposing || event.keyCode === 229) return
           event.preventDefault()
           event.stopPropagation()
           if (saving) return
-          setConfirming(false)
-          requestAnimationFrame(() => fullAccess.current?.focus())
+          if (confirming) {
+            setConfirming(false)
+            requestAnimationFrame(() => fullAccess.current?.focus())
+            return
+          }
+          changeOpen(false)
         }} />}>
         {confirming
           ? <>
             <p>{translate("composer.permission.fullAccessConfirm")}</p>
             <div className="rw-control-actions">
-              <Button size="sm" variant="tertiary" ref={focusCancel} isDisabled={saving} onPress={() => setConfirming(false)}>{translate("common.cancel")}</Button>
+              <Button size="sm" variant="tertiary" ref={cancel} isDisabled={saving} onPress={() => setConfirming(false)}>{translate("common.cancel")}</Button>
               <Button size="sm" isPending={saving} onPress={() => { void select("full-access") }}>{translate("composer.permission.preset.full-access")}</Button>
             </div>
           </>
@@ -207,6 +231,9 @@ export function PermissionPicker({ policy, disabled, choose, ref }: {
         {policy.allowedTools.length > 0 && <p className="rw-muted">{translate("composer.permission.allowedTools")} · {policy.allowedTools.join(", ")}</p>}
         {policy.disallowedTools.length > 0 && <p className="rw-muted">{translate("composer.permission.disallowedTools")} · {policy.disallowedTools.join(", ")}</p>}
         {error && <p className="rw-error" role="alert">{error}</p>}
+        <p className="rw-muted">{translate("composer.permission.isolation")}</p>
+        {openSettings !== undefined && <Button size="sm" variant="tertiary"
+          onPress={() => { openSettings("/settings/permissions"); changeOpen(false) }}>{translate("composer.permission.processIsolation")}</Button>}
       </Popover.Dialog>
     </Popover.Content>
   </Popover>

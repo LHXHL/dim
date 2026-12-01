@@ -478,6 +478,7 @@ export function WorkspaceApp() {
               if (current.kind === "session" && current.id === conversation.id) openBranch(conversation.id, branchId)
             }}
             newSession={() => select(undefined, false, sessions.byId.get(conversation.id)?.cwd)}
+            openSettings={openSettingsPath}
             scheduled={() => {
               const cwd = sessions.byId.get(conversation.id)?.cwd
               openSettingsPath(`/settings/scheduled${cwd === undefined ? "" : `?${new URLSearchParams({ cwd })}`}`)
@@ -505,7 +506,7 @@ function ParentSessionLink({ id, title, open }: { id: string; title: string; ope
   }}>{text(`Parent · ${title}`, `父会话 · ${title}`)}</a>
 }
 
-function SessionPane({ id, active, branch, memberParentId, connected, openSession, openMember, openBranch, newSession, scheduled }: {
+function SessionPane({ id, active, branch, memberParentId, connected, openSession, openMember, openBranch, newSession, scheduled, openSettings }: {
   id: string
   active: boolean
   branch?: string
@@ -516,6 +517,7 @@ function SessionPane({ id, active, branch, memberParentId, connected, openSessio
   openBranch: (id: string) => void
   newSession: () => void
   scheduled: () => void
+  openSettings: (path: string) => void
 }) {
   const view = useStoreValue(useCallback(() => {
     const session = chat.views[id]
@@ -587,7 +589,8 @@ function SessionPane({ id, active, branch, memberParentId, connected, openSessio
             const slot = branchId === center ? centerSlot : null
             return <ConversationSurface key={branchId} slot={slot}>
               <BranchConversation session={view} branchId={branchId} memberReadOnly={memberReadOnly} slot={slot} active={active && branchId === center}
-                connected={connected} openLine={openBranch} openSession={openSession} newSession={newSession} scheduled={scheduled} />
+                connected={connected} openLine={openBranch} openSession={openSession} newSession={newSession} scheduled={scheduled}
+                openSettings={openSettings} />
             </ConversationSurface>
           })}
         </>
@@ -612,7 +615,7 @@ function ConversationSurface({ slot, children }: { slot: HTMLDivElement | null; 
 
 type ConversationAction = { kind: "fork" | "branch"; cut: number; text: string; onApply?: () => void }
 
-function BranchConversation({ session, branchId, active, memberReadOnly, slot, connected, openLine, openSession, newSession, scheduled }: {
+function BranchConversation({ session, branchId, active, memberReadOnly, slot, connected, openLine, openSession, newSession, scheduled, openSettings }: {
   session: SessionView
   branchId: string
   active: boolean
@@ -623,6 +626,7 @@ function BranchConversation({ session, branchId, active, memberReadOnly, slot, c
   openSession: (id: string) => void
   newSession: () => void
   scheduled: () => void
+  openSettings: (path: string) => void
 }) {
   const composer = useRef<ComposerHandle>(null)
   const [action, setAction] = useState<ConversationAction>()
@@ -672,6 +676,7 @@ function BranchConversation({ session, branchId, active, memberReadOnly, slot, c
       fork: forkCut !== undefined && branchId === ROOT_BRANCH_ID && connection.supports("session.fork")
         ? (onApply) => setAction({ kind: "fork", cut: forkCut, text: "", onApply })
         : undefined,
+      settings: openSettings,
     }} />}
   </Timeline>
   {active && !memberReadOnly && action && <ConversationActionDialog action={action} close={() => setAction(undefined)} run={perform} />}

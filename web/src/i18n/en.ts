@@ -135,6 +135,7 @@ const en = {
   "composer.notConfigured": "Default model",
   "composer.loadMoreModels": "Load more models",
   "composer.searchModels": "Search models...",
+  "composer.searchingFiles": "Searching files…",
   "composer.supportedEfforts": "Reasoning levels",
   "composer.send": "Send",
   "composer.sendMessage": "Send a message...",

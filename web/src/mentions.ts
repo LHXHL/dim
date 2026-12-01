@@ -37,8 +37,10 @@ export function fileLink(label: string, path: string): string {
 
 /**
  * The message with each inserted file's `@path` replaced by its link. A label
- * counts only where the text still has it as a whole word, so a file whose
- * name is a prefix of another's is not linked by mistake.
+ * counts only where the text still has it as a whole word: it starts the text
+ * or follows a boundary, and no path character follows it, so `foo@a.ts` is not
+ * a mention and a file whose name is a prefix of another's is not linked by
+ * mistake.
  */
 export function linkMentions(text: string, mentions: readonly FileMention[]): string {
   const spans: Array<{ start: number; end: number; link: string }> = []
@@ -49,7 +51,8 @@ export function linkMentions(text: string, mentions: readonly FileMention[]): st
       if (start === -1) break
       const end = start + mention.label.length
       const next = text[end]
-      if (next === undefined || !QUERY_CHAR.test(next)) spans.push({ start, end, link: fileLink(mention.label, mention.path) })
+      const leads = start === 0 || BOUNDARY.test(text[start - 1]!)
+      if (leads && (next === undefined || !QUERY_CHAR.test(next))) spans.push({ start, end, link: fileLink(mention.label, mention.path) })
       from = end
     }
   }

@@ -17,12 +17,12 @@ export function takesWords(name: CommandName): boolean {
 }
 
 export function commandChoices(draft: string, available: ReadonlySet<CommandName>, skills: readonly SkillChoice[]): CommandChoice[] {
-  if (!/^\/[a-z]*(?::[A-Za-z0-9_.-]*)?$/i.test(draft)) return []
+  if (!/^\/[A-Za-z0-9_.-]*(?::[A-Za-z0-9_.-]*)?$/.test(draft)) return []
   const { name, skillsOnly } = skillCommandQuery(draft)
   const commands = skillsOnly ? [] : commandOrder.filter((command) => available.has(command) && command.startsWith(name))
   return [
     ...commands.map((name) => ({ name } as const)),
-    ...skills.filter((skill) => namesSkillToken(skill.name) && (skillsOnly || name !== "") && skill.name.toLowerCase().startsWith(name))
+    ...skills.filter((skill) => namesSkillToken(skill.name) && skill.name.toLowerCase().startsWith(name))
       .map((skill) => ({ ...skill, skill: true } as const)),
   ]
 }

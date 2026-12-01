@@ -1,6 +1,6 @@
 import { Button } from "@heroui/react"
 import { ArrowUp, Paperclip, Square, X } from "lucide-react"
-import { useCallback, useEffect, useId, useImperativeHandle, useRef, useState, type FormEvent, type Ref } from "react"
+import { useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState, type FormEvent, type Ref } from "react"
 import { alwaysCommand, fileGrant } from "../approvals"
 import { quoteInto } from "../features/chat/quote"
 import { moveImageOffsets, restoreQueuedContent, type RecalledImage } from "../features/chat/recall"
@@ -21,6 +21,7 @@ const composerSettings = useComposerStore()
 const readSendMode = () => composerSettings.sendMode
 const inlinePasteBytes = 16 * 1024
 const maximumPasteBytes = 10 * 1024 * 1024
+const maximumImages = 20
 
 export type ComposerHandle = { quote: (text: string) => void }
 
@@ -34,6 +35,7 @@ export function Composer({ session, connected, branchId, readOnly = false, actio
     scheduled: () => void
     branch?: (words: string) => Promise<void>
     fork?: (onApply: () => void) => void
+    settings?: (path: string) => void
   }
   ref?: Ref<ComposerHandle>
 }) {
@@ -46,6 +48,8 @@ export function Composer({ session, connected, branchId, readOnly = false, actio
   const run = useRef(0)
   const [focused, setFocused] = useState(false)
   const [composing, setComposing] = useState(false)
+  /** Whether the Enter that confirms an IME composition is still the next key. */
+  const imeEnter = useRef(false)
   const [selectedCommand, setSelectedCommand] = useState(0)
   const [skills, setSkills] = useState<readonly SkillChoice[]>([])
   const commandId = useId()
@@ -84,7 +88,7 @@ export function Composer({ session, connected, branchId, readOnly = false, actio
   const canChooseModel = branchId === session.defaultBranchId && connection.supports("provider.models.query") && connection.supports("session.model.update")
   const permission = branchId === session.defaultBranchId && connection.supports("session.permission.get") && connection.supports("session.permission.update")
     ? session.permission : undefined
-  const canReadSkills = enabled && session.methods.includes("session.skills")
+  const canReadSkills = enabled && connection.supports("session.skills")
   const [models] = useState(useModels)
   const currentModel = branch?.model
   const efforts = useStoreValue(useCallback(() => models.providers?.find(({ providerId }) => providerId === currentModel?.providerId)
@@ -127,6 +131,10 @@ export function Composer({ session, connected, branchId, readOnly = false, actio
   }
   const mentions = useFileMentions(session.sessionId, enabled && !readOnly && !busy && !prompt && session.methods.includes("session.files.search"), updateDraft)
 
+  useLayoutEffect(() => {
+    if (highlights.current !== null && messageField.current !== null) highlights.current.scrollTop = messageField.current.scrollTop
+  }, [draft])
+
   useImperativeHandle(ref, () => ({
     quote(text) {
       const current = store.read()
@@ -135,6 +143,8 @@ export function Composer({ session, connected, branchId, readOnly = false, actio
       messageField.current?.focus()
     },
   }), [store])
+
+  const focusComposer = useCallback(() => messageField.current?.focus(), [])
 
   async function operate(action: () => Promise<void>) {
     if (store.read().busy) return
@@ -153,20 +163,30 @@ export function Composer({ session, connected, branchId, readOnly = false, actio
     }
   }
 
+  function addImages(added: readonly File[]) {
+    const images = added.filter((file) => file.type.startsWith("image/"))
+    if (images.length !== added.length) setError(translate("composer.onlyImages"))
+    const room = Math.max(0, maximumImages - files.length)
+    if (images.length > room) setError(translate("composer.imageLimit"))
+    const kept = images.slice(0, room)
+    if (kept.length > 0) store.write({ files: [...files, ...kept] })
+  }
+
   function commandApplied() {
     if (store.read().draft === draft) updateDraft("")
   }
 
   async function runCommand(name: CommandName, words: string): Promise<void> {
     if (!available.has(name)) {
-      throw new Error(translate(name === "branch" ? "composer.branchUnavailable" : "command.failed"))
+      throw new Error(translate(name === "effort" ? "command.effortUnavailable"
+        : name === "branch" ? "composer.branchUnavailable" : "command.failed"))
     }
     switch (name) {
       case "new": actions.newSession(); break
       case "scheduled": actions.scheduled(); break
       case "fork": actions.fork?.(commandApplied); return
-      case "models": modelPicker.current?.open(commandApplied); return
-      case "permissions": permissionPicker.current?.open(commandApplied); return
+      case "models": modelPicker.current?.open(commandApplied, focusComposer); return
+      case "permissions": permissionPicker.current?.open(commandApplied, focusComposer); return
       case "branch": await actions.branch?.(words); break
       case "compact":
       case "usage": setNotice(await contextCommand(name, session.sessionId, branchId)); break
@@ -306,15 +326,12 @@ export function Composer({ session, connected, branchId, readOnly = false, actio
     {!approval && questions.map((question) => <Question key={`${question.requestId}:${question.callId}`} question={question} sessionId={session.sessionId} enabled={enabled} />)}
     {readOnly && !prompt && <p className="rw-notice">This line has ended.</p>}
     <form className="rw-composer" hidden={prompt || readOnly} onDragOver={(event) => {
-      if (hasAttachment && event.dataTransfer.types.includes("Files")) event.preventDefault()
+      if (hasAttachment && enabled && !store.read().busy && event.dataTransfer.types.includes("Files")) event.preventDefault()
     }} onDrop={(event) => {
       if (!hasAttachment || !event.dataTransfer.types.includes("Files")) return
-      event.preventDefault()
       if (!enabled || store.read().busy) return
-      const dropped = Array.from(event.dataTransfer.files)
-      const images = dropped.filter((file) => file.type.startsWith("image/"))
-      if (images.length !== dropped.length) setError(translate("composer.onlyImages"))
-      if (images.length > 0) store.write({ files: [...files, ...images] })
+      event.preventDefault()
+      addImages(Array.from(event.dataTransfer.files))
     }} onSubmit={(event: FormEvent) => {
       event.preventDefault()
       submit(branch?.running ? sendMode : "queue")
@@ -342,19 +359,25 @@ export function Composer({ session, connected, branchId, readOnly = false, actio
           if (highlights.current) highlights.current.scrollTop = event.currentTarget.scrollTop
         }}
         onCompositionStart={() => setComposing(true)}
-        onCompositionEnd={() => setComposing(false)}
+        onCompositionEnd={(event) => {
+          setComposing(false)
+          // WebKit ends a composition before the Enter that confirmed it, so the
+          // next Enter is that confirmation and not a send.
+          imeEnter.current = true
+          mentions.update(event.currentTarget)
+        }}
         onSelect={(event) => mentions.update(event.currentTarget)}
         onChange={(event) => {
           updateDraft(event.currentTarget.value)
           setSelectedCommand(0)
-          mentions.update(event.currentTarget)
+          if (!composing) mentions.update(event.currentTarget)
         }}
         onPaste={(event) => {
           if (!hasAttachment || store.read().busy) return
           const images = Array.from(event.clipboardData.files).filter((file) => file.type.startsWith("image/"))
           if (images.length > 0) {
             event.preventDefault()
-            store.write({ files: [...files, ...images] })
+            addImages(images)
             return
           }
           const text = event.clipboardData.getData("text/plain")
@@ -366,6 +389,13 @@ export function Composer({ session, connected, branchId, readOnly = false, actio
         }}
         onKeyDown={(event) => {
           if (busy || composing || event.nativeEvent.isComposing || event.keyCode === 229) return
+          if (imeEnter.current) {
+            imeEnter.current = false
+            if (event.key === "Enter") {
+              event.preventDefault()
+              return
+            }
+          }
           if (mentions.keyDown(event)) return
           if (event.key === "Escape" && draft.startsWith("/") && !literalSlash) {
             event.preventDefault()
@@ -397,7 +427,7 @@ export function Composer({ session, connected, branchId, readOnly = false, actio
         }}
       />
       </div>
-      <FileMentions state={mentions} field={messageField.current} />
+      <FileMentions state={mentions} field={messageField} />
       {(files.length > 0 || pastes.length > 0 || restored.length > 0) && <ul className="rw-files">{files.map((file, index) => <li key={`${file.name}:${index}`}>
         {file.name}<Button size="sm" variant="tertiary" isIconOnly isDisabled={busy}
           aria-label={`Remove ${file.name}`} onPress={() => store.write({ files: files.filter((_, i) => i !== index) })}><X size={13} /></Button>
@@ -416,13 +446,13 @@ export function Composer({ session, connected, branchId, readOnly = false, actio
       <div className="rw-composer-bar">
         {hasAttachment && <>
           <input ref={picker} type="file" accept="image/*" multiple hidden onChange={(event) => {
-            if (!store.read().busy) store.write({ files: [...files, ...Array.from(event.target.files ?? [])] })
+            if (!store.read().busy) addImages(Array.from(event.target.files ?? []))
             event.target.value = ""
           }} />
           <Button size="sm" variant="tertiary" isIconOnly aria-label={translate("composer.attachImages")} isDisabled={!enabled || busy} onPress={() => picker.current?.click()}><Paperclip size={17} /></Button>
         </>}
         {permission !== undefined &&
-          <PermissionPicker ref={permissionPicker} policy={permission} disabled={!enabled} choose={async (preset) => {
+          <PermissionPicker ref={permissionPicker} policy={permission} disabled={!enabled} openSettings={actions.settings} choose={async (preset) => {
             if (await chat.setPermission(session.sessionId, preset) === "conflict") throw new Error(translate("permission.conflict"))
           }} />}
         {canChooseModel

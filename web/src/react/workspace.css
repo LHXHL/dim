@@ -372,7 +372,7 @@ button:disabled { cursor: default; }
 .rw-message-field > :is(textarea, .rw-skill-highlight) { display: block; width: 100%; padding: .45rem .65rem; font: inherit; line-height: 1.55; white-space: pre-wrap; overflow-wrap: break-word; scrollbar-gutter: stable; }
 .rw-message-field > textarea { position: absolute; inset: 0; height: 100%; resize: none; background: transparent; outline: none; }
 .rw-skill-highlight { min-height: 2.65rem; max-height: min(12rem, 30dvh); overflow: hidden; pointer-events: none; color: transparent; }
-.rw-skill-mark { background: var(--primary-soft); border-radius: .25rem; white-space: nowrap; }
+.rw-skill-mark { background: var(--primary-soft); border-radius: .25rem; }
 .rw-user-bubble .rw-skill-mark { color: var(--primary-ink); }
 .rw-command-palette {
   position: absolute;
@@ -395,7 +395,7 @@ button:disabled { cursor: default; }
 .rw-compose-hint { color: var(--rw-muted); font-size: .82rem; padding-inline: .4rem; }
 @media (max-width: 719px), (pointer: coarse) { .rw-compose-hint { display: none; } }
 .rw-send-actions > button[type="submit"] { flex: none; border-radius: 999px; }
-.rw-model { margin-inline-end: auto; color: var(--rw-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rw-model { margin-inline-end: auto; min-width: 0; max-width: 100%; color: var(--rw-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rw-model span { overflow: hidden; text-overflow: ellipsis; }
 .rw-controls-menu { width: min(23rem, calc(100vw - 1.5rem)); }
 .rw-controls-menu [role="dialog"] { display: grid; gap: .5rem; max-height: min(29rem, 70dvh); padding: .6rem; overflow: auto; }

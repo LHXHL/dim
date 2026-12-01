@@ -78,11 +78,13 @@ export function startsWithSkillToken(text: string): boolean {
 
 /**
  * The Skill name a command-menu query narrows to: `/skill:de` asks for Skills
- * whose names start with `de`, and any other query asks for all of them.
+ * whose names start with `de`, and any other query asks for all of them. The
+ * `skill:` namespace is asked for in either case, as it names the namespace and
+ * not a Skill.
  */
 export function skillCommandQuery(text: string): { name: string; skillsOnly: boolean } {
   const rest = text.slice(1)
-  const namespace = rest.startsWith("skill:") ? rest.slice("skill:".length) : undefined
+  const namespace = rest.toLowerCase().startsWith("skill:") ? rest.slice("skill:".length) : undefined
   return namespace === undefined
     ? { name: rest.toLowerCase(), skillsOnly: false }
     : { name: namespace.toLowerCase(), skillsOnly: true }
