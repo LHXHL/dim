@@ -42,8 +42,10 @@ export class Lines {
   private running = new Set<string>()
   private snapshot: LineView[] | undefined
 
+  /** Replaces the tree with the directory's own lines: what ran before says nothing about them. */
   directory(entries: readonly BranchEntry[]): void {
     this.nodes.clear()
+    this.running.clear()
     this.snapshot = undefined
     for (const entry of entries) this.detail(entry)
   }

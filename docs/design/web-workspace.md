@@ -170,7 +170,10 @@ fallback. Title metadata from `session.summaries` and SessionStore title notices
 is reconciled by `titleRevision`, including explicit clears; an older directory
 reply cannot replace a newer title. After reconnect, re-attach before reading
 the directory, following the [Session notice window](appserver/session-notices.md#5-rpc-forwarding).
-The Session in view reattaches first and the rest follow a few at a time: one
+A Session's lines report the state they are read with, so a line that finished
+while the tab was away does not stay Running, and closing a Session leaves a
+panel opened on another Session alone. The Session in view reattaches first and
+the rest follow a few at a time: one
 connection serves every Session this tab has opened, and a tab that visited many
 of them must not meet its concurrency limit. A connection that is not up says so
 in the workspace header, with its own `Reconnect now`, so a collapsed sidebar or
@@ -218,6 +221,9 @@ retry action for failed reads. Changes to another Session dismiss the menu.
 Selecting a task opens its details. An available native member conversation
 replaces the current conversation when selected from the task details or the sidebar.
 It shows a read-only label, a link to the leader, and no composer.
+The origin that decides this comes from the whole directory, not the sidebar's
+filtered view, which leaves members out; a Session addressed by URL alone is
+read-only from the moment that directory reports it a member.
 Before delivery and for provider members, show the available task
 details from the leader. In the task details, Back returns to the task list.
 User-created forks remain independent sidebar Sessions.
@@ -277,7 +283,7 @@ Session List                        Conversation
 | Derived data | `lines.ts` keeps directory metadata, not historical input identities. Unknown message counts remain absent. `projection.ts` owns visible rows and live controls. `stores/chat.ts` keeps each opened window’s fixed head, backward cursor and in-flight live queue. |
 | Actions | `session.branch_create {parentBranchId, at, prompt}`, `session.branch_end {branchId}`, `session.branch_set_default {branchId}` (continue from here), `session.submit`/`session.stop` with the line's `branchId`; approvals use the request's `branchId` |
 | Points | A user message's cut is its sequence minus one; a line's end is its newest `turn-end`. `session.branch_create` remains the validator; its refusal is shown in the dialog or line view |
-| Switching | The Session URL accepts a `branch` query for an explicit selection without changing the default. Without that query, it opens the default reported by `session.branches`. Continue from here calls `session.branch_set_default` and opens the default conversation. The client reads the new default's window before switching the transcript and its actions together; a failed read reports the failure instead of showing the outgoing transcript. Only the root and default can open a line. |
+| Switching | The Session URL accepts a `branch` query for an explicit selection without changing the default. Without that query, it opens the default reported by `session.branches`. Continue from here calls `session.branch_set_default` and opens the default conversation. The client reads the new default's window before switching the transcript and its actions together; a failed read reports the failure instead of showing the outgoing transcript. Only the root and default can open a line. A Session this tab has not opened still takes both Continue from here and End branch: the call reaches the server, and the sidebar row reads the Session's lines again so it stops showing what it was. |
 | Errors | `branch_missing`, `branch_ended`, `input_blocked`, an invalid cut and a disabled Branch tool are shown at the action that raised them. An ended branch is read-only. |
 | State | Each Session and branch keeps its unsent draft, including attachments and file mentions, in this browser tab's memory across navigation. Reloading the page discards drafts. Previously viewed branches retain scroll positions and disclosures within the current Session view. The directory is read on reload and reconnect; branch history is read when opened. |
 

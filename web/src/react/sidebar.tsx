@@ -184,7 +184,7 @@ function SessionGroup({ workspace, rows, active, searching, phase, expandedSessi
           const root = directory?.lines.find(({ id }) => id === ROOT_BRANCH_ID)
           const rootMenu = root && directory && <BranchActions sessionId={sessionId} line={root} lines={directory.lines}
             defaultBranchId={directory.defaultBranchId} connected={phase === "connected"} useDefault={() => select(sessionId)}
-            create={createBranch(sessionId, directory.defaultBranchId)} />
+            refresh={() => retryBranches(sessionId)} create={createBranch(sessionId, directory.defaultBranchId)} />
           return <li key={session.sessionId}>
             <div className="rw-directory-row-main">
               <button className="rw-directory-session" type="button" aria-label={title} aria-description={session.running ? "Running" : undefined}
@@ -217,7 +217,7 @@ function SessionGroup({ workspace, rows, active, searching, phase, expandedSessi
                     {line.state.kind === "working" && <span className="rw-live" aria-hidden="true" />}
                   </button>
                   {!isRoot && <BranchActions sessionId={sessionId} line={line} lines={directory.lines} defaultBranchId={directory.defaultBranchId}
-                    connected={phase === "connected"} useDefault={() => select(sessionId)} create={createBranch(sessionId, line.id)} />}
+                    connected={phase === "connected"} useDefault={() => select(sessionId)} refresh={() => retryBranches(sessionId)} create={createBranch(sessionId, line.id)} />}
                 </li>
               })}
               {!searching && directory === undefined && <li className="rw-branch-discovery">

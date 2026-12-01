@@ -705,6 +705,7 @@ export const useChatStore = defineStore("chat", () => {
     if (turn.output !== undefined) projection.activeOutput(turn.output)
     if (turn.turn?.ended) projection.lastTurnEnd = Math.max(projection.lastTurnEnd ?? 0, turn.turn.sequence)
     if (!channel.states.has(branchId)) channel.states.set(branchId, { running: turn.turn !== undefined && !turn.turn.ended, stopping: false })
+    channel.lines.setRunning(branchId, channel.states.get(branchId)!.running)
   }
 
   /**
@@ -1263,10 +1264,11 @@ function uploadReason(body: string): string {
    * pick writes one.
    */
   async function setDefaultBranch(sessionId: string, branchId: string): Promise<void> {
-    const channel = channels.get(sessionId)
-    if (channel === undefined) return
     const moved = await client().call("session.branch_set_default", { sessionId, branchId }, readDefaultBranch)
-    await followDefault(channel, moved)
+    // The Session is not opened in this tab yet, so there is no page to move;
+    // the move stands on the server either way.
+    const channel = channels.get(sessionId)
+    if (channel !== undefined) await followDefault(channel, moved)
   }
 
   function followDefault(channel: Channel, branchId: string): Promise<void> {

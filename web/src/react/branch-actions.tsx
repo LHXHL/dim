@@ -17,13 +17,15 @@ export const branchStates: Record<LineView["state"]["kind"], string> = {
   "creation-failed": "Could not start",
 }
 
-export function BranchActions({ sessionId, line, lines, defaultBranchId, connected, useDefault, create }: {
+export function BranchActions({ sessionId, line, lines, defaultBranchId, connected, useDefault, refresh, create }: {
   sessionId: string
   line: LineView
   lines: readonly LineView[]
   defaultBranchId: string
   connected: boolean
   useDefault: () => void
+  /** Reads the Session's lines again, so the row that changed stops showing what it was. */
+  refresh: () => void
   create?: () => void
 }) {
   const [confirm, setConfirm] = useState(false)
@@ -54,6 +56,7 @@ export function BranchActions({ sessionId, line, lines, defaultBranchId, connect
         await chat.setDefaultBranch(sessionId, line.id)
         useDefault()
       }
+      refresh()
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause))
     } finally {

@@ -333,9 +333,9 @@ export function WorkspaceApp() {
     if (settingsOpen) settingsHeading.current?.focus()
   }, [settingsOpen, settingsIndex])
 
-  const selected = active === undefined ? undefined : directoryById.get(active)
+  const selected = active === undefined ? undefined : sessions.byId.get(active)
   const selectedTitle = active === undefined ? undefined : selected ? titleFor(selected) : openedMembers.get(active)?.title ?? titleFor(undefined)
-  const conversationSummary = conversation.kind === "session" ? directoryById.get(conversation.id) : undefined
+  const conversationSummary = conversation.kind === "session" ? sessions.byId.get(conversation.id) : undefined
   useEffect(() => {
     document.title = settingsOpen ? `${text("Settings", "设置")} — Dim` : active === undefined ? "Dim" : `${selectedTitle} — Dim`
   }, [active, selectedTitle, settingsOpen, locale])
@@ -547,7 +547,10 @@ function SessionPane({ id, active, branch, memberParentId, connected, openSessio
   const selected = useStoreValue(readExtensionSelection)
   const width = useStoreValue(readDetailWidth)
   const extensionTrigger = useRef<HTMLButtonElement>(null)
-  const memberReadOnly = memberParentId !== undefined
+  // The directory the sidebar shows leaves members out, so the whole one says
+  // what this Session is: a delegated member reads its Session as read-only.
+  const summary = useStoreValue(useCallback(() => sessions.byId.get(id), [id]))
+  const memberReadOnly = memberParentId !== undefined || summary?.origin === "internal"
   const locale = useStoreValue(readLocale)
   const textForMember = locale === "zh-CN" ? "只读" : "Read-only"
   const showExtension = active && selected !== undefined && !memberReadOnly
@@ -579,6 +582,7 @@ function SessionPane({ id, active, branch, memberParentId, connected, openSessio
                 {hasExtensions && <ExtensionMenu sessionId={id} directory={directory} directoryError={directoryError} connected={connected} active={active} trigger={extensionTrigger}
                   select={(value) => {
                     ui.extension = value
+                    ui.detailSessionId = id
                     ui.detailOpen = true
                     ui.detailFocused = true
                   }} />}

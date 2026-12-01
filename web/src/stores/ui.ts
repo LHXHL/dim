@@ -73,6 +73,8 @@ export const useUiStore = defineStore("ui", () => {
   const shellMode = computed<ShellMode>(() => shellWidth.value < 720 ? "compact" : shellWidth.value < 960 ? "regular" : "wide")
   const extension = ref(persisted.extension)
   const detailOpen = ref(persisted.detailOpen)
+  /** The Session the open panel belongs to; clearing another Session leaves it alone. */
+  const detailSessionId = ref<string | undefined>(undefined)
   const detailWidth = ref(persisted.detailWidth)
   const sidebarSortBy = ref<SidebarSortBy>(persisted.sidebarSortBy)
   const detailExpanded = ref(false)
@@ -122,6 +124,7 @@ export const useUiStore = defineStore("ui", () => {
 
   function openLines(sessionId: string, branchId?: string): void {
     extension.value = undefined
+    detailSessionId.value = sessionId
     detailOpen.value = true
     detailFocused.value = true
     linesOrigin.value = branchId === undefined ? undefined : { sessionId, branchId }
@@ -136,6 +139,7 @@ export const useUiStore = defineStore("ui", () => {
 
   function openLine(sessionId: string, branchId: string): void {
     extension.value = undefined
+    detailSessionId.value = sessionId
     linesOrigin.value = undefined
     const tabs = lineTabs.value[sessionId] ?? []
     if (!tabs.includes(branchId)) lineTabs.value = { ...lineTabs.value, [sessionId]: [...tabs, branchId] }
@@ -146,6 +150,7 @@ export const useUiStore = defineStore("ui", () => {
 
   function activateLine(sessionId: string, branchId: string): void {
     extension.value = undefined
+    detailSessionId.value = sessionId
     linesOrigin.value = undefined
     if (!(lineTabs.value[sessionId] ?? []).includes(branchId)) {
       openLine(sessionId, branchId)
@@ -220,18 +225,22 @@ export const useUiStore = defineStore("ui", () => {
     endingLine.value = undefined
   }
 
+  /** Forgets one closed Session's tabs, and only that Session's open panel. */
   function resetSessionTabs(sessionId: string): void {
     lineTabs.value = { ...lineTabs.value, [sessionId]: [] }
     activeLineTab.value = { ...activeLineTab.value, [sessionId]: undefined }
     if (linesOrigin.value?.sessionId === sessionId) linesOrigin.value = undefined
     if (newLine.value?.sessionId === sessionId) newLine.value = undefined
     if (endingLine.value?.sessionId === sessionId) endingLine.value = undefined
+    // A panel opened on another Session stays where the reader opened it.
+    if (detailSessionId.value !== sessionId) return
+    detailSessionId.value = undefined
     if (detailOpen.value) detailOpen.value = false
     detailFocused.value = false
   }
 
   return {
-    sidebarCollapsed, lastSessionId, drawerOpen, shellWidth, shellMode, setShellWidth,
+    sidebarCollapsed, lastSessionId, drawerOpen, shellWidth, shellMode, setShellWidth, detailSessionId,
     isWorkspaceExpanded, toggleWorkspace, sidebarSortBy,
     extension, detailOpen, detailWidth, detailExpanded, detailFocused, lineTabs, activeLineTab, newLine, endingLine,
     setDetailWidth, openLines, toggleLines, openLine, activateLine, followDefault, closeLineTab, closeDetail, leaveLines,
