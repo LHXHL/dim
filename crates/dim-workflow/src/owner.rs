@@ -231,6 +231,7 @@ pub struct WorkflowRuns {
 
 impl PublicService for WorkflowRuns {}
 
+#[rutis::service]
 impl WorkflowRuns {
     /// Serves the declared cross-language union:
     /// `{content, structured?}` or `{code, message}`.
