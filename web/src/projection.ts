@@ -19,9 +19,10 @@ export type TimelineRow =
   /**
    * `inputId` is the `input/message` event's id. `settled` is true once a turn
    * end follows the input's consumption (`input/consumed`, which Loop writes
-   * for every applied input when a request takes it), or once it is withdrawn;
-   * until then the input is held, applied and waiting for a request, or in the
-   * running turn.
+   * for every applied input when a request takes it); until then the input is
+   * held, applied and waiting for a request, or in the running turn. A
+   * withdrawn input leaves no row: `input/deleted` removes it, as a steer
+   * withdrawal sends the message again as a new input.
    */
   | { kind: "user"; key: string; text: string; images?: import("./rpc/protocol").ImageBlock[]; skills?: string[]; hooks?: number; at: number; sequence: number; cut: number; inputId: string; settled: boolean }
   | { kind: "assistant"; key: string; text: string; streaming: boolean }
@@ -39,7 +40,7 @@ export type TimelineRow =
 /**
  * Where a user input is: held by the queue, applied and waiting for a request
  * (a stop can end the turn before one takes it), consumed by a request at a
- * sequence, or settled by the turn end after that or by its withdrawal.
+ * sequence, or settled by the turn end after that.
  */
 type InputProgress = { kind: "held" } | { kind: "applied" } | { kind: "consumed"; at: number } | { kind: "settled" }
 
@@ -193,10 +194,12 @@ export class Projection {
       case "input-applied":
         if (this.inputs.get(content.inputId)?.kind !== "settled") this.inputs.set(content.inputId, { kind: "applied" })
         break
-      case "input-deleted":
-        this.inputs.set(content.inputId, { kind: "settled" })
-        this.settleRows()
+      case "input-deleted": {
+        this.inputs.delete(content.inputId)
+        const index = this.rows.findIndex((row) => row.kind === "user" && row.inputId === content.inputId)
+        if (index >= 0) this.removeRow(index)
         break
+      }
       case "input-consumed":
         if (this.inputs.get(content.inputId)?.kind !== "settled") this.inputs.set(content.inputId, { kind: "consumed", at: event.sequence })
         break

@@ -144,6 +144,7 @@ const zhCN: Messages = {
   "composer.sendMessage": "发送消息...",
   "composer.newlineHint": "Shift + Enter 换行",
   "composer.stopResponse": "停止回复",
+  "composer.stoppingResponse": "正在停止……",
   "composer.steer": "插话",
   "composer.queue": "排队",
   "composer.steerAlternate": "插入正在运行的轮次",

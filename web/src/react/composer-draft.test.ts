@@ -71,13 +71,11 @@ test("leaving and reopening a conversation keeps its complete draft until its ow
     session.running = true
     session.queued = [{ id: "held", text: "queued", user: { content: [recalled] }, content: [{ type: "text", text: "queued" }, recalled] }]
     vi.spyOn(chat, "withdrawInput").mockResolvedValue({ status: "deleted" })
-    let stopped!: () => void
-    vi.spyOn(chat, "stop").mockImplementation(() => new Promise<void>(resolve => { stopped = resolve }))
+    vi.spyOn(chat, "stop").mockRejectedValue(new Error("stop failed"))
     await show("first")
     await act(async () => { field().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true })) })
-    await act(async () => root.render(null))
-    await act(async () => stopped())
     expect(send).not.toHaveBeenCalled()
+    expect(host.querySelector('[role="alert"]')?.textContent).toBe("Send now failed: stop failed. The draft was kept")
     session.running = false
     session.queued = []
     await show("first", "side")
@@ -115,6 +113,44 @@ test("leaving and reopening a conversation keeps its complete draft until its ow
     await act(async () => root.unmount())
     host.remove()
     HTMLElement.prototype.scrollIntoView = scrollIntoView
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+  }
+})
+
+test("a failure with an empty draft survives leaving the conversation until the draft changes", async () => {
+  vi.stubGlobal("React", React)
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true)
+  const line: BranchView = { status: "ready", rows: [], queued: [], running: false, stopping: false,
+    error: "", model: undefined, lastTurnEnd: undefined, earlier: false, loadingEarlier: false, historyError: "" }
+  const session: SessionView = { ...line, sessionId: "failing", defaultBranchId: "main", lines: [], branches: {},
+    retry: undefined, sessionRunning: false, methods: ["session.input.withdraw"], approvals: [], questions: [],
+    delegationRevision: 0, permission: undefined, permissionVersion: undefined, toolMode: undefined, goal: undefined }
+  const held = { id: "held", text: "queued", user: { content: [] }, content: [{ type: "text" as const, text: "queued" }] }
+  vi.spyOn(chat, "withdrawInput").mockRejectedValue(new Error("withdraw failed"))
+  const host = document.body.appendChild(document.createElement("div"))
+  const root = createRoot(host)
+  const show = (id: string) => act(async () => root.render(createElement(Composer, {
+    key: JSON.stringify([id, "main"]), connected: true, branchId: "main",
+    session: { ...session, sessionId: id, queued: id === "failing" ? [held] : [] }, actions: { newSession: vi.fn(), scheduled: vi.fn() },
+  })))
+  try {
+    await show("failing")
+    const remove = [...host.querySelectorAll("button")].find((button) => button.textContent === "Remove")!
+    await act(async () => remove.click())
+    expect(host.querySelector('[role="alert"]')?.textContent).toBe("withdraw failed")
+    await show("other")
+    await show("failing")
+    expect(host.querySelector('[role="alert"]')?.textContent).toBe("withdraw failed")
+    const field = host.querySelector("textarea")!
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(field, "a")
+      field.dispatchEvent(new Event("input", { bubbles: true }))
+    })
+    expect(host.querySelector('[role="alert"]')).toBeNull()
+  } finally {
+    await act(async () => root.unmount())
+    host.remove()
     vi.restoreAllMocks()
     vi.unstubAllGlobals()
   }

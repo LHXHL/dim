@@ -1,0 +1,156 @@
+import React, { act, createElement } from "react"
+import { createRoot } from "react-dom/client"
+import { expect, test, vi } from "vitest"
+import type { BranchView, SessionView } from "../stores/chat"
+import { Composer } from "./composer"
+import { chat } from "./stores"
+
+vi.hoisted(() => vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} })))
+vi.mock("#workspace-store", () => import("./define-store"))
+vi.mock("#workspace-i18n", () => import("./i18n"))
+
+function view(overrides: Partial<BranchView> = {}): BranchView {
+  return { status: "ready", rows: [], queued: [], running: true, stopping: false,
+    error: "", model: undefined, lastTurnEnd: undefined, earlier: false, loadingEarlier: false, historyError: "", ...overrides }
+}
+
+function sessionOf(line: BranchView, methods: string[] = [], sessionId = "session"): SessionView {
+  return { ...line, sessionId, defaultBranchId: "main", lines: [], branches: {}, retry: undefined,
+    sessionRunning: line.running, methods, approvals: [], questions: [], delegationRevision: 0,
+    permission: undefined, permissionVersion: undefined, toolMode: undefined, goal: undefined }
+}
+
+/** Renders one composer over `session` and hands back its field, its buttons and the alert text. */
+async function show(session: SessionView) {
+  vi.stubGlobal("React", React)
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true)
+  const host = document.body.appendChild(document.createElement("div"))
+  const root = createRoot(host)
+  const render = async (next: SessionView) => act(async () => root.render(createElement(Composer, {
+    key: JSON.stringify([next.sessionId, "main"]), connected: true, session: next, branchId: "main",
+    actions: { newSession: vi.fn(), scheduled: vi.fn() },
+  })))
+  await render(session)
+  const field = host.querySelector("textarea")!
+  return {
+    host,
+    root,
+    field,
+    render,
+    type: (text: string) => act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(field, text)
+      field.dispatchEvent(new Event("input", { bubbles: true }))
+    }),
+    press: (label: string) => act(async () => {
+      const button = [...host.querySelectorAll("button")].find((candidate) => candidate.textContent?.includes(label))
+      expect(button, `a button labelled ${label}`).toBeDefined()
+      button!.click()
+    }),
+    sendNow: () => act(async () => { field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true })) }),
+    alert: () => host.querySelector('[role="alert"]')?.textContent,
+  }
+}
+
+test("a withdrawal failure keeps the recalled draft and never stops the run", async () => {
+  const send = vi.spyOn(chat, "submit").mockResolvedValue("submitted")
+  const stop = vi.spyOn(chat, "stop").mockResolvedValue()
+  vi.spyOn(chat, "withdrawInput")
+    .mockResolvedValueOnce({ status: "deleted" })
+    .mockRejectedValueOnce(new Error("withdraw failed"))
+  const page = await show(sessionOf(view({ queued: [
+    { id: "first", text: "first message", user: { content: [] }, content: [{ type: "text", text: "first message" }] },
+    { id: "second", text: "second message", user: { content: [] }, content: [{ type: "text", text: "second message" }] },
+  ] }), ["session.input.withdraw"], "withdrawing"))
+  try {
+    await page.sendNow()
+    expect(chat.withdrawInput).toHaveBeenCalledTimes(2)
+    expect(stop).not.toHaveBeenCalled()
+    expect(send).not.toHaveBeenCalled()
+    expect(page.alert()).toBe("withdraw failed")
+    expect(page.field.value).toBe("first message")
+  } finally {
+    await act(async () => page.root.unmount())
+    page.host.remove()
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+  }
+})
+
+test("a queue the run already adopted never stops the run", async () => {
+  const send = vi.spyOn(chat, "submit").mockResolvedValue("submitted")
+  const stop = vi.spyOn(chat, "stop").mockResolvedValue()
+  vi.spyOn(chat, "withdrawInput").mockResolvedValue({ status: "notHeld" })
+  const page = await show(sessionOf(view({ queued: [
+    { id: "adopted", text: "adopted message", user: { content: [] }, content: [{ type: "text", text: "adopted message" }] },
+  ] }), ["session.input.withdraw"], "adopted"))
+  try {
+    await page.sendNow()
+    expect(stop).not.toHaveBeenCalled()
+    expect(send).not.toHaveBeenCalled()
+    expect(page.alert()).toBe("That message was already adopted by the run.")
+  } finally {
+    await act(async () => page.root.unmount())
+    page.host.remove()
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+  }
+})
+
+test("interrupt and send now sends a slash draft as a message instead of running it", async () => {
+  const send = vi.spyOn(chat, "submit").mockResolvedValue("submitted")
+  const stop = vi.spyOn(chat, "stop").mockResolvedValue()
+  const run = vi.spyOn(chat, "usage")
+  const page = await show(sessionOf(view(), ["session.context.usage"], "slashes"))
+  try {
+    await page.type("/usage")
+    await page.sendNow()
+    expect(stop).toHaveBeenCalledExactlyOnceWith("slashes", "main")
+    expect(run).not.toHaveBeenCalled()
+    expect(send).toHaveBeenCalledWith("slashes", "main", "/usage", expect.anything(), "queue")
+  } finally {
+    await act(async () => page.root.unmount())
+    page.host.remove()
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+  }
+})
+
+test("stopping leaves the draft editable and says it is stopping", async () => {
+  let stopped!: () => void
+  const stop = vi.spyOn(chat, "stop").mockImplementation(() => new Promise<void>((resolve) => { stopped = resolve }))
+  const page = await show(sessionOf(view(), [], "stopping"))
+  try {
+    await page.press("Stop response")
+    expect(stop).toHaveBeenCalledTimes(1)
+    expect(page.field.readOnly).toBe(false)
+    await act(async () => page.render(sessionOf(view({ stopping: true }), [], "stopping")))
+    expect([...page.host.querySelectorAll("button")].map((button) => button.textContent)).toContain("Stopping…")
+    await act(async () => stopped())
+  } finally {
+    await act(async () => page.root.unmount())
+    page.host.remove()
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+  }
+})
+
+test("a held message stops saying it is held once the run takes it from the queue", async () => {
+  const send = vi.spyOn(chat, "submit").mockResolvedValue("held")
+  const page = await show(sessionOf(view({ running: true }), [], "notices"))
+  try {
+    await page.type("follow up")
+    await page.press("Queue")
+    expect(send).toHaveBeenCalledWith("notices", "main", "follow up", expect.anything(), "queue")
+    await page.render(sessionOf(view({ running: true, queued: [
+      { id: "held", text: "follow up", user: { content: [] }, content: [{ type: "text", text: "follow up" }] },
+    ] }), [], "notices"))
+    expect(page.host.querySelector('[role="status"]')?.textContent).toBe("Held for the next turn")
+    await page.render(sessionOf(view({ running: true }), [], "notices"))
+    expect(page.host.querySelector('[role="status"]')).toBeNull()
+  } finally {
+    await act(async () => page.root.unmount())
+    page.host.remove()
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+  }
+})

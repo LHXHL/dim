@@ -26,8 +26,10 @@ export function useComposerDraft(sessionId: string, branchId: string) {
       read,
       subscribe: (notify: () => void) => watch(read, notify),
       write(change: Partial<Draft>) {
-        const next = { ...read(), ...change }
-        if (next.busy || next.draft || next.files.length || next.pastes.length || next.restored.length) drafts.set(key, next)
+        const previous = read()
+        const next = { ...previous, ...change }
+        if (change.draft !== undefined && change.draft !== previous.draft) next.failure = ""
+        if (next.busy || next.draft || next.files.length || next.pastes.length || next.restored.length || next.failure) drafts.set(key, next)
         else drafts.delete(key)
       },
     }

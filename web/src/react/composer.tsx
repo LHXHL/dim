@@ -40,7 +40,9 @@ export function Composer({ session, connected, branchId, readOnly = false, actio
   const [{ draft, files, pastes, restored, mentions: fileMentions, literalSlash, uploadProgress, busy, failure }, store] = useComposerDraft(session.sessionId, branchId)
   const [error, setError] = useState("")
   const [notice, setNotice] = useState("")
+  const [stopping, setStopping] = useState(false)
   const [destination, setDestination] = useState<{ mode: SubmitMode; id: string }>()
+  const heldDestination = useRef("")
   const run = useRef(0)
   const [focused, setFocused] = useState(false)
   const [composing, setComposing] = useState(false)
@@ -67,7 +69,15 @@ export function Composer({ session, connected, branchId, readOnly = false, actio
   const hasAttachment = session.methods.includes("attachment.put")
   const prompt = approval !== undefined || questions.length > 0
   const queued = branch?.queued ?? []
-  const canWithdraw = enabled && session.methods.includes("session.input.withdraw")
+  // A held message says where it went until the queue shows it took the submit,
+  // and stays quiet once it leaves the queue: the running turn has it.
+  useEffect(() => {
+    if (destination === undefined) return
+    if (queued.some(({ id }) => id === destination.id)) {
+      if (destination.mode === "queue") heldDestination.current = destination.id
+    } else if (heldDestination.current === destination.id) setDestination(undefined)
+  }, [destination, queued])
+  const canWithdraw = enabled && !readOnly && session.methods.includes("session.input.withdraw")
   const hasDraft = draft.trim() !== "" || files.length > 0 || pastes.length > 0 || restored.length > 0
   const canSendNow = enabled && branch?.running && !branch.stopping && !busy && !prompt && !readOnly
     && (hasDraft || queued.length > 0) && (queued.length === 0 || canWithdraw)
@@ -177,6 +187,7 @@ export function Composer({ session, connected, branchId, readOnly = false, actio
   function selectCommand(choice: CommandChoice, complete: boolean) {
     setError("")
     setNotice("")
+    store.write({ failure: "" })
     if (choice.skill || complete || takesWords(choice.name)) {
       const prefix = choice.skill ? SKILL_TOKEN_PREFIX : "/"
       const space = choice.skill || takesWords(choice.name) ? " " : ""
@@ -243,29 +254,35 @@ export function Composer({ session, connected, branchId, readOnly = false, actio
   }
 
   function sendNow() {
-    if (!canSendNow || handleCommand()) return
+    if (!canSendNow) return
     void operate(async () => {
       const batch = restored.reduce((latest, image) => Math.max(latest, image.batch), 0) + 1
       let next = { draft, images: restored, next: 0 }
       for (const input of queued) {
-        try {
-          const result = await chat.withdrawInput(session.sessionId, branchId, input.id, undefined)
-          if (result.status === "deleted") {
-            next = restoreQueuedContent(next.draft, next.images, input.content, next.next, batch)
-            store.write({ draft: next.draft, restored: next.images })
-          }
-        } catch (cause) {
-          setError(cause instanceof Error ? cause.message : String(cause))
-        }
-        if (!messageField.current?.isConnected) throw new Error(translate("composer.sendNowMoved"))
+        const result = await chat.withdrawInput(session.sessionId, branchId, input.id, undefined)
+        if (result.status !== "deleted") continue
+        next = restoreQueuedContent(next.draft, next.images, input.content, next.next, batch)
+        store.write({ draft: next.draft, restored: next.images })
+      }
+      if (next.draft.trim() === "" && next.images.length === 0 && files.length === 0 && pastes.length === 0) {
+        setError(translate("queue.notHeld"))
+        return
       }
       try { await chat.stop(session.sessionId, branchId) }
       catch (cause) {
         throw new Error(translate("composer.sendNowFailed", { error: cause instanceof Error ? cause.message : String(cause) }))
       }
-      if (!messageField.current?.isConnected) throw new Error(translate("composer.sendNowMoved"))
       await submitDraft(next.draft, next.images, "queue")
     })
+  }
+
+  async function stopRun() {
+    if (!enabled || stopping) return
+    setStopping(true)
+    setError("")
+    try { await chat.stop(session.sessionId, branchId) }
+    catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
+    finally { setStopping(false) }
   }
 
   return <>
@@ -284,8 +301,7 @@ export function Composer({ session, connected, branchId, readOnly = false, actio
     {branch?.error && <p className="rw-error" role="alert">{branch.error}</p>}
     {(error || failure) && <p className="rw-error" role="alert">{error || failure}</p>}
     {notice && <p className="rw-command-result" role="status">{notice}</p>}
-    {branch?.running && destination && !(destination.mode === "queue" && queued.some(({ id }) => id === destination.id)) &&
-      <p className="rw-muted" role="status">{translate(destination.mode === "steer" ? "composer.sentIntoRun" : "composer.heldForNextTurn")}</p>}
+    {branch?.running && destination && <p className="rw-muted" role="status">{translate(destination.mode === "steer" ? "composer.sentIntoRun" : "composer.heldForNextTurn")}</p>}
     {approval && <Approval key={approval.requestId} request={approval} sessionId={session.sessionId} enabled={enabled} />}
     {!approval && questions.map((question) => <Question key={`${question.requestId}:${question.callId}`} question={question} sessionId={session.sessionId} enabled={enabled} />)}
     {readOnly && !prompt && <p className="rw-notice">This line has ended.</p>}
@@ -416,8 +432,8 @@ export function Composer({ session, connected, branchId, readOnly = false, actio
           {!branch?.running && focused && hasDraft && !busy && !composing && !menuOpen && !mentions.open &&
             <span className="rw-compose-hint">{translate("composer.newlineHint")}</span>}
           {branch?.running && <>
-            <Button size="sm" variant="tertiary" isDisabled={!enabled || branch.stopping || busy}
-              onPress={() => { void operate(() => chat.stop(session.sessionId, branchId)) }}><Square size={13} />{translate("composer.stopResponse")}</Button>
+            <Button size="sm" variant="tertiary" isDisabled={!enabled || stopping || branch.stopping}
+              onPress={() => { void stopRun() }}><Square size={13} />{translate(stopping || branch.stopping ? "composer.stoppingResponse" : "composer.stopResponse")}</Button>
             <Button size="sm" variant="tertiary" isDisabled={!canSendNow} onPress={sendNow}>{translate("composer.interruptSend")}</Button>
             <Button size="sm" variant="secondary" isDisabled={!enabled || busy || !hasDraft}
               onPress={() => submit(alternate)}>{translate(`composer.${alternate}`)}</Button>

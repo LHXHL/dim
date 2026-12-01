@@ -140,6 +140,7 @@ const en = {
   "composer.sendMessage": "Send a message...",
   "composer.newlineHint": "Shift + Enter for a new line",
   "composer.stopResponse": "Stop response",
+  "composer.stoppingResponse": "Stopping…",
   "composer.steer": "Steer",
   "composer.queue": "Queue",
   "composer.steerAlternate": "Send into the running turn",

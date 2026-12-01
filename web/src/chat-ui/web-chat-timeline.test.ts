@@ -1047,9 +1047,9 @@ describe("WebChatTimeline actions", () => {
     expect(await actionsOf(ended, false)).toEqual({ "read the entry point": open, "run a tool": open, "steer this": open, next: open })
   })
 
-  it("settles a withdrawn message", async () => {
+  it("drops a withdrawn message", async () => {
     const events = [...finishedTurn, say(8, "first"), applied(9, 8), consumed(10, 8), say(11, "withdrawn"), event(12, { kind: "input-deleted", inputId: "e11" }), event(13, { kind: "turn-end", outcome: "completed" }), say(14, "next"), applied(15, 14)]
-    expect(await actionsOf(events)).toEqual({ "read the entry point": open, first: open, withdrawn: open, next: running })
+    expect(await actionsOf(events)).toEqual({ "read the entry point": open, first: open, next: running })
   })
 
   it("forks the main line before a message after confirmation and opens the new session", async () => {
