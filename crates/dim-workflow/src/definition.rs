@@ -1310,6 +1310,7 @@ struct Frame {
     anchor: usize,
     entries: Vec<Budget>,
     key: Option<Budget>,
+    key_is_merge: bool,
     pairs: usize,
 }
 
@@ -1335,11 +1336,24 @@ fn yaml_budget(text: &str) -> Result<(), DefinitionError> {
                 })?;
                 add_budget(&mut stack, &mut root, expanded)?;
             }
-            Ok((Event::Scalar(value, style, anchor, _), _)) => {
+            Ok((Event::Scalar(value, style, anchor, tag), _)) => {
+                let forced_string = match tag.as_ref() {
+                    None => false,
+                    Some(tag) if tag.is_yaml_core_schema() && tag.suffix == "str" => true,
+                    Some(_) => {
+                        return Err(DefinitionError::invalid_definition(
+                            "definition YAML cannot contain tags",
+                        ));
+                    }
+                };
                 let is_key = stack.last().is_some_and(|frame| {
                     matches!(frame.kind, FrameKind::Mapping) && frame.key.is_none()
                 });
-                let budget = scalar_budget(&value, style, is_key)?;
+                if is_key && let Some(frame) = stack.last_mut() {
+                    frame.key_is_merge =
+                        value.as_ref() == "<<" && style == ScalarStyle::Plain && !forced_string;
+                }
+                let budget = scalar_budget(&value, style, is_key, forced_string)?;
                 if anchor > 0 {
                     anchors.insert(anchor, budget);
                 }
@@ -1357,6 +1371,7 @@ fn yaml_budget(text: &str) -> Result<(), DefinitionError> {
                     anchor,
                     entries: Vec::new(),
                     key: None,
+                    key_is_merge: false,
                     pairs: 0,
                 });
             }
@@ -1372,6 +1387,7 @@ fn yaml_budget(text: &str) -> Result<(), DefinitionError> {
                     anchor,
                     entries: Vec::new(),
                     key: None,
+                    key_is_merge: false,
                     pairs: 0,
                 });
             }
@@ -1409,8 +1425,13 @@ fn yaml_budget(text: &str) -> Result<(), DefinitionError> {
     Ok(())
 }
 
-fn scalar_budget(value: &str, style: ScalarStyle, is_key: bool) -> Result<Budget, DefinitionError> {
-    let scalar = if is_key || style != ScalarStyle::Plain {
+fn scalar_budget(
+    value: &str,
+    style: ScalarStyle,
+    is_key: bool,
+    forced_string: bool,
+) -> Result<Budget, DefinitionError> {
+    let scalar = if is_key || forced_string || style != ScalarStyle::Plain {
         Scalar::String(Cow::Owned(value.to_string()))
     } else {
         Scalar::parse_from_cow(Cow::Owned(value.to_string()))
@@ -1473,9 +1494,12 @@ fn add_budget(
                 if frame.key.is_none() {
                     frame.key = Some(budget);
                 } else if let Some(key) = frame.key.take() {
-                    frame.entries.push(key);
+                    if !frame.key_is_merge {
+                        frame.entries.push(key);
+                        frame.pairs += 1;
+                    }
+                    frame.key_is_merge = false;
                     frame.entries.push(budget);
-                    frame.pairs += 1;
                 }
             }
         }
@@ -1644,7 +1668,14 @@ fn yaml_events_to_value(text: &str) -> Result<Value, DefinitionError> {
                         .last_mut()
                         .and_then(|frame| match &mut frame.node {
                             YamlFrame::Mapping { pending, .. } => {
-                                *pending = Some((key.to_string(), style));
+                                *pending = Some((
+                                    key.to_string(),
+                                    if forced_string {
+                                        ScalarStyle::SingleQuoted
+                                    } else {
+                                        style
+                                    },
+                                ));
                                 Some(())
                             }
                             YamlFrame::Sequence(_) => None,

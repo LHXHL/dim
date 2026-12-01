@@ -283,6 +283,16 @@ fn quoted_yaml_merge_key_stays_data() {
 }
 
 #[test]
+fn a_string_tagged_merge_key_stays_data() {
+    let text = "schema: dim.workflow/v2\nname: tagged-merge\ndescription: tagged\nparameters:\n  - name: value\n    default: {!!str <<: {x: 1}}\nexecution: {kind: script, language: javascript, source: \"\"}\n";
+    let definition = Definition::decode_yaml(text.as_bytes()).unwrap();
+    assert_eq!(
+        definition.parameters[0].default,
+        Some(json!({"<<": {"x": 1}}))
+    );
+}
+
+#[test]
 fn yaml_explicit_tags_are_strings_or_rejected() {
     let text = "schema: dim.workflow/v2\nname: tagged\ndescription: tagged\nparameters:\n  - name: value\n    default: !!str 1\nexecution: {kind: script, language: javascript, source: \"\"}\n";
     let definition = Definition::decode_yaml(text.as_bytes()).unwrap();
