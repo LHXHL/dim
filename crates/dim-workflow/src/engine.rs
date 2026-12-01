@@ -251,6 +251,19 @@ async fn ensure_room(shared: &Shared, new_run: &Run) -> Result<(), WorkflowError
     let mut projected = remaining.clone();
     projected.push(new_run.clone());
     if (RunStore { runs: projected }).projected_bytes() > MAX_STORE_BYTES {
+        let removed: BTreeSet<String> = store
+            .runs
+            .iter()
+            .filter(|run| !remaining.iter().any(|kept| kept.run_id == run.run_id))
+            .map(|run| run.run_id.clone())
+            .collect();
+        if !removed.is_empty() {
+            update_store(shared, move |store| {
+                store.runs.retain(|run| !removed.contains(&run.run_id));
+                Ok(())
+            })
+            .await?;
+        }
         return Err(WorkflowError::new(
             "limit_exceeded",
             "the run store has no room for this run",
