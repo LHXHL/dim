@@ -541,25 +541,20 @@ pub async fn read_store(shared: &Shared) -> Result<RunStore, WorkflowError> {
     result.map_err(WorkflowError::from)
 }
 
-pub async fn read_token(shared: &Shared) -> Result<u64, WorkflowError> {
+pub async fn read_token(shared: &Shared) -> Result<String, WorkflowError> {
     match shared.store.read_bytes(CHANGE_TOKEN_FILE).await {
-        Ok(Some(bytes)) => std::str::from_utf8(&bytes)
-            .ok()
-            .and_then(|text| text.trim().parse().ok())
-            .ok_or_else(|| WorkflowError::new("invalid_data", "workflow change token is invalid")),
-        Ok(None) => Ok(0),
+        Ok(Some(bytes)) => String::from_utf8(bytes)
+            .map_err(|_| WorkflowError::new("invalid_data", "workflow change token is not UTF-8")),
+        Ok(None) => Ok(String::new()),
         Err(error) => Err(WorkflowError::from(error)),
     }
 }
 
 async fn bump_token(shared: &Shared) -> Result<(), WorkflowError> {
-    let next = read_token(shared).await?.saturating_add(1);
+    let next = uuid::Uuid::new_v4().to_string();
     shared
         .store
-        .write_stream(
-            CHANGE_TOKEN_FILE,
-            std::io::Cursor::new(next.to_string().into_bytes()),
-        )
+        .write_stream(CHANGE_TOKEN_FILE, std::io::Cursor::new(next.into_bytes()))
         .await
         .map_err(WorkflowError::from)
 }

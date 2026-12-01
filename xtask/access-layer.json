@@ -609,6 +609,11 @@
       "kind": "host-dispatch",
       "file": "crates/dim-oauth/src/session_title.rs",
       "item": "DimOAuth"
+    },
+    {
+      "kind": "host-dispatch",
+      "file": "crates/dim-workflow/src/owner.rs",
+      "item": "WorkflowRuns"
     }
   ],
   "removed": [

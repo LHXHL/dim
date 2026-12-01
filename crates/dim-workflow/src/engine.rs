@@ -205,7 +205,7 @@ pub async fn start(
         drive(owner, &id, max_stages).await;
     }) {
         let id = run.run_id.clone();
-        if let Err(error) = update_store(shared, move |store| {
+        return match update_store(shared, move |store| {
             let run = store
                 .runs
                 .iter_mut()
@@ -218,20 +218,19 @@ pub async fn start(
                 }
             }
             finish(run, RunState::Interrupted);
-            Ok(())
+            Ok(run.clone())
         })
         .await
         {
-            return Err(WorkflowError::new(
+            Ok(settled) => Ok(settled),
+            Err(error) => Err(WorkflowError::new(
                 "storage_failure",
                 format!(
                     "run {} was admitted but its settlement failed: {}",
                     run.run_id, error.message
                 ),
-            ));
-        }
-        let runs = read_store(shared).await?;
-        return Ok(need(&runs, &run.run_id, None)?.clone());
+            )),
+        };
     }
     Ok(run)
 }
@@ -510,8 +509,16 @@ async fn drive(shared: std::sync::Arc<Shared>, run_id: &str, max_stages: usize) 
                 _ => stage.state = StageState::Lost,
             }
         }
+        let unresolved = run
+            .stages
+            .iter()
+            .any(|stage| stage.state == StageState::Lost && stage.reason.is_some());
         let finishing = if run.state == RunState::Stopping {
-            RunState::Stopped
+            if unresolved {
+                RunState::Interrupted
+            } else {
+                RunState::Stopped
+            }
         } else if finishing == RunState::Completed && failed(run) {
             RunState::Failed
         } else {
