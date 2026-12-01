@@ -1509,7 +1509,7 @@ fn frame_budget(frame: &Frame) -> Budget {
             FrameKind::Mapping => 0,
         },
         pairs: match frame.kind {
-            FrameKind::Sequence => 0,
+            FrameKind::Sequence => frame.entries.iter().map(|entry| entry.pairs).sum(),
             FrameKind::Mapping => frame.pairs,
         },
     }
@@ -1546,13 +1546,12 @@ fn add_budget(
                             }
                             BudgetKind::Sequence => {
                                 let items = budget.items;
-                                frame.pairs = frame.pairs.saturating_add(budget.pairs);
+                                let pairs = budget.pairs;
+                                frame.pairs = frame.pairs.saturating_add(pairs);
                                 frame.entries.push(Budget {
                                     nodes: budget.nodes.saturating_sub(items + 1),
-                                    bytes: budget
-                                        .bytes
-                                        .saturating_sub(2 + items.saturating_sub(1) + 2 * items),
-                                    depth: budget.depth,
+                                    bytes: budget.bytes.saturating_sub(2 * pairs + 2 * items + 1),
+                                    depth: budget.depth.saturating_sub(2),
                                     ..budget
                                 });
                             }
