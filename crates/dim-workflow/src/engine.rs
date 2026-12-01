@@ -1024,6 +1024,7 @@ pub(crate) async fn execute(
             }
         }
         if cancel.is_cancelled()
+            || shared.paused()
             || std::time::Instant::now() >= run_deadline
             || std::time::Instant::now() >= deadline
         {
@@ -1100,6 +1101,11 @@ pub(crate) async fn execute(
                 sleep(POLL).await;
             }
             Err(error) => {
+                let written = delivered_id.lock().expect("delivery id").take();
+                if let Some(input_id) = written {
+                    record_input_event(shared, run_id, stage_id, input_id).await;
+                    return;
+                }
                 fail_stage(shared, run_id, stage_id, &error.code).await;
                 return;
             }
@@ -1731,7 +1737,7 @@ async fn deliver(
 async fn record_input_event(shared: &Shared, run_id: &str, stage_id: &str, input_id: String) {
     let id = run_id.to_string();
     let stage_id = stage_id.to_string();
-    let _ = update_store(shared, move |store| {
+    if let Err(error) = update_store(shared, move |store| {
         if let Some(run) = store.runs.iter_mut().find(|run| run.run_id == id)
             && let Some(stage) = run.stages.iter_mut().find(|stage| stage.id == stage_id)
         {
@@ -1739,7 +1745,10 @@ async fn record_input_event(shared: &Shared, run_id: &str, stage_id: &str, input
         }
         Ok(())
     })
-    .await;
+    .await
+    {
+        shared.fail(error.message).await;
+    }
 }
 
 async fn lookup(

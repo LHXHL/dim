@@ -35,7 +35,9 @@ const FACTORY: &str = r#"
       pending += 1;
       return;
     }
+    __host.queued(1);
     await new Promise((resolve) => waiting.push(resolve));
+    __host.queued(-1);
   };
   const release = () => {
     const next = waiting.shift();
@@ -177,6 +179,7 @@ pub(crate) async fn execute(
         stage_slots: Arc::new(Semaphore::new(concurrent)),
         outstanding: Arc::new(Semaphore::new(MAX_OUTSTANDING_CALLS)),
         outstanding_count: Arc::new(AtomicUsize::new(0)),
+        queued_count: Arc::new(AtomicUsize::new(0)),
         first: Arc::new(AsyncMutex::new(false)),
         policy_failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         active: Arc::new(AsyncMutex::new(Vec::new())),
@@ -199,6 +202,24 @@ pub(crate) async fn execute(
         .map_err(|error| error.to_string())?;
         host_object
             .set("stage", stage)
+            .map_err(|error| error.to_string())?;
+        let queued_host = callback_host.clone();
+        let queued = Function::new(ctx.clone(), move |delta: i32| {
+            if delta > 0 {
+                queued_host
+                    .queued_count
+                    .fetch_add(delta as usize, Ordering::AcqRel);
+            } else {
+                let _ = queued_host.queued_count.try_update(
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                    |value| Some(value.saturating_sub((-delta) as usize)),
+                );
+            }
+        })
+        .map_err(|error| error.to_string())?;
+        host_object
+            .set("queued", queued)
             .map_err(|error| error.to_string())?;
         let factory: Function = ctx.eval(FACTORY).map_err(|error| error.to_string())?;
         let workflow: Object = factory
@@ -251,7 +272,8 @@ pub(crate) async fn execute(
         || std::time::Instant::now() >= run_deadline;
     let stopped = token.is_cancelled();
     let closing = shared.closing.is_cancelled();
-    let unsettled = host.outstanding_count.load(Ordering::Acquire) > 0;
+    let unsettled = host.outstanding_count.load(Ordering::Acquire) > 0
+        || host.queued_count.load(Ordering::Acquire) > 0;
     let policy_failed = host
         .policy_failed
         .load(std::sync::atomic::Ordering::Acquire);
@@ -427,6 +449,7 @@ struct ScriptHost {
     stage_slots: Arc<Semaphore>,
     outstanding: Arc<Semaphore>,
     outstanding_count: Arc<AtomicUsize>,
+    queued_count: Arc<AtomicUsize>,
     first: Arc<AsyncMutex<bool>>,
     policy_failed: Arc<std::sync::atomic::AtomicBool>,
     active: Arc<AsyncMutex<Vec<tokio::task::JoinHandle<()>>>>,
