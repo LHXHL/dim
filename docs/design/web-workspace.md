@@ -1294,6 +1294,9 @@ available. It returns to the end and resumes following. Expansion and switches
 between branches of the current Session preserve the reader's position. The outline, execution summary,
 and jump action are all keyboard accessible. The extension menu opens a panel
 beside the conversation and follows the [extension binding contract](client-ui-extensions.md).
+Its panel is dismissed by Escape, and a directory that failed to read offers
+Retry where it says so; a panel that declares methods is only offered where the
+connection serves `session.methods`, which is read once and never guessed.
 
 The workspace header opens Settings. The active section has its own URL and
 stays highlighted in the Settings navigation. A section with an unsaved draft

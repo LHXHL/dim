@@ -109,7 +109,7 @@ export function ScheduledSettings({ page, text, open, openSession, onDirty }: {
       if (version === routeVersion.current && runs !== undefined && id) await history(id, 20)
       if (editing && page.kind !== "new") setEditorVersion((version) => version + 1)
       setConflict(false)
-      if (manual && page.kind === "list") setUncertain(false)
+      if (manual) setUncertain(false)
     } catch (cause) {
       setError(errorMessage(cause))
     } finally {
@@ -350,10 +350,10 @@ function ScheduledEditor({ job, cwd, workspaceOptions, text, disabled, save, can
           <input type="checkbox" checked={enabled} onChange={(event) => setEnabled(event.target.checked)} /> {text("Enable after creation", "创建后启用")}
         </label>}
       </section>
-      <SchedulePlan initial={baseline.schedule} text={text} onChange={setSchedule} />
+      <SchedulePlan initial={baseline.schedule} text={text} disabled={disabled} onChange={setSchedule} />
       <section className="rw-settings-card rw-settings-fields rw-schedule-fields">
         <h2>{text("Where it delivers", "投递到哪里")}</h2>
-        <ScheduleSelect label={text("Target", "目标")} value={target.kind} options={[
+        <ScheduleSelect label={text("Target", "目标")} value={target.kind} disabled={disabled} options={[
           { id: "launch", label: text("Launch a new session", "新建会话") },
           { id: "session", label: text("Deliver to an existing session branch", "投递到已有会话分支") },
         ]} onChange={(kind) => {
@@ -370,7 +370,7 @@ function ScheduledEditor({ job, cwd, workspaceOptions, text, disabled, save, can
               <span>{item.id}</span><ListBox.ItemIndicator />
             </ListBox.Item>}</ListBox></ComboBox.Popover>
           </ComboBox>
-          <ScheduleSelect<PermissionPreset | "default"> label={text("Requested permission", "声明权限")} value={target.policy ?? "default"}
+          <ScheduleSelect<PermissionPreset | "default"> label={text("Requested permission", "声明权限")} value={target.policy ?? "default"} disabled={disabled}
             options={[
               { id: "default", label: text("Undeclared · Read only", "未声明 · 只读") }, { id: "read-only", label: text("Read only", "只读") },
               { id: "workspace-write", label: text("Workspace write", "工作区读写") }, { id: "full-access", label: text("Full access", "完全访问") },
@@ -385,18 +385,18 @@ function ScheduledEditor({ job, cwd, workspaceOptions, text, disabled, save, can
         </> : <>
           <label>{text("Session ID", "会话 ID")}<input value={target.session_id} required onChange={(event) => setTarget({ ...target, session_id: event.target.value })} /></label>
           <label>{text("Branch", "分支")}<input value={target.branch_id} placeholder={ROOT_BRANCH_ID} onChange={(event) => setTarget({ ...target, branch_id: event.target.value })} /></label>
-          <ScheduleSelect<InputMode> label={text("Input mode", "输入模式")} value={target.input_mode}
+          <ScheduleSelect<InputMode> label={text("Input mode", "输入模式")} value={target.input_mode} disabled={disabled}
             options={[
               { id: "queue", label: text("Queue", "排队") }, { id: "steer", label: text("Steer", "插话") }, { id: "append", label: text("Append", "追加") },
             ]} onChange={(input_mode) => setTarget({ ...target, input_mode })} />
         </>}
       </section>
-      <div className="rw-setting-options">
-        <Button type="button" variant="secondary" onPress={cancel}>{text("Cancel", "取消")}</Button>
-        <Button type="submit" isDisabled={!dirty || !input || !name.trim() || promptBytes > 32768 || !validTarget || disabled}>
-          {job ? text("Save changes", "保存更改") : enabled ? text("Create and enable", "创建并启用") : text("Create paused task", "创建为暂停")}
-        </Button>
-      </div>
     </fieldset>
+    <div className="rw-setting-options">
+      <Button type="button" variant="secondary" onPress={cancel}>{text("Cancel", "取消")}</Button>
+      <Button type="submit" isDisabled={!dirty || !input || !name.trim() || promptBytes > 32768 || !validTarget || disabled}>
+        {job ? text("Save changes", "保存更改") : enabled ? text("Create and enable", "创建并启用") : text("Create paused task", "创建为暂停")}
+      </Button>
+    </div>
   </form>
 }

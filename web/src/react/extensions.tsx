@@ -32,7 +32,7 @@ export function ExtensionMenu({ sessionId, directory, directoryError, connected,
   const [read, setRead] = useState<{ methods?: string[]; error?: string }>()
   const panels = (directory?.extensions ?? []).flatMap((extension) => extension.panels.map((panel) => ({ extension, panel })))
     .sort((a, b) => a.extension.pluginName.localeCompare(b.extension.pluginName) || a.panel.id.localeCompare(b.panel.id))
-  const needsMethods = panels.some(({ panel }) => panel.methods.length > 0)
+  const needsMethods = panels.some(({ panel }) => panel.methods.length > 0) && connection.supports("session.methods")
 
   useEffect(() => {
     setRead(undefined)
@@ -56,7 +56,8 @@ export function ExtensionMenu({ sessionId, directory, directoryError, connected,
         setRevision((previous) => previous + 1)
       }
     }}>
-      <Button ref={trigger} className="rw-extension-trigger" size="sm" variant="tertiary" isDisabled={!connected || (!panels.length && !errors.length)}>
+      <Button ref={trigger} className="rw-extension-trigger" size="sm" variant="tertiary"
+        isDisabled={!connected || (!panels.length && !errors.length && !directoryError)}>
         <Puzzle size={15} aria-hidden="true" /> {labels.extensions}
       </Button>
       <Popover.Content placement="bottom end" className="rw-extension-options">
@@ -81,7 +82,10 @@ export function ExtensionMenu({ sessionId, directory, directoryError, connected,
         </Popover.Dialog>
       </Popover.Content>
     </Popover>
-    {directoryError && <small role="status" className="rw-error">{directoryError}</small>}
+    {directoryError && <span className="rw-extension-error">
+      <small role="alert" className="rw-error">{directoryError}</small>
+      <Button size="sm" variant="tertiary" onPress={() => { void extensions.refresh(true) }}>{labels.retry}</Button>
+    </span>}
   </div>
 }
 
@@ -103,7 +107,12 @@ function PanelSurface({ title, children, close }: { title: string; children: Rea
     }
     section.current?.focus()
   }, [compact])
-  const stop = (event: KeyboardEvent) => event.stopPropagation()
+  const stop = (event: KeyboardEvent) => {
+    event.stopPropagation()
+    if (event.key !== "Escape") return
+    event.preventDefault()
+    close()
+  }
   return compact
     ? <dialog ref={dialog} className="rw-extension-panel" aria-label={title} onKeyDown={stop} onCancel={(event) => { event.preventDefault(); close() }}>{children}</dialog>
     : <section ref={section} className="rw-extension-panel" aria-label={title} tabIndex={-1} onKeyDown={stop}>{children}</section>
@@ -161,7 +170,8 @@ export function ExtensionPanel({ sessionId, branchId, extension, panel, connecte
     }
     async function mount(panel: PanelDeclaration, generation: string) {
       try {
-        const methods = panel.methods.length ? await connection.client.call("session.methods", { sessionId }, readSessionMethods) : []
+        const methods = panel.methods.length && connection.supports("session.methods")
+          ? await connection.client.call("session.methods", { sessionId }, readSessionMethods) : []
         if (!valid) return
         const unavailable = panelUnavailable(panel, connection.supports, methods)
         if (unavailable) throw new Error(unavailable)
@@ -197,7 +207,7 @@ export function ExtensionPanel({ sessionId, branchId, extension, panel, connecte
       <strong>{title}</strong>
       <Button size="sm" variant="tertiary" isIconOnly aria-label={labels.close} onPress={close}><X size={16} /></Button>
     </header>
-    {status && <div className="rw-extension-status" role="status">{status} {(failure || !panel) && connected && <Button size="sm" variant="secondary"
+    {status && <div className="rw-extension-status" role={failure ? "alert" : "status"}>{status} {(failure || !panel) && connected && <Button size="sm" variant="secondary"
       onPress={async () => { await extensions.refresh(true); setRetry((value) => value + 1) }}>{labels.retry}</Button>}</div>}
     <div ref={setContainer} className="rw-extension-root" aria-label={title} hidden={Boolean(status)} />
   </PanelSurface>

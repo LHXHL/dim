@@ -99,7 +99,10 @@ export function PermissionsSettings({ text, onDirty }: {
       return
     }
     const removesDeny = rulesView.commandRules.some((previous) => previous.decision === "deny" && !rules.some((rule) => sameRule(previous, rule)))
-    if ((removesDeny || rules.some(({ decision }) => decision === "allow")) && !window.confirm(text(
+    const key = (rule: CommandRule) => `${rule.match}:${rule.command}`
+    const allowed = new Set(rulesView.commandRules.filter(({ decision }) => decision === "allow").map(key))
+    const addsAllow = rules.some((rule) => rule.decision === "allow" && !allowed.has(key(rule)))
+    if ((removesDeny || addsAllow) && !window.confirm(text(
       "Save command rules that may allow additional commands? Denied permission presets still take precedence.",
       "保存可能放行更多命令的规则？权限预设中的拒绝仍然优先。",
     ))) return
@@ -125,7 +128,6 @@ export function PermissionsSettings({ text, onDirty }: {
     if ((reset || widens) && !window.confirm(reset
       ? text("Reset process isolation to Off? New commands will run without sandbox isolation.", "将进程隔离恢复为关闭？新命令将不使用沙盒隔离。")
       : text("Run new commands with less isolation? Running processes keep their current boundary.", "降低新命令的隔离级别？正在运行的进程保留当前边界。"))) return
-    if (reset) setIsolation(document)
     setBusy(true)
     setIsolationError("")
     setStatus("")
@@ -161,8 +163,8 @@ export function PermissionsSettings({ text, onDirty }: {
     {execution && <form className="rw-settings-card" onSubmit={(event) => { event.preventDefault(); void saveIsolation() }}>
       <h2>{text("Process isolation", "进程隔离")}</h2>
       <p>{text(
-        "Applies to new commands on this host. Running processes and persistent shells keep their isolation.",
-        "适用于此主机上的新命令。正在运行的进程和持久 Shell 保持原有隔离。",
+        "User setting for new commands on this execution host, independent of the session permission preset. Running processes and persistent shells keep their boundary. Without a sandbox backend, sandboxed commands fail rather than run unisolated.",
+        "此执行主机上新命令的用户设置，独立于会话权限预设。已运行的进程和持久 Shell 保留原边界。没有沙盒后端时，需要沙盒的命令会失败，不会降级为无隔离运行。",
       )}</p>
       {backend?.available === false && <p className="rw-error">
         {text("Sandbox unavailable on this host", "此主机上沙盒不可用")} · {backend.reason}
@@ -181,7 +183,8 @@ export function PermissionsSettings({ text, onDirty }: {
           ]} />
       </div>
       <div className="rw-setting-options">
-        <Button type="button" size="sm" variant="secondary" isDisabled={disabled || isolationConflict || !canSetIsolation}
+        <Button type="button" size="sm" variant="secondary"
+          isDisabled={disabled || isolationConflict || !canSetIsolation || (!execution.sandbox && !execution.network)}
           onPress={() => void saveIsolation(true)}>{text("Reset to default", "恢复默认")}</Button>
         <Button type="submit" size="sm" isDisabled={disabled || isolationConflict || !isolationDirty || !canSetIsolation}>
           {text("Save isolation settings", "保存隔离设置")}

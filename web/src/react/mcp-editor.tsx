@@ -5,11 +5,11 @@ import type { Draft, SecretField } from "../features/settings/mcp-form"
 
 type Text = (en: string, zh: string) => string
 
-function SecretActions({ value, onChange, stored, text, label, forbidSet = false }: {
+function SecretActions({ value, onChange, stored, text, label, disabled, forbidSet = false }: {
   value: SecretField["action"]; onChange: (value: SecretField["action"]) => void
-  stored?: boolean; text: Text; label: string; forbidSet?: boolean
+  stored?: boolean; text: Text; label: string; disabled?: boolean; forbidSet?: boolean
 }) {
-  return <FieldSelect<SecretField["action"]> label={label} value={value} onChange={onChange} options={[
+  return <FieldSelect<SecretField["action"]> label={label} value={value} disabled={disabled} onChange={onChange} options={[
     ...(stored ? [{ value: "keep" as const, label: text("Keep", "保留") }] : []),
     { value: "set", label: text("Set", "设置"), disabled: forbidSet },
     ...(stored ? [{ value: "remove" as const, label: text("Remove", "移除") }] : []),
@@ -58,7 +58,7 @@ export function McpEditor({ draft, editing, dirty, workspace, enabled, canTest, 
         <label>{text("Working directory (optional)", "工作目录（可选）")}<input value={draft.cwd} onChange={(event) => update({ cwd: event.target.value })} /></label>
         {editing && !draft.secretsInUserScope && <div className="rw-select-field">
           {text("Stored arguments (hidden)", "已存参数（隐藏）")} · {draft.storedArgsCount}
-          <FieldSelect label={text("Stored arguments (hidden)", "已存参数（隐藏）")} value={draft.argsAction}
+          <FieldSelect label={text("Stored arguments (hidden)", "已存参数（隐藏）")} value={draft.argsAction} disabled={!enabled}
             onChange={(selectedValue) => update({ argsAction: selectedValue === "replace" ? "replace" : "keep" })} options={[
               { value: "keep", label: text("Keep stored arguments", "保留已存参数") },
               { value: "replace", label: text("Replace all arguments", "替换全部参数") },
@@ -85,7 +85,7 @@ export function McpEditor({ draft, editing, dirty, workspace, enabled, canTest, 
           {text("Configure OAuth", "配置 OAuth")}
         </label>}
         {editing && showOAuth && <label>{text("OAuth configuration", "OAuth 配置")}
-          <SecretActions stored value={draft.oauthAction} onChange={(oauthAction) => update({ oauthAction })} text={text} label={text("OAuth configuration", "OAuth 配置")} />
+          <SecretActions stored={draft.oauth} disabled={!enabled} value={draft.oauthAction} onChange={(oauthAction) => update({ oauthAction })} text={text} label={text("OAuth configuration", "OAuth 配置")} />
         </label>}
         {((!editing && oauth) || (editing && draft.oauthAction === "set" && showOAuth)) && <>
           <p>{text("OAuth cannot be combined with a bearer token or Authorization header.", "OAuth 不能与 Bearer 令牌或 Authorization 请求头一起使用。")}</p>
@@ -95,7 +95,7 @@ export function McpEditor({ draft, editing, dirty, workspace, enabled, canTest, 
           </label>
           <label>{text("Scopes (space separated)", "权限范围（空格分隔）")}<input value={draft.scopes} onChange={(event) => update({ scopes: event.target.value })} /></label>
           {editing && !draft.secretsInUserScope && <label>{text("Metadata URL action", "元数据 URL 操作")}
-            <SecretActions stored value={draft.metadataAction} onChange={(metadataAction) => update({ metadataAction })} text={text} label={text("Metadata URL action", "元数据 URL 操作")} />
+            <SecretActions stored={draft.metadataConfigured} disabled={!enabled} value={draft.metadataAction} onChange={(metadataAction) => update({ metadataAction })} text={text} label={text("Metadata URL action", "元数据 URL 操作")} />
           </label>}
           {!draft.secretsInUserScope && (!editing || draft.metadataAction === "set") && <label>
             {text("Authorization metadata URL", "授权元数据 URL")}
@@ -103,7 +103,7 @@ export function McpEditor({ draft, editing, dirty, workspace, enabled, canTest, 
           </label>}
         </>}
         {!draft.secretsInUserScope && editing && <label>{text("Bearer token action", "Bearer 令牌操作")}
-          <SecretActions stored value={draft.bearerAction} forbidSet={oauth} onChange={(bearerAction) => update({ bearerAction, token: "" })}
+          <SecretActions stored={draft.authConfigured} disabled={!enabled} value={draft.bearerAction} forbidSet={oauth} onChange={(bearerAction) => update({ bearerAction, token: "" })}
             text={text} label={text("Bearer token action", "Bearer 令牌操作")} />
         </label>}
         {!draft.secretsInUserScope && (!editing ? !oauth : draft.bearerAction === "set") && <label>
@@ -118,12 +118,16 @@ export function McpEditor({ draft, editing, dirty, workspace, enabled, canTest, 
           <label>{text("Field name", "字段名称")}
             <input required readOnly={field.stored} value={field.name} onChange={(event) => editSecret(index, { name: event.target.value })} />
           </label>
-          <SecretActions stored={field.stored} value={field.action} onChange={(action) => editSecret(index, { action, value: "" })}
+          <SecretActions stored={field.stored} disabled={!enabled} value={field.action} onChange={(action) => editSecret(index, { action, value: "" })}
             text={text} label={`${text("Field action", "字段操作")} ${index + 1}`} />
           {field.action === "set" && <label>{text("New value", "新值")}
             <input type="password" autoComplete="new-password" value={field.value} onChange={(event) => editSecret(index, { value: event.target.value })} />
           </label>}
-          <Button size="sm" type="button" variant="tertiary" onPress={() => update({ secrets: draft.secrets.filter((_, position) => position !== index) })}>
+          <Button size="sm" type="button" variant="tertiary" onPress={() => update({
+            secrets: field.stored
+              ? draft.secrets.map((entry, position) => position === index ? { ...entry, action: "keep", value: "" } : entry)
+              : draft.secrets.filter((_, position) => position !== index),
+          })}>
             {text("Cancel field change", "取消字段更改")}
           </Button>
         </div>)}
@@ -133,12 +137,12 @@ export function McpEditor({ draft, editing, dirty, workspace, enabled, canTest, 
         <input type="checkbox" checked={draft.enabled} onChange={(event) => update({ enabled: event.target.checked })} />{text("Enable after saving", "保存后启用")}
       </label>}
       {draft.source === "project" && <p>{text("Project servers must be saved and explicitly enabled locally before testing.", "项目服务器须先保存并在本地明确启用，之后才可测试。")}</p>}
-      <div className="rw-setting-options">
-        <Button size="sm" type="submit" isDisabled={!canSave || !dirty}>{text("Save server", "保存服务器")}</Button>
-        <Button size="sm" type="button" variant="secondary" isDisabled={!canTest || (draft.source === "project" && (!editing || !draft.enabled))}
-          onPress={test}>{text("Test draft connection", "测试草稿连接")}</Button>
-        <Button size="sm" type="button" variant="secondary" onPress={cancel}>{text("Cancel", "取消")}</Button>
-      </div>
     </fieldset>
+    <div className="rw-setting-options">
+      <Button size="sm" type="submit" isDisabled={!enabled || !canSave || !dirty}>{text("Save server", "保存服务器")}</Button>
+      <Button size="sm" type="button" variant="secondary" isDisabled={!enabled || !canTest || (draft.source === "project" && (!editing || !draft.enabled))}
+        onPress={test}>{text("Test draft connection", "测试草稿连接")}</Button>
+      <Button size="sm" type="button" variant="secondary" onPress={cancel}>{text("Cancel", "取消")}</Button>
+    </div>
   </form>
 }

@@ -6,12 +6,12 @@ export type ScheduleText = (en: string, zh: string) => string
 export const browserTimeZone = Intl.DateTimeFormat().resolvedOptions().timeZone
 const maximum = 4_294_967_295
 
-export function ScheduleSelect<T extends string>({ label, value, options, onChange }: {
-  label: string; value: T; options: Array<{ id: T; label: string }>; onChange: (value: T) => void
+export function ScheduleSelect<T extends string>({ label, value, options, disabled, onChange }: {
+  label: string; value: T; options: Array<{ id: T; label: string }>; disabled?: boolean; onChange: (value: T) => void
 }) {
   return <div className="rw-select-field">
     <span>{label}</span>
-    <FieldSelect label={label} value={value} options={options.map(({ id, label }) => ({ value: id, label }))} onChange={onChange} />
+    <FieldSelect label={label} value={value} disabled={disabled} options={options.map(({ id, label }) => ({ value: id, label }))} onChange={onChange} />
   </div>
 }
 
@@ -40,8 +40,8 @@ function readPlan(initial: Schedule): Plan {
   }
 }
 
-export function SchedulePlan({ initial, text, onChange }: {
-  initial: Schedule; text: ScheduleText; onChange: (schedule: Schedule | undefined) => void
+export function SchedulePlan({ initial, text, disabled = false, onChange }: {
+  initial: Schedule; text: ScheduleText; disabled?: boolean; onChange: (schedule: Schedule | undefined) => void
 }) {
   const [plan, setPlan] = useState(() => readPlan(initial))
   const [error, setError] = useState("")
@@ -59,6 +59,12 @@ export function SchedulePlan({ initial, text, onChange }: {
         }
         onChange({ every_minutes })
       } else if (next.kind === "once") {
+        // A plan just switched to `once` has no time yet: it is unfinished
+        // rather than wrong, so it says nothing until a time is chosen.
+        if (!next.once && !next.instant) {
+          onChange(undefined)
+          return
+        }
         const date = new Date(next.instant || next.once)
         if (!next.instant) {
           if (!Number.isFinite(date.getTime()) || localMinute(date) !== next.once) {
@@ -99,7 +105,7 @@ export function SchedulePlan({ initial, text, onChange }: {
   const advanced = plan.kind === "interval" || plan.kind === "cron"
   return <section className="rw-settings-card rw-settings-fields rw-schedule-fields">
     <h2>{text("When to run", "运行计划")}</h2>
-    <ScheduleSelect<Plan["kind"]> label={text("Schedule type", "计划类型")} value={plan.kind}
+    <ScheduleSelect<Plan["kind"]> label={text("Schedule type", "计划类型")} value={plan.kind} disabled={disabled}
       options={[
         { id: "once", label: text("Once", "仅一次") },
         { id: "daily", label: text("Every day", "每天") },

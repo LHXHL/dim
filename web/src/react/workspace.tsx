@@ -118,6 +118,7 @@ export function WorkspaceApp() {
   const settingsIndex = route.kind === "settings" && route.page === "index"
   const settingsPage = route.kind === "settings" ? (route.page === "index" ? "appearance" : route.page) : undefined
   const settingsDirty = useRef(false)
+  const lastPathState = useRef<unknown>(null)
   const markSettingsDirty = useCallback((dirty: boolean) => { settingsDirty.current = dirty }, [])
   const confirmDiscard = useCallback(() => !settingsDirty.current || window.confirm(locale === "zh-CN"
     ? "放弃未保存的设置？" : "Discard unsaved settings?"), [locale])
@@ -137,6 +138,7 @@ export function WorkspaceApp() {
     if (replace) history.replaceState(state, "", path)
     else history.pushState(state, "", path)
     lastPath.current = path
+    lastPathState.current = state
     settingsDirty.current = false
   }
   const active = route.kind === "session" ? route.id : undefined
@@ -165,7 +167,7 @@ export function WorkspaceApp() {
   useEffect(() => {
     function restore() {
       if (!confirmDiscard()) {
-        history.pushState(null, "", lastPath.current)
+        history.pushState(lastPathState.current, "", lastPath.current)
         return
       }
       settingsDirty.current = false

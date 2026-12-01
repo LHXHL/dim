@@ -547,7 +547,7 @@ button:disabled { cursor: default; }
 .rw-select-option svg { visibility: hidden; color: var(--primary-ink); }
 .rw-select-option[data-selected] svg { visibility: visible; }
 .rw-setting-language input[type="search"] { background: var(--rw-panel); border: 1px solid var(--rw-line); border-radius: .5rem; min-width: 0; padding: .45rem; }
-.rw-settings-card p { color: var(--rw-muted); }
+.rw-settings-card p:not(.rw-error) { color: var(--rw-muted); }
 .rw-diagnostics-facts { display: grid; grid-template-columns: minmax(7rem, 1fr) 2fr; gap: .4rem .8rem; width: 100%; }
 .rw-diagnostics-facts dt { color: var(--rw-muted); }
 .rw-diagnostics-facts dd { overflow-wrap: anywhere; }
