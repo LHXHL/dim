@@ -736,7 +736,25 @@ pub(crate) async fn admit(
     if let Some(model) = &stage.model {
         args["model"] = serde_json::to_value(model).unwrap_or(Value::Null);
     }
-    let _admission = shared.admission.lock().await;
+    let run_deadline = crate::engine::run_deadline(&run, max_run_ms);
+    let launch_deadline = deadline.min(run_deadline);
+    let _admission = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            set_stopped(shared, run_id, &stage.id).await;
+            return;
+        }
+        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(launch_deadline)) => {
+            let reason = if run_deadline <= deadline {
+                "limit_exceeded: max_run_ms"
+            } else {
+                "limit_exceeded: max_stage_ms"
+            };
+            fail_stage(shared, run_id, &stage.id, reason).await;
+            return;
+        }
+        admission = shared.admission.lock() => admission,
+    };
     let fault_guard = shared.fault_lock.read().await;
     if shared.faulted() {
         drop(fault_guard);
@@ -757,13 +775,18 @@ pub(crate) async fn admit(
             return;
         }
         reply = tokio::time::timeout(
-            deadline.saturating_duration_since(std::time::Instant::now()),
+            launch_deadline.saturating_duration_since(std::time::Instant::now()),
             sessions(shared.sessions.as_ref(), "launch", args),
         ) => match reply {
             Ok(reply) => reply,
             Err(_) => {
                 drop(fault_guard);
-                fail_stage(shared, &id, &stage_id, "limit_exceeded: max_stage_ms").await;
+                let reason = if run_deadline <= deadline {
+                    "limit_exceeded: max_run_ms"
+                } else {
+                    "limit_exceeded: max_stage_ms"
+                };
+                fail_stage(shared, &id, &stage_id, reason).await;
                 return;
             }
         },
@@ -1014,17 +1037,26 @@ pub(crate) async fn execute(
                         return;
                     }
                 }
-                receipt = tokio::time::timeout_at(
-                    tokio::time::Instant::from_std(deliver_deadline),
-                    deliver(shared, &session_id, DEFAULT_BRANCH_ID, input.clone()),
-                )
-                .await
-                .unwrap_or_else(|_| {
-                    Err(WorkflowError::new(
-                        "limit_exceeded",
-                        "stage delivery reached its deadline",
-                    ))
-                });
+                if cancel.is_cancelled()
+                    || shared.paused()
+                    || std::time::Instant::now() >= run_deadline
+                    || std::time::Instant::now() >= deadline
+                {
+                    continue;
+                }
+                receipt = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => Err(WorkflowError::new("cancelled", "stage delivery was cancelled")),
+                    result = tokio::time::timeout_at(
+                        tokio::time::Instant::from_std(deliver_deadline),
+                        deliver(shared, &session_id, DEFAULT_BRANCH_ID, input.clone()),
+                    ) => result.unwrap_or_else(|_| {
+                        Err(WorkflowError::new(
+                            "limit_exceeded",
+                            "stage delivery reached its deadline",
+                        ))
+                    }),
+                };
                 sleep(POLL).await;
             }
             Err(error) => {
