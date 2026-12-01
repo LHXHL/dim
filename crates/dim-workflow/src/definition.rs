@@ -1307,6 +1307,7 @@ struct Budget {
     depth: usize,
     kind: BudgetKind,
     items: usize,
+    empty_items: usize,
     pairs: usize,
 }
 
@@ -1471,6 +1472,7 @@ fn scalar_budget(
         depth: 1,
         kind: BudgetKind::Scalar,
         items: 0,
+        empty_items: 0,
         pairs: 0,
     })
 }
@@ -1506,6 +1508,14 @@ fn frame_budget(frame: &Frame) -> Budget {
         },
         items: match frame.kind {
             FrameKind::Sequence => frame.entries.len(),
+            FrameKind::Mapping => 0,
+        },
+        empty_items: match frame.kind {
+            FrameKind::Sequence => frame
+                .entries
+                .iter()
+                .filter(|entry| entry.pairs == 0)
+                .count(),
             FrameKind::Mapping => 0,
         },
         pairs: match frame.kind {
