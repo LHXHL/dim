@@ -1533,11 +1533,14 @@ fn add_budget(
                         frame.key_is_merge = false;
                         match budget.kind {
                             BudgetKind::Mapping => {
-                                frame.pairs = frame.pairs.saturating_add(budget.pairs);
+                                let pairs = budget.pairs;
+                                frame.pairs = frame.pairs.saturating_add(pairs);
                                 frame.entries.push(Budget {
                                     nodes: budget.nodes.saturating_sub(1),
-                                    bytes: budget.bytes.saturating_sub(2),
-                                    depth: budget.depth,
+                                    bytes: budget
+                                        .bytes
+                                        .saturating_sub(2 + pairs + pairs.saturating_sub(1)),
+                                    depth: budget.depth.saturating_sub(1),
                                     ..budget
                                 });
                             }
@@ -1545,7 +1548,7 @@ fn add_budget(
                                 let items = budget.items;
                                 frame.pairs = frame.pairs.saturating_add(budget.pairs);
                                 frame.entries.push(Budget {
-                                    nodes: budget.nodes.saturating_sub(items),
+                                    nodes: budget.nodes.saturating_sub(items + 1),
                                     bytes: budget
                                         .bytes
                                         .saturating_sub(2 + items.saturating_sub(1) + 2 * items),
