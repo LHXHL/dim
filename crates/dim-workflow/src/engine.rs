@@ -155,6 +155,13 @@ pub async fn start(
     if shared.closing.is_cancelled() {
         return Err(WorkflowError::service_reloading());
     }
+    if request
+        .cancel
+        .as_ref()
+        .is_some_and(|cancel| cancel.is_cancelled())
+    {
+        return Err(WorkflowError::new("cancelled", "start was cancelled"));
+    }
     ensure_room(shared, &run).await?;
     let stored = run.clone();
     let closing = shared.closing.clone();

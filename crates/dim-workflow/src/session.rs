@@ -171,7 +171,13 @@ impl ToolHandler for WorkflowTool {
             let mut request = request;
             request.cancel = Some(cancel.clone());
             let reply = self.runs.call(request).await;
-            if self.closing.is_cancelled() && reply.is_err() {
+            if self.closing.is_cancelled()
+                && let Err(error) = &reply
+                && matches!(
+                    error.code.as_str(),
+                    "service_reloading" | "service_unavailable"
+                )
+            {
                 return Ok(ToolResult::error(UNLOADING_AFTER_CALL));
             }
             Ok(match reply {

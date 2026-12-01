@@ -612,7 +612,7 @@ async fn dispatch(
                     params: request.params,
                     report_to: request.report_to,
                     started_by: StartedBy::Management,
-                    cancel: None,
+                    cancel: Some(cancel.clone()),
                 },
             )
             .await
