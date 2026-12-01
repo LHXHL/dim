@@ -349,7 +349,7 @@ async fn drive(shared: std::sync::Arc<Shared>, run_id: &str, max_stages: usize) 
         let runs = match read_store(&shared).await {
             Ok(runs) => runs,
             Err(error) => {
-                shared.fail(error.message);
+                shared.fail(error.message).await;
                 return;
             }
         };
@@ -386,7 +386,7 @@ async fn drive(shared: std::sync::Arc<Shared>, run_id: &str, max_stages: usize) 
                     oversized.insert(stage.id.clone());
                 }
                 Err(error) => {
-                    shared.fail(error.message());
+                    shared.fail(error.message()).await;
                     return;
                 }
             }
@@ -417,7 +417,7 @@ async fn drive(shared: std::sync::Arc<Shared>, run_id: &str, max_stages: usize) 
             })
             .await
             {
-                shared.fail(error.message);
+                shared.fail(error.message).await;
             }
             break;
         }
@@ -461,7 +461,7 @@ async fn drive(shared: std::sync::Arc<Shared>, run_id: &str, max_stages: usize) 
             .map(failed)
             .unwrap_or(false),
         Err(error) => {
-            shared.fail(error.message);
+            shared.fail(error.message).await;
             return;
         }
     };
@@ -484,7 +484,7 @@ async fn drive(shared: std::sync::Arc<Shared>, run_id: &str, max_stages: usize) 
                 }
             }
             Err(error) => {
-                shared.fail(error.message);
+                shared.fail(error.message).await;
                 return;
             }
         }
@@ -532,7 +532,7 @@ async fn drive(shared: std::sync::Arc<Shared>, run_id: &str, max_stages: usize) 
     })
     .await
     {
-        shared.fail(error.message);
+        shared.fail(error.message).await;
         return;
     }
     if !shared.paused() {
@@ -570,7 +570,7 @@ async fn admit(shared: &Shared, run_id: &str, stage: &crate::definition::Stage, 
         Ok(Some(run)) => run,
         Ok(None) => return,
         Err(error) => {
-            shared.fail(error.message);
+            shared.fail(error.message).await;
             return;
         }
     };
@@ -648,7 +648,7 @@ async fn admit(shared: &Shared, run_id: &str, stage: &crate::definition::Stage, 
     })
     .await
     {
-        shared.fail(error.message);
+        shared.fail(error.message).await;
     }
 }
 
@@ -679,7 +679,7 @@ async fn fail_stage(shared: &Shared, run_id: &str, stage_id: &str, reason: &str)
     })
     .await
     {
-        shared.fail(error.message);
+        shared.fail(error.message).await;
     }
 }
 
@@ -687,7 +687,7 @@ async fn execute(shared: &Shared, run_id: &str, stage_id: &str, prompt: String) 
     let runs = match read_store(shared).await {
         Ok(runs) => runs,
         Err(error) => {
-            shared.fail(error.message);
+            shared.fail(error.message).await;
             return;
         }
     };
@@ -738,7 +738,7 @@ async fn execute(shared: &Shared, run_id: &str, stage_id: &str, prompt: String) 
     {
         Ok(accepted) => accepted,
         Err(error) => {
-            shared.fail(error.message);
+            shared.fail(error.message).await;
             return;
         }
     };
@@ -820,7 +820,7 @@ async fn execute(shared: &Shared, run_id: &str, stage_id: &str, prompt: String) 
     })
     .await
     {
-        shared.fail(error.message);
+        shared.fail(error.message).await;
         return;
     }
 
@@ -830,14 +830,14 @@ async fn execute(shared: &Shared, run_id: &str, stage_id: &str, prompt: String) 
     let mut token = match read_token(shared).await {
         Ok(token) => token,
         Err(error) => {
-            shared.fail(error.message);
+            shared.fail(error.message).await;
             return;
         }
     };
     let mut runs = match read_store(shared).await {
         Ok(runs) => runs,
         Err(error) => {
-            shared.fail(error.message);
+            shared.fail(error.message).await;
             return;
         }
     };
@@ -848,7 +848,7 @@ async fn execute(shared: &Shared, run_id: &str, stage_id: &str, prompt: String) 
         let complete = match history.read(shared).await {
             Ok(complete) => complete,
             Err(error) => {
-                shared.fail(error.message);
+                shared.fail(error.message).await;
                 return;
             }
         };
@@ -862,14 +862,14 @@ async fn execute(shared: &Shared, run_id: &str, stage_id: &str, prompt: String) 
                 match read_store(shared).await {
                     Ok(current) => runs = current,
                     Err(error) => {
-                        shared.fail(error.message);
+                        shared.fail(error.message).await;
                         return;
                     }
                 }
             }
             Ok(_) => {}
             Err(error) => {
-                shared.fail(error.message);
+                shared.fail(error.message).await;
                 return;
             }
         }
@@ -942,7 +942,7 @@ async fn persist_outcome(shared: &Shared, run_id: &str, stage_id: &str, history:
     })
     .await
     {
-        shared.fail(error.message);
+        shared.fail(error.message).await;
     }
 }
 
@@ -1032,7 +1032,7 @@ async fn set_stage(
     })
     .await
     {
-        shared.fail(error.message);
+        shared.fail(error.message).await;
     }
 }
 
@@ -1456,7 +1456,7 @@ pub async fn report(shared: &Shared, run_id: &str) {
         let runs = match read_store(shared).await {
             Ok(runs) => runs,
             Err(error) => {
-                shared.fail(error.message);
+                shared.fail(error.message).await;
                 return;
             }
         };
@@ -1481,7 +1481,7 @@ pub async fn report(shared: &Shared, run_id: &str) {
         })
         .await
         {
-            shared.fail(error.message);
+            shared.fail(error.message).await;
             return;
         }
         let input = InputMessageData {
@@ -1581,7 +1581,7 @@ async fn settle_report(shared: &Shared, run_id: &str, report: Report, message: &
     {
         Ok(()) => true,
         Err(error) => {
-            shared.fail(error.message);
+            shared.fail(error.message).await;
             false
         }
     }
@@ -1603,7 +1603,7 @@ async fn close_report_attempt(shared: &Shared, run_id: &str, code: &str) -> bool
     {
         Ok(()) => true,
         Err(error) => {
-            shared.fail(error.message);
+            shared.fail(error.message).await;
             false
         }
     }
@@ -1699,13 +1699,13 @@ fn truncate(text: &str, limit: usize) -> String {
 
 pub async fn retain(shared: &Shared) {
     if let Err(error) = read_token(shared).await {
-        shared.fail(error.message);
+        shared.fail(error.message).await;
         return;
     }
     let runs = match read_store(shared).await {
         Ok(runs) => runs,
         Err(error) => {
-            shared.fail(error.message);
+            shared.fail(error.message).await;
             return;
         }
     };
@@ -1778,7 +1778,7 @@ pub async fn retain(shared: &Shared) {
                     })
                     .await
                     {
-                        shared.fail(error.message);
+                        shared.fail(error.message).await;
                     }
                     ok = false;
                     break;
@@ -1802,7 +1802,7 @@ pub async fn retain(shared: &Shared) {
     })
     .await
     {
-        shared.fail(error.message);
+        shared.fail(error.message).await;
     }
 }
 

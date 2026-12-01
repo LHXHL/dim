@@ -165,6 +165,7 @@ pub struct Shared {
     pub closing: CancellationToken,
     pub tasks: TaskTracker,
     pub fault: std::sync::Mutex<Option<String>>,
+    pub fault_lock: tokio::sync::RwLock<()>,
     pub restoring: std::sync::atomic::AtomicBool,
 }
 
@@ -208,7 +209,8 @@ impl Shared {
         Ok(())
     }
 
-    pub fn fail(&self, error: impl Into<String>) {
+    pub async fn fail(&self, error: impl Into<String>) {
+        let _guard = self.fault_lock.write().await;
         let mut fault = self.fault.lock().expect("workflow fault");
         if fault.is_none() {
             *fault = Some(error.into());
@@ -398,6 +400,7 @@ impl DynPlugin for WorkflowPlugin {
                 closing: ctx.cancellation_token(),
                 tasks: TaskTracker::new(),
                 fault: std::sync::Mutex::new(None),
+                fault_lock: tokio::sync::RwLock::new(()),
                 restoring: std::sync::atomic::AtomicBool::new(true),
             });
             let cleanup = shared.clone();
@@ -537,7 +540,7 @@ pub async fn update_store<T: Send + 'static>(
         .await
         .map_err(WorkflowError::from)??;
     if let Err(error) = bump_token(shared).await {
-        shared.fail(error.message.clone());
+        shared.fail(error.message.clone()).await;
         return Err(error);
     }
     Ok(value)
