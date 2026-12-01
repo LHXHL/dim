@@ -10,6 +10,8 @@ import { markdownLinkPath } from "../features/chat/markdown-links"
 import { resolveToolDisplay } from "../features/chat/tool-display"
 import type { TranslationKey } from "../i18n/en"
 import type { TimelineRow } from "../projection"
+import { failureDetails, retryAnnouncement, retrySeconds, retryStatus } from "../failures"
+import type { ModelRetryProgress } from "../rpc/protocol"
 import { skillSegments } from "../skill-token"
 import { translate } from "./i18n"
 
@@ -50,10 +52,12 @@ type TimelineProps = {
   historyError: string
   loadEarlier: () => Promise<void>
   actions?: MessageActions
+  /** The model retry this line is waiting for, when one is due. */
+  retry?: ModelRetryProgress
   children: ReactNode
 }
 
-export function Timeline({ sessionId, rows, active, slot, earlier, loadingEarlier, historyError, loadEarlier, actions, children }: TimelineProps) {
+export function Timeline({ sessionId, rows, active, slot, earlier, loadingEarlier, historyError, loadEarlier, actions, retry, children }: TimelineProps) {
   const viewport = useRef<HTMLDivElement>(null)
   const historyBar = useRef<HTMLDivElement>(null)
   const [historyHeight, setHistoryHeight] = useState(0)
@@ -243,6 +247,7 @@ export function Timeline({ sessionId, rows, active, slot, earlier, loadingEarlie
             <ArrowDown size={15} aria-hidden="true" /><span>{newOutput ? "New messages · Return to latest" : "Return to latest"}</span>
           </Button>}
         </nav>}
+        {retry && <RetryBar retry={retry} />}
         {children}
       </div>
     </>
@@ -403,6 +408,19 @@ function MessageControls({ text, actions, user }: { text: string; actions?: Mess
   </div>
 }
 
+/** `Retrying 3/8 in 4 s · reason` while a model retry waits; a screen reader hears the attempt alone. */
+function RetryBar({ retry }: { retry: ModelRetryProgress }) {
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [])
+  return <p className="rw-notice rw-retry" role="status">
+    {retryStatus(retry, retrySeconds(retry.retryAtMs, now))}
+    <span className="rw-visually-hidden" aria-live="polite">{retryAnnouncement(retry)}</span>
+  </p>
+}
+
 function TranscriptRow({ row, sessionId, actions }: { row: TranscriptItem; sessionId: string; actions?: MessageActions }) {
   switch (row.kind) {
     case "user":
@@ -416,7 +434,13 @@ function TranscriptRow({ row, sessionId, actions }: { row: TranscriptItem; sessi
       <Markdown text={row.text} streaming={row.streaming} />
       {!row.streaming && <MessageControls text={row.text} actions={actions} />}
     </article>
-    case "error": return <p className="rw-error" role="alert">{row.text}</p>
+    case "error": return <div className="rw-error" role="alert">
+      <p>{row.text}</p>
+      {row.details && <details className="rw-failure-details">
+        <summary>{translate("failure.seeDetails")}</summary>
+        <ul>{failureDetails(row.details).map((line, index) => <li key={index}>{line}</li>)}</ul>
+      </details>}
+    </div>
     case "stopped": return <p className="rw-notice">Stopped</p>
     case "line": return <p className="rw-notice">{row.failed ? "Line failed" : "Line opened"} · {row.purpose}</p>
     case "line-ended": return <p className="rw-notice">Line ended</p>

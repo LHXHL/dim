@@ -56,6 +56,10 @@ export class RpcClient {
   private attempt = 0
   private connectedOnce = false
   private stopped = false
+  /** Whether a refusal is being classified, during which a new socket would race it. */
+  private diagnosing = false
+  /** A reconnect asked for while that classification was out. */
+  private reopenRequested = false
 
   constructor(private readonly handlers: ClientHandlers) {}
 
@@ -74,6 +78,9 @@ export class RpcClient {
   retryNow(): void {
     if (this.socket !== undefined || this.stopped) return
     clearTimeout(this.retry)
+    // A classification that is out would open its own socket when it returns:
+    // the request waits for it rather than racing it.
+    if (this.diagnosing) { this.reopenRequested = true; return }
     this.open()
   }
 
@@ -119,6 +126,7 @@ export class RpcClient {
   }
 
   private async handshake(): Promise<void> {
+    const socket = this.socket
     let hello: HelloResult
     try {
       hello = await this.call("hello", helloParams(true), readHello)
@@ -134,6 +142,9 @@ export class RpcClient {
         return
       }
     }
+    // A stop or a newer socket owns the connection by now: this reply describes
+    // one that is gone, and reporting it connected would resurrect it.
+    if (this.stopped || this.socket !== socket) return
     if (hello.protocolVersion !== PROTOCOL_VERSION) {
       this.stopped = true
       this.handlers.phase("version-mismatch")
@@ -164,13 +175,21 @@ export class RpcClient {
    * is retried.
    */
   private async diagnoseRefusal(): Promise<void> {
+    this.diagnosing = true
     let signedOut = false
     try {
       signedOut = (await fetch("/api/auth/session", { cache: "no-store" })).status === 401
     } catch {
       signedOut = false
+    } finally {
+      this.diagnosing = false
     }
     if (this.stopped) return
+    if (this.reopenRequested) {
+      this.reopenRequested = false
+      this.open()
+      return
+    }
     if (signedOut) {
       this.stopped = true
       this.handlers.phase("unauthenticated")
@@ -247,15 +266,24 @@ function rpcError(value: unknown): RpcError {
  * exchange may still be valid, and the socket reports when none is.
  */
 export async function exchangeBootstrapToken(): Promise<void> {
-  const token = new URLSearchParams(location.hash.slice(1)).get("bootstrap")
-  if (token === null) return
-  history.replaceState(history.state, "", `${location.pathname}${location.search}`)
-  try {
-    await fetch("/api/auth/exchange", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ token }),
-    })
-  } catch {
+  const exchange = async (): Promise<void> => {
+    const token = new URLSearchParams(location.hash.slice(1)).get("bootstrap")
+    if (token === null) return
+    let response: Response
+    try {
+      response = await fetch("/api/auth/exchange", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token }),
+      })
+    } catch {
+      return
+    }
+    // A token that did not buy a cookie stays in the address bar: a reload asks
+    // the entry again instead of leaving a page that looks signed in.
+    if (!response.ok) return
+    history.replaceState(history.state, "", `${location.pathname}${location.search}`)
   }
+  window.addEventListener("hashchange", () => { void exchange() })
+  await exchange()
 }

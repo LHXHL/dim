@@ -24,6 +24,8 @@ export type BranchView = {
   model: ModelId | undefined
   running: boolean
   stopping: boolean
+  /** The model retry this line is waiting for, when one is due. */
+  retry: ModelRetryProgress | undefined
   /** The messages the server still holds on this line, oldest first. */
   queued: readonly QueuedInput[]
   status: "loading" | "ready" | "failed"
@@ -164,6 +166,7 @@ function setStatus(channel: Channel, status: SessionView["status"]): void {
 export const useChatStore = defineStore("chat", () => {
   const views = shallowReactive<Record<string, SessionView>>({})
   const channels = new Map<string, Channel>()
+  let activeSession = ""
   let refreshTimer: ReturnType<typeof setTimeout> | undefined
 
   function client() {
@@ -224,9 +227,27 @@ export const useChatStore = defineStore("chat", () => {
     void sync(channel)
   }
 
-  /** Reattach and replace opened transcripts with bounded windows. */
+  /**
+   * Reattach and replace opened transcripts with bounded windows. The Session in
+   * view reads first, and the rest three at a time: one connection serves them
+   * all, and a tab that has opened many Sessions must not meet its limit.
+   */
   async function resync(): Promise<void> {
-    await Promise.all([...channels.values()].filter(channel => channel.view.status !== "closed").map(sync))
+    const open = [...channels.values()].filter(channel => channel.view.status !== "closed")
+    const viewing = open.findIndex(channel => channel.view.sessionId === activeSession)
+    if (viewing > 0) open.unshift(...open.splice(viewing, 1))
+    const first = open[0]
+    const rest = open.slice(1)
+    const worker = async () => {
+      for (let next = rest.shift(); next !== undefined; next = rest.shift()) await sync(next)
+    }
+    await Promise.all([...(first === undefined ? [] : [sync(first)]),
+      ...Array.from({ length: Math.min(3, rest.length) }, worker)])
+  }
+
+  /** Names the Session the page shows, which a reconnect reads first. */
+  function markActive(sessionId: string): void {
+    activeSession = sessionId
   }
 
   async function sync(channel: Channel): Promise<void> {
@@ -394,10 +415,8 @@ export const useChatStore = defineStore("chat", () => {
       const stream = channel.main
       const projection = stream.projection
       void consumeLive(channel, centre).catch(error => {
-        if (channel.main !== stream || stream.projection !== projection || !stream.done || closed(view)) return
-        stream.error = error instanceof Error ? error.message : String(error)
-        stream.syncing = true
-        changed(channel)
+        if (channel.main !== stream || stream.projection !== projection || !stream.done) return
+        failLive(channel, centre, error)
       })
       publish(channel)
       void pumpHistory(channel)
@@ -466,11 +485,7 @@ export const useChatStore = defineStore("chat", () => {
           // A failed centre is replaced by the retry's window: its events wait
           // there instead of being applied to a transcript that read replaces.
           // A side line's tab is not part of that read, so it keeps applying.
-          if (!(branchId === view.defaultBranchId && view.status === "failed")) void consumeLive(channel, branchId).catch(error => {
-            stream.error = error instanceof Error ? error.message : String(error)
-            stream.syncing = true
-            changed(channel)
-          })
+          if (!(branchId === view.defaultBranchId && view.status === "failed")) void consumeLive(channel, branchId).catch(error => failLive(channel, branchId, error))
         }
         break
       }
@@ -570,6 +585,25 @@ export const useChatStore = defineStore("chat", () => {
     const last = stream.queued[stream.queued.length - 1]
     if (last?.kind === "progress" && last.progress.requestId === progress.requestId) last.progress = progress
     else stream.queued.push({ kind: "progress", progress })
+  }
+
+  /**
+   * A stream that failed stops the line it reads. The centre says so and offers
+   * `retryCentre`; a side line says so on its own tab. A closed Session or a
+   * lost connection is not a failed read: both replace the stream themselves.
+   */
+  function failLive(channel: Channel, branchId: string, error: unknown): void {
+    if (error instanceof ConnectionLost || (error instanceof RpcError && error.appError === "session_closed")) return
+    const message = error instanceof Error ? error.message : String(error)
+    const branch = ensureBranch(channel, branchId)
+    branch.error = message
+    branch.syncing = true
+    const view = channel.view
+    if (branchId === view.defaultBranchId && !closed(view)) {
+      setStatus(channel, "failed")
+      view.error = message
+    }
+    changed(channel)
   }
 
   function consumeLive(channel: Channel, branchId: string): Promise<void> {
@@ -977,6 +1011,7 @@ export const useChatStore = defineStore("chat", () => {
         stopping: state.stopping,
         status: branch.error !== "" ? "failed" : branch.done ? "ready" : "loading",
         error: branch.error,
+        retry: branch.progress?.retry,
         lastTurnEnd: branch.projection.lastTurnEnd,
         earlier: branch.before !== undefined, loadingEarlier: branch.loadingEarlier, historyError: branch.historyError,
       }
@@ -1010,6 +1045,20 @@ export const useChatStore = defineStore("chat", () => {
 
   const uploadedImages = new WeakMap<File, Map<string, ReturnType<typeof readUploadedImage>>>()
 
+
+/** The server's own reason for a refused upload, when the reply carries one. */
+function uploadReason(body: string): string {
+  try {
+    const value: unknown = JSON.parse(body)
+    if (typeof value !== "object" || value === null) return ""
+    const record = value as Record<string, unknown>
+    const error = typeof record.error === "object" && record.error !== null ? record.error as Record<string, unknown> : undefined
+    const message = typeof error?.message === "string" ? error.message : typeof record.error === "string" ? record.error : typeof record.message === "string" ? record.message : ""
+    return message.trim() === "" ? "" : `: ${message.trim()}`
+  } catch {
+    return ""
+  }
+}
   async function upload(sessionId: string, file: Blob, name: string, image: boolean, progress?: (percent: number) => void): Promise<unknown> {
     const form = new FormData()
     form.append("file", file, name)
@@ -1025,7 +1074,7 @@ export const useChatStore = defineStore("chat", () => {
       request.onabort = () => reject(new Error("Attachment upload cancelled"))
       request.onload = () => {
         if (request.status < 200 || request.status >= 300) {
-          reject(new Error(`Attachment upload failed (${request.status})`))
+          reject(new Error(`Attachment upload failed (${request.status})${uploadReason(request.responseText)}`))
           return
         }
         try { resolve(JSON.parse(request.responseText)) }
@@ -1418,5 +1467,5 @@ export const useChatStore = defineStore("chat", () => {
     publish(channel)
   }
 
-  return { views, open, resync, receive, ensureLine, loadEarlier, retryLine, retryCentre, submit, stop, createLine, endLine, setDefaultBranch, respond, allowAlways, allowForSession, answerQuestion, compact, usage, fork, readLineGoal, writeGoal, startLoop, readLoops, stopLoop, setEffort, setPermission, loadToolMode, setToolMode, withdrawInput, searchFiles, sessionSkills, memberApproval, setModel }
+  return { views, open, resync, markActive, receive, ensureLine, loadEarlier, retryLine, retryCentre, submit, stop, createLine, endLine, setDefaultBranch, respond, allowAlways, allowForSession, answerQuestion, compact, usage, fork, readLineGoal, writeGoal, startLoop, readLoops, stopLoop, setEffort, setPermission, loadToolMode, setToolMode, withdrawInput, searchFiles, sessionSkills, memberApproval, setModel }
 })

@@ -31,6 +31,7 @@ import { readBranches } from "../rpc/read"
 import { SkillSettings } from "./skill-settings"
 import { ScheduledSettings, type SchedulePage } from "./scheduled-settings"
 import { Timeline } from "./timeline"
+import { ToastRegion } from "./toast-region"
 
 const archive = useArchiveStore()
 const ui = useUiStore()
@@ -193,7 +194,9 @@ export function WorkspaceApp() {
   }, [confirmDiscard])
 
   useEffect(() => {
-    if (phase === "connected" && active !== undefined) chat.open(active)
+    if (active === undefined) return
+    chat.markActive(active)
+    if (phase === "connected") chat.open(active)
   }, [active, phase])
 
   useEffect(() => {
@@ -427,8 +430,16 @@ export function WorkspaceApp() {
           </Drawer>
           <Button className="rw-show-sidebar" size="sm" variant="tertiary" isIconOnly aria-label="Show workspace sidebar" onPress={() => { ui.sidebarCollapsed = false }}><Menu size={18} /></Button>
           {selectedTitle && <h1 className="rw-workspace-title" title={selectedTitle}>{selectedTitle}</h1>}
+          {phase !== "connected" && <div className="rw-connection" role="status">
+            <span>{phase === "reconnecting"
+              ? text("Reconnecting…", "正在重连……")
+              : phase === "connecting" ? text("Connecting…", "正在连接……") : text("Disconnected", "已断开")}</span>
+            {phase !== "connecting" && <Button size="sm" variant="tertiary"
+              onPress={() => connection.client.retryNow()}>{text("Reconnect now", "立即重连")}</Button>}
+          </div>}
           {newSessionButton}
         </header>
+        <ToastRegion />
         <div className="rw-panes">
           {route.kind === "new" && <NewSession key={route.cwd ?? ""} preferredWorkspace={route.cwd} workspaces={workspaces.map(({ cwd }) => cwd)} enabled={phase === "connected"} onCreated={select} />}
           {route.kind === "settings" && <div className="rw-settings-layout" data-index={settingsIndex}>
@@ -654,7 +665,7 @@ function BranchConversation({ session, branchId, active, memberReadOnly, slot, c
   }
 
   return <><Timeline sessionId={session.sessionId} active={active} slot={slot} rows={branch?.rows ?? []} earlier={branch?.earlier ?? false}
-    loadingEarlier={branch?.loadingEarlier ?? false} historyError={branch?.historyError ?? ""}
+    loadingEarlier={branch?.loadingEarlier ?? false} historyError={branch?.historyError ?? ""} retry={branch?.retry}
     actions={{
       quote: canCompose ? (text) => composer.current?.quote(text) : undefined,
       branch: canBranch
@@ -665,7 +676,8 @@ function BranchConversation({ session, branchId, active, memberReadOnly, slot, c
     {(branch === undefined || branch.status === "loading") && <p role="status">Loading conversation…</p>}
     {branch?.status === "failed" && <>
       <p className="rw-error" role="alert">{branch.error}</p>
-      <Button size="sm" variant="tertiary" onPress={() => isDefault ? chat.retryCentre(session.sessionId) : chat.retryLine(session.sessionId, branchId)}>
+      <Button size="sm" variant="tertiary" isDisabled={!connected}
+        onPress={() => isDefault ? chat.retryCentre(session.sessionId) : chat.retryLine(session.sessionId, branchId)}>
         Retry loading line
       </Button>
     </>}

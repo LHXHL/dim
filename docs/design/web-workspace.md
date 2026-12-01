@@ -170,6 +170,12 @@ fallback. Title metadata from `session.summaries` and SessionStore title notices
 is reconciled by `titleRevision`, including explicit clears; an older directory
 reply cannot replace a newer title. After reconnect, re-attach before reading
 the directory, following the [Session notice window](appserver/session-notices.md#5-rpc-forwarding).
+The Session in view reattaches first and the rest follow a few at a time: one
+connection serves every Session this tab has opened, and a tab that visited many
+of them must not meet its concurrency limit. A connection that is not up says so
+in the workspace header, with its own `Reconnect now`, so a collapsed sidebar or
+a phone never hides it, and a protocol error the connection rejects arrives as a
+toast rather than the console alone.
 
 Opening a Session by ID can still show its history. A Session with a known parent
 links to that parent.
@@ -1292,7 +1298,9 @@ when older history arrives. Incoming output follows the end while the reader
 is there. When the reader scrolls away, a jump-to-latest action becomes
 available. It returns to the end and resumes following. Expansion and switches
 between branches of the current Session preserve the reader's position. The outline, execution summary,
-and jump action are all keyboard accessible. The extension menu opens a panel
+and jump action are all keyboard accessible. A model retry in flight shows the
+attempt it waits for and its countdown, and the words behind a failure are one
+control away instead of lost. The extension menu opens a panel
 beside the conversation and follows the [extension binding contract](client-ui-extensions.md).
 Its panel is dismissed by Escape, and a directory that failed to read offers
 Retry where it says so; a panel that declares methods is only offered where the

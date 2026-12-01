@@ -318,7 +318,6 @@ export function Composer({ session, connected, branchId, readOnly = false, actio
           aria-label={translate("queue.removeNumber", { number: index + 1 })} onPress={() => withdraw(input, false)}>{translate("queue.remove")}</Button>
       </li>)}
     </ul>}
-    {branch?.error && <p className="rw-error" role="alert">{branch.error}</p>}
     {(error || failure) && <p className="rw-error" role="alert">{error || failure}</p>}
     {notice && <p className="rw-command-result" role="status">{notice}</p>}
     {branch?.running && destination && <p className="rw-muted" role="status">{translate(destination.mode === "steer" ? "composer.sentIntoRun" : "composer.heldForNextTurn")}</p>}

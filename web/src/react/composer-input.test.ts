@@ -14,7 +14,7 @@ beforeAll(() => { HTMLElement.prototype.scrollIntoView = () => {} })
 afterAll(() => { HTMLElement.prototype.scrollIntoView = scrollIntoView })
 
 function sessionOf(id: string, methods: string[] = []): SessionView {
-  const line: BranchView = { status: "ready", rows: [], queued: [], running: false, stopping: false,
+  const line: BranchView = { status: "ready", rows: [], queued: [], running: false, stopping: false, retry: undefined,
     error: "", model: undefined, lastTurnEnd: undefined, earlier: false, loadingEarlier: false, historyError: "" }
   return { ...line, sessionId: id, defaultBranchId: "main", lines: [], branches: {}, retry: undefined,
     sessionRunning: false, methods, approvals: [], questions: [], delegationRevision: 0,
