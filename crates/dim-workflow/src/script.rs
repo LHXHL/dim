@@ -38,17 +38,17 @@ const FACTORY: &str = r#"
       }
       pending += 1;
       try {
-      if (request && typeof request.prompt === "string" && request.prompt.length > 32 * 1024) {
-        const error = new Error("stage prompt exceeds 32 KiB");
-        error.code = "prompt_too_large";
-        throw error;
-      }
-      const requestText = JSON.stringify(request ?? {});
-      if (requestText.length > 256 * 1024) {
-        const error = new Error("stage request exceeds 256 KiB");
-        error.code = "prompt_too_large";
-        throw error;
-      }
+        if (request && typeof request.prompt === "string" && request.prompt.length > 32 * 1024) {
+          const error = new Error("stage prompt exceeds 32 KiB");
+          error.code = "prompt_too_large";
+          throw error;
+        }
+        const requestText = JSON.stringify(request ?? {});
+        if (requestText.length > 256 * 1024) {
+          const error = new Error("stage request exceeds 256 KiB");
+          error.code = "prompt_too_large";
+          throw error;
+        }
         const text = await __host.stage(requestText);
         const value = JSON.parse(text);
         if (!value.ok) {

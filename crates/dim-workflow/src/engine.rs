@@ -938,17 +938,19 @@ pub(crate) async fn execute(
         handover: None,
     };
     let deliver_deadline = deadline.min(run_deadline);
-    let mut receipt = tokio::time::timeout_at(
-        tokio::time::Instant::from_std(deliver_deadline),
-        deliver(shared, &session_id, DEFAULT_BRANCH_ID, input.clone()),
-    )
-    .await
-    .unwrap_or_else(|_| {
-        Err(WorkflowError::new(
-            "limit_exceeded",
-            "stage delivery reached its deadline",
-        ))
-    });
+    let mut receipt = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(WorkflowError::new("cancelled", "stage delivery was cancelled")),
+        result = tokio::time::timeout_at(
+            tokio::time::Instant::from_std(deliver_deadline),
+            deliver(shared, &session_id, DEFAULT_BRANCH_ID, input.clone()),
+        ) => result.unwrap_or_else(|_| {
+            Err(WorkflowError::new(
+                "limit_exceeded",
+                "stage delivery reached its deadline",
+            ))
+        }),
+    };
     let input_id;
     loop {
         if let Ok(answer) = &receipt {
