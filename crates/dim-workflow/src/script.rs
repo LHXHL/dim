@@ -29,14 +29,29 @@ const MAX_ERROR_BYTES: usize = 4 * 1024;
 const FACTORY: &str = r#"
 (function(__host) {
   let pending = 0;
+  const waiting = [];
+  const acquire = async () => {
+    if (pending < 16) {
+      pending += 1;
+      return;
+    }
+    await new Promise((resolve) => waiting.push(resolve));
+  };
+  const release = () => {
+    const next = waiting.shift();
+    if (next) {
+      next();
+    } else {
+      pending -= 1;
+    }
+  };
   return {
     stage: async (request) => {
       if (pending >= 16) {
-        const error = new Error("too many pending stage calls");
-        error.code = "limit_exceeded: max_outstanding_host_calls";
-        throw error;
+        await acquire();
+      } else {
+        pending += 1;
       }
-      pending += 1;
       try {
         if (request && typeof request.prompt === "string" && request.prompt.length > 32 * 1024) {
           const error = new Error("stage prompt exceeds 32 KiB");
@@ -58,7 +73,7 @@ const FACTORY: &str = r#"
         }
         return value.value;
       } finally {
-        pending -= 1;
+        release();
       }
     },
   };
