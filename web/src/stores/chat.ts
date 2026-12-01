@@ -299,7 +299,7 @@ export const useChatStore = defineStore("chat", () => {
         if (directory.defaultBranchId !== view.defaultBranchId) centre(channel, directory.defaultBranchId)
       }
       for (const entry of directory.branches) {
-        if (entry.branchId === ROOT_BRANCH_ID || entry.branchId === view.defaultBranchId) continue
+        if (entry.branchId === view.defaultBranchId) continue
         const branch = ensureBranch(channel, entry.branchId)
         if (!branch.opened) {
           const asks = await pendingQuestions(channel, entry.branchId, entry.head)
