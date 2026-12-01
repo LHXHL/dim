@@ -202,7 +202,7 @@ pub async fn start(
         drive(owner, &id, max_stages).await;
     }) {
         let id = run.run_id.clone();
-        update_store(shared, move |store| {
+        if let Err(error) = update_store(shared, move |store| {
             let run = store
                 .runs
                 .iter_mut()
@@ -217,7 +217,16 @@ pub async fn start(
             finish(run, RunState::Interrupted);
             Ok(())
         })
-        .await?;
+        .await
+        {
+            return Err(WorkflowError::new(
+                "storage_failure",
+                format!(
+                    "run {} was admitted but its settlement failed: {}",
+                    run.run_id, error.message
+                ),
+            ));
+        }
         let runs = read_store(shared).await?;
         return Ok(need(&runs, &run.run_id, None)?.clone());
     }
@@ -649,8 +658,8 @@ async fn fail_stage(shared: &Shared, run_id: &str, stage_id: &str, reason: &str)
             .find(|stage| stage.id == stage_id)
             .ok_or_else(|| WorkflowError::new("invalid_data", "stage is missing"))?;
         if stopping {
-            stage.state = StageState::Stopped;
-            stage.reason = None;
+            stage.state = StageState::Lost;
+            stage.reason = Some(bounded_encoded(&reason, MAX_STAGE_REASON_BYTES));
         } else {
             stage.state = StageState::Failed;
             stage.reason = Some(bounded_encoded(&reason, MAX_STAGE_REASON_BYTES));
