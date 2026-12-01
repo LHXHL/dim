@@ -936,6 +936,10 @@ pub(crate) async fn execute(
     let mut receipt = deliver(shared, &session_id, DEFAULT_BRANCH_ID, input.clone()).await;
     let input_id;
     loop {
+        if let Ok(answer) = &receipt {
+            input_id = Some(answer.input_id.clone());
+            break;
+        }
         if cancel.is_cancelled() {
             set_stopped(shared, run_id, stage_id).await;
             return;
