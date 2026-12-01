@@ -38,10 +38,12 @@ pub async fn restore(
 ) -> Result<Vec<String>, WorkflowError> {
     let mut store = runs;
     let mut pending = Vec::new();
+    let mut interrupted = false;
     for run in &mut store.runs {
         if run.state.is_terminal() {
             continue;
         }
+        interrupted = true;
         for stage in &mut run.stages {
             match stage.state {
                 StageState::Launching | StageState::Running => {
@@ -59,11 +61,13 @@ pub async fn restore(
             pending.push(run.run_id.clone());
         }
     }
-    update_store(shared, move |current| {
-        *current = store;
-        Ok(())
-    })
-    .await?;
+    if interrupted {
+        update_store(shared, move |current| {
+            *current = store;
+            Ok(())
+        })
+        .await?;
+    }
     Ok(pending)
 }
 
@@ -1441,7 +1445,7 @@ pub async fn report(shared: &Shared, run_id: &str) {
                 }
             }
             Err(error) if publication_unknown(&error.code) => {
-                if !record_report_unknown(shared, run_id, &error.code).await {
+                if !close_report_attempt(shared, run_id, &error.code).await {
                     return;
                 }
                 true
@@ -1497,31 +1501,6 @@ pub async fn report(shared: &Shared, run_id: &str) {
             return;
         }
         sleep(POLL).await;
-    }
-}
-
-async fn record_report_unknown(shared: &Shared, run_id: &str, code: &str) -> bool {
-    let id = run_id.to_string();
-    let code = code.to_string();
-    match update_store(shared, move |store| {
-        let run = store
-            .runs
-            .iter_mut()
-            .find(|run| run.run_id == id)
-            .ok_or_else(WorkflowError::run_not_found)?;
-        if let Report::Pending { attempt_open, .. } = &mut run.report {
-            *attempt_open = true;
-        }
-        log(run, &format!("Report attempt outcome unknown: {code}"));
-        Ok(())
-    })
-    .await
-    {
-        Ok(()) => true,
-        Err(error) => {
-            shared.fail(error.message);
-            false
-        }
     }
 }
 

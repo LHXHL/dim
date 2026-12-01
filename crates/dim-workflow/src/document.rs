@@ -53,6 +53,17 @@ fn default_max_concurrent_stages() -> u32 {
 /// The declared source the owner registers. It is the same `workflow` source
 /// the protected `settings.read`/`settings.update` clients use, with
 /// `projectEnabled` user-only; Workflow decodes each definition at use time.
+/// The typed reader's admission rule: a Settings write is accepted only
+/// when the document decodes into the current struct and validates.
+pub fn check(value: &serde_json::Value) -> Result<(), &'static str> {
+    let document: WorkflowDocument = serde_json::from_value(value.clone())
+        .map_err(|_| "the workflow document does not match its typed shape")?;
+    document
+        .validate()
+        .map_err(|_| "the workflow document failed validation")?;
+    Ok(())
+}
+
 pub fn declaration() -> SourceDeclaration {
     SourceDeclaration {
         source: WorkflowDocument::NAMESPACE.into(),

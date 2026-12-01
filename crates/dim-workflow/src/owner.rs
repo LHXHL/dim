@@ -365,7 +365,11 @@ impl DynPlugin for WorkflowPlugin {
             let methods = ctx.require_at(&self.methods)?;
             let sessions = ctx.require_at(&self.sessions)?;
             let parts = ctx.require_at(&self.parts)?;
-            settings.register(ctx, crate::document::declaration())?;
+            settings.register_checked(
+                ctx,
+                crate::document::declaration(),
+                crate::document::check,
+            )?;
             let catalog = Catalog::new(settings, workflow_files, ctx.clone());
             let shared = Arc::new(Shared {
                 ctx: ctx.clone(),

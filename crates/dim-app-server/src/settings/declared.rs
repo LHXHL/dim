@@ -355,6 +355,17 @@ impl Settings {
         self.0.register_declared(owner, declaration)
     }
 
+    /// Registers a declared source with its typed reader's admission check.
+    pub fn register_checked(
+        &self,
+        owner: &Ctx,
+        declaration: SourceDeclaration,
+        check: DocumentCheck,
+    ) -> rutis::Result<()> {
+        self.0
+            .register_declared_checked(owner, declaration, Some(check))
+    }
+
     /// Reads a declared source, using its defaults when no document exists.
     pub async fn read(
         &self,

@@ -225,8 +225,14 @@ impl Catalog {
     /// Saves one definition. A user save replaces the entry in the user
     /// document; a project save writes `<cwd>/.dimcode/workflows/<name>.yaml`.
     pub async fn save(&self, request: SaveRequest) -> Result<String, CatalogError> {
-        let definition =
-            Definition::decode_value(request.document).map_err(CatalogError::definition)?;
+        let definition = match (request.source, &request.document) {
+            (DefinitionSource::Project, Value::String(text)) => {
+                Definition::decode_yaml(text.as_bytes()).map_err(CatalogError::definition)?
+            }
+            (_, document) => {
+                Definition::decode_value(document.clone()).map_err(CatalogError::definition)?
+            }
+        };
         let issues = definition.issues();
         if !issues.is_empty() {
             return Err(CatalogError::definition(
