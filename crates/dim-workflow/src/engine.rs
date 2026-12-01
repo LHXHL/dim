@@ -124,6 +124,7 @@ pub async fn start(
                 input_event_id: None,
                 result_text: None,
                 reason: None,
+                legacy: false,
             })
         })
         .collect();

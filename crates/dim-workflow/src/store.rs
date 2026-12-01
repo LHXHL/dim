@@ -207,6 +207,8 @@ pub struct Stage {
     pub result_text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub legacy: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -555,7 +557,7 @@ impl Run {
                 ));
             }
             if let Some(text) = &stage.result_text {
-                if !check_result_size {
+                if !check_result_size || stage.legacy {
                     continue;
                 }
                 let bytes = committed_bytes(text);
@@ -722,7 +724,14 @@ impl RunV2 {
             created_at: self.created_at,
             ended_at: self.ended_at,
             state: self.state,
-            stages: self.stages,
+            stages: self
+                .stages
+                .into_iter()
+                .map(|mut stage| {
+                    stage.legacy = true;
+                    stage
+                })
+                .collect(),
             log: self.log,
             report: self.report,
             result_text: None,
@@ -803,6 +812,7 @@ mod tests {
                 input_event_id: None,
                 result_text: state.is_terminal().then(|| "ok".into()),
                 reason: None,
+                legacy: false,
             }],
             log: Vec::new(),
             report,
