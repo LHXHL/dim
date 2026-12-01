@@ -10,7 +10,9 @@ import { appearance, connection } from "./stores"
 const root = document.getElementById("app")
 if (root === null) throw new Error("Missing workspace root")
 
-void Promise.all([exchangeBootstrapToken(), setAppLocale(appearance.language || navigator.language)]).then(() => {
+const loadLocale = () => setAppLocale(appearance.language || navigator.language).catch(() => setAppLocale("en"))
+
+void Promise.all([exchangeBootstrapToken(), loadLocale()]).then(() => {
   connection.client.start()
   createRoot(root).render(<WorkspaceApp />)
 })

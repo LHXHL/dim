@@ -1,3 +1,4 @@
+import { appLocale } from "./i18n"
 import { Button, ComboBox, Input, Label, ListBox } from "@heroui/react"
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react"
 import { RpcError } from "../rpc/client"
@@ -14,12 +15,12 @@ const readOnline = () => connection.phase === "connected"
 const readWorkspaces = () => sessions.workspaces
 const readLastCwd = () => sessions.byId.get(useUiStore().lastSessionId ?? "")?.cwd
 const rejectedWrites = ["schedule_conflict", "schedule_invalid", "schedule_not_found", "unknown_method", "service_reloading", "service_unavailable", "invalid_params"]
-const timestamp = (value?: string) => value ? new Date(value).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : "—"
+const timestamp = (value?: string) => value ? new Date(value).toLocaleString(appLocale.value, { dateStyle: "medium", timeStyle: "short" }) : "—"
 const workspaceOf = (target: Target) => target.kind === "launch" ? target.cwd : ""
 const errorMessage = (cause: unknown) => cause instanceof Error ? cause.message : String(cause)
 
 function scheduleLabel(schedule: Schedule, text: ScheduleText) {
-  if ("every_minutes" in schedule) return text(`Every ${schedule.every_minutes} minutes`, `每隔 ${schedule.every_minutes} 分钟`)
+  if ("every_minutes" in schedule) return text(schedule.every_minutes === 1 ? "Every minute" : `Every ${schedule.every_minutes} minutes`, `每隔 ${schedule.every_minutes} 分钟`)
   if ("at" in schedule) return `${text("Once", "仅一次")} · ${timestamp(schedule.at)}`
   const daily = /^(\d{1,2}) (\d{1,2}) \* \* \*$/.exec(schedule.cron)
   const label = daily

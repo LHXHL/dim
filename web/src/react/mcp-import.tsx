@@ -68,7 +68,7 @@ export function McpImport({ cwd, text, disabled, permitted, operate, refresh }: 
       setPreview(undefined)
       const count = resolutions.filter(({ action }) => action !== "skip").length
       setNotice(text(
-        `Import applied to ${count} selected entries. New and replaced entries start disabled.`,
+        `Import applied to ${count} selected ${count === 1 ? "entry" : "entries"}. New and replaced entries start disabled.`,
         `已应用 ${count} 项导入选择。新增和替换的条目默认禁用。`,
       ))
       await refresh()
@@ -134,7 +134,7 @@ export function McpImport({ cwd, text, disabled, permitted, operate, refresh }: 
           <h3>{entry.id} · {entry.status}{entry.transport && ` · ${entry.transport}`}</h3>
           {entry.changes.length > 0 && <p>{text("Changed fields", "变更字段")} · {entry.changes.map(({ field, kind }) => `${field} (${kind})`).join(", ")}</p>}
           {entry.unsupported.length > 0 && <p>{text("Unsupported fields", "不支持的字段")} · {entry.unsupported.map(({ field, effect }) => `${field} (${effect})`).join(", ")}</p>}
-          {entry.omitted > 0 && <p>{text(`${entry.omitted} more field names omitted.`, `另有 ${entry.omitted} 个字段名未列出。`)}</p>}
+          {entry.omitted > 0 && <p>{text(`${entry.omitted} more field ${entry.omitted === 1 ? "name" : "names"} omitted.`, `另有 ${entry.omitted} 个字段名未列出。`)}</p>}
           {entry.error && <p className="rw-error">{entry.error}</p>}
           {entry.status === "invalid" ? <p>{text("This entry can only be skipped.", "此条目只能跳过。")}</p> : <>
             <div className="rw-select-field">{text("Import action", "导入操作")}

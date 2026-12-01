@@ -1,3 +1,4 @@
+import { appLocale } from "./i18n"
 import { FieldSelect } from "./field-select"
 import { Button } from "@heroui/react"
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react"
@@ -206,7 +207,7 @@ export function ProviderAuth({ provider, text, onFinished, onDirty }: {
     </> : <>
       <p role="status">{text("Waiting for authorization…", "等待授权…")}</p>
       {attempt.userCode && <code>{attempt.userCode}</code>}
-      <p>{text("Expires", "过期时间")} · {new Date(attempt.expiresAt).toLocaleTimeString()}</p>
+      <p>{text("Expires", "过期时间")} · {new Date(attempt.expiresAt).toLocaleTimeString(appLocale.value)}</p>
       {url && <div className="rw-setting-options">
         <a className="rw-settings-link" href={url} target="_blank" rel="noopener noreferrer">{text("Open authorization page", "打开授权页面")}</a>
         <Button size="sm" type="button" variant="secondary" onPress={async () => {

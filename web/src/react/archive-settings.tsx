@@ -146,7 +146,7 @@ export function ArchiveSettings({ openSession }: { openSession: (id: string) => 
         </div>
       </li>)}
     </ul>
-    {missing.length > 0 && <p>{text(`${missing.length} unavailable archive markers.`, `${missing.length} 个归档标记不可用。`)} <Button size="sm" variant="tertiary" isDisabled={busy}
+    {missing.length > 0 && <p>{text(`${missing.length} unavailable archive ${missing.length === 1 ? "marker" : "markers"}.`, `${missing.length} 个归档标记不可用。`)} <Button size="sm" variant="tertiary" isDisabled={busy}
       onPress={() => { if (!archive.drop(missing)) setError(storageError) }}>{text("Remove markers", "移除不可用标记")}</Button></p>}
     {deletable.length > 1 && <Button size="sm" variant="danger-soft" isDisabled={busy || !canDelete}
       onPress={() => { void deleteRows(deletable) }}>{text(`Delete ${deletable.length} matching archived sessions`, `删除 ${deletable.length} 个匹配的已归档会话`)}</Button>}

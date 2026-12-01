@@ -239,7 +239,7 @@ export function ProviderConnection({ provider, drivers, online, text, onDirty, o
     </fieldset>
     {error && <p role="alert" className="rw-error">{error}</p>}
     {conflict && <Button size="sm" type="button" variant="secondary" isDisabled={!online || busy} onPress={onReload}>{text("Reload provider", "重新加载供应商")}</Button>}
-    {probed && <p role="status">{text(`Connection test found ${probed.length} models.`, `连接测试找到 ${probed.length} 个模型。`)}</p>}
+    {probed && <p role="status">{text(`Connection test found ${probed.length} ${probed.length === 1 ? "model" : "models"}.`, `连接测试找到 ${probed.length} 个模型。`)}</p>}
     <div className="rw-setting-options">
       <Button size="sm" type="button" variant="secondary" isDisabled={busy} onPress={onCancel}>{text("Cancel", "取消")}</Button>
       {!managed && connection.supports("provider.probe") && <Button size="sm" type="button" variant="secondary"

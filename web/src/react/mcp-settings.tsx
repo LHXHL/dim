@@ -1,3 +1,4 @@
+import { appLocale } from "./i18n"
 import { FieldSelect } from "./field-select"
 import { Button } from "@heroui/react"
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react"
@@ -334,7 +335,7 @@ export function McpSettings({ text, detail, onDirty }: {
       <h2>{inspection.server.id} · {text("Details", "详情")}</h2>
       <p>{inspection.server.source} · {inspection.result.configuration.type}</p>
       {inspection.result.configuration.type === "stdio" ? <>
-        <p><code>{inspection.result.configuration.command}</code> · {inspection.result.configuration.argsCount} {text("stored arguments", "个已存参数")}</p>
+        <p><code>{inspection.result.configuration.command}</code> · {inspection.result.configuration.argsCount} {text(inspection.result.configuration.argsCount === 1 ? "stored argument" : "stored arguments", "个已存参数")}</p>
         <p>{text("Working directory", "工作目录")} · {inspection.result.configuration.cwd || text("Daemon directory", "守护进程目录")}</p>
         <p>{text("Environment names", "环境变量名")} · {inspection.result.configuration.envNames.join(", ") || "—"}</p>
       </> : <>
@@ -376,7 +377,7 @@ export function McpSettings({ text, detail, onDirty }: {
     {authorization && <form className="rw-settings-card rw-settings-fields" autoComplete="off" onSubmit={(event) => { event.preventDefault(); finishAuth(false) }}>
       <h2>{text("Authorize MCP", "授权 MCP")} · {authorization.server}</h2>
       <p>{text("Callback", "回调")} · <code>{authorization.redirectUri}</code></p>
-      <p>{text("Expires", "过期时间")} · {new Date(authorization.expiresAt).toLocaleString()}</p>
+      <p>{text("Expires", "过期时间")} · {new Date(authorization.expiresAt).toLocaleString(appLocale.value)}</p>
       <a className="rw-settings-link" href={authorization.authorizationUrl} target="_blank" rel="noopener noreferrer">{text("Open authorization page", "打开授权页面")}</a>
       <label>{text("Full callback URL", "完整回调 URL")}
         <input type="password" autoComplete="new-password" required value={callback} disabled={busy} onChange={(event) => setCallback(event.target.value)} />

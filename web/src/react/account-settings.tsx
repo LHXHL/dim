@@ -1,3 +1,4 @@
+import { appLocale } from "./i18n"
 import { Button } from "@heroui/react"
 import { useEffect, useRef, useState } from "react"
 import { copyText } from "../clipboard"
@@ -14,7 +15,7 @@ const providerErrorId = "dimcode-api-oauth"
 type Text = (en: string, zh: string) => string
 type Reset = { providerId: string; subscriptionId: number; resetType: "window" | "monthly_full"; idempotencyKey: string }
 type Meter = { id: string; label: string; used?: number; total?: number; remaining?: number; unlimited?: boolean; expires?: string; unit?: string }
-const formatTime = (value: string) => new Date(value).toLocaleString()
+const formatTime = (value: string) => new Date(value).toLocaleString(appLocale.value)
 const errorMessage = (cause: unknown) => cause instanceof Error ? cause.message : String(cause)
 
 export function AccountSettings({ text, onDirty }: { text: Text; onDirty: (dirty: boolean) => void }) {

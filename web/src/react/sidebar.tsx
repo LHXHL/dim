@@ -168,7 +168,7 @@ function SessionGroup({ workspace, rows, active, searching, phase, expandedSessi
       </button>
       <button type="button" className="rw-sidebar-icon" aria-label={translate("sidebar.newInWorkspace", { name: workspace.name })}
         onClick={() => newSession(workspace.cwd)}><Plus size={15} aria-hidden="true" /></button>
-      {!open && <button type="button" className="rw-group-count" aria-label={`Expand ${workspace.name}, ${rows.length} sessions`}
+      {!open && <button type="button" className="rw-group-count" aria-label={`Expand ${workspace.name}, ${rows.length} ${rows.length === 1 ? "session" : "sessions"}`}
         aria-controls={listId} aria-expanded={false} onClick={() => ui.toggleWorkspace(workspace.cwd)}>{rows.length}</button>}
     </div>
     <div id={listId} className="rw-session-slide" data-open={open} inert={!open}>
