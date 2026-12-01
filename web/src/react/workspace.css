@@ -272,8 +272,20 @@ button:disabled { cursor: default; }
   background: transparent;
   padding: .65rem .85rem;
 }
+.rw-markdown [data-streamdown="table-wrapper"] {
+  padding: 0;
+  border: 1px solid var(--rw-line);
+  border-radius: .65rem;
+  background: var(--rw-paper);
+  --color-border: var(--rw-line);
+}
+.rw-markdown [data-streamdown="table-wrapper"] > div:has(> table) { border: 0; border-radius: inherit; background: transparent; }
+.rw-markdown [data-streamdown="table-header"] { background: var(--rw-wash); }
+.rw-markdown [data-streamdown="table"] :is(th, td) { padding: .55rem clamp(.55rem, 2vw, .85rem); vertical-align: top; }
 .rw-copy-path { color: var(--primary-ink); overflow-wrap: anywhere; text-align: start; }
 .rw-copy-path small { display: inline-flex; align-items: baseline; gap: .15rem; }
+.rw-markdown [data-streamdown="table"] .rw-copy-path { overflow-wrap: break-word; }
+.rw-markdown [data-streamdown="table"] .rw-copy-path small { color: var(--rw-muted); }
 .rw-tool pre, .rw-prompt pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 17rem; overflow: auto; padding: .6rem; border-radius: .45rem; background: var(--rw-app); }
 .rw-attachment { max-inline-size: 100%; max-block-size: 28rem; border-radius: .6rem; }
 .rw-reasoning > summary, .rw-execution > summary, .rw-tool > summary {
