@@ -1557,10 +1557,16 @@ fn add_budget(
                             BudgetKind::Sequence => {
                                 let items = budget.items;
                                 let pairs = budget.pairs;
+                                let empty = budget.empty_items;
                                 frame.pairs = frame.pairs.saturating_add(pairs);
+                                let remove = if items == 0 {
+                                    2
+                                } else {
+                                    2 * pairs + 2 * items + empty + 1
+                                };
                                 frame.entries.push(Budget {
                                     nodes: budget.nodes.saturating_sub(items + 1),
-                                    bytes: budget.bytes.saturating_sub(2 * pairs + 2 * items + 1),
+                                    bytes: budget.bytes.saturating_sub(remove),
                                     depth: budget.depth.saturating_sub(2),
                                     ..budget
                                 });
