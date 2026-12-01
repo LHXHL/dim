@@ -444,12 +444,13 @@ export class Projection {
    * follows the consumption.
    */
   prepend(earlier: Projection, prefix: string): void {
-    const rows = earlier.rows
     for (const [id, progress] of earlier.inputs) {
       if (this.inputs.has(id)) continue
       const ended = progress.kind === "consumed" && this.lastTurnEnd !== undefined && this.lastTurnEnd > progress.at
       this.inputs.set(id, ended ? { kind: "settled" } : progress)
     }
+    const hydrated = new Set(this.rows.flatMap(row => row.kind === "tool" ? [row.callId] : []))
+    const rows = earlier.rows.filter(row => row.kind !== "tool" || !hydrated.has(row.callId))
     const count = rows.length
     for (const stream of [...this.answers.values(), ...this.thoughts.values()]) stream.index += count
     for (const [key, index] of this.tools) this.tools.set(key, index + count)

@@ -28,6 +28,13 @@ type MessageActions = {
   fork?: (row: UserMessage) => void
 }
 
+/** Fractional zoom and device pixel ratios leave the scroll position up to two pixels short of the end. */
+const endTolerance = 2
+
+function atEnd(element: HTMLElement | null): boolean {
+  return element !== null && element.scrollHeight - element.clientHeight - element.scrollTop <= endTolerance
+}
+
 function groupExecution(rows: readonly TimelineRow[]): TimelineItem[] {
   const items: TimelineItem[] = []
   for (const row of rows) {
@@ -50,6 +57,7 @@ type TimelineProps = {
   earlier: boolean
   loadingEarlier: boolean
   historyError: string
+  connected: boolean
   loadEarlier: () => Promise<void>
   actions?: MessageActions
   /** The model retry this line is waiting for, when one is due. */
@@ -57,7 +65,7 @@ type TimelineProps = {
   children: ReactNode
 }
 
-export function Timeline({ sessionId, rows, active, slot, earlier, loadingEarlier, historyError, loadEarlier, actions, retry, children }: TimelineProps) {
+export function Timeline({ sessionId, rows, active, slot, earlier, loadingEarlier, historyError, connected, loadEarlier, actions, retry, children }: TimelineProps) {
   const viewport = useRef<HTMLDivElement>(null)
   const historyBar = useRef<HTMLDivElement>(null)
   const [historyHeight, setHistoryHeight] = useState(0)
@@ -71,6 +79,7 @@ export function Timeline({ sessionId, rows, active, slot, earlier, loadingEarlie
   const showHistoryBar = earlier || historyError !== ""
   const jumping = useRef(false)
   const readInFlight = useRef(false)
+  const pagedAutomatically = useRef(false)
   const lastRow = useRef(rows.at(-1))
   const loadHistory = useRef(loadEarlier)
   loadHistory.current = loadEarlier
@@ -138,23 +147,29 @@ export function Timeline({ sessionId, rows, active, slot, earlier, loadingEarlie
     const previous = lastRow.current
     const last = rows.at(-1)
     lastRow.current = last
-    if (!following && previous && last && last !== previous) setNewOutput(true)
+    if (!following && last && last.key !== previous?.key) setNewOutput(true)
   }, [rows, following])
 
   useEffect(() => {
-    if (active && historyVisible && !following && earlier && !loadingEarlier && !historyError) void readHistory()
-  }, [active, historyVisible, following, earlier, loadingEarlier, historyError])
+    if (active && connected && historyVisible && !following && earlier && !loadingEarlier && !historyError && !pagedAutomatically.current) void readHistory()
+  }, [active, connected, historyVisible, following, earlier, loadingEarlier, historyError])
 
   async function readHistory() {
     if (loadingEarlier || readInFlight.current) return
     setFollowing(false)
     jumping.current = false
     readInFlight.current = true
+    pagedAutomatically.current = true
     try {
       await loadHistory.current()
     } finally {
       readInFlight.current = false
     }
+  }
+
+  function takeControl() {
+    jumping.current = false
+    pagedAutomatically.current = false
   }
 
   function jumpToEnd() {
@@ -166,8 +181,10 @@ export function Timeline({ sessionId, rows, active, slot, earlier, loadingEarlie
 
   function toggle(key: string, open: boolean) {
     if (expanded.has(key) === open) return
-    setFollowing(false)
-    jumping.current = false
+    if (!atEnd(viewport.current)) {
+      setFollowing(false)
+      jumping.current = false
+    }
     setExpanded((previous) => {
       if (previous.has(key) === open) return previous
       const next = new Set(previous)
@@ -184,7 +201,7 @@ export function Timeline({ sessionId, rows, active, slot, earlier, loadingEarlie
           if (!active) return
           const element = event.currentTarget
           const remaining = element.scrollHeight - element.clientHeight - element.scrollTop
-          if (remaining <= 1) {
+          if (remaining <= endTolerance) {
             jumping.current = false
             setFollowing(true)
             setNewOutput(false)
@@ -192,9 +209,11 @@ export function Timeline({ sessionId, rows, active, slot, earlier, loadingEarlie
             setFollowing(false)
           }
         }}
-        onWheel={() => { jumping.current = false }}
+        onWheel={() => takeControl()}
+        onPointerDown={() => takeControl()}
+        onTouchStart={() => takeControl()}
         onKeyDown={(event) => {
-          if (event.target === event.currentTarget && ["PageUp", "ArrowUp", "Home", "PageDown", "ArrowDown", "End"].includes(event.key)) jumping.current = false
+          if (event.target === event.currentTarget && ["PageUp", "ArrowUp", "Home", "PageDown", "ArrowDown", "End"].includes(event.key)) takeControl()
         }}>
         {showHistoryBar && (
           <div className="rw-history" ref={historyBar}>
@@ -234,8 +253,10 @@ export function Timeline({ sessionId, rows, active, slot, earlier, loadingEarlie
                   {markers.map(({ row, index }) => <li key={row.key}>
                     <button type="button" onClick={() => {
                       setOutlineOpen(false)
-                      setFollowing(false)
-                      jumping.current = false
+                      if (!atEnd(viewport.current)) {
+                        setFollowing(false)
+                        jumping.current = false
+                      }
                       virtualizer.scrollToIndex(index, { align: "start" })
                     }}>{row.text.trim() || "Attachment"}</button>
                   </li>)}
@@ -350,7 +371,7 @@ function Execution({ item, sessionId, expanded, toggle }: {
             {Object.keys(step.input).length > 0 && <pre>{JSON.stringify(step.input, null, 2)}</pre>}
             {step.result?.text && <pre>{step.result.text}</pre>}
             {step.result?.diff && <Suspense fallback={<pre>{step.result.diff}</pre>}><ToolDiff patch={step.result.diff} /></Suspense>}
-            {step.result?.images?.map((image) => <Image key={image.source.fileId} sessionId={sessionId} fileId={image.source.fileId} />)}
+            {step.result?.images?.map((image, index) => <Image key={`${image.source.fileId}:${index}`} sessionId={sessionId} fileId={image.source.fileId} />)}
           </div>}
         </details>
       </li>)}
@@ -376,6 +397,11 @@ const markdownPlugins = [() => (tree: Root) => {
 function MarkdownLink(props: ComponentProps<typeof defaultComponents.a>) {
   const path = props.href === copyPathFragment ? props.title : undefined
   const [feedback, setFeedback] = useState<"chat.pathCopied" | "chat.copyFailed">()
+  useEffect(() => {
+    if (feedback === undefined) return
+    const timer = setTimeout(() => setFeedback(undefined), 2000)
+    return () => clearTimeout(timer)
+  }, [feedback])
   if (path === undefined) return <defaultComponents.a {...props} />
   return <><button type="button" className="rw-copy-path" title={path} onClick={() => {
     void copyText(path).then(() => setFeedback("chat.pathCopied"), () => setFeedback("chat.copyFailed"))
@@ -394,6 +420,11 @@ function Markdown({ text, streaming = false }: { text: string; streaming?: boole
 function MessageControls({ text, actions, user }: { text: string; actions?: MessageActions; user?: UserMessage }) {
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle")
   const hasText = text.trim() !== ""
+  useEffect(() => {
+    if (copyState === "idle") return
+    const timer = setTimeout(() => setCopyState("idle"), 2000)
+    return () => clearTimeout(timer)
+  }, [copyState])
   return <div className="rw-message-controls" role="group" aria-label="Message actions">
     {hasText && <Button size="sm" variant="tertiary" isIconOnly aria-label={copyState === "copied" ? "Message copied" : "Copy message"}
       onPress={() => { void copyText(text).then(() => setCopyState("copied"), () => setCopyState("failed")) }}>
@@ -427,7 +458,7 @@ function TranscriptRow({ row, sessionId, actions }: { row: TranscriptItem; sessi
       return <article className="rw-user" aria-label="Your message">
         {row.text && <div className="rw-user-bubble">{skillSegments(row.text).map(({ text, skill }, index) =>
           skill ? <span className="rw-skill-mark" key={index}>{text}</span> : text)}</div>}
-        {row.images?.map((image) => <Image key={image.source.fileId} sessionId={sessionId} fileId={image.source.fileId} />)}
+        {row.images?.map((image, index) => <Image key={`${image.source.fileId}:${index}`} sessionId={sessionId} fileId={image.source.fileId} />)}
         <MessageControls text={row.text} actions={actions} user={row} />
       </article>
     case "assistant": return <article className="rw-assistant" aria-label="Assistant">

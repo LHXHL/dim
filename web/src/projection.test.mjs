@@ -584,3 +584,12 @@ test("committed text does not hold back the same notice's thought", () => {
   assert.equal(thoughts.length, 1, JSON.stringify(projection.rows))
   assert.equal(thoughts[0].text, "weigh", "the same notice's thought is not held back by the text")
 })
+
+test("an earlier window's tool call is dropped when the later window already holds its result", () => {
+  const earlier = new Projection()
+  earlier.apply(event(1, { kind: "tool-use", requestId: "r1", callId: "call", name: "echo", input: {} }))
+  const latest = new Projection()
+  latest.rows.push({ kind: "tool", key: "tool-call", callId: "call", name: "echo", input: {}, pending: false, result: { text: "done" } })
+  latest.prepend(earlier, "before-2")
+  assert.deepEqual(latest.rows.filter((row) => row.kind === "tool").map((row) => [row.key, row.pending]), [["tool-call", false]])
+})

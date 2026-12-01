@@ -669,7 +669,7 @@ function BranchConversation({ session, branchId, active, memberReadOnly, slot, c
   }
 
   return <><Timeline sessionId={session.sessionId} active={active} slot={slot} rows={branch?.rows ?? []} earlier={branch?.earlier ?? false}
-    loadingEarlier={branch?.loadingEarlier ?? false} historyError={branch?.historyError ?? ""} retry={branch?.retry}
+    loadingEarlier={branch?.loadingEarlier ?? false} historyError={branch?.historyError ?? ""} connected={connected} retry={branch?.retry}
     actions={{
       quote: canCompose ? (text) => composer.current?.quote(text) : undefined,
       branch: canBranch
