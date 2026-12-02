@@ -9,8 +9,8 @@ use crate::{
     input_queue::InputQueuePlugin,
     model_provider::ModelProviderPlugin,
     permission::{CommandRules, NoCommandRules, PermissionPlugin},
-    prompt::{InitialPromptConfiguration, PromptPlugin},
-    prompt_sources::PromptSourcesConfig,
+    prompt::PromptPlugin,
+    prompt_sources::{PromptSources, PromptSourcesConfig},
     session_broadcast::{SessionBroadcastEndPlugin, SessionBroadcastPlugin},
     summary_strategy::{ProductSummaryStrategyConfig, ProductSummaryStrategyPlugin},
     timeline_tree::{BranchToolConfig, TimelineTreePlugin, TreeTimelinePlugin},
@@ -73,15 +73,13 @@ fn install_profile(
     branch_text: BranchToolConfig,
 ) {
     builder
-        .session_data_value(Arc::new(PromptHost(host)))
-        .session_value(Arc::new(InitialPromptConfiguration::fixed(initial)))
+        .session_value(Arc::new(PromptSources::over(host, initial)))
         .session_data_value(Arc::new(CommandRules(Arc::new(NoCommandRules))));
     install_with_prompt_capability_and_branch(builder, model, true, branch_text);
 }
 
-/// Installs the same capabilities without binding `PromptHost` or
-/// `InitialPromptConfiguration`: a Session capability such as PromptSources
-/// provides both. The host binds `CommandRules`.
+/// Installs the same capabilities without binding `promptSources`: the
+/// PromptSources capability provides that face. The host binds `CommandRules`.
 pub fn install_with_prompt_capability(
     builder: &mut AgentBuilder,
     model: fn(&Names<'_>) -> Result<ModelProviderPlugin, Error>,

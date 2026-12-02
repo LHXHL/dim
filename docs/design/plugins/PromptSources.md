@@ -74,7 +74,7 @@ The body states the setting itself, and asks for nothing: a state block is read 
 
 | Service | Purpose |
 | --- | --- |
-| `S:PromptRegistry` | Register each source by name, until this part unloads |
+| `S:promptSources` | Register each source by name, until this part unloads |
 | `P:HostPlatform` | Home, environment and the operator's shell |
 | `S:SessionConfig` | Working directory and the host's system prompt |
 

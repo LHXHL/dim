@@ -179,8 +179,8 @@ Bindings per profile (exactly one each):
 
 | Profile | Binding |
 | --- | --- |
-| `defaults::install`, `install_with_prompt`, `install_with_process_model` (mock App Server profile and test hosts) | `install_profile` binds the fixed empty host `NoCommandRules` with `session_data_value`, next to the `EmptyPromptHost` it already binds. Existing tests are unchanged |
-| `install_with_prompt_capability`, `install_local_execution`, `install_minimal_execution` | Bind nothing, like `PromptHost`: the host that installs them binds the port. Capability-only hosts (integration tests, the `xtask` local graph) bind `CommandRules(Arc::new(NoCommandRules))` |
+| `defaults::install`, `install_with_prompt`, `install_with_process_model` (mock App Server profile and test hosts) | `install_profile` binds the fixed empty host `NoCommandRules` with `session_data_value`, next to the `EmptypromptSources` it already binds. Existing tests are unchanged |
+| `install_with_prompt_capability`, `install_local_execution`, `install_minimal_execution` | Bind nothing, like `promptSources`: the host that installs them binds the port. Capability-only hosts (integration tests, the `xtask` local graph) bind `CommandRules(Arc::new(NoCommandRules))` |
 | App Server product profile (`install_local_execution` in `main.rs`, its tests and the `xtask` App Server graph) | The profile calls `permission_rules::install(&mut builder)`, which adds the feature `CommandRules` and requires its Session part `CommandRules` (`require_feature`, Deps `Keyed<SettingsService>`); it provides `CommandRules` reading `SettingsService::read::<PermissionSettings>(User)` on each call. `serve` registers the process part `PermissionRulesPlugin` (`register_part`, Deps `Keyed<SettingsService>` and `Keyed<ManagementMethods>`, owner row `permission`) with local execution, next to `mcp` and `skills`; it provides the management methods. Both live in `dim-app-server/src/permission_rules.rs` with the `PermissionSettings` document type (`NAMESPACE = "permission"`, `USER_FILE = "permission.json"`, no `PROJECT_FILE`) |
 
 ## 5. Flows
@@ -457,7 +457,7 @@ Corrections to the draft found against the code; the sections above already stat
 
 1. **Bindings (§4.2).** The draft listed only the `defaults` profiles and "App Server with
    Settings". `install_with_prompt_capability`, `install_local_execution` and
-   `install_minimal_execution` bind no host, as they bind no `PromptHost`, so their callers bind
+   `install_minimal_execution` bind no host, as they bind no `promptSources`, so their callers bind
    one: the App Server product profile calls `permission_rules::install`, capability-only hosts
    bind `NoCommandRules`. `serve` cannot install the Session part itself, because App Server tests
    that pair a product home with `defaults::install` already bind the empty host. The process part

@@ -42,7 +42,7 @@ flowchart TB
     pext["ExternalAgent, Modality, PluginManager, RemoteGateway"]:::new
   end
   subgraph SES["Session"]
-    sexist["ToolRegistry, PromptRegistry, Skills, Wait, WorkspaceTools, TimelineTree, McpSession, Collaboration Session 部分, SessionBroadcastEnd"]
+    sexist["ToolRegistry, promptSources, Skills, Wait, WorkspaceTools, TimelineTree, McpSession, Collaboration Session 部分, SessionBroadcastEnd"]
     snew1["Questions ask_user, Goal goal_update, Hooks 提示词检查"]:::new
     snew2["ShellInput, Attachments, Web, SessionTitle"]:::new
     snew3["Scheduler schedule 工具, Workflow workflow 工具"]:::new
@@ -93,7 +93,7 @@ flowchart TB
 | 需求 | 机制 | 使用方 |
 | --- | --- | --- |
 | 向 Session 提供工具 | 把它注册到本 Session 的 `toolRegistry`（[方法 A.5](contracts/session-boundary.md#a5-工具贡献)），工具集合会变化时注册一个工具来源（[工具贡献](../../architecture/rust-agent/tool-contributions.md)） | Questions, Goal, Web, Scheduler, Workflow |
-| 提供指令 | PromptRegistry 提示词来源 | 现有 |
+| 提供指令 | promptSources 提示词来源 | 现有 |
 | 观察 Session 的事件 | 现有的 Session 广播（`session/<id>` 通道），由 Session 级插件监听 | SessionTitle |
 | 按序观察并响应分支事件 | 分支 Dispatcher，由分支级插件订阅 | Goal, Hooks 工具后、turn 结束与 Session 启动 |
 | 把内容放入模型上下文 | 分支输入（raw 块、带 key 的块）或工具结果（[Session 访问](contracts/session-access.md#a2-来源输入约定)） | Goal, Hooks, ShellInput, Scheduler, Workflow |

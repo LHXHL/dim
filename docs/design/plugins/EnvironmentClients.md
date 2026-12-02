@@ -9,7 +9,7 @@ EnvironmentClients tells the model which client connections are attached to its 
 - One snapshot at branch open, and one snapshot per observed connection change.
 - The branch-open snapshot is a `BranchOpening` receipt, not work the published branch still owes: the opening waits for the snapshot and for the `input/applied` the input queue writes for it.
 - The snapshot is an `input/message` event with an Append-mode Raw block and no key.
-- No `PromptRegistry`, `LoadPrompt`, `ConfigureControl`, version or replay.
+- No `promptSources`, `LoadPrompt`, `ConfigureControl`, version or replay.
 - The projection is Session-level. It does not say which branch a client views.
 - Per-message input origin is deferred; repeating an origin on every message is too redundant.
 - The body lists connections, not people. A claimed label is not an authenticated identity.

@@ -114,7 +114,7 @@ Rust 宿主端口和注册表在阶段 2 获得名称和组。
 语言绑定保留所属服务的操作及生命周期；私有实现机制不会因为 Rust 类型有一个 key 就成为公开服务。
 
 工具、工具来源、提示词来源和方法命名空间不是名字。部件向它们的所有者登记，部件卸载时登记结束
-（[rutis 使用 R6](rutis-usage.md#r6-贡献向所有者登记)）：ToolRegistry 或 PromptRegistry 上的 `register`，或其作用域方法表上的
+（[rutis 使用 R6](rutis-usage.md#r6-贡献向所有者登记)）：ToolRegistry 或 promptSources 上的 `register`，或其作用域方法表上的
 `register`，即 `sessionMethods`（`session`）或 `managementMethods`（进程，仅向 protected-local v3 提供），Rpc 每次调用时读取方法表。
 每种贡献遵循所属 owner 的数据面契约和登记生命周期。
 

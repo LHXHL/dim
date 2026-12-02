@@ -125,7 +125,7 @@ mechanism is not a public service merely because a Rust type has a key.
 Tools, tool sources, prompt sources and method namespaces are not names. A part registers each with
 its owner, and the registration ends when the part unloads
 ([rutis usage R6](rutis-usage.md#r6-contributions-register-with-their-owner)): `register` on
-ToolRegistry or PromptRegistry, or on the method table of its scope, `sessionMethods` (`session`) or
+ToolRegistry or promptSources, or on the method table of its scope, `sessionMethods` (`session`) or
 `managementMethods` (process, served to protected-local v3 only), which Rpc reads per call. Each contribution follows its owner's data-face contract and registration lifetime.
 
 Two mechanism contracts tie the facades to core parts: a branch is published only with a `LoopState`

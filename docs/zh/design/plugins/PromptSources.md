@@ -70,7 +70,7 @@ shell 指引也是策略。它是环境来源为操作者的 shell 携带的那�
 
 | 服务 | 用途 |
 | --- | --- |
-| `S:PromptRegistry` | 按名字登记每个来源，直到本部件卸载 |
+| `S:promptSources` | 按名字登记每个来源，直到本部件卸载 |
 | `P:HostPlatform` | home、环境与操作者的 shell |
 | `S:SessionConfig` | 工作目录与宿主的 system prompt |
 

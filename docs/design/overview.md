@@ -42,7 +42,7 @@ flowchart TB
     pext["ExternalAgent, Modality, PluginManager, RemoteGateway"]:::new
   end
   subgraph SES["Session"]
-    sexist["ToolRegistry, PromptRegistry, Skills, Wait, WorkspaceTools, TimelineTree, McpSession, Collaboration Session part, SessionBroadcastEnd"]
+    sexist["ToolRegistry, promptSources, Skills, Wait, WorkspaceTools, TimelineTree, McpSession, Collaboration Session part, SessionBroadcastEnd"]
     snew1["Questions ask_user, Goal goal_update, Hooks prompt check"]:::new
     snew2["ShellInput, Attachments, Web, SessionTitle"]:::new
     snew3["Scheduler schedule tool, Workflow workflow tool"]:::new
@@ -94,7 +94,7 @@ Plugins never add wiring plugins (ADR 002 D2). Each need maps to a mechanism tha
 | Need | Mechanism | Used by |
 | --- | --- | --- |
 | Offer a tool to a Session | Register it with the Session's `toolRegistry` ([methods A.5](contracts/session-boundary.md#a5-tool-contribution)), or register a tool source for a changing set ([tool contributions](../architecture/rust-agent/tool-contributions.md)) | Questions, Goal, Web, Scheduler, Workflow |
-| Offer instructions | PromptRegistry prompt sources | Existing |
+| Offer instructions | promptSources prompt sources | Existing |
 | Observe a Session's events | The existing Session broadcast (`session/<id>` channel), from a Session-scoped plugin | SessionTitle |
 | Observe and act on a branch's events in order | The branch Dispatcher, from a branch-scoped plugin | Goal, Hooks post-tool, turn-end and Session-start |
 | Put content into the model context | Branch input (raw blocks, keyed blocks) or tool results ([session access](contracts/session-access.md#a2-source-input-conventions)) | Goal, Hooks, ShellInput, Scheduler, Workflow |

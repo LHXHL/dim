@@ -298,13 +298,7 @@ const NOT_CALLABLE: [&str; 1] = ["sessionScope"];
 /// not hand them to a caller.
 const LIFECYCLE_SERVICES: [&str; 2] = ["sessionLifecycle", "branchLifecycle"];
 
-const REGISTRATION_POINTS: [&str; 5] = [
-    "sessionMethods",
-    "toolRegistry",
-    "promptRegistry",
-    "guideEntries",
-    "submitChecks",
-];
+const REGISTRATION_POINTS: [&str; 2] = ["sessionMethods", "toolRegistry"];
 
 /// One Session's own lines and data faces, provided to the Session's parts and
 /// their runtimes as the Session name `sessionScope`.

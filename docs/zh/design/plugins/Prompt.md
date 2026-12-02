@@ -155,7 +155,7 @@ Prompt 自己的两个调用点留在原处：ContextPreparation 放置它发布
 
 ### 6.2 写入者
 
-§4 的每个能力增加一个依赖，它所在 Session 的 `guideEntries`，并在 `apply` 里登记自己的条目——Prompt 自己的 `PromptGuide` 部件也一样。它们都不需要新的服务、事件或配置：登记是向所有者发出的调用，和工具向 `toolRegistry`、提示词来源向 `promptRegistry` 登记一样。
+§4 的每个能力增加一个依赖，它所在 Session 的 `guideEntries`，并在 `apply` 里登记自己的条目——Prompt 自己的 `PromptGuide` 部件也一样。它们都不需要新的服务、事件或配置：登记是向所有者发出的调用，和工具向 `toolRegistry`、提示词来源向 `promptSources` 登记一样。
 
 ### 6.3 ContextPreparation：条目与已发布的 System
 
@@ -175,12 +175,12 @@ Prompt 自己的两个调用点留在原处：ContextPreparation 放置它发布
 | 规则 | 本文如何满足 |
 | --- | --- |
 | §1 插件与能力有界 | 框架是 Prompt 的；每条条目是它写入者的。表是承载者：Prompt 保存条目，不拥有其中任何措辞 |
-| §3 正交 | 这条路由是又一个贡献所有者，形状与 `toolRegistry`、`promptRegistry`、`sessionMethods` 相同。它不携带任何标记的业务含义，任何能力都能从 Rust 使用它，之后也能从桥接使用 |
+| §3 正交 | 这条路由是又一个贡献所有者，形状与 `toolRegistry`、`promptSources`、`sessionMethods` 相同。它不携带任何标记的业务含义，任何能力都能从 Rust 使用它，之后也能从桥接使用 |
 | §4 规则 1 `apply` 取得资源、清理释放 | 贡献者在 `apply` 里登记；登记随该部件的那一代结束 |
 | §4 规则 2 事实与服务 | 没有新事件、没有新事实：组合由采用的配置和请求承载，两者都是已有的 |
 | §4 规则 4 核心不含业务含义 | Timeline 与 Dispatcher 一无所增；表是能力自己的状态 |
 | §4 规则 6 上下文来自被消费的事件 | 指南仍经采用的配置或宿主准备的请求到达模型；本文不增加上下文路径 |
-| §4 规则 7 公开事件与服务 | `guideEntries` 是 Session 里的一个贡献所有者，和 `promptRegistry` 一样；它不是端口、检查点或适配器 |
+| §4 规则 7 公开事件与服务 | `guideEntries` 是 Session 里的一个贡献所有者，和 `promptSources` 一样；它不是端口、检查点或适配器 |
 | §4 规则 8 基础设施不变 | 没有改变。§6.1 提出桥接所需的东西，不在这里实现 |
 | §5 归属 | 每段文字留在它的作者那里，每条需求都在一个所有者之内 |
 | ADR 002 D1 作用域 | 框架是 Prompt 的；条目活在它写入者所在之处，表位于 Session——贡献者最近的共同所有者 |

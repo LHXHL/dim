@@ -1086,15 +1086,6 @@ export type ConfigureUpdate = {
   model?: ModelSelection | null
 }
 
-/**
- * What a branch adopts when it opens: the Session's prompt sources, and the
- * model a new Session adopts. Read when the branch opens, so it holds the
- * sources registered then.
- */
-export interface InitialPromptConfiguration {
-  get(): Promise<ConfigureUpdate | null>
-}
-
 export type PromptDelivery =
   | /** Part of the system prompt. */ "system"
   | /** A rule delivered as a `dim-rule` input. */ "context"
@@ -2550,7 +2541,6 @@ export interface Services {
   submitChecksFace: SubmitChecksFace
   reservedMethods: ReservedMethods
   permission: Permission
-  initialPromptConfiguration: InitialPromptConfiguration
   prompt: Prompt
   sessionLanguage: SessionLanguage
   shellSession: ShellSession
@@ -2599,7 +2589,6 @@ export type LineFaces = {
 /** The data faces a Session reaches. */
 export type SessionFaces = {
   collaborationConfig: CollaborationConfig
-  initialPromptConfiguration: InitialPromptConfiguration
   mcpSession: McpSession
   questions: Questions
   sessionLanguage: SessionLanguage

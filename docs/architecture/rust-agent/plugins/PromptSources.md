@@ -1,19 +1,22 @@
 # PromptSources
 
-The PromptSources plugin registers PromptRegistry and PromptSources in every Session and PromptSourcesBranch in every branch.
+The PromptSources part provides the Session's `promptSources` face and registers the seven sources this capability owns; the branch part checks the changing ones.
 
-## PromptRegistry
+## PromptSources
 
-Owner: [prompt_registry.rs](../../../../crates/dim-agent-capabilities/src/prompt_registry.rs).
-Keeps the Session's prompt sources, which parts register with it by name, and
-serves them as the Session PromptHost and as the initial configuration that
-adopts every registered source plus the Session-selected model.
+Owner: [prompt_sources.rs](../../../../crates/dim-agent-capabilities/src/prompt_sources.rs).
+Keeps the Session's prompt sources, which parts register with it by name, loads
+them for a branch, and answers the configuration a new branch adopts. A profile
+that binds its own host provides the same face over that host
+(`PromptSources::over`), so one face serves every assembly.
 
 ### Dependencies
 
 | Service | Purpose |
 | --- | --- |
 | `S:SessionScope` | The Session's own scope: `describe()` gives its id, restoration, configuration and owning Agent.
+| `S:HostPlatform` | Environment reads for the built-in sources.
+| `S:ToolRegistry` | The tool mode the environment entry names.
 
 ### Events and lifetime
 
@@ -21,37 +24,36 @@ No events, worker tasks or I/O ownership. A part registers a source with
 `register(ctx, name, source)` from its own `apply`; the registration is
 withdrawn when that part unloads, and a name registered already fails
 ([rutis usage R6](../../../design/rutis-usage.md#r6-contributions-register-with-their-owner)).
-Loads forward
-target and caller cancellation to the registered source; a name nothing
-registers now fails explicitly. The initial configuration is read when a branch
-opens: it targets every source registered then, in name order, with main's
-branch scope, inherited by derived branches. A part depends on PromptRegistry to
-register with it, so a reloaded registry reloads the parts registered with it.
-Registry construction is not adoption and does not independently refresh
-branch context.
+Loads forward the call's cancellation to the registered source; a name nothing
+registers, and an assembly without a host, fails explicitly. `initial` is read
+when a branch opens: it targets every source registered then, in name order,
+with main's branch scope, inherited by derived branches; a profile that binds
+its own host answers what it fixed at assembly. A part depends on
+`promptSources` to register with it, so a reloaded owner reloads the parts
+registered with it. Construction is not adoption and does not independently
+refresh branch context.
 
-### Data faces
+### Data face
 
-The same Session owner provides `promptRegistry`, `promptHost` and
-`initialPromptConfiguration` as [data faces](../../../design/service-faces.md).
+The Session owner provides `promptSources` as a
+[data face](../../../design/service-faces.md).
 
-| Face | Operation | Result |
-| --- | --- | --- |
-| `promptRegistry` | `names()` | Current source names in name order |
-| `promptRegistry` | `register(name, load)` | Register the calling row's source until withdrawal; a duplicate fails |
-| `promptHost` | `load(target, cancelled)` | The source's `PromptEntry` or `null`; an unknown source fails |
-| `initialPromptConfiguration` | `get()` | Current source targets and the selected model, or `null` for a host with no initial adoption |
+| Operation | Result |
+| --- | --- |
+| `register(name, load)` | Register the calling row's source until withdrawal; a duplicate fails |
+| `load(target, cancelled)` | The source's `PromptEntry` or `null`; an unknown source fails |
+| `initial()` | Current source targets and the selected model, or `null` for a host with no initial adoption |
 
 A target is `{source, scope}`. `scope` is the existing branch, turn or task
 scope. An entry carries the same target identity plus `version`, `body`,
 `delivery` and `order`; `null` means that source has no entry for the target.
 The load callback accepts the same target and a `cancelled()` function that
-settles when the caller cancels. Only the explicit cancellation function or
-caller-row unload cancels the load; abandoning its returned Promise does not.
-Cancellation notifies an accepted load and waits for that load's own result. Source withdrawal removes future lookups;
-it does not cancel or discard an already accepted load. Its retained callback
-settles normally, including when the source row has unloaded. A source remains
-responsible for how its own lifecycle affects its I/O.
+settles when the call is dropped or the calling row unloads. Cancellation
+notifies an accepted load and waits for that load's own result. Source
+withdrawal removes future lookups; it does not cancel or discard an already
+accepted load. Its retained callback settles normally, including when the
+source row has unloaded. A source remains responsible for how its own lifecycle
+affects its I/O.
 
 `PromptLoadError` carries `{code, message}`, with `failed` or `cancelled`.
 Registration failures carry `PromptRegistrationError` with `failed`. Invalid
@@ -80,7 +82,7 @@ checks `system_is_static_and_instructions_and_environment_arrive_as_inputs`.
 
 Owner: [prompt_sources.rs](../../../../crates/dim-agent-capabilities/src/prompt_sources.rs).
 Provides named base, Session, environment/date, reply-language and
-user/project instruction sources for PromptRegistry; source loading is separate
+user/project instruction sources for promptSources; source loading is separate
 from branch adoption.
 
 ### Dependencies
@@ -90,7 +92,7 @@ from branch adoption.
 | `P:HostPlatform` | Home, environment and shell/platform context. |
 | `S:ToolRegistry` | The effective tool mode: `shell` drops the Windows file-encoding guidance. |
 | `S:SessionScope` | The Session's own scope: `describe()` gives its id, restoration, configuration and owning Agent.
-| `S:PromptRegistry` | Register each of its sources by name, until this part unloads. |
+| `S:promptSources` | Register each of its sources by name, until this part unloads. |
 
 The Session's live reply-language cell is `S:SessionLanguage`; its `get` is the `sessionLanguage`
 data face, which a part of another language reads by name. The face has no write: an update also
@@ -166,7 +168,7 @@ differences.
 
 | Service | Purpose |
 | --- | --- |
-| `S:PromptHost` | Load the current source contents. |
+| `S:promptSources` | Load the current source contents. |
 | `B:BranchLifecycle` | This branch\'s phase, and its `session_id`/`branch_id` for Rust-only reads.
 | `B:StateCell<PromptSnapshot>` | Compare with already adopted entries. |
 | `B:Prompt` | Adopt already loaded changed source values through the existing Prompt owner. |

@@ -95,7 +95,7 @@ builder 在两个宿主里建出的两个 Agent 不会挂上彼此的部件。
   WorkspaceTools。ConfiguredModels 与 ConfiguredModel、PermissionRules 与 CommandRules 仍是两个插件：由 profile
   选择哪个部件为 Session 绑定 `PrepareModelHost` 或 `CommandRules`，与进程行是否运行无关。最小宿主在启动时
   启动它的插件。
-- 工具、工具来源和提示词来源已经向 ToolRegistry 和 PromptRegistry 登记，Session 方法和管理方法的命名空间向 Session 的 `sessionMethods` 和进程的 `managementMethods` 登记，Rpc 每次调用时读取它们（R6，[#382](https://github.com/arcships/dim/issues/382)）。
+- 工具、工具来源和提示词来源已经向 ToolRegistry 和 promptSources 登记，Session 方法和管理方法的命名空间向 Session 的 `sessionMethods` 和进程的 `managementMethods` 登记，Rpc 每次调用时读取它们（R6，[#382](https://github.com/arcships/dim/issues/382)）。
 - `partRegistry` 可以跨语言调用：TypeScript 或 Python 插件是进程里的一行，用 `registerDefinition` 登记自己的部件（附录 B，[#403](https://github.com/arcships/dim/issues/403)）；声明了组的行会被 App Server 拒绝。
 
 ## 3. 按名字的服务
@@ -241,7 +241,7 @@ Dim 的部件如何消费总线事件，以及 Dim 定义了哪些公开总线�
   - 向所有者登记已经存在：部件登记处（§2）和 `sessionLifecycle.hold`，后者由 bridge 绑定到发起调用的行
     （`caller_row`）。经调用方的 `ctx.effect` 做的登记在调用方卸载时撤下；bridge 能把其他语言的函数作为可调用的
     引用传过来（`RemoteFunction`）。
-- **所需机制：**每个所有者为它的贡献提供 `register`：ToolRegistry 管工具和工具来源，PromptRegistry 管提示词来源，
+- **所需机制：**每个所有者为它的贡献提供 `register`：ToolRegistry 管工具和工具来源，promptSources 管提示词来源，
   Rpc 管 Session 方法和管理方法的命名空间。公开登记操作遵循[服务面 §2](service-faces.md)，是数据面；各所有者定义自己的贡献形状和回调生命周期。
   - 登记属于调用方。在 Rust 里调用方传入自己的 ctx；从其他语言调用时，bridge 把登记绑定到发起调用的行，处理函数
     是调用方自己的函数，经 bridge 回调。调用方卸载时登记撤下。
@@ -254,8 +254,8 @@ Dim 的部件如何消费总线事件，以及 Dim 定义了哪些公开总线�
   - 预先注册、`toolContribution:*`、`sessionMethods:*` 和 `managementMethods:*` 这些名字、sidecar 令牌，以及
     App Server 对外来行 `provides` 的翻译都去掉。[外部成员提供方提案](plugins/ExternalAgent.md#92-collaboration-成员提供方)也按这一规则向 Collaboration 登记。
 - **影响：**对 Timeline 没有影响。工具采样保持 ToolBinding 现有的逐 turn 规则。
-- **所有者：**Dim 运行时（ToolRegistry、PromptRegistry）和 App Server（Rpc），[#382](https://github.com/arcships/dim/issues/382)。
-  已实现：工具、工具来源和提示词来源向 ToolRegistry 和 PromptRegistry 登记，方法命名空间向 Rpc 每次调用时读取的两张
+- **所有者：**Dim 运行时（ToolRegistry、promptSources）和 App Server（Rpc），[#382](https://github.com/arcships/dim/issues/382)。
+  已实现：工具、工具来源和提示词来源向 ToolRegistry 和 promptSources 登记，方法命名空间向 Rpc 每次调用时读取的两张
   方法表登记，即 Session 服务 `sessionMethods` 和进程服务 `managementMethods`。每张表在命名空间登记时检查它，并记住
   已撤下命名空间的行，因此调用按该行的状态作答（[方法合同 A.1](contracts/session-boundary.md#a1-方法贡献)）。
 
@@ -290,7 +290,7 @@ P3 删除了旧形式（[#375](https://github.com/arcships/dim/issues/375)）；
 | `When<D>` | 工厂构建副本时填或不填的 `Option<Key<T>>`；有值时列在 `injects` 中并读取 |
 | `SessionService`、`BranchService` 标记 | 注册在服务目录中的组（`names::register`） |
 | `AgentBuilder::session_plugin`/`timeline_plugin` | 功能向部件登记处登记自己的部件（`Feature` 用 `AgentBuilder::feature` 添加，自己写的插件用 `AgentBuilder::plugin` 添加；profile 用 `require_feature`）；App Server 的进程行用 `register_part` |
-| `AgentBuilder::session_tool`、`session_methods`、`session_prompt_source`、`session_tool_source`、`host_tools`（已删除） | 所有者的 `register`，由提供贡献的部件调用：`toolRegistry`、`promptRegistry`、`sessionMethods`、`managementMethods`（R6） |
+| `AgentBuilder::session_tool`、`session_methods`、`session_prompt_source`、`session_tool_source`、`host_tools`（已删除） | 所有者的 `register`，由提供贡献的部件调用：`toolRegistry`、`promptSources`、`sessionMethods`、`managementMethods`（R6） |
 | `build.rs` `Exports::service_in(..)` | 类型上的 `#[rutis::service]`，包括 Session 和分支级服务（§3.4）；源码无法修改的类型包进 Dim 自己的、带标记的类型。`Exports` 只生成 TypeScript 声明，由 `xtask types` 调用 |
 | `PublicService` | 不变（门面规则） |
 

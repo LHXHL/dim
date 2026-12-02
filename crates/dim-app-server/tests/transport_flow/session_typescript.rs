@@ -3205,11 +3205,11 @@ async fn node_session_command_rules_share_the_native_owner_and_survive_another_s
     );
     builder
         .session_data_value(binding.clone())
-        .session_data_value(Arc::new(dim_agent_capabilities::host::PromptHost(
-            Arc::new(dim_agent_capabilities::host::EmptyPromptHost),
-        )))
         .session_value(Arc::new(
-            dim_agent_capabilities::prompt::InitialPromptConfiguration::fixed(None),
+            dim_agent_capabilities::prompt_sources::PromptSources::over(
+                Arc::new(dim_agent_capabilities::host::EmptyPromptHost),
+                None,
+            ),
         ))
         .session_value(Arc::new(HistoryRenderer::default()))
         .process_value(Arc::new(ModelHost(Arc::new(EchoModel))))
@@ -3308,23 +3308,15 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
         routing::get,
     };
     use dim_agent_capabilities::{
-        host::PromptHost,
         permission::{CommandRules, NoCommandRules},
-        prompt::InitialPromptConfiguration,
-        prompt_registry::PromptRegistryPlugin,
+        prompt_sources::PromptSources,
     };
     use dim_agent_runtime::PromptSourceTarget;
     use dim_agent_types::PromptScope;
-    type Probe = (
-        InstanceId,
-        rutis::Ctx,
-        Arc<PromptHost>,
-        Arc<InitialPromptConfiguration>,
-    );
+    type Probe = (InstanceId, rutis::Ctx, Arc<PromptSources>);
     struct NativePromptProbe {
         instance: InstanceId,
-        host: rutis::host::Key<PromptHost>,
-        initial: rutis::host::Key<InitialPromptConfiguration>,
+        sources: rutis::host::Key<PromptSources>,
         sent: tokio::sync::mpsc::UnboundedSender<Probe>,
     }
     impl rutis::host::DynPlugin for NativePromptProbe {
@@ -3332,7 +3324,7 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
             "NativePromptProbe"
         }
         fn injects(&self) -> Vec<rutis::host::TypeKey> {
-            vec![self.host.erase(), self.initial.erase()]
+            vec![self.sources.erase()]
         }
         fn apply<'a>(
             &'a self,
@@ -3340,12 +3332,7 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
         ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
             Box::pin(async move {
                 self.sent
-                    .send((
-                        self.instance,
-                        ctx.clone(),
-                        ctx.require_at(&self.host)?,
-                        ctx.require_at(&self.initial)?,
-                    ))
+                    .send((self.instance, ctx.clone(), ctx.require_at(&self.sources)?))
                     .unwrap();
                 Ok(rutis::host::Effect::Done)
             })
@@ -3393,18 +3380,12 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
     );
     builder
         .session_data_value(Arc::new(CommandRules(Arc::new(NoCommandRules))))
-        .require_feature(
-            Feature::new("PromptRegistry").session("PromptRegistry", |names| {
-                Ok(Box::new(PromptRegistryPlugin::new(names)?))
-            }),
-        )
         .require_feature(Feature::new("NativePromptProbe").session(
             "NativePromptProbe",
             move |names| {
                 Ok(Box::new(NativePromptProbe {
                     instance: names.instance(SESSION_GROUP)?,
-                    host: names.key()?,
-                    initial: names.key()?,
+                    sources: names.key()?,
                     sent: sent.clone(),
                 }))
             },
@@ -3446,9 +3427,9 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
             .await,
     );
     let first = new_session(&mut client, json!([])).await;
-    let (instance, ctx, native, initial) = probes.recv().await.unwrap();
+    let (instance, ctx, native) = probes.recv().await.unwrap();
     let second = new_session(&mut client, json!([])).await;
-    let (second_instance, second_ctx, second_native, second_initial) = probes.recv().await.unwrap();
+    let (second_instance, second_ctx, second_native) = probes.recv().await.unwrap();
     for (ctx, instance) in [(&ctx, instance), (&second_ctx, second_instance)] {
         let source = session_copy(ctx, instance, "PromptSourceFixture").await;
         let mut state = source.watch();
@@ -3465,10 +3446,7 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
             timeline: "main".into(),
         },
     };
-    for (id, host, initial) in [
-        (&first, &native, &initial),
-        (&second, &second_native, &second_initial),
-    ] {
+    for (id, sources) in [(&first, &native), (&second, &second_native)] {
         let snapshot = when_served(
             &mut client,
             "session.promptfixture.snapshot",
@@ -3476,15 +3454,11 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
         )
         .await;
         assert_eq!(
-            snapshot["result"]["names"],
-            json!(["dim/skills/instructions", "dim/skills/list", "fixture"])
-        );
-        assert_eq!(
             serde_json::from_value::<Option<dim_agent_runtime::ConfigureUpdate>>(
                 snapshot["result"]["initial"].clone()
             )
             .unwrap(),
-            initial.get()
+            sources.initial()
         );
         let returned_capabilities =
             &snapshot["result"]["initial"]["model"]["capabilitySnapshot"]["capabilities"];
@@ -3499,8 +3473,11 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
                 .unwrap()
                 .contains(&json!(target))
         );
-        let direct = host
-            .load(target.clone(), CancellationToken::new())
+        let direct = sources
+            .load(
+                target.clone(),
+                dim_agent_capabilities::host::cancelled_fn(CancellationToken::new()),
+            )
             .await
             .unwrap()
             .unwrap();

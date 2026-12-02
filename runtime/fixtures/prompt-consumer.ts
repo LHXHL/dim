@@ -1,7 +1,7 @@
 import { definePlugin } from '@arcships/rutis'
 import { partRow } from './part-row.ts'
-import type { PromptHost, PromptRegistry, PromptEntry, SessionMethods } from '../../npm/plugin.js'
-import type { InitialPromptConfiguration, PromptSourceTarget } from '../../npm/branch-services.js'
+import type { PromptSources, PromptEntry, SessionMethods } from '../../npm/plugin.js'
+import type { PromptSourceTarget } from '../../npm/branch-services.js'
 
 function isPromptSourceTarget(value: unknown): value is PromptSourceTarget {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false
@@ -15,11 +15,9 @@ function isPromptSourceTarget(value: unknown): value is PromptSourceTarget {
 const part = definePlugin({
   name: 'PromptConsumerFixture',
   provides: {},
-  inject: ['promptHost', 'promptRegistry', 'initialPromptConfiguration', 'sessionMethods'],
+  inject: ['promptSources', 'sessionMethods'],
   async apply(ctx) {
-    const host = ctx.use<PromptHost>('promptHost')
-    const registry = ctx.use<PromptRegistry>('promptRegistry')
-    const initial = ctx.use<InitialPromptConfiguration>('initialPromptConfiguration')
+    const sources = ctx.use<PromptSources>('promptSources')
     let cancel: () => void = () => {}
     let finished = false
     let pending: Promise<PromptEntry | null> | undefined
@@ -30,11 +28,7 @@ const part = definePlugin({
       })),
       async call => {
         const action = call.method.slice('session.promptfixture.'.length)
-        if (action === 'snapshot') {
-          const names = registry.names()
-          if (!Array.isArray(names)) throw new Error('promptRegistry.names must return a plain array')
-          return { kind: 'value', value: { names, initial: await initial.get() } }
-        }
+        if (action === 'snapshot') return { kind: 'value', value: { initial: await sources.initial() } }
         if (action === 'cancel') { cancel(); return { kind: 'value', value: null } }
         if (action === 'state') return { kind: 'value', value: { finished } }
         if (action === 'result') {
@@ -46,8 +40,8 @@ const part = definePlugin({
         }
         if (action === 'duplicate' || action === 'missing') {
           try {
-            if (action === 'duplicate') await registry.register('fixture', async () => null)
-            else await host.load({ source: 'missing', scope: { kind: 'branch', timeline: 'main' } }, () => new Promise(() => {}))
+            if (action === 'duplicate') await sources.register('fixture', async () => null)
+            else await sources.load({ source: 'missing', scope: { kind: 'branch', timeline: 'main' } }, () => new Promise(() => {}))
             throw new Error('the operation unexpectedly succeeded')
           } catch (error) {
             if (!(error instanceof Error) || !('code' in error) || typeof error.code !== 'string') throw error
@@ -57,14 +51,14 @@ const part = definePlugin({
         const target = call.params.target
         if (!isPromptSourceTarget(target)) throw new Error('invalid prompt target')
         if (action === 'abandon') {
-          void host.load(target, () => new Promise(() => {}))
+          void sources.load(target, () => new Promise(() => {}))
           return { kind: 'value', value: null }
         }
-        if (action === 'load') return { kind: 'value', value: await host.load(target, () => new Promise(() => {})) }
+        if (action === 'load') return { kind: 'value', value: await sources.load(target, () => new Promise(() => {})) }
         if (action === 'start') {
           finished = false
           const cancelled = new Promise<void>(resolve => { cancel = resolve })
-          pending = host.load(target, () => cancelled).finally(() => { finished = true })
+          pending = sources.load(target, () => cancelled).finally(() => { finished = true })
           void pending.catch(() => {})
           return { kind: 'value', value: null }
         }

@@ -51,7 +51,7 @@ scope 结束时，从内存按 scope 定位受影响的键。只有确实移除�
 
 不能查询 source_through 之后的全部 turn/scope 历史；需要的是已知 scope 的最近边界。scope 的 ended 查找以及新采用所需的 started/ended 查找必须使用[完整 scope 索引](appserver/timeline-state-read-indexes.md)，不是 `kind=context/scope LIMIT1` 后逐条筛选。related branch/start 查询按分支类型/位置定位，同一分支只查一次并复用标量。
 
-turns/tasks 不是异步 load、Pending、TaskTracker。后者在重载时取消/丢弃，不重启旧加载；新 opening 按原 InitialPromptConfiguration 重新加载当前源，与已采用条目逐目标比较。旧已采用正文在新结果成功提交前仍有效，加载不等于采用。异常 scope 的 owner 写出 ended 后，Prompt 消费其结束，不自行猜测任务已失败。
+turns/tasks 不是异步 load、Pending、TaskTracker。后者在重载时取消/丢弃，不重启旧加载；新 opening 按原 promptSources.initial 重新加载当前源，与已采用条目逐目标比较。旧已采用正文在新结果成功提交前仍有效，加载不等于采用。异常 scope 的 owner 写出 ended 后，Prompt 消费其结束，不自行猜测任务已失败。
 
 ## 4. 采用入口和发布
 

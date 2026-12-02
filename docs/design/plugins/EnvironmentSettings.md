@@ -9,7 +9,7 @@ This document owns the settings snapshot contract. The settings tool is [AgentSe
 ## 1. Decisions
 
 - Context injection is an `input/message` event with an Append-mode Raw block and no key. It is not a read and not a Prompt source.
-- No `PromptRegistry` registration, no `LoadPrompt`, no version, no keyed state, no compaction replay, no `ConfigureControl`.
+- No `promptSources` registration, no `LoadPrompt`, no version, no keyed state, no compaction replay, no `ConfigureControl`.
 - One snapshot at branch open, and one snapshot per observed change.
 - The branch-open snapshot is a `BranchOpening` receipt: the opening waits for the value and for the `input/applied` the input queue writes for it.
 - A snapshot is a normal history input. Compaction may remove it; it is not replayed. This is accepted for a one-time hint.
@@ -165,7 +165,7 @@ The execution source's process `executionSettingsHost` is a data face with async
 
 The App Server profile requires `SettingsSnapshotBranch` (`AgentBuilder::require_part`) where it installs `ExecutionSettingsPlugin`, so a branch opening never seals before the part registered its opening receipt.
 
-No `PromptRegistry`, no `ConfigureControl`, no prompt source, no version.
+No `promptSources`, no `ConfigureControl`, no prompt source, no version.
 
 ### Requirements raised to mechanism owners
 

@@ -32,7 +32,7 @@ Environment facts are snapshots, not Prompt sources.
 - One snapshot at branch open.
 - One snapshot per observed change.
 - The body is compared with the last appended body; an unchanged body appends nothing.
-- No `PromptRegistry`, `LoadPrompt`, version, keyed state or compaction replay.
+- No `promptSources`, `LoadPrompt`, version, keyed state or compaction replay.
 - A snapshot is normal history. Compaction may remove it; it is not replayed.
 - The shared `dim-state` guide entry belongs to `PromptGuide`; snapshot writers reuse it as defined by [Prompt](plugins/Prompt.md#4-the-built-in-entries-and-their-writers). The marker alone does not imply a key or replay.
 - The snapshot is an existing `input/message` event with an Append-mode Raw block. Presence and settings remain with their owners; no new event type is added.

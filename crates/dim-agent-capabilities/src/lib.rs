@@ -32,7 +32,6 @@ mod port_faces;
 pub use port_faces::Empty;
 pub mod prompt;
 pub mod prompt_guide;
-pub mod prompt_registry;
 pub mod prompt_sources;
 pub mod prompt_state;
 pub mod prompt_suggestion;
@@ -83,18 +82,15 @@ fn register_names_in(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     register::<tool_registry::ToolRegistry>(catalog, session);
     catalog.register_shared_instance("toolSourcesView", SESSION_GROUP);
     register::<history::HistoryRenderer>(catalog, session);
-    catalog.register_shared_instance("initialPromptConfiguration", SESSION_GROUP);
     register::<prompt_guide::GuideEntries>(catalog, session);
-    catalog.register_shared_instance("promptRegistry", SESSION_GROUP);
-    catalog.register_shared_instance(
-        dim_agent_runtime::names::name_of::<prompt_sources::SessionLanguage>(),
-        SESSION_GROUP,
-    );
+    register::<prompt_sources::PromptSources>(catalog, session);
+    catalog.register_shared_instance("promptSources", SESSION_GROUP);
+    register::<prompt_sources::SessionLanguage>(catalog, session);
+    catalog.register_shared_instance("sessionLanguage", SESSION_GROUP);
     register::<host::PrepareModelHost>(catalog, session);
     register::<host::PrepareContextHost>(catalog, session);
     register::<host::ContextModelHost>(catalog, session);
     register::<host::CompactionStrategyHost>(catalog, session);
-    catalog.register_shared_instance("promptHost", SESSION_GROUP);
     register::<host::ToolHost>(catalog, session);
     catalog.register_shared_instance("commandRules", SESSION_GROUP);
     register::<hooks::HookSourcesHost>(catalog, session);

@@ -169,16 +169,17 @@ export interface PromptEntry {
   delivery: 'system' | 'context' | 'state'; order: number;
 }
 export interface PromptLoadError extends Error { code: 'failed' | 'cancelled' }
-export interface PromptHost {
-  /** Explicit cancellation or caller-row unload notifies the source and waits for its own result.
-   * Abandoning the returned Promise does not cancel an accepted load. */
-  load(target: import('./branch-services.js').PromptSourceTarget, cancelled: () => Promise<void>): Promise<PromptEntry | null>;
-}
 export interface PromptRegistrationError extends Error { code: 'failed' }
-export interface PromptRegistry {
-  names(): string[];
+/** Session service `promptSources`: the Session's prompt sources. A row
+ * registers the source it provides, a branch loads through it, and a new
+ * branch adopts what `initial` answers. */
+export interface PromptSources {
   /** Withdrawal removes future lookups; accepted loads keep their original callback. */
   register(name: string, load: (target: import('./branch-services.js').PromptSourceTarget, cancelled: () => Promise<void>) => Promise<PromptEntry | null>): Promise<void>;
+  /** Explicit cancellation or caller-row unload notifies the source and waits for its own result.
+   * Dropping the call cancels an accepted load. */
+  load(target: import('./branch-services.js').PromptSourceTarget, cancelled: () => Promise<void>): Promise<PromptEntry | null>;
+  initial(): Promise<import('./branch-services.js').ConfigureUpdate | null>;
 }
 
 export interface PermissionPolicy {

@@ -105,6 +105,34 @@
       "old": "PromptSourcesBranch",
       "new": "SessionLanguage",
       "note": "the Session face carries the language; a branch no longer re-exports it"
+    },
+    {
+      "old": "PromptHost",
+      "new": "PromptSources"
+    },
+    {
+      "old": "promptHost",
+      "new": "promptSources"
+    },
+    {
+      "old": "PromptRegistry",
+      "new": "PromptSources"
+    },
+    {
+      "old": "promptRegistry",
+      "new": "promptSources"
+    },
+    {
+      "old": "InitialPromptConfiguration",
+      "new": "PromptSources::initial"
+    },
+    {
+      "old": "initialPromptConfiguration",
+      "new": "promptSources.initial"
+    },
+    {
+      "old": "PromptRegistry::names",
+      "new": "PromptSources::initial"
     }
   ]
 }

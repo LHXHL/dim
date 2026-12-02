@@ -155,7 +155,7 @@ The capability itself — the table, the composition and the two placements — 
 
 ### 6.2 The writers
 
-Each capability in §4 adds one dependency, its Session's `guideEntries`, and registers its entries from `apply` — Prompt's own `PromptGuide` part included. None of them needs a new service, event or configuration: the registration is a call to the owner, the way a tool registers with `toolRegistry` and a prompt source with `promptRegistry`.
+Each capability in §4 adds one dependency, its Session's `guideEntries`, and registers its entries from `apply` — Prompt's own `PromptGuide` part included. None of them needs a new service, event or configuration: the registration is a call to the owner, the way a tool registers with `toolRegistry` and a prompt source with `promptSources`.
 
 ### 6.3 ContextPreparation: the entries and the published System
 
@@ -175,12 +175,12 @@ A writer's tools can reach a request one step before its guide. The tools arrive
 | Rule | How this design complies |
 | --- | --- |
 | §1 Plugins and capabilities bounded | The frame is Prompt's; each entry is its writer's. The table is a carrier: Prompt holds the entries and owns none of their words |
-| §3 Orthogonality | The route is one more contribution owner, of the shape already used by `toolRegistry`, `promptRegistry` and `sessionMethods`. It carries no marker's business meaning, and any capability uses it from Rust, and later from the bridge |
+| §3 Orthogonality | The route is one more contribution owner, of the shape already used by `toolRegistry`, `promptSources` and `sessionMethods`. It carries no marker's business meaning, and any capability uses it from Rust, and later from the bridge |
 | §4 rule 1 Apply registers, cleanup releases | A contributor registers from `apply`; the registration ends with that part's generation |
 | §4 rule 2 Facts and services | No new event and no new fact: the composition is carried by the adopted configuration and by the request, both existing |
 | §4 rule 4 No business meaning in core | Timeline and Dispatcher gain nothing; the table is a capability's own state |
 | §4 rule 6 Context from consumed events | The guide still reaches the model through the adopted configuration or the host-prepared request; this design adds no context path |
-| §4 rule 7 Public events and services | `guideEntries` is a contribution owner in the Session, like `promptRegistry`; it is not a port, a checkpoint or an adapter |
+| §4 rule 7 Public events and services | `guideEntries` is a contribution owner in the Session, like `promptSources`; it is not a port, a checkpoint or an adapter |
 | §4 rule 8 Infrastructure unchanged | None is changed. §6.1 raises what the bridge needs; it is not built here |
 | §5 Ownership | Each text stays with its author, and each requirement sits inside one owner |
 | ADR 002 D1 Scope | The frame is Prompt's; entries live where their writers live, and the table sits at the Session, the contributors' nearest common owner |

@@ -60,11 +60,11 @@ test('packed plugin service types compile the author guide and enforce the publi
   const calls = path.join(directory, 'calls.mts');
   writeFileSync(calls, `
 import type { Settings, SettingsResult, Sessions, WorkflowFiles, WorkflowFileEntry, WorkflowFilesErrorThrown, SessionPermissions, PermissionState, PermissionPolicy, SessionsErrorThrown, SessionMetadata, SessionMetadataResult, AuxiliaryModel, AuxiliaryReply, FileScope, FileResult, ToolRegistry, ToolExecute, ToolResult, SessionMethods, SessionMethodHandler, ManagementMethods, MethodHandler, MethodDeclaration, SessionConfig, SessionBroadcast, BranchEvent, Services, AgentErrorThrown, MethodReply, CallChannel, CallChannelError, EventHub, EventHubDeclaration, EventHubDelivery, EventHubErrorThrown, EventHubPublishReply } from 'dimcode/plugin';
-import type { BridgeJsonValue, JsonValue, PromptEntry } from 'dimcode/plugin';
-import type { ConfigureUpdate, InitialPromptConfiguration } from 'dimcode/branch-services.js';
-declare const initial: InitialPromptConfiguration;
+import type { BridgeJsonValue, JsonValue, PromptEntry, PromptSources } from 'dimcode/plugin';
+import type { ConfigureUpdate } from 'dimcode/branch-services.js';
+declare const sources: PromptSources;
 declare const entry: PromptEntry;
-const initialReply: MethodReply<ConfigureUpdate | null> = { kind: 'value', value: await initial.get() };
+const initialReply: MethodReply<ConfigureUpdate | null> = { kind: 'value', value: await sources.initial() };
 const entryReply: MethodReply<PromptEntry> = { kind: 'value', value: entry };
 const bridgeInteger: BridgeJsonValue = { nested: [18446744073709551615n] };
 const configured: ConfigureUpdate = { sources: [], model: { providerId: 'p', modelId: 'm', metadata: { nested: [18446744073709551615n] }, config: { providerOptions: { xai: { reasoningEffort: 'high' } } } } };

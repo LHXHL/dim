@@ -197,11 +197,11 @@ async fn setup_store(
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store));
     builder
-        .session_data_value(Arc::new(dim_agent_capabilities::host::PromptHost(
-            Arc::new(dim_agent_capabilities::host::EmptyPromptHost),
-        )))
         .session_value(Arc::new(
-            dim_agent_capabilities::prompt::InitialPromptConfiguration::fixed(None),
+            dim_agent_capabilities::prompt_sources::PromptSources::over(
+                Arc::new(dim_agent_capabilities::host::EmptyPromptHost),
+                None,
+            ),
         ))
         .session_data_value(Arc::new(CommandRules(probe.clone())));
     defaults::install_with_prompt_capability(

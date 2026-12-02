@@ -76,7 +76,7 @@ or Session-wide route cache. All resources register cleanup before use and start
 | Member Approval's respond operation | Answer the original request at decision time; a stale identity answers `Unknown`/`Cancelled`; no direct modification of Approval state |
 | Branch Timeline and Dispatcher | Consume delegation, submitted-input and decision-tool facts in order |
 | Session/branch input and input withdrawal | Deliver final request content and retire unapplied requests |
-| ToolRegistry, PromptRegistry guide entries and Session method registry | Publish decision tools, the producer-owned `dim-agent-approval` input guide and the detail query below |
+| ToolRegistry, promptSources guide entries and Session method registry | Publish decision tools, the producer-owned `dim-agent-approval` input guide and the detail query below |
 | Session and branch lifecycle | Bound route admission, observation tasks and cleanup |
 
 Branch subscriptions are installed before the branch's committed events are replayed, and live

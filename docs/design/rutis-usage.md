@@ -132,7 +132,7 @@ name-bound (#391, #392, #396–#398, #400).
   PermissionRules and CommandRules, stay two plugins: the profile chooses which part binds the
   Session's `PrepareModelHost` or `CommandRules`, whether or not the process row runs. The
   minimal host starts its plugins when it starts.
-- Tools, tool sources and prompt sources register with ToolRegistry and PromptRegistry, and Session
+- Tools, tool sources and prompt sources register with ToolRegistry and promptSources, and Session
   and management method namespaces with the Session's `sessionMethods` and the process's
   `managementMethods`, which Rpc reads per call (R6, [#382](https://github.com/arcships/dim/issues/382)).
 - `partRegistry` crosses languages: a TypeScript or Python plugin is one process row and registers its
@@ -320,7 +320,7 @@ These requirements concern how Dim uses rutis. They follow
     caller's `ctx.effect` is withdrawn when the caller unloads, and the bridge passes a function of
     another language as a callable reference (`RemoteFunction`).
 - **Needed:** each owner exposes `register` for its contributions: ToolRegistry for tools and tool
-  sources, PromptRegistry for prompt sources, Rpc for Session and management method namespaces.
+  sources, promptSources for prompt sources, Rpc for Session and management method namespaces.
   The public registration operations are data faces under [service faces §2](service-faces.md). Each owner defines its contribution shape and callback lifetime.
   - A registration belongs to its caller. In Rust the caller passes its ctx; from another language
     the bridge ties the registration to the calling row, and the handler is the caller's function,
@@ -337,9 +337,9 @@ These requirements concern how Dim uses rutis. They follow
     the sidecar token and the App Server's translation of a foreign row's `provides` go. The proposed [external member provider](plugins/ExternalAgent.md#92-collaboration-member-providers)
     follows the same registration rule.
 - **Effect:** none on the Timeline. Tool sampling keeps ToolBinding's existing per-turn rule.
-- **Owner:** Dim runtime (ToolRegistry, PromptRegistry) and App Server (Rpc),
+- **Owner:** Dim runtime (ToolRegistry, promptSources) and App Server (Rpc),
   [#382](https://github.com/arcships/dim/issues/382). Implemented: tools, tool sources and prompt
-  sources register with ToolRegistry and PromptRegistry, and method namespaces with two method
+  sources register with ToolRegistry and promptSources, and method namespaces with two method
   tables Rpc reads per call, the Session service `sessionMethods` and the process service
   `managementMethods`. Each table checks a namespace when it registers and keeps the row of a
   withdrawn one, so a call answers from that row's status
@@ -382,7 +382,7 @@ P3 deleted the old forms ([#375](https://github.com/arcships/dim/issues/375)); t
 | `When<D>` | An `Option<Key<T>>` the factory fills or not when it builds the copy; listed in `injects` and read only when set |
 | `SessionService`, `BranchService` markers | The group registered in the catalog (`names::register`) |
 | `AgentBuilder::session_plugin`/`timeline_plugin` | A feature registers its parts with the part registry (`Feature`, added with `AgentBuilder::feature`, or its own plugin with `AgentBuilder::plugin`; a profile uses `require_feature`); `register_part` for an App Server process row |
-| `AgentBuilder::session_tool`, `session_methods`, `session_prompt_source`, `session_tool_source`, `host_tools` (removed) | The owner's `register`, called by the contributing part: `toolRegistry`, `promptRegistry`, `sessionMethods`, `managementMethods` (R6) |
+| `AgentBuilder::session_tool`, `session_methods`, `session_prompt_source`, `session_tool_source`, `host_tools` (removed) | The owner's `register`, called by the contributing part: `toolRegistry`, `promptSources`, `sessionMethods`, `managementMethods` (R6) |
 | `build.rs` `Exports::service_in(..)` | `#[rutis::service]` on the type, Session and branch services included (§3.4); a type whose source cannot change is wrapped in a marked type of Dim's. `Exports` only writes TypeScript declarations, from `xtask types` |
 | `PublicService` | Unchanged (a facade rule) |
 

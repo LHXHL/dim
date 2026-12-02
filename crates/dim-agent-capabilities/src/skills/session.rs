@@ -4,8 +4,8 @@ use crate::{
     input_queue::{
         CheckSubmission, SubmitCheckReply, SubmitCheckRequest, SubmitChecks, SubmitEntry,
     },
-    prompt_registry::{PromptRegistry, targets},
     prompt_sources::sha256_version,
+    prompt_sources::{PromptSources, source_callback, targets},
     tool_registry::{ToolConcurrency, ToolContribution, ToolHandler, ToolRegistry},
 };
 use dim_agent_runtime::{
@@ -132,7 +132,7 @@ pub struct SkillsPlugin {
     config: Key<SessionScope>,
     loader: Key<SessionLoader>,
     lifecycle: Key<SessionLifecycle>,
-    prompts: Key<PromptRegistry>,
+    prompts: Key<PromptSources>,
     tools: Key<ToolRegistry>,
     checks: Key<SubmitChecks>,
     skills: Key<SessionSkills>,
@@ -326,7 +326,7 @@ impl DynPlugin for SkillsPlugin {
                 }),
             )?;
             for source in [INSTRUCTIONS_SOURCE, LIST] {
-                prompts.register(ctx, source, skills.clone())?;
+                prompts.register(ctx, source.into(), source_callback(skills.clone()))?;
             }
             ctx.provide_at(self.skills.clone(), skills)?;
             Ok(Effect::Done)
