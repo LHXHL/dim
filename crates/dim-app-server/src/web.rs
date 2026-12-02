@@ -1,9 +1,8 @@
 mod content;
 mod network;
 
-use crate::{
-    managed_provider::{ManagedSearch, ManagedSearchError, WebSearchRequest},
-    settings::{Settings, SettingsChanged, SettingsScope, SourceDeclaration, settings_changes},
+use crate::settings::{
+    Settings, SettingsChanged, SettingsScope, SourceDeclaration, settings_changes,
 };
 use content::{convert, plain_text, redact};
 use dim_agent_capabilities::{
@@ -22,14 +21,12 @@ use network::{
 };
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, InstanceId, Key, TypeKey};
+use rutis_bridge::session::{HostDispatch, Value as ServiceValue, arg, host_key, settle};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::watch;
@@ -173,9 +170,12 @@ impl DynPlugin for WebPlugin {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
             let parts = ctx.require_at(&self.parts)?;
-            settings.register(ctx, source_declaration())?;
-            PartRegistry::register(&parts, ctx, PartScope::Session, "Web", |mount| {
-                Ok(Some(Box::new(WebSessionPlugin::new(mount.names)?)))
+            let settings_id = Arc::new(settings.register(ctx, source_declaration())?);
+            PartRegistry::register(&parts, ctx, PartScope::Session, "Web", move |mount| {
+                Ok(Some(Box::new(WebSessionPlugin::new(
+                    mount.names,
+                    settings_id.clone(),
+                )?)))
             })?;
             Ok(Effect::Done)
         })
@@ -192,21 +192,22 @@ fn now_ms() -> u64 {
 pub struct WebSessionPlugin {
     settings: Key<Settings>,
     tools: Key<ToolRegistry>,
-    managed: Key<ManagedSearch>,
     config: Key<SessionScope>,
     lifecycle: Key<SessionLifecycle>,
     session: InstanceId,
+    /// The id `web` was declared under.
+    settings_id: Arc<String>,
 }
 
 impl WebSessionPlugin {
-    pub fn new(names: &Names<'_>) -> rutis::Result<Self> {
+    pub fn new(names: &Names<'_>, settings_id: Arc<String>) -> rutis::Result<Self> {
         Ok(Self {
             settings: names.key()?,
             tools: names.key()?,
-            managed: names.key()?,
             config: names.key()?,
             lifecycle: names.key()?,
             session: names.instance(SESSION_GROUP)?,
+            settings_id,
         })
     }
 }
@@ -220,7 +221,6 @@ impl DynPlugin for WebSessionPlugin {
         vec![
             self.settings.erase(),
             self.tools.erase(),
-            self.managed.erase(),
             self.config.erase(),
             self.lifecycle.erase(),
         ]
@@ -230,7 +230,7 @@ impl DynPlugin for WebSessionPlugin {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
             let tools = ctx.require_at(&self.tools)?;
-            let managed = ctx.require_at(&self.managed)?;
+            let settings_id = (*self.settings_id).clone();
             let config = Arc::new(
                 ctx.require_at(&self.config)?
                     .describe()
@@ -247,7 +247,8 @@ impl DynPlugin for WebSessionPlugin {
                 .is_none_or(|names| names.iter().any(|name| name == SEARCH_TOOL));
             let state = Arc::new(SessionState {
                 settings,
-                managed: managed.clone(),
+                settings_id: settings_id.clone(),
+                ctx: ctx.clone(),
                 mounted,
                 cache: Mutex::new(PageCache::default()),
                 closing: CancellationToken::new(),
@@ -283,17 +284,16 @@ impl DynPlugin for WebSessionPlugin {
             let wake = Arc::new(watch::Sender::new(()));
             let waking = wake.clone();
             ctx.listen::<SettingsChanged>()
-                .name(settings_changes(SOURCE))
+                .name(settings_changes(&settings_id))
                 .on(move |_, _| {
                     waking.send_replace(());
                     async { Ok(None) }
                 })?;
             let mut settings_wake = wake.subscribe();
-            let mut usable_changes = managed.subscribe_usable();
             let document = state.document(&cancel).await;
             let needed = mounted && document.as_ref().is_ok_and(managed_search_needed);
             let signed_in = if needed {
-                managed.refresh_usable(&cancel).await
+                state.signed_in(&cancel).await
             } else {
                 false
             };
@@ -302,13 +302,19 @@ impl DynPlugin for WebSessionPlugin {
                     Ok(document) => search_configured(document, signed_in),
                     Err(_) => false,
                 };
-            let source = SearchSource::new(state.clone(), needed);
+            let source = SearchSource::new(state.clone());
             source.set_available(available);
             tools.register_source(ctx, SOURCE, source.clone())?;
+            // The account owner's availability is a subscription, so a sign-in
+            // written elsewhere reaches the declaration without an RPC.
+            let subscribed = wake.clone();
+            state.subscribe(&cancel, move || subscribed.send_replace(()));
             let task_cancel = cancel;
             let task_ctx = ctx.clone();
             let session = self.session;
+            let account_wake = wake;
             tasks.spawn(async move {
+                let mut account_wake = account_wake.subscribe();
                 tokio::select! {
                     _ = task_cancel.cancelled() => return,
                     active = lifecycle.activated() => if !active { return },
@@ -318,7 +324,7 @@ impl DynPlugin for WebSessionPlugin {
                         biased;
                         _ = task_cancel.cancelled() => return,
                         _ = settings_wake.changed() => {}
-                        _ = usable_changes.changed() => {}
+                        _ = account_wake.changed() => {}
                     }
                     source.reconcile(&task_cancel, session, &task_ctx).await;
                 }
@@ -347,14 +353,10 @@ struct SearchSource {
     state: Arc<SessionState>,
     tool: Arc<ToolContribution>,
     set: Mutex<Option<Arc<ToolSourceSet>>>,
-    /// Whether the Session's current managed-search need already asked the
-    /// owner for its one observation. Cleared when the configuration stops
-    /// needing the managed account, so a later switch observes again.
-    observed: AtomicBool,
 }
 
 impl SearchSource {
-    fn new(state: Arc<SessionState>, observed: bool) -> Arc<Self> {
+    fn new(state: Arc<SessionState>) -> Arc<Self> {
         let tool = Arc::new(ToolContribution {
             definition: definition(
                 SEARCH_TOOL,
@@ -370,7 +372,6 @@ impl SearchSource {
             state,
             tool,
             set: Mutex::new(None),
-            observed: AtomicBool::new(observed),
         })
     }
 
@@ -392,24 +393,20 @@ impl SearchSource {
         true
     }
 
-    /// Re-evaluates the declaration from configuration and the managed
-    /// account, announcing the source when the offered set changed. The first
-    /// evaluation that needs the managed account observes it once through the
-    /// owner, so another process's login or logout is visible without an
-    /// account RPC; afterwards that provider's watch is the source.
+    /// Re-evaluates the declaration from configuration and the account
+    /// owner's availability, announcing the source when the offered set
+    /// changed. The observation of the account owner is the subscription the
+    /// part opened at apply, so another process's login or logout is visible
+    /// without an account RPC.
     async fn reconcile(&self, cancel: &CancellationToken, session: InstanceId, ctx: &Ctx) {
         let Ok(document) = self.state.document(cancel).await else {
             return;
         };
         let needed = self.state.mounted && managed_search_needed(&document);
-        let observe = needed && !self.observed.swap(true, Ordering::SeqCst);
-        if !needed {
-            self.observed.store(false, Ordering::SeqCst);
-        }
-        let signed_in = if observe {
-            self.state.managed.refresh_usable(cancel).await
+        let signed_in = if needed {
+            self.state.signed_in(cancel).await
         } else {
-            self.state.managed.usable()
+            false
         };
         let available = self.state.mounted && search_configured(&document, signed_in);
         if self.set_available(available)
@@ -426,6 +423,23 @@ impl ToolProvider for SearchSource {
     fn sets(&self) -> Vec<Arc<ToolSourceSet>> {
         self.set.lock().unwrap().clone().into_iter().collect()
     }
+}
+
+/// One relay search as the account owner answers it: the numbered hits of one
+/// query, with the credential kept by the owner.
+#[derive(serde::Deserialize)]
+struct AccountSearch {
+    results: Vec<AccountHit>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AccountHit {
+    title: String,
+    url: String,
+    snippet: String,
+    #[serde(default)]
+    published_at: Option<String>,
 }
 
 struct WebToolHandler {
@@ -523,7 +537,10 @@ struct Hit {
 
 struct SessionState {
     settings: Arc<Settings>,
-    managed: Arc<ManagedSearch>,
+    /// The id `web` was declared under: every read names it instead of the
+    /// source string.
+    settings_id: String,
+    ctx: Ctx,
     /// Whether the Session's mount list names `web_search`.
     mounted: bool,
     cache: Mutex<PageCache>,
@@ -536,13 +553,66 @@ impl SessionState {
     async fn document(&self, cancel: &CancellationToken) -> Result<WebDocument, WebError> {
         let snapshot = self
             .settings
-            .read(SOURCE, SettingsScope::User, cancel)
+            .read(self.settings_id.clone(), SettingsScope::User, cancel)
             .await
             .map_err(|_| {
                 WebError::new("settings_unavailable", "Web settings could not be read.")
             })?;
         serde_json::from_value(snapshot.document)
             .map_err(|_| WebError::new("settings_unavailable", "Web settings are invalid."))
+    }
+
+    /// The account owner's face, when the profile installs one.
+    fn account(&self) -> Option<Arc<dyn HostDispatch>> {
+        self.ctx.get_at(&host_key("dimAccount"))
+    }
+
+    /// Whether the account owner reports a signed-in relay.
+    async fn signed_in(&self, cancel: &CancellationToken) -> bool {
+        let Some(account) = self.account() else {
+            return false;
+        };
+        let cancelled = cancel.clone();
+        let callback = ServiceValue::callback(move |_| {
+            let cancelled = cancelled.clone();
+            Ok(ServiceValue::cancellable_future(async move {
+                cancelled.cancelled().await;
+                Ok(ServiceValue::Undefined)
+            }))
+        });
+        let reply = async {
+            let reply = account.invoke("availability", ServiceValue::List(vec![callback]))?;
+            let data = settle(reply).await?.json()?;
+            Ok::<_, rutis_bridge::session::Error>(data)
+        }
+        .await;
+        reply
+            .ok()
+            .and_then(|data| data.get("signedIn").and_then(Value::as_bool))
+            .unwrap_or(false)
+    }
+
+    /// Follows the account owner's availability; a face the profile does not
+    /// install is no subscription.
+    fn subscribe(&self, cancel: &CancellationToken, wake: impl Fn() + Send + Sync + 'static) {
+        let Some(account) = self.account() else {
+            return;
+        };
+        let notify = ServiceValue::callback(move |_| {
+            wake();
+            Ok(ServiceValue::Undefined)
+        });
+        let cancelled = cancel.clone();
+        let callback = ServiceValue::callback(move |_| {
+            let cancelled = cancelled.clone();
+            Ok(ServiceValue::cancellable_future(async move {
+                cancelled.cancelled().await;
+                Ok(ServiceValue::Undefined)
+            }))
+        });
+        if let Ok(reply) = account.invoke("subscribe", ServiceValue::List(vec![notify, callback])) {
+            let _ = settle(reply);
+        }
     }
 
     async fn execute(
@@ -813,6 +883,70 @@ impl SessionState {
         ))
     }
 
+    /// One relay search through the account owner's face: the query and the
+    /// count in, the hits out. The credential stays with the owner.
+    async fn account_search(
+        &self,
+        query: &str,
+        count: u32,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Hit>, WebError> {
+        let Some(account) = self.account() else {
+            return Err(WebError::new(
+                "search_unavailable",
+                "No usable search service is configured.",
+            ));
+        };
+        let request = json!({"query": query, "count": count});
+        let cancelled = cancel.clone();
+        let callback = ServiceValue::callback(move |_| {
+            let cancelled = cancelled.clone();
+            Ok(ServiceValue::cancellable_future(async move {
+                cancelled.cancelled().await;
+                Ok(ServiceValue::Undefined)
+            }))
+        });
+        let reply = async {
+            let reply =
+                account.invoke("search", ServiceValue::List(vec![arg(&request)?, callback]))?;
+            let data = settle(reply).await?.json()?;
+            serde_json::from_value::<AccountSearch>(data)
+                .map_err(|error| rutis_bridge::session::Error::value(error.to_string()))
+        }
+        .await;
+        if cancel.is_cancelled() {
+            return Err(WebError::new("cancelled", "Call cancelled."));
+        }
+        let reply = reply.map_err(|error| {
+            if error.to_string().contains("unavailable") {
+                WebError::new(
+                    "search_unavailable",
+                    "No usable search service is configured.",
+                )
+            } else {
+                WebError::new("search_failed", "The search service failed.")
+            }
+        })?;
+        let mut hits = Vec::with_capacity(reply.results.len());
+        for item in reply.results {
+            let url = parse_url(&item.url).map_err(|_| {
+                WebError::new("search_failed", "The search service returned invalid data.")
+            })?;
+            let published_at = item
+                .published_at
+                .map(|p| plain_text(&p))
+                .filter(|p| !p.is_empty())
+                .map(|p| truncate_chars(&p, 500));
+            hits.push(Hit {
+                title: truncate_chars(&plain_text(&item.title), 500),
+                url: url.to_string(),
+                snippet: truncate_chars(&plain_text(&item.snippet), 500),
+                published_at,
+            });
+        }
+        Ok(hits)
+    }
+
     async fn search(
         &self,
         args: &serde_json::Map<String, Value>,
@@ -882,49 +1016,8 @@ impl SessionState {
             } else {
                 effective_query
             };
-            let reply = self
-                .managed
-                .search(
-                    WebSearchRequest {
-                        query: relay_query,
-                        count: count as u32,
-                    },
-                    cancel,
-                )
-                .await
-                .map_err(|err| {
-                    if cancel.is_cancelled() {
-                        WebError::new("cancelled", "Call cancelled.")
-                    } else {
-                        match err {
-                            ManagedSearchError::Unavailable => WebError::new(
-                                "search_unavailable",
-                                "No usable search service is configured.",
-                            ),
-                            ManagedSearchError::SearchFailed => {
-                                WebError::new("search_failed", "The search service failed.")
-                            }
-                        }
-                    }
-                })?;
-            let mut hits = Vec::with_capacity(reply.results.len());
-            for item in reply.results {
-                let url = parse_url(&item.url).map_err(|_| {
-                    WebError::new("search_failed", "The search service returned invalid data.")
-                })?;
-                let published_at = item
-                    .published_at
-                    .map(|p| plain_text(&p))
-                    .filter(|p| !p.is_empty())
-                    .map(|p| truncate_chars(&p, 500));
-                hits.push(Hit {
-                    title: truncate_chars(&plain_text(&item.title), 500),
-                    url: url.to_string(),
-                    snippet: truncate_chars(&plain_text(&item.snippet), 500),
-                    published_at,
-                });
-            }
-            hits
+            self.account_search(&relay_query, count as u32, cancel)
+                .await?
         } else if let Some(s) = service
             && s.kind == "brave"
             && let Some(api_key) = s.api_key.as_deref()
