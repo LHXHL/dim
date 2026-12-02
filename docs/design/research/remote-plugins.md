@@ -499,7 +499,7 @@ flowchart TB
 | 数据形 | `sessions`、`settings`、`timelineTree`、`timeline`、`toolRegistry`、`sessionMethods`、`sessionMetadata`、`auxiliaryModel`、`guideEntries`、`partRegistry`；`managementMethods` 也有 dispatcher | 直接代理，无工作 |
 | 数据内容、未标记 | `executionSettingsHost`、`toolchainSourceHost`、`sessionFilesHost`、`historyRenderer`、`selectableModelsHost` | 加 dispatcher；涉及 secret 的（provider/auth）先决定暴露面 |
 | 对象/句柄形 | `hostPlatform`、`fileStorage`、`sqliteStorage`、`timelineStore`、`toolHost`、`sessionLoader`、`mcpSession` | 拆成操作加句柄 id；实现留在所有者 |
-| 状态机/热路径 | `loopState`、`agentLoop`、`permission`、`approval`、`toolBinding`、`toolExecutor` | 不跨；需要时由所有者加数据面 |
+| 状态机/热路径 | `agentLoop`、`permission`、`approval`、`toolBinding`、`toolExecutor` | 不跨；需要时由所有者加数据面 |
 
 `inputQueue` 只有一种分类：操作面/类型面（§4.2），但它在每条输入的热路径上，不建议 leaf。这里不再把它列为“状态机/热路径”。
 
