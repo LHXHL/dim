@@ -76,12 +76,12 @@ one driver serves every host tool of a Session.
 ## Read-only source observation
 
 The same owner publishes the `toolSourcesView` data face for status snapshots and
-watch observation. Contribution registration remains on `toolRegistry`; the view
-exposes neither handlers nor registration operations. Its contract is
-[tool contributions §7.5](../tool-contributions.md#75-服务接口).
-The native `get/subscribe` binding retains the existing watch receiver directly.
-Foreign observations use the owner's existing fiber cancellation token so unload
-ends a pending callback without keeping the registry alive.
+observation: `get` answers the statuses now, and `observe(callback)` delivers
+them now and after every change until the callback fails or the call is dropped.
+The face exposes neither handlers nor registration operations. Its contract is
+[tool contributions §7.5](../tool-contributions.md#75-服务接口). An observation
+ends with the generation that provided the view, so a reloaded registry serves
+its own statuses.
 
 ## Events and lifetime
 

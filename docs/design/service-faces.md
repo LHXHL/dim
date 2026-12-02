@@ -137,7 +137,7 @@ Proposed target operations: [Resource and repository operations](contracts/resou
 | `toolHost` | `execute(call, caller, cancelled)` | ToolDriver、工具声明 |
 | `approval` | `pending()`、`pendingSummary()`、`decide(requestId, decision)` | 待处理请求、批次准入 |
 | `permission` | `check(call, risk, cancelled)` | 预设、权限状态、advisor |
-| `inputQueue` | `withdraw(command)`、`pending(request)` | 排序、恢复、InputSnapshot；带 Steer 时由 owner 经 `submitChecksFace.check` 跑 Session 的提交检查；`pending` 在 owner 内等待派发到捕获的发布头 |
+| `inputQueue` | `withdraw(command)`、`pending(request)` | 排序、恢复、InputSnapshot；带 Steer 时由 owner 经 `submitChecks.check` 跑 Session 的提交检查；`pending` 在 owner 内等待派发到捕获的发布头 |
 | `wait` | `wait(taskId, timeoutMs, cancelled)` | 到达记录、单次等待槽 |
 
 形状与错误见所有者：[Permission](../architecture/rust-agent/plugins/Permission.md#permission-data-face)、
@@ -145,7 +145,7 @@ Proposed target operations: [Resource and repository operations](contracts/resou
 [InputQueue](../architecture/rust-agent/plugins/InputQueue.md#data-face)、
 [Wait](../architecture/rust-agent/plugins/Wait.md#data-face) 与
 [toolHost](../architecture/rust-agent/tool-contributions.md#21-宿主工具的-toolhost-数据面)。
-`inputQueue.withdraw` 是唯一入口：带 Steer 时 owner 自己跑 `submitChecksFace.check`，被拒时答 `input_blocked`，通过则写 replacement 并带回 warnings。`inputQueue.pending` 是待处理读的唯一入口：owner 等待派发到捕获的发布头，再回答 §2 的规则。
+`inputQueue.withdraw` 是唯一入口：带 Steer 时 owner 自己跑 `submitChecks.check`，被拒时答 `input_blocked`，通过则写 replacement 并带回 warnings。`inputQueue.pending` 是待处理读的唯一入口：owner 等待派发到捕获的发布头，再回答 §2 的规则。
 
 `mcpSession` 与 `backgroundExec` 的数据面以 id 加操作暴露：
 

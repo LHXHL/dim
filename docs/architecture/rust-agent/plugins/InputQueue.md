@@ -9,11 +9,13 @@ Registers the namespace `session.input` with the Session's `sessionMethods`:
 `session.input.pending` ([contract](../../../design/input-state-read.md), including
 the opt-in [block-presence read](../../../design/input-state-read.md#block-presence-extension)) and
 `session.input.withdraw` for every branch of its Session, served through that
-branch's InputQueue. It also provides the Session table `submitChecks`, and the check-only face `submitChecksFace` a branch resolves for the same checks
+branch's InputQueue. It also provides the Session registration point `submitChecks`, which serves both registration and the check that places its contexts
 ([`SubmitChecks`](../../../../crates/dim-agent-capabilities/src/input_queue.rs)):
 Session parts call `submitChecks.register(name, check)` from their own `apply`.
-Native and cross-language callers use `submitChecks.check({entry, branchId, user?, mode}, cancelled)`
-to run the same registered checks. The
+Native and cross-language callers use `submitChecks.check({entry, branchId, user?, mode})`
+to run the same registered checks; the owner places each context after the
+operator's own content and answers the input to write, so no caller writes
+beside its checks. The
 registration is withdrawn when that part unloads. A `session.input.withdraw`
 with `steer` validates the operator's content and calls each check registered
 now, in name order, before admitting its command;
@@ -74,7 +76,7 @@ observable input queue.
 | --- | --- |
 | `B:Dispatcher` | Hand off restored queue state to live input/turn/interrupt transitions. |
 | `B:Timeline` | Commit withdrawal commands and atomic application or withdrawal results. |
-| `S:SessionScope` | Run the Session's submit checks by name (`submitChecksFace.check`) before a Steer candidate is adopted. |
+| `S:SessionScope` | Run the Session's submit checks by name (`submitChecks.check`) before a Steer candidate is adopted. |
 
 ### Data face
 
@@ -106,7 +108,7 @@ result's publication; an unconfirmed accepted outcome is `PublicationUnknown`.
 Malformed commands are `InvalidInput`; branch-input failures retain `AgentError` codes.
 
 The optional `steer` candidate makes the call checked. The owner runs the
-Session's submit checks through `submitChecksFace` by name, then withdraws and
+Session's submit checks through `submitChecks` by name, then withdraws and
 writes the replacement in one commit, answering `input_blocked` when a check
 refuses and writing neither. Only an accepted candidate that wrote a
 replacement adds `replacement` and `warnings` beside `status`; a reply that
