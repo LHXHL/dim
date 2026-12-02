@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 pub const RUNS_FILE: &str = "scheduler/runs.json";
 const FORMAT_VERSION: u32 = 1;
 
-#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, thiserror::Error)]
 #[error("{message}")]
 pub struct SchedulerError {
     pub code: &'static str,

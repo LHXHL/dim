@@ -158,9 +158,9 @@ async fn record(
     window: String,
     missed: bool,
 ) -> Result<Option<Delivery>, SchedulerError> {
-    let activity = shared
+    let hold = shared
         .activity
-        .take_hold()
+        .hold()
         .ok_or_else(|| SchedulerError::new("service_reloading", "Process admission is paused"))?;
     let _settling = shared.settling.lock().await;
     let accepted = job.clone();
@@ -238,27 +238,31 @@ async fn record(
         Ok((true, Some(run)))
     })
     .await?;
-    if let Some(run) = &run {
-        shared.watch.run(run);
-    }
-    if let Some(run) = &run
-        && run.state == DeliveryState::Delivering
+    // The hold covers the record until it settles, across generations: it
+    // passes to the install's map rather than to the task that runs it
+    // (design §3.1, A.5).
+    match run
+        .as_ref()
+        .filter(|run| run.state == DeliveryState::Delivering)
     {
-        let activity = Arc::new(activity);
-        shared
-            .deliveries
-            .lock()
-            .expect("delivery admission")
-            .insert(run.run_id.clone(), activity.clone());
-        let owner = shared.clone();
-        let run = run.clone();
-        shared.spawn(async move {
-            let _activity = activity;
-            match spawn_target {
-                Target::Session { .. } => deliver(owner, accepted, run).await,
-                Target::Launch { .. } => execute(owner, accepted, run).await,
-            }
-        });
+        Some(run) => {
+            shared
+                .deliveries
+                .lock()
+                .expect("delivery admission")
+                .insert(run.run_id.clone(), hold);
+            let owner = shared.clone();
+            let run = run.clone();
+            shared.spawn(async move {
+                match spawn_target {
+                    Target::Session { .. } => deliver(owner, accepted, run).await,
+                    Target::Launch { .. } => execute(owner, accepted, run).await,
+                }
+            });
+        }
+        None => {
+            shared.activity.release(hold);
+        }
     }
     if run.is_some() {
         shared.spawn(prune(shared.clone()));
@@ -288,7 +292,7 @@ pub async fn accept(shared: Arc<Shared>, job_id: &str) -> Result<Delivery, Sched
 /// and otherwise one `missed` record covers the gap. An `at` job is disabled
 /// once its instant has passed.
 pub async fn tick(shared: &Arc<Shared>) -> Result<(), SchedulerError> {
-    let Some(_activity) = shared.activity.take_hold() else {
+    let Some(_admission) = shared.admit() else {
         return Ok(());
     };
     let cancel = CancellationToken::new();
@@ -485,9 +489,7 @@ async fn update_run(
         Ok((true, ()))
     })
     .await?;
-    if let Some(run) = moved.lock().unwrap().clone() {
-        shared.watch.run(&run);
-    }
+    if let Some(run) = moved.lock().unwrap().clone() {}
     Ok(())
 }
 
@@ -532,12 +534,7 @@ async fn finish(
     })
     .await?;
     if let Some(run) = settled {
-        shared.watch.run(&run);
-        shared
-            .deliveries
-            .lock()
-            .expect("delivery admission")
-            .remove(&run.run_id);
+        shared.release_delivery(&run.run_id);
         shared.spawn(prune(shared.clone()));
     }
     Ok(())
@@ -568,7 +565,7 @@ fn stop_time_passed(run: &Delivery, now: Timestamp) -> bool {
 /// so the next pass retries.
 pub async fn prune(shared: Arc<Shared>) {
     {
-        let Some(_activity) = shared.activity.take_hold() else {
+        let Some(_admission) = shared.admit() else {
             shared
                 .retention
                 .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -774,7 +771,7 @@ async fn stop_at(shared: Arc<Shared>, run_id: String, session_id: String, deadli
         return;
     }
     loop {
-        let Some(_activity) = shared.activity.take_hold() else {
+        let Some(_admission) = shared.admit() else {
             if !shared.pause(std::time::Duration::from_secs(1)).await {
                 return;
             }
@@ -964,7 +961,7 @@ async fn settle_target_gone(
 /// attempt per pass; a record whose stored count is already at the bound
 /// settles `lost` without one (D21).
 pub async fn settle_delivering(shared: &Arc<Shared>) {
-    let Some(_activity) = shared.activity.take_hold() else {
+    let Some(_admission) = shared.admit() else {
         return;
     };
     let _pass = shared.settling.lock().await;
@@ -1032,20 +1029,11 @@ async fn lookup_once(shared: &Arc<Shared>, run_id: &str) -> Result<(), Scheduler
     .await?;
     match step {
         LookupStep::Settled => {
-            shared
-                .deliveries
-                .lock()
-                .expect("delivery admission")
-                .remove(run_id);
+            shared.release_delivery(run_id);
             Ok(())
         }
         LookupStep::Exhausted(settled) => {
-            shared.watch.run(&settled);
-            shared
-                .deliveries
-                .lock()
-                .expect("delivery admission")
-                .remove(run_id);
+            shared.release_delivery(run_id);
             shared.spawn(prune(shared.clone()));
             Ok(())
         }
@@ -1139,12 +1127,7 @@ async fn settle_delivered(
     })
     .await?;
     if let Some(run) = moved.lock().unwrap().clone() {
-        shared.watch.run(&run);
-        shared
-            .deliveries
-            .lock()
-            .expect("delivery admission")
-            .remove(&run.run_id);
+        shared.release_delivery(&run.run_id);
         shared.spawn(prune(shared.clone()));
     }
     Ok(())
@@ -1178,12 +1161,7 @@ async fn settle_lost(
     })
     .await?;
     if let Some(run) = moved.lock().unwrap().clone() {
-        shared.watch.run(&run);
-        shared
-            .deliveries
-            .lock()
-            .expect("delivery admission")
-            .remove(&run.run_id);
+        shared.release_delivery(&run.run_id);
         shared.spawn(prune(shared.clone()));
     }
     Ok(())

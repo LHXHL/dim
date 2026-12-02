@@ -361,16 +361,6 @@
       "item": "TimelineStoreBinding"
     },
     {
-      "kind": "host-dispatch",
-      "file": "crates/dim-agent-scheduler/src/loops.rs",
-      "item": "LoopsFace"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-agent-scheduler/src/methods.rs",
-      "item": "ScheduleJobsFace"
-    },
-    {
       "kind": "rust-only-field",
       "file": "crates/dim-app-server/src/agents/sessions.rs",
       "item": "SessionPermissions::0"
@@ -498,6 +488,8 @@
   ],
   "removed": [
     "agentConfig",
+    "eventSubscriptions",
+    "loops",
     "sessionConfig",
     "sessionIdentity",
     "timelineIdentity",

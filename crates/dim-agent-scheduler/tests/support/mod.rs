@@ -277,9 +277,8 @@ pub async fn create_session_with(
 
 /// The job's run with `run_id`, once `done` accepts it.
 ///
-/// This stays a bounded `schedule.history` poll: an open `schedule.watch` keeps
-/// its request's activity hold, so `daemon.shutdown {ifIdle:true}` would answer
-/// `daemon_busy` (#2305, #2309, #2313).
+/// This stays a bounded `schedule.history` poll, so `daemon.shutdown
+/// {ifIdle:true}` is answered between reads (#2305, #2309, #2313).
 pub async fn run_where(
     client: &mut Client,
     job_id: &str,
