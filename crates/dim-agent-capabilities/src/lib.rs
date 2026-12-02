@@ -127,6 +127,7 @@ fn register_names_in(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     register::<permission::Permission>(catalog, branch);
     register::<approval::Approval>(catalog, branch);
     catalog.register_shared_instance("approval", BRANCH_GROUP);
+    register::<skills::SkillsBranch>(catalog, branch);
     catalog.register_shared_instance("skillsBranch", BRANCH_GROUP);
     register::<prompt_sources::PromptSourcesBranch>(catalog, branch);
     register::<workspace_tools::background::BackgroundExec>(catalog, branch);
@@ -149,6 +150,7 @@ fn register_names_in(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     catalog.register_shared("sessionFiles");
     register::<workspace_tools::mentions::MentionIndex>(catalog, None);
     register::<skill_settings::SkillSettingsHost>(catalog, None);
+    register::<skills::SkillsCatalog>(catalog, None);
     catalog.register_shared(name_of::<environment_clients::SessionClientsHost>());
     catalog.register_shared(name_of::<execution_settings::ExecutionSettingsHost>());
     catalog.register_shared(name_of::<toolchain::ToolchainSourceHost>());
@@ -167,6 +169,7 @@ impl PublicService for timeline_tree::TimelineTree {}
 impl PublicService for prompt_sources::PromptSourcesBranch {}
 impl PublicService for wait::Wait {}
 impl PublicService for skills::SkillsBranch {}
+impl PublicService for skills::SkillsCatalog {}
 impl PublicService for prompt::Prompt {}
 impl PublicService for tool_registry::ToolSourcesView {}
 impl PublicService for methods::SessionMethods {}

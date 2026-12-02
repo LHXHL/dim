@@ -147,23 +147,8 @@
     },
     {
       "kind": "host-dispatch",
-      "file": "crates/dim-agent-capabilities/src/skills/face.rs",
-      "item": "SkillsCatalog"
-    },
-    {
-      "kind": "rust-only-field",
-      "file": "crates/dim-agent-capabilities/src/skills/mod.rs",
-      "item": "SkillsConfig::instructions"
-    },
-    {
-      "kind": "host-dispatch",
       "file": "crates/dim-agent-capabilities/src/skills/mod.rs",
       "item": "SkillsInstructionsSettingsHost"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-agent-capabilities/src/skills/session.rs",
-      "item": "SkillsBranch"
     },
     {
       "kind": "host-dispatch",

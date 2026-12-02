@@ -2,7 +2,6 @@ use dim_agent_capabilities::file_access::{
     WorktreeAssociation, WorktreeAssociationError, WorktreeAssociations, WorktreeDirectory,
 };
 use dim_agent_capabilities::prompt_sources::{SessionLanguage, SessionLanguageReply};
-use dim_agent_capabilities::skills::{SkillsConfig, SkillsConfigReply};
 use dim_agent_runtime::{AgentConfig, ReplyLanguage, SessionScope};
 use rutis::Ctx;
 use rutis::host::CtxHost;
@@ -37,24 +36,6 @@ async fn the_sessions_reply_language_answers_the_same_through_the_binding_and_th
             language: Some(ReplyLanguage::SimplifiedChinese),
         },
         "the wire carries the operator's code, not a name"
-    );
-}
-
-#[tokio::test]
-async fn the_skills_factory_configuration_answers_the_same_through_the_binding_and_the_face() {
-    let root = Ctx::root().unwrap();
-    root.provide(SkillsConfig {
-        instructions: Some("use this text".into()),
-    })
-    .unwrap();
-    let binding = root.get::<SkillsConfig>().unwrap();
-    let face: SkillsConfigReply = wire(&root, "skillsConfig", "get", ()).await;
-    assert_eq!(binding.get(), face);
-    assert_eq!(
-        face,
-        SkillsConfigReply {
-            instructions: Some("use this text".into()),
-        }
     );
 }
 

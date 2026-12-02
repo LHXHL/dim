@@ -819,6 +819,8 @@ export interface SkillsCatalog {
   withdraw(request: { plugin: string }): Promise<null>;
   plugins(request: Record<string, never>): Promise<string[]>;
   issues(request: { plugin: string }): Promise<SkillIssue[]>;
+  /** The operator's how-to-use override; null keeps the Session's factory or built-in text. */
+  instructions(request: Record<string, never>): Promise<string | null>;
 }
 
 /** The existing user override; null keeps the consumer's factory or built-in text. */

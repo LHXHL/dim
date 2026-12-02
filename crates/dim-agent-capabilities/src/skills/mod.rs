@@ -4,16 +4,16 @@
 mod catalog;
 pub(crate) mod content;
 mod discovery;
-mod face;
-pub use face::SkillsCatalog as SkillsCatalogBinding;
 mod install;
+mod management;
 mod session;
 
 pub use catalog::{
-    CatalogChanged, MemorySkillSettings, SkillsCatalog, SkillsCatalogPlugin, catalog_changes,
-    owner_key,
+    CatalogChanged, MemorySkillSettings, PluginRoot, SkillRoot, SkillsCatalog, SkillsCatalogPlugin,
+    catalog_changes, owner_key,
 };
 pub use install::selection_path;
+pub use management::{SkillsManagement, management_key};
 pub use session::{SkillsBranch, SkillsBranchPlugin, SkillsPlugin};
 
 use crate::host::HostFuture;
@@ -32,27 +32,16 @@ const PARTS: [&str; 2] = ["Skills", "SkillsBranch"];
 
 /// Skills' factory configuration: the text that replaces [`INSTRUCTIONS`]
 /// ([model-prompts §9.2](../../../../docs/design/model-prompts.md#92-every-capability-that-writes-model-facing-text)).
+/// The Session part reads it; it is not a face.
 #[derive(Debug, Clone, Default)]
 pub struct SkillsConfig {
-    /// The how-to-use text in place of [`INSTRUCTIONS`].
-    pub instructions: Option<Arc<str>>,
+    instructions: Option<Arc<str>>,
 }
-
-/// The `get` reply: the factory instructions text, when the assembly set one.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SkillsConfigReply {
-    pub instructions: Option<String>,
-}
-
-#[rutis::service]
 impl SkillsConfig {
-    /// The instructions text the assembly configured, as data; `null` means
-    /// the built-in [`INSTRUCTIONS`].
-    pub fn get(&self) -> SkillsConfigReply {
-        SkillsConfigReply {
-            instructions: self.instructions.as_deref().map(str::to_owned),
-        }
+    /// The configuration an assembly builds: `instructions` replaces
+    /// [`INSTRUCTIONS`] for every Session of the assembly.
+    pub fn new(instructions: Option<Arc<str>>) -> Self {
+        Self { instructions }
     }
 }
 

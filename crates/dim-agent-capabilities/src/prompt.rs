@@ -1101,6 +1101,15 @@ pub struct PromptSourceAdoption {
 
 #[rutis::service]
 impl Prompt {
+    /// Adopts `update` on this line: the sources it names are delivered at
+    /// their current content, and a model when it names one. The operation a
+    /// branch part calls to have this line re-deliver its sources.
+    pub async fn configure(
+        &self,
+        update: ConfigureUpdate,
+    ) -> std::result::Result<ConfigureOutcome, AgentError> {
+        self.submit(update, None).await
+    }
     /// Adopts `adoption` on this line: the same operation the `configure`
     /// control performs, as data, for a caller that reaches the line by id.
     pub async fn adopt_sources(

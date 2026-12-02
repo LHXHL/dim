@@ -14,7 +14,7 @@ use dim_agent_capabilities::methods::{
 };
 use dim_agent_capabilities::skills::{
     InstallOutcome, RefreshTarget, Replace, SelectedSkill, SkillPreview, SkillStatus,
-    SkillsCatalogBinding, SkillsError, selection_path, valid_installation_id,
+    SkillsCatalog, SkillsError, SkillsManagement, selection_path, valid_installation_id,
 };
 use dim_agent_capabilities::{
     host_platform::HostPlatform,
@@ -600,6 +600,9 @@ pub struct SkillsCatalogPlugin {
     settings: Key<SettingsService>,
     methods: Key<ManagementMethods>,
     parts: Key<dim_agent_runtime::PartRegistry>,
+    /// The operator's override of the how-to-use text, which the
+    /// `skillsCatalog` face answers; an assembly without Settings has none.
+    instructions: Option<Key<dim_agent_capabilities::skills::SkillsInstructionsSettingsHost>>,
 }
 impl SkillsCatalogPlugin {
     pub fn new(names: &Names<'_>) -> rutis::Result<Self> {
@@ -608,6 +611,12 @@ impl SkillsCatalogPlugin {
             settings: names.key()?,
             methods: names.key()?,
             parts: names.key()?,
+            instructions: names
+                .registered::<dim_agent_capabilities::skills::SkillsInstructionsSettingsHost>()
+                .then(|| {
+                    names.key::<dim_agent_capabilities::skills::SkillsInstructionsSettingsHost>()
+                })
+                .transpose()?,
         })
     }
 }
@@ -629,6 +638,10 @@ impl DynPlugin for SkillsCatalogPlugin {
             let settings = ctx.require_at(&self.settings)?;
             let methods = ctx.require_at(&self.methods)?;
             let parts = ctx.require_at(&self.parts)?;
+            let instructions = match &self.instructions {
+                Some(key) => ctx.get_at(key).map(|port| port.0.clone()),
+                None => None,
+            };
             let home = PathBuf::from(
                 platform
                     .info()
@@ -641,16 +654,18 @@ impl DynPlugin for SkillsCatalogPlugin {
             let settings = Arc::new(SkillSettingsHost(Arc::new(SkillStorage { settings })));
             let catalog = dim_agent_capabilities::skills::SkillsCatalogPlugin::mount(
                 ctx,
-                (platform, settings),
+                platform,
+                settings,
+                instructions,
             )
             .await?;
             ctx.provide_at(dim_agent_capabilities::skills::owner_key(), catalog.clone())?;
-            let binding = Arc::new(SkillsCatalogBinding::new(catalog.clone()));
-            ctx.provide_as::<SkillsCatalogBinding>(binding.clone())?;
-            ctx.provide_at::<dyn rutis_bridge::session::HostDispatch>(
-                rutis_bridge::session::host_key("skillsCatalog"),
-                binding,
+            let management = Arc::new(SkillsManagement::new(catalog.clone()));
+            ctx.provide_at(
+                dim_agent_capabilities::skills::management_key(),
+                management.clone(),
             )?;
+            ctx.provide_as::<SkillsCatalog>(catalog)?;
             dim_agent_capabilities::skills::register_parts(ctx, &parts)?;
             methods.register(
                 ctx,
@@ -683,7 +698,7 @@ impl DynPlugin for SkillsCatalogPlugin {
                         params: value,
                         ..
                     } = call;
-                    let catalog = catalog.clone();
+                    let management = management.clone();
                     let home = home.clone();
                     Box::pin(async move {
                         match method.as_str() {
@@ -693,8 +708,10 @@ impl DynPlugin for SkillsCatalogPlugin {
                                     Some(cwd) => Some(canonical_cwd(&cwd).await?),
                                     None => None,
                                 };
-                                let view =
-                                    catalog.query(cwd.as_deref()).await.map_err(skills_error)?;
+                                let view = management
+                                    .query(cwd.as_deref())
+                                    .await
+                                    .map_err(skills_error)?;
                                 reply(SkillsCatalogResult {
                                     version: view.version,
                                     entries: view
@@ -732,7 +749,7 @@ impl DynPlugin for SkillsCatalogPlugin {
                                     Some(cwd) => Some(canonical_cwd(&cwd).await?),
                                     None => None,
                                 };
-                                let (_, version) = catalog
+                                let (_, version) = management
                                     .set_enabled(&p.id, p.enabled, cwd.as_deref())
                                     .await
                                     .map_err(skills_error)?;
@@ -744,7 +761,7 @@ impl DynPlugin for SkillsCatalogPlugin {
                                     Some(cwd) => Some(canonical_cwd(&cwd).await?),
                                     None => None,
                                 };
-                                let (version, issues) = catalog
+                                let (version, issues) = management
                                     .refresh(RefreshTarget {
                                         user: true,
                                         project,
@@ -764,7 +781,7 @@ impl DynPlugin for SkillsCatalogPlugin {
                                 };
                                 let acquired = acquire(p.source, &home).await?;
                                 let id = p.id.unwrap_or_else(|| acquired.source.default_id());
-                                let preview: SkillPreview = catalog
+                                let preview: SkillPreview = management
                                     .preview(&acquired.root, &id, cwd.as_deref())
                                     .await
                                     .map_err(skills_error)?;
@@ -818,7 +835,7 @@ impl DynPlugin for SkillsCatalogPlugin {
                                     true => Replace::Recorded,
                                     false => Replace::Create,
                                 };
-                                let outcome = catalog
+                                let outcome = management
                                     .install(
                                         &id,
                                         acquired.source.clone(),
@@ -833,7 +850,7 @@ impl DynPlugin for SkillsCatalogPlugin {
                             }
                             "skills.update" => {
                                 let p: InstallationParams = params(value)?;
-                                let record = catalog
+                                let record = management
                                     .installation(&p.id)
                                     .await
                                     .map_err(skills_error)?
@@ -850,7 +867,7 @@ impl DynPlugin for SkillsCatalogPlugin {
                                     })
                                     .collect();
                                 let operation_dir = acquired.operation_dir(&home)?.to_owned();
-                                let outcome = catalog
+                                let outcome = management
                                     .install(
                                         &p.id,
                                         acquired.source.clone(),
@@ -866,12 +883,12 @@ impl DynPlugin for SkillsCatalogPlugin {
                             "skills.remove" => {
                                 let p: InstallationParams = params(value)?;
                                 let (_, version) =
-                                    catalog.uninstall(&p.id).await.map_err(skills_error)?;
+                                    management.uninstall(&p.id).await.map_err(skills_error)?;
                                 reply(SkillsVersion { version })
                             }
                             "skills.installations" => {
                                 let recorded =
-                                    catalog.installations().await.map_err(skills_error)?;
+                                    management.installations().await.map_err(skills_error)?;
                                 reply(InstallationsResult {
                                     installations: recorded
                                         .iter()

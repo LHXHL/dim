@@ -2680,7 +2680,7 @@ async fn node_mcp_registration_uses_the_native_content_owner() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_skills_registration_uses_the_native_catalog_owner() {
-    use dim_agent_capabilities::skills::{SkillsCatalog, SkillsCatalogBinding, SkillsError};
+    use dim_agent_capabilities::skills::{PluginRoot, SkillRoot, SkillsCatalog, SkillsError};
     let home = home();
     let package = home.join("foreign-kit");
     let root = package.join("skills");
@@ -2718,8 +2718,7 @@ async fn node_skills_registration_uses_the_native_catalog_owner() {
         files_available(&mut client, "skillprobe.read", json!({})).await,
         json!({"plugins":[],"issues":[]})
     );
-    assert!(server.service::<SkillsCatalog>().is_none());
-    let catalog = server.service::<SkillsCatalogBinding>().unwrap();
+    let catalog = server.service::<SkillsCatalog>().unwrap();
     for method in ["query", "install", "preview", "refresh"] {
         assert!(
             rutis_bridge::session::HostDispatch::invoke(
@@ -2734,7 +2733,12 @@ async fn node_skills_registration_uses_the_native_catalog_owner() {
         .rpc("skillprobe.register", json!({"root":root}))
         .await;
     assert_ok(&registered);
-    let issues = catalog.plugin_issues("foreign-kit").await.unwrap();
+    let issues = catalog
+        .issues(PluginRoot {
+            plugin: "foreign-kit".into(),
+        })
+        .await
+        .unwrap();
     assert_eq!(issues.len(), 1);
     assert_eq!(registered["result"], json!(issues));
     assert_eq!(registered["result"][0]["kind"], "invalidManifest");
@@ -2746,12 +2750,23 @@ async fn node_skills_registration_uses_the_native_catalog_owner() {
         files_available(&mut client, "skillprobe.read", json!({})).await,
         json!({"plugins":catalog.plugins().await.unwrap(),"issues":issues})
     );
-    catalog.withdraw_plugin("foreign-kit").await.unwrap();
+    catalog
+        .withdraw(PluginRoot {
+            plugin: "foreign-kit".into(),
+        })
+        .await
+        .unwrap();
     assert_eq!(
         files_available(&mut client, "skillprobe.read", json!({})).await,
         json!({"plugins":[],"issues":[]})
     );
-    catalog.register_plugin("foreign-kit", root).await.unwrap();
+    catalog
+        .register(SkillRoot {
+            plugin: "foreign-kit".into(),
+            root: root.display().to_string(),
+        })
+        .await
+        .unwrap();
     assert_ok(
         &client
             .rpc("plugin.install", json!({"source":{"path":package}}))
@@ -2770,7 +2785,7 @@ async fn node_skills_registration_uses_the_native_catalog_owner() {
     assert_ok(&client.rpc("skillprobe.withdraw", json!({})).await);
     assert!(
         server
-            .service::<SkillsCatalogBinding>()
+            .service::<SkillsCatalog>()
             .unwrap()
             .plugins()
             .await

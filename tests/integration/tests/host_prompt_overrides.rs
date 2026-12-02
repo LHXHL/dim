@@ -66,6 +66,16 @@ async fn host_overrides_replace_the_policy_texts() {
     let text = request_text(last);
     assert!(text.contains("dim/skills/list"), "{text}");
     assert!(text.contains("review"), "{text}");
+    assert_eq!(
+        env.root
+            .get::<dim_agent_capabilities::skills::SkillsCatalog>()
+            .expect("the catalog face")
+            .instructions()
+            .await
+            .as_deref(),
+        Some("CUSTOM-SKILLS"),
+        "skillsCatalog.instructions answers the operator's override"
+    );
     env.agent.close().await.unwrap();
 }
 
@@ -95,6 +105,15 @@ async fn a_registered_but_missing_host_keeps_the_built_in_text() {
     let system = system_text(sent.last().unwrap().system.as_deref().unwrap());
     assert!(system.contains("You are DimAgent."), "{system}");
     assert!(system.contains("<skills_instructions>"), "{system}");
+    assert_eq!(
+        env.root
+            .get::<dim_agent_capabilities::skills::SkillsCatalog>()
+            .expect("the catalog face")
+            .instructions()
+            .await,
+        None,
+        "no host override means null, and the built-in text stays"
+    );
     env.agent.close().await.unwrap();
 }
 
@@ -127,5 +146,15 @@ async fn factory_texts_outrank_host_overrides() {
     assert!(!system.contains("You are DimAgent."), "{system}");
     assert!(system.contains("FACTORY-SKILLS"), "{system}");
     assert!(!system.contains("HOST-SKILLS"), "{system}");
+    assert_eq!(
+        env.root
+            .get::<dim_agent_capabilities::skills::SkillsCatalog>()
+            .expect("the catalog face")
+            .instructions()
+            .await
+            .as_deref(),
+        Some("HOST-SKILLS"),
+        "the face reports the operator's setting; the Session keeps its factory text"
+    );
     env.agent.close().await.unwrap();
 }

@@ -1,21 +1,23 @@
-use super::{CatalogChanged, SkillDefinition, SkillSummary, SkillView, SkillsCatalog, SkillsError};
+use super::{
+    CatalogChanged, SkillDefinition, SkillSummary, SkillView, SkillsError, management_key,
+};
 use crate::{
     host::{HostError, HostFuture, LoadPrompt, ToolExecutionContext},
     input_queue::{
         CheckSubmission, SubmitCheckReply, SubmitCheckRequest, SubmitChecks, SubmitEntry,
     },
+    prompt::Prompt,
     prompt_registry::{PromptRegistry, targets},
     prompt_sources::sha256_version,
     tool_registry::{ToolConcurrency, ToolContribution, ToolHandler, ToolRegistry},
 };
 use dim_agent_runtime::{
-    BRANCH_GROUP, BranchLifecycle, ConfigureControl, ConfigureUpdate, Names, PromptSourceTarget,
-    SESSION_GROUP, SessionLifecycle, SessionLoader, SessionScope,
+    BranchLifecycle, ConfigureUpdate, Names, PromptSourceTarget, SESSION_GROUP, SessionLifecycle,
+    SessionLoader, SessionScope,
 };
 use dim_agent_types::*;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, InstanceId, Key, TypeKey};
 use rutis::{Ctx, Error};
-use rutis_bridge::session::{HostDispatch, Reply, Value as BridgeValue, host_key_in};
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -128,7 +130,7 @@ impl LoadPrompt for SessionSkills {
 pub struct SkillsPlugin {
     /// The Session instance its content services are keyed in.
     session: InstanceId,
-    catalog: Key<SkillsCatalog>,
+    catalog: Key<super::SkillsManagement>,
     config: Key<SessionScope>,
     loader: Key<SessionLoader>,
     lifecycle: Key<SessionLifecycle>,
@@ -151,7 +153,7 @@ impl SkillsPlugin {
     pub fn new(names: &Names<'_>) -> Result<Self, Error> {
         Ok(Self {
             session: names.instance(SESSION_GROUP)?,
-            catalog: super::owner_key(),
+            catalog: management_key(),
             config: names.key()?,
             loader: names.key()?,
             lifecycle: names.key()?,
@@ -591,6 +593,7 @@ fn failure(message: String) -> ToolResult {
 pub struct SkillsBranch {
     skills: Arc<SessionSkills>,
 }
+#[rutis::service]
 impl SkillsBranch {
     /// Enabled Skills of the Session's current view, for input suggestions.
     pub fn list(&self) -> Result<Vec<SkillSummary>, SkillsError> {
@@ -598,44 +601,18 @@ impl SkillsBranch {
     }
 }
 
-impl HostDispatch for SkillsBranch {
-    fn methods(&self) -> Option<serde_json::Value> {
-        Some(serde_json::json!({"list": "sync"}))
-    }
-
-    fn invoke(&self, method: &str, args: BridgeValue) -> Reply {
-        match method {
-            "list" => {
-                let _: crate::port_faces::Empty = crate::port_faces::request("skillsBranch", args)?;
-                let skills = self.list().map_err(|error| {
-                    rutis_bridge::exports::failure(
-                        "skillsBranch",
-                        error.code(),
-                        error.to_string(),
-                        None,
-                    )
-                })?;
-                rutis_bridge::session::arg(&skills)
-            }
-            _ => Err(crate::port_faces::unknown_method("skillsBranch", method)),
-        }
-    }
-}
-
 pub struct SkillsBranchPlugin {
-    instance: InstanceId,
     skills: Key<SessionSkills>,
     phase: Key<BranchLifecycle>,
-    configure: Key<dyn ConfigureControl>,
+    prompt: Key<Prompt>,
     branch: Key<SkillsBranch>,
 }
 impl SkillsBranchPlugin {
     pub fn new(names: &Names<'_>) -> Result<Self, Error> {
         Ok(Self {
-            instance: names.instance(BRANCH_GROUP)?,
             skills: Key::of().instance(names.instance(SESSION_GROUP)?),
             phase: names.key()?,
-            configure: names.key()?,
+            prompt: names.key()?,
             branch: names.key()?,
         })
     }
@@ -645,17 +622,13 @@ impl DynPlugin for SkillsBranchPlugin {
         "SkillsBranch"
     }
     fn injects(&self) -> Vec<TypeKey> {
-        vec![
-            self.skills.erase(),
-            self.phase.erase(),
-            self.configure.erase(),
-        ]
+        vec![self.skills.erase(), self.phase.erase(), self.prompt.erase()]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let skills = ctx.require_at(&self.skills)?;
             let phase = ctx.require_at(&self.phase)?;
-            let configure = ctx.require_at(&self.configure)?;
+            let prompt = ctx.require_at(&self.prompt)?;
             let lifecycle = ctx.cancellation_token();
             let mut changed = skills.changed.subscribe();
             changed.mark_unchanged();
@@ -677,7 +650,7 @@ impl DynPlugin for SkillsBranchPlugin {
                     };
                     tokio::select! {
                         _ = lifecycle.cancelled() => return,
-                        result = configure.clone().configure(update) => if let Err(error) = result {
+                        result = prompt.configure(update) => if let Err(error) = result {
                             tracing::warn!(%error, "Skill list was not adopted");
                         },
                     }
@@ -688,12 +661,7 @@ impl DynPlugin for SkillsBranchPlugin {
                 tasks.wait().await;
                 Ok(())
             })?;
-            let service = Arc::new(SkillsBranch { skills });
-            ctx.provide_at(self.branch.clone(), service.clone())?;
-            ctx.provide_at::<dyn HostDispatch>(
-                host_key_in("skillsBranch", self.instance),
-                service,
-            )?;
+            ctx.provide_at(self.branch.clone(), Arc::new(SkillsBranch { skills }))?;
             Ok(Effect::Done)
         })
     }

@@ -146,7 +146,7 @@ loader 的 `create_instance` 仍先等待行 settled；异步 apply 一直不返
 | `McpPublication` | Source selection, including project enablement from the user's record, and retirement across Session-owned instances; no root reconciliation | 私有 typed key `Publication` | `SettingsService`、`CredentialVariablesHost` |
 | `McpPlugin` | MCP 目录、连接租约与项目条目的用户启用记录；不拥有已配置行 | `McpService` | `SettingsService`、`Publication`、`CredentialVariablesHost` |
 | `HostPlatformPlugin` | 平台与 exec shell 设置 | `HostPlatform` | `When<FileStorage>` |
-| `SkillsCatalogPlugin` | Skill discovery/catalog and business settings; privately supplies the reusable catalog's SkillSettingsHost | `skillsCatalog` (`SkillsCatalogBinding`), private typed owner key, Skills management contribution | `HostPlatform`, `SettingsService` |
+| `SkillsCatalogPlugin` | Skill discovery/catalog and business settings; privately supplies the reusable catalog's SkillSettingsHost | `skillsCatalog` (`SkillsCatalog` owner type), private typed owner key, `SkillsManagement` at a private key | `HostPlatform`, `SettingsService` |
 | `AgentDirectoryPlugin` | `AgentDirectory`：Agent 表与实例、Session 协议版本与占用、不可用记录、默认 agentId、serverInstanceId；不可重启 | 私有 typed key `AgentDirectory`；公共 `sessions` | — |
 | `rutis-loader` | 进程装配的配置行与 `agent` / `session` / `branch` instanced 分组的实例 | `Loader` | — |
 | `AgentsPlugin` | `AgentIndex`：目录逻辑、Session 准入、经 loader 创建与关闭 Agent、默认及恢复 Agent 装载入口；进程 builder | `AgentIndex` | `AgentDirectory`、`Loader`；`--database` 另注入 `SqliteStorage`、`store`、`sessionMetadata`（`SessionMetadataService`），并从原生 `SessionStore` 装配 TimelineStore，产品 profile 另注入 `SettingsService`；受保护 profile 每次调用时读取 `ModelSelectionHost`，不依赖其提供方（方法合同 §3.2） |

@@ -6,7 +6,7 @@ use dim_agent_capabilities::{
     skill_settings::{SOURCE, SkillInstallSource, SkillInstallation, SkillSettings},
     skills::{
         CatalogChanged, MemorySkillSettings, RefreshTarget, Replace, SelectedSkill, SkillIssue,
-        SkillPreview, SkillStatus, SkillsBranch, SkillsError, catalog_changes,
+        SkillPreview, SkillStatus, SkillsBranch, SkillsError, SkillsManagement, catalog_changes,
     },
 };
 use dim_agent_runtime::*;
@@ -815,7 +815,7 @@ async fn a_late_update_response_does_not_overwrite_a_newer_setting() {
         .await
         .unwrap();
     let catalog = root
-        .get_at(&dim_agent_capabilities::skills::owner_key())
+        .get_at(&dim_agent_capabilities::skills::management_key())
         .unwrap();
     let b = format!("workspace:{}:b", layout.project.to_string_lossy());
 
@@ -1091,7 +1091,7 @@ async fn a_failed_read_back_is_reported_and_recovered_by_the_next_query() {
         .await
         .unwrap();
     let catalog = root
-        .get_at(&dim_agent_capabilities::skills::owner_key())
+        .get_at(&dim_agent_capabilities::skills::management_key())
         .unwrap();
     let b = format!("workspace:{}:b", layout.project.to_string_lossy());
 
@@ -1920,7 +1920,7 @@ async fn a_new_catalog_restores_installations_from_settings() {
         .await
         .unwrap();
     let restored = root
-        .get_at(&dim_agent_capabilities::skills::owner_key())
+        .get_at(&dim_agent_capabilities::skills::management_key())
         .unwrap();
     let installations = restored.installations().await.unwrap();
     assert_eq!(installations["acme-skills"].skills, ["writing/review"]);

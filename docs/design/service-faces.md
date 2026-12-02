@@ -95,7 +95,7 @@ Preserve the owner's cancellation, ordering and lifecycle semantics when moving 
 | `managedSearch` | `managedSearch.search` | 凭据由实现持有，见 §4.6。 |
 | `sessionScope` | `sessionScope.describe()` | 形状见 §4.8。 |
 | `sessionLanguage` | `sessionLanguage.get()` | 形状见 §4.8。 |
-| `skillsConfig` | `skillsConfig.get()` | 形状见 §4.8。 |
+| `skillsCatalog` | `skillsCatalog.instructions()` | 取代 `skillsConfig`：宿主级用户覆盖，`null` 表示保留 Session 的 factory 或内置文本，见 [Skills owner](../architecture/rust-agent/plugins/Skills.md#plugin-content-data-face)。 |
 | `collaborationConfig` | `collaborationConfig.get()` | 形状见 §4.8。 |
 | `worktreeAssociations` | `store.associateWorktree` | 形状见 §4.8。 |
 | `toolSourcesView` | `toolSourcesView.get/observe` | 同一 ToolRegistry owner 的独立只读观察面；贡献注册仍由 `toolRegistry` 负责，见 [工具贡献 §7.5](../architecture/rust-agent/tool-contributions.md#75-服务接口)。 |
@@ -294,8 +294,8 @@ sessionScope.describe() -> {sessionId, restored, config, agent}
   -- Agent 的身份与默认模型；SessionScope 提供
 sessionLanguage.get() -> {language?}
   -- 只读：更新还要写 Session 记录并让 Prompt 采用来源，仍走 session.language.update
-skillsConfig.get() -> {instructions?}
-  -- Skills 的 factory 文本；null 表示内置
+skillsCatalog.instructions() -> string | null
+  -- 宿主级 Skills 指令覆盖；null 表示保留 Session 的 factory 或内置文本
 collaborationConfig.get() -> {leaderDescription?, memberDescription?}
   -- Collaboration 的 factory 文本；null 表示内置
 store.associateWorktree {sessionId, repository, root, subtree} -> {}
@@ -304,7 +304,7 @@ store.associateWorktree {sessionId, repository, root, subtree} -> {}
 ```
 
 - `sessionScope` 在 runtime 的 catalog 注册 shared instance；`SessionScope` 已经提供值，`describe()` 返回 `{sessionId, restored, config, agent}` 快照。 配置快照直接使用所有者的数据定义，接收端允许未知字段；公开类型名称的迁移见[插件配置类型兼容性说明](../release/README.md#plugin-configuration-type-compatibility)。
-- `skillsConfig`、`collaborationConfig` 的注册从 typed 改成 shared instance；值仍由 `install_with_config` 的 `session_value` 提供。
+- `collaborationConfig` 的注册从 typed 改成 shared instance；值仍由 `install_with_config` 的 `session_value` 提供。`skillsConfig` 面已删除：factory 文本只在 Skills Session part 内读取，跨语言的指令覆盖由 `skillsCatalog.instructions` 回答。
 - `sessionLanguage` 只把读做成面；值由 PromptSources 的 Session part 提供，branch 通过 `PromptSourcesBranch::language()` 读同一个 cell。写入不暴露，避免绕过 Session 记录和 Prompt 的采用。
 - FileAccess 通过 `store.associateWorktree` 调用 SessionStore；Rust 与跨语言调用共享同一写入操作。迁移调用方时移除 `worktreeAssociations`。路径校验和原子关联由 SessionStore 负责。
 - 测试：`crates/dim-agent-capabilities/tests/legacy_session_faces.rs` 与 `crates/dim-app-server/tests/legacy_session_faces.rs` 比较 typed binding 与 wire 的同一操作。

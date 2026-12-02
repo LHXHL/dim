@@ -15,7 +15,7 @@ use crate::settings::{Settings, SettingsError, SourceDeclaration};
 use crate::ui_extensions::UiExtensions;
 use acquire::PluginsDir;
 use dim_agent_capabilities::methods::{Interruption, MethodCall, MethodDecl, Progress, RpcError};
-use dim_agent_capabilities::skills::{SkillIssue, SkillsCatalogBinding};
+use dim_agent_capabilities::skills::{PluginRoot, SkillIssue, SkillRoot, SkillsCatalog};
 use dim_agent_runtime::{Names, PartRegistry, PartScope};
 pub use record::Defaults;
 use record::{Choice, Installed, Kind, Manifest, Record, Source};
@@ -718,7 +718,7 @@ pub(crate) struct Manager {
 #[derive(Clone)]
 pub(crate) struct Owners {
     ctx: Ctx,
-    skills: Key<SkillsCatalogBinding>,
+    skills: Key<SkillsCatalog>,
     mcp: Key<McpServiceBinding>,
     hooks: Key<HooksService>,
     ui: Key<UiExtensions>,
@@ -901,7 +901,11 @@ impl Owners {
                 (None, Some(_)) => outcome.skipped.push(Kind::Skills),
                 (None, None) => {}
                 (Some(catalog), Some(root)) => {
-                    match catalog.register_plugin(plugin, root.clone()).await {
+                    let request = SkillRoot {
+                        plugin: plugin.into(),
+                        root: root.to_string_lossy().into_owned(),
+                    };
+                    match catalog.register(request).await {
                         Ok(issues) => {
                             if let Some(error) = skill_issues(issues) {
                                 outcome.refused.push(refused(Kind::Skills, error));
@@ -911,7 +915,10 @@ impl Owners {
                     }
                 }
                 (Some(catalog), None) => {
-                    if let Err(error) = catalog.withdraw_plugin(plugin).await {
+                    let request = PluginRoot {
+                        plugin: plugin.into(),
+                    };
+                    if let Err(error) = catalog.withdraw(request).await {
                         tracing::warn!(%plugin, %error, "Skills withdrawal refused");
                     }
                 }
@@ -1000,7 +1007,11 @@ impl Owners {
         let cancel = self.ctx.cancellation_token();
         if kinds.contains(&Kind::Skills)
             && let Some(catalog) = self.ctx.get_at(&self.skills)
-            && let Err(error) = catalog.withdraw_plugin(plugin).await
+            && let Err(error) = catalog
+                .withdraw(PluginRoot {
+                    plugin: plugin.into(),
+                })
+                .await
         {
             tracing::warn!(%plugin, %error, "Skills withdrawal refused");
         }
@@ -1050,7 +1061,12 @@ impl Owners {
         if manifest.skills.is_some()
             && let Some(catalog) = self.ctx.get_at(&self.skills)
         {
-            match catalog.plugin_issues(plugin).await {
+            match catalog
+                .issues(PluginRoot {
+                    plugin: plugin.into(),
+                })
+                .await
+            {
                 Ok(issues) => found.extend(skill_issues(issues).map(|e| refused(Kind::Skills, e))),
                 Err(error) => found.push(refused(Kind::Skills, error)),
             }
@@ -2361,7 +2377,7 @@ pub(crate) struct PluginManagerPlugin {
     loader: Key<Loader>,
     methods: Key<ManagementMethods>,
     parts: Key<PartRegistry>,
-    skills: Key<SkillsCatalogBinding>,
+    skills: Key<SkillsCatalog>,
     mcp: Key<McpServiceBinding>,
     hooks: Key<HooksService>,
     ui: Key<UiExtensions>,

@@ -53,10 +53,28 @@ struct CatalogState {
     version: CatalogVersion,
 }
 
+/// The request of `skillsCatalog.register`: the plugin, and the root it adds.
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkillRoot {
+    pub plugin: String,
+    pub root: String,
+}
+
+/// The request naming a plugin whose roots the catalog holds.
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginRoot {
+    pub plugin: String,
+}
+
 /// Process-wide Skill discovery and global enablement.
 pub struct SkillsCatalog {
     user_root: PathBuf,
     settings: Arc<dyn SkillSettings>,
+    /// The host's user override of the how-to-use text, when the host
+    /// provides one; `skillsCatalog.instructions` reads it.
+    instructions: Option<Arc<dyn super::SkillsInstructionsSettings>>,
     state: tokio::sync::Mutex<CatalogState>,
     /// Serializes settings reloads so a later read is never overwritten by
     /// an earlier one.
@@ -113,7 +131,10 @@ impl SkillsCatalog {
         }))
     }
 
-    pub async fn query(&self, cwd: Option<&Path>) -> Result<CatalogView, SkillsError> {
+    pub(in crate::skills) async fn query(
+        &self,
+        cwd: Option<&Path>,
+    ) -> Result<CatalogView, SkillsError> {
         self.check_open()?;
         let _operating = self.operating.lock().await;
         self.view(cwd).await
@@ -237,7 +258,7 @@ impl SkillsCatalog {
         result
     }
 
-    pub async fn set_enabled(
+    pub(in crate::skills) async fn set_enabled(
         &self,
         id: &str,
         enabled: bool,
@@ -280,63 +301,8 @@ impl SkillsCatalog {
         Ok((entry, view.version))
     }
 
-    /// Registers `root` as the skills root of `plugin`, replacing what the
-    /// plugin registered before, and scans it now. The registration is kept
-    /// in the settings and restored after the catalog reloads. Returns the
-    /// issues of the scan: Skills that do not parse, or an unreadable root.
-    pub async fn register_plugin(
-        &self,
-        plugin: &str,
-        root: PathBuf,
-    ) -> Result<Vec<SkillIssue>, SkillsError> {
-        self.check_open()?;
-        self.settings
-            .clone()
-            .set_plugin(plugin.into(), Some(root.clone()), self.closed.child_token())
-            .await
-            .map_err(|error| SkillsError::SettingsWrite(error.to_string()))?;
-        self.reload_settings().await?;
-        let snapshot = Self::first_scan(root.clone(), RootKind::Plugin(plugin.into())).await;
-        let issues = snapshot.issues.clone();
-        let mut state = self.state.lock().await;
-        state.plugins.insert(plugin.into(), (root, snapshot));
-        self.advance(&mut state);
-        Ok(issues)
-    }
-
-    /// Withdraws what `plugin` registered; nothing when it registered nothing.
-    pub async fn withdraw_plugin(&self, plugin: &str) -> Result<(), SkillsError> {
-        self.check_open()?;
-        self.settings
-            .clone()
-            .set_plugin(plugin.into(), None, self.closed.child_token())
-            .await
-            .map_err(|error| SkillsError::SettingsWrite(error.to_string()))?;
-        self.reload_settings().await
-    }
-
-    /// The plugin ids whose skills roots the catalog holds.
-    pub async fn plugins(&self) -> Result<Vec<String>, SkillsError> {
-        self.query(None).await?;
-        Ok(self.state.lock().await.plugins.keys().cloned().collect())
-    }
-
-    /// The issues of the skills root `plugin` registered, as the catalog
-    /// holds them now.
-    pub async fn plugin_issues(&self, plugin: &str) -> Result<Vec<SkillIssue>, SkillsError> {
-        self.query(None).await?;
-        Ok(self
-            .state
-            .lock()
-            .await
-            .plugins
-            .get(plugin)
-            .map(|(_, snapshot)| snapshot.issues.clone())
-            .unwrap_or_default())
-    }
-
     /// Rescans whole roots; any unreadable root keeps every old snapshot.
-    pub async fn refresh(
+    pub(in crate::skills) async fn refresh(
         &self,
         target: RefreshTarget,
     ) -> Result<(CatalogVersion, Vec<SkillIssue>), SkillsError> {
@@ -380,7 +346,7 @@ impl SkillsCatalog {
     /// The Skills a source tree holds, what installing them as `id` would
     /// collide with, and what it would hide. Nothing is written. `cwd` adds
     /// that project root to what it would hide.
-    pub async fn preview(
+    pub(in crate::skills) async fn preview(
         &self,
         root: &Path,
         id: &str,
@@ -459,7 +425,7 @@ impl SkillsCatalog {
     /// Installs `selection` from the acquired tree `root` as `id`, replacing
     /// only what `replace` names. The files, then the record, then the catalog
     /// view: a listener never sees an installation the record does not hold.
-    pub async fn install(
+    pub(in crate::skills) async fn install(
         &self,
         id: &str,
         source: SkillInstallSource,
@@ -593,7 +559,7 @@ impl SkillsCatalog {
 
     /// Removes the files of installation `id`, then its record. A failed
     /// deletion keeps the record: it is the only proof of what was installed.
-    pub async fn uninstall(
+    pub(in crate::skills) async fn uninstall(
         &self,
         id: &str,
     ) -> Result<(SkillInstallation, CatalogVersion), SkillsError> {
@@ -622,13 +588,18 @@ impl SkillsCatalog {
     }
 
     /// The installations the user made, by id.
-    pub async fn installations(&self) -> Result<BTreeMap<String, SkillInstallation>, SkillsError> {
+    pub(in crate::skills) async fn installations(
+        &self,
+    ) -> Result<BTreeMap<String, SkillInstallation>, SkillsError> {
         self.query(None).await?;
         self.installations_locked().await
     }
 
     /// One recorded installation.
-    pub async fn installation(&self, id: &str) -> Result<Option<SkillInstallation>, SkillsError> {
+    pub(in crate::skills) async fn installation(
+        &self,
+        id: &str,
+    ) -> Result<Option<SkillInstallation>, SkillsError> {
         self.query(None).await?;
         Ok(self.installations_locked().await?.get(id).cloned())
     }
@@ -657,6 +628,85 @@ impl SkillsCatalog {
         let mut state = self.state.lock().await;
         state.user = Some(Arc::new(snapshot));
         Ok((self.advance(&mut state), issues))
+    }
+}
+
+/// The four plugin-content operations and the operator's instruction
+/// override: what `skillsCatalog` offers other languages. Discovery,
+/// enablement and installation are `SkillsManagement`'s, behind a private
+/// key.
+#[rutis::service]
+impl SkillsCatalog {
+    /// Registers `root` as the skills root of `plugin`, replacing what the
+    /// plugin registered before, and scans it now. The registration is kept
+    /// in the settings and restored after the catalog reloads. Answers the
+    /// issues the scan found: Skills that do not parse, or an unreadable
+    /// root.
+    pub async fn register(&self, request: SkillRoot) -> Result<Vec<SkillIssue>, SkillsError> {
+        let SkillRoot { plugin, root } = request;
+        let root = PathBuf::from(root);
+        self.check_open()?;
+        self.settings
+            .clone()
+            .set_plugin(
+                plugin.clone(),
+                Some(root.clone()),
+                self.closed.child_token(),
+            )
+            .await
+            .map_err(|error| SkillsError::SettingsWrite(error.to_string()))?;
+        self.reload_settings().await?;
+        let snapshot = Self::first_scan(root.clone(), RootKind::Plugin(plugin.clone())).await;
+        let issues = snapshot.issues.clone();
+        let mut state = self.state.lock().await;
+        state.plugins.insert(plugin, (root, snapshot));
+        self.advance(&mut state);
+        Ok(issues)
+    }
+
+    /// Withdraws what `plugin` registered; nothing when it registered nothing.
+    pub async fn withdraw(&self, request: PluginRoot) -> Result<(), SkillsError> {
+        self.check_open()?;
+        self.settings
+            .clone()
+            .set_plugin(request.plugin, None, self.closed.child_token())
+            .await
+            .map_err(|error| SkillsError::SettingsWrite(error.to_string()))?;
+        self.reload_settings().await
+    }
+
+    /// The plugin ids whose skills roots the catalog holds.
+    pub async fn plugins(&self) -> Result<Vec<String>, SkillsError> {
+        self.query(None).await?;
+        Ok(self.state.lock().await.plugins.keys().cloned().collect())
+    }
+
+    /// The issues of the skills root `plugin` registered, as the catalog
+    /// holds them now.
+    pub async fn issues(&self, request: PluginRoot) -> Result<Vec<SkillIssue>, SkillsError> {
+        self.query(None).await?;
+        Ok(self
+            .state
+            .lock()
+            .await
+            .plugins
+            .get(&request.plugin)
+            .map(|(_, snapshot)| snapshot.issues.clone())
+            .unwrap_or_default())
+    }
+
+    /// The operator's user override of the how-to-use text, or `None` when
+    /// the host provides none: the Session then keeps its factory text or the
+    /// built-in one. A read that fails is the same `None`.
+    pub async fn instructions(&self) -> Option<String> {
+        let settings = self.instructions.as_ref()?;
+        match settings.instructions(self.closed.child_token()).await {
+            Ok(text) => text.map(|text| text.to_string()),
+            Err(error) => {
+                tracing::warn!(%error, "skills instructions setting was not read");
+                None
+            }
+        }
     }
 }
 
@@ -725,6 +775,9 @@ pub struct SkillsCatalogPlugin {
     platform: Key<HostPlatform>,
     settings: Key<SkillSettingsHost>,
     parts: Key<PartRegistry>,
+    /// The host's user override of the how-to-use text, when the assembly
+    /// provides one ([`super::SkillsInstructionsSettingsHost`]).
+    instructions: Option<Key<super::SkillsInstructionsSettingsHost>>,
 }
 impl SkillsCatalogPlugin {
     pub fn new(names: &Names<'_>) -> rutis::Result<Self> {
@@ -732,6 +785,10 @@ impl SkillsCatalogPlugin {
             platform: names.key()?,
             settings: names.key()?,
             parts: names.key()?,
+            instructions: names
+                .registered::<super::SkillsInstructionsSettingsHost>()
+                .then(|| names.key::<super::SkillsInstructionsSettingsHost>())
+                .transpose()?,
         })
     }
 }
@@ -751,14 +808,17 @@ impl DynPlugin for SkillsCatalogPlugin {
             let platform = ctx.require_at(&self.platform)?;
             let settings = ctx.require_at(&self.settings)?;
             let parts = ctx.require_at(&self.parts)?;
-            let catalog = Self::mount(ctx, (platform, settings)).await?;
+            let instructions = match &self.instructions {
+                Some(key) => ctx.get_at(key).map(|host| host.0.clone()),
+                None => None,
+            };
+            let catalog = Self::mount(ctx, platform, settings, instructions).await?;
             ctx.provide_at(owner_key(), catalog.clone())?;
-            let binding = Arc::new(super::SkillsCatalogBinding::new(catalog));
-            ctx.provide_as::<super::SkillsCatalogBinding>(binding.clone())?;
-            ctx.provide_at::<dyn rutis_bridge::session::HostDispatch>(
-                rutis_bridge::session::host_key("skillsCatalog"),
-                binding,
+            ctx.provide_at(
+                management_key(),
+                Arc::new(SkillsManagement::new(catalog.clone())),
             )?;
+            ctx.provide_as::<SkillsCatalog>(catalog)?;
             super::register_parts(ctx, &parts)?;
             Ok(Effect::Done)
         })
@@ -770,7 +830,9 @@ impl SkillsCatalogPlugin {
     /// and registers the parts there too ([`super::register_parts`]).
     pub async fn mount(
         ctx: &Ctx,
-        (platform, settings): (Arc<HostPlatform>, Arc<SkillSettingsHost>),
+        platform: Arc<HostPlatform>,
+        settings: Arc<SkillSettingsHost>,
+        instructions: Option<Arc<dyn super::SkillsInstructionsSettings>>,
     ) -> Result<Arc<SkillsCatalog>, Error> {
         let settings = settings.0.clone();
         let lifecycle = ctx.cancellation_token();
@@ -793,6 +855,7 @@ impl SkillsCatalogPlugin {
         let catalog = Arc::new(SkillsCatalog {
             user_root: PathBuf::from(home).join(SKILLS_DIR),
             settings: settings.clone(),
+            instructions,
             state: tokio::sync::Mutex::new(CatalogState {
                 user: None,
                 plugins: BTreeMap::new(),

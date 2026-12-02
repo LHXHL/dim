@@ -17,19 +17,23 @@ registers the same parts.
 
 ### Plugin content data face
 
-`skillsCatalog` is the process data face for the existing plugin-content operations.
-Each method accepts one object: `register({plugin, root})` returns the scan's
-`SkillIssue[]`, `withdraw({plugin})` returns `null`, `plugins({})` returns the
-registered plugin ids, and `issues({plugin})` returns that plugin's current issues.
-The Rust binding calls the same catalog operations directly. The embedding host
-and the Skills Session parts retain a private binding to this same owner for
-query, content and management work; no second catalog or scan is introduced.
+`skillsCatalog` is the process data face of the catalog itself: the owner type carries the
+`#[rutis::service]` block, and no forwarding binding type exists. Each method accepts one object:
+`register({plugin, root})` returns the scan's `SkillIssue[]`, `withdraw({plugin})` returns `null`,
+`plugins({})` returns the registered plugin ids, `issues({plugin})` returns that plugin's current
+issues, and `instructions({})` returns the operator's how-to-use override or `null`. The Rust
+binding calls the same catalog operations directly.
 
-Rust consumers use `SkillsCatalogBinding` under this name. The binding exposes only these four
-owner operations, has no dereference or owner accessor, and shares one Arc with its dispatcher.
-Its static constructor lets an embedding host bind the catalog it already owns; it does not
-publish services or change `SkillsCatalogPlugin::mount`'s lifetime. The raw `SkillsCatalog` type
-is provided only at the private owner key. PluginManager keeps a public binding dependency.
+`instructions` reads the host's user override (`SkillsInstructionsSettingsHost`) when the
+assembly provides one; the catalog declares that name only then. A read that fails is logged and
+answered as `null`, so its caller keeps the factory or built-in text. The Skills Session part
+applies the same precedence: factory text, then the port, then the built-in text. The factory
+configuration is not a face: `SkillsConfig` reaches only that part.
+
+Discovery, enablement and installation are not on this face. `SkillsManagement` is the private
+binding at `dim/skills/catalog-management`: the Session parts and the App Server's `skills.*`
+methods read `query`, `set_enabled`, `refresh`, `preview`, `install`, `uninstall`, `installation`
+and `installations` there. The owner type stays the only holder of catalog state.
 
 The wire root is a string converted at the filesystem input boundary. Native
 paths remain lossless. Diagnostic issues are tagged by `kind`:
@@ -56,6 +60,7 @@ Caller unload does not automatically remove registered content.
 | `P:HostPlatform` | Resolve the user home root. |
 | `P:SkillSettingsHost` | Read and update enablement. |
 | `P:PartRegistry` | Register the Skills parts, until this plugin unloads. |
+| `P:SkillsInstructionsSettingsHost` (optional) | The operator's how-to-use override that `skillsCatalog.instructions` answers. |
 
 ### Events and lifetime
 
@@ -93,7 +98,7 @@ Skills document (`installations`), read and written through the same port; its f
 
 | Operation | Behavior |
 | --- | --- |
-| `preview(root, id, cwd)` | Scans an acquired source tree, digests each Skill directory, and reports the user-root Skills a selection would conflict with and the plugin Skills, and the `cwd` project's Skills, it would hide. Writes nothing. |
+| `preview(root, id, cwd)` | Scans an acquired source tree, digests each Skill directory, and reports the user-root Skills a selection would conflict with and the plugin Skills, and the `cwd` project's Skills, it would hide. Writes nothing. Read through `SkillsManagement`, like every row of this table. |
 | `install(id, source, root, operation_dir, selection, replace)` | Digests the selected Skills and refuses a changed one (`StalePreview`), then replaces only what `replace` names: `Create` refuses a recorded id, `Recorded` replaces it, `Expected(record)` replaces exactly that record and refuses a changed one. A directory no record owns is reported as `UnmanagedDirectory` and never replaced. It copies the selection into `<operation_dir>/place`, swaps it into place, commits the record, then rescans the user root and advances the version. |
 | `uninstall(id)` | Deletes `<user root>/<id>` after a directory and link check, then the record, then rescans. A failed deletion keeps the record, the only proof of what the installation owns. |
 | `installation(id)`, `installations()` | The record, after a query. |
@@ -176,7 +181,7 @@ protocol, and the loaded body is the skill author's own text.
 | `S:SessionScope` | The Session's own scope: `describe()` gives its id, restoration, configuration and owning Agent.
 | `S:SessionLoader` | Lock-free creation of Session-owned content instances. |
 | `S:SessionLifecycle` | Start catalog-driven replacement only after the Session is published. |
-| `S:SkillsConfig` | The factory configuration of this plugin, registered and provided by `skills::install_with_config`; its `instructions` text replaces the built-in skill instructions when set, `skillsConfig.get` exposes it as data, and a profile that registers the parts without the install declares and reads none. |
+| `S:SkillsConfig` | The factory configuration of this plugin, registered and provided by `skills::install_with_config`; its instructions text replaces the built-in skill text when set. Only this part reads it, so it is not a face; a profile that registers the parts without the install declares and reads none. |
 | `S:PromptRegistry` | Register the list and instructions sources, until this part unloads. |
 | `S:ToolRegistry` | Register the `skill` tool, until this part unloads. |
 | `S:SubmitChecks` | Register the check `skills` with the Session's submit checks, until this part unloads: `/skill:<name>` tokens in operator input load those Skills with the same input ([Skills §9](../../../design/plugins/Skills.md#9-references-load-with-the-operators-input)). |
@@ -255,7 +260,8 @@ The `skills` check is covered by `crates/dim-app-server/tests/transport_flow/ski
 
 Owner: [skills/session.rs](../../../../crates/dim-agent-capabilities/src/skills/session.rs).
 Provides `skillsBranch`, the read-only Session skill list reached through a branch, and
-requests adoption of a changed list through `ConfigureControl`; initial adoption belongs to Prompt.
+requests adoption of a changed list through Prompt's `configure` operation; initial adoption
+belongs to Prompt.
 
 ### Data face
 
@@ -274,9 +280,9 @@ their existing lifetimes below.
 key in the Session instance; it has no public catalog name. Its content, prompt loader and change
 watch remain with Skills. The public face returns data without exposing that owner object.
 
-TypeScript callers import the `SkillsBranch` binding from `dimcode/plugin` (declared in
-`npm/plugin.d.ts`). This manually
-dispatched face is not an entry in the generated `Services` map.
+TypeScript callers import the `SkillsBranch` service from `dimcode/plugin` (declared in
+`npm/plugin.d.ts`). The owner type carries the `#[rutis::service]` block, so the face is an
+entry in the generated `Services` map like any other owner service.
 
 ### Dependencies
 
@@ -284,7 +290,7 @@ dispatched face is not an entry in the generated `Services` map.
 | --- | --- |
 | `S:SessionSkills` | Private typed key for the current view and change watch within the Skills owner. |
 | `B:BranchLifecycle` | This branch\'s phase, and its `session_id`/`branch_id` for Rust-only reads.
-| `B:dyn ConfigureControl` | Adopt the changed list as prompt configuration. |
+| `B:Prompt` | The branch's Prompt owner: `configure({sources})` re-delivers the changed `dim/skills/list`. |
 
 ### Events and lifetime
 

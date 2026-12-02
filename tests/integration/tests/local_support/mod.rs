@@ -20,7 +20,7 @@ use dim_agent_capabilities::{
     permission::{CommandRules, NoCommandRules},
     prompt_sources,
     skill_settings::{SkillSettings, SkillSettingsHost},
-    skills::{self, MemorySkillSettings, SkillsCatalog, SkillsCatalogPlugin},
+    skills::{self, MemorySkillSettings, SkillsCatalogPlugin, SkillsManagement},
 };
 use dim_agent_runtime::testing::MinimalHost;
 use dim_agent_runtime::testing::chain_events;
@@ -575,9 +575,9 @@ pub struct Env {
     pub settings: Arc<dyn SkillSettings>,
 }
 impl Env {
-    pub fn catalog(&self) -> Arc<SkillsCatalog> {
+    pub fn catalog(&self) -> Arc<SkillsManagement> {
         self.root
-            .get_at(&dim_agent_capabilities::skills::owner_key())
+            .get_at(&dim_agent_capabilities::skills::management_key())
             .unwrap()
     }
     pub async fn session(&self, cwd: &Path, system_prompt: &str) -> Result<Session> {
@@ -794,12 +794,7 @@ pub async fn env(dirs: &Dirs, options: Options) -> Env {
             builder.require_part(part);
         }
     } else if let Some(instructions) = options.instructions {
-        skills::install_with_config(
-            &mut builder,
-            skills::SkillsConfig {
-                instructions: Some(instructions),
-            },
-        );
+        skills::install_with_config(&mut builder, skills::SkillsConfig::new(Some(instructions)));
     } else {
         skills::install(&mut builder);
     }
