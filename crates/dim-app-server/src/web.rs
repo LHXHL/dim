@@ -193,7 +193,6 @@ fn now_ms() -> u64 {
 pub struct WebSessionPlugin {
     settings: Key<Settings>,
     tools: Key<ToolRegistry>,
-    account: Key<DimAccount>,
     config: Key<SessionScope>,
     lifecycle: Key<SessionLifecycle>,
     session: InstanceId,
@@ -204,7 +203,6 @@ impl WebSessionPlugin {
         Ok(Self {
             settings: names.key()?,
             tools: names.key()?,
-            account: names.key()?,
             config: names.key()?,
             lifecycle: names.key()?,
             session: names.instance(SESSION_GROUP)?,
@@ -221,7 +219,6 @@ impl DynPlugin for WebSessionPlugin {
         vec![
             self.settings.erase(),
             self.tools.erase(),
-            self.account.erase(),
             self.config.erase(),
             self.lifecycle.erase(),
         ]
@@ -231,7 +228,7 @@ impl DynPlugin for WebSessionPlugin {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
             let tools = ctx.require_at(&self.tools)?;
-            let account = ctx.require_at(&self.account)?;
+            let account = ctx.get::<DimAccount>();
             let config = Arc::new(
                 ctx.require_at(&self.config)?
                     .describe()
@@ -248,7 +245,7 @@ impl DynPlugin for WebSessionPlugin {
                 .is_none_or(|names| names.iter().any(|name| name == SEARCH_TOOL));
             let state = Arc::new(SessionState {
                 settings,
-                account: account.clone(),
+                account,
                 available: AtomicBool::new(false),
                 mounted,
                 cache: Mutex::new(PageCache::default()),
@@ -293,13 +290,12 @@ impl DynPlugin for WebSessionPlugin {
             let mut settings_wake = wake.subscribe();
             let document = state.document(&cancel).await;
             let needed = mounted && document.as_ref().is_ok_and(account_search_needed);
-            let signed_in = if needed {
-                account
+            let signed_in = match (&account, needed) {
+                (Some(account), true) => account
                     .availability()
                     .await
-                    .is_ok_and(|reply| reply.available)
-            } else {
-                false
+                    .is_ok_and(|reply| reply.available),
+                _ => false,
             };
             state.available.store(signed_in, Ordering::SeqCst);
             let available = mounted
@@ -323,8 +319,20 @@ impl DynPlugin for WebSessionPlugin {
                         biased;
                         _ = task_cancel.cancelled() => return,
                         _ = settings_wake.changed() => {}
-                        changed = account.subscribe(cancelled_by(task_cancel.clone())) => {
-                            if let Ok(reply) = changed {
+                        changed = async {
+                            match state.account.clone() {
+                                Some(account) => Some(
+                                    account
+                                        .subscribe(cancelled_by(task_cancel.clone()))
+                                        .await,
+                                ),
+                                None => {
+                                    task_cancel.cancelled().await;
+                                    None
+                                }
+                            }
+                        } => {
+                            if let Some(Ok(reply)) = changed {
                                 state.available.store(reply.available, Ordering::SeqCst);
                             }
                         }
@@ -540,7 +548,7 @@ struct Hit {
 
 struct SessionState {
     settings: Arc<Settings>,
-    account: Arc<DimAccount>,
+    account: Option<Arc<DimAccount>>,
     /// The last availability the owner answered; a failed re-read keeps it,
     /// so a transient failure in one Session does not withdraw another's tool.
     available: AtomicBool,
@@ -902,9 +910,13 @@ impl SessionState {
             } else {
                 effective_query
             };
-            let reply = self
-                .state
-                .account
+            let Some(account) = &self.state.account else {
+                return Err(WebError::new(
+                    "search_unavailable",
+                    "No usable search service is configured.",
+                ));
+            };
+            let reply = account
                 .search(
                     WebSearchRequest {
                         query: relay_query,
