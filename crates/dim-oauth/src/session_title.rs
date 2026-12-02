@@ -1,36 +1,55 @@
+//! The account owner's `title` operation (DimOAuth.md): the relay's session
+//! rename endpoint, with the account's credential. The call is data: a
+//! provider and the text, answering the relay's title or one of the face's
+//! error codes.
 use crate::{DimOAuth, Inner, ManagedError, PROVIDER_ID, http::text};
-use dim_session_title::{GenerateTitleReply, GenerateTitleRequest, TitleUnavailableReason};
 use rutis_bridge::session::{HostDispatch, Reply, Value, arg, settle};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
+/// One title request: the adopted provider and the text it titles.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TitleRequest {
+    pub provider: String,
+    pub text: String,
+}
+
+/// The relay's answer.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TitleReply {
+    pub title: String,
+}
+
 impl HostDispatch for DimOAuth {
     fn methods(&self) -> Option<serde_json::Value> {
-        Some(json!({"generate":"async"}))
+        Some(json!({"title":"async"}))
     }
 
     fn invoke(&self, method: &str, args: Value) -> Reply {
         let invalid = || {
             rutis_bridge::exports::failure(
-                "TitleGenerationError",
-                "invalid_request",
-                "Invalid title generation request".into(),
+                "TitleError",
+                "invalid",
+                "Invalid title request".into(),
                 None,
             )
         };
-        if method != "generate" {
+        if method != "title" {
             return Err(invalid());
         }
         let mut args = args.list().map_err(|_| invalid())?.into_iter();
-        let request: GenerateTitleRequest = serde_json::from_value(
+        let request: TitleRequest = serde_json::from_value(
             args.next()
                 .ok_or_else(invalid)?
                 .json()
                 .map_err(|_| invalid())?,
         )
         .map_err(|_| invalid())?;
-        if request.provider_id.trim().is_empty()
+        if request.provider.trim().is_empty()
             || request.text.trim().is_empty()
             || request.text.chars().count() > 2000
         {
@@ -46,9 +65,8 @@ impl HostDispatch for DimOAuth {
         }
         let cancel = self.0.stop.child_token();
         let operation_cancel = cancel.clone();
-        let call = self.owned(move |inner| async move {
-            Ok(inner.generate_title(request, operation_cancel).await)
-        });
+        let call = self
+            .owned(move |inner| async move { Ok(inner.title(request, operation_cancel).await) });
         Ok(Value::future(async move {
             let _dropped = cancel.clone().drop_guard();
             tokio::pin!(call);
@@ -66,25 +84,34 @@ impl HostDispatch for DimOAuth {
             } else {
                 call.await
             };
-            let result = result.unwrap_or_else(title_failure);
-            arg(&result)
+            match result {
+                Ok(Ok(title)) => arg(&TitleReply { title }),
+                Ok(Err(error)) => Err(error),
+                Err(_) => Err(rutis_bridge::exports::failure(
+                    "TitleError",
+                    "failed",
+                    "The title request failed".into(),
+                    None,
+                )),
+            }
         }))
     }
 }
 
 impl Inner {
-    async fn generate_title(
+    async fn title(
         self: Arc<Self>,
-        request: GenerateTitleRequest,
+        request: TitleRequest,
         cancel: CancellationToken,
-    ) -> GenerateTitleReply {
+    ) -> Result<String, rutis::Error> {
         if cancel.is_cancelled() {
-            return GenerateTitleReply::Cancelled;
+            return Err(title_error("cancelled", "The title request was cancelled"));
         }
-        if request.provider_id != PROVIDER_ID {
-            return GenerateTitleReply::Unavailable {
-                reason: TitleUnavailableReason::UnsupportedProvider,
-            };
+        if request.provider != PROVIDER_ID {
+            return Err(title_error(
+                "unsupported_provider",
+                "The provider does not belong to this account",
+            ));
         }
         let result = self
             .authorized(
@@ -101,36 +128,40 @@ impl Inner {
             )
             .await;
         if cancel.is_cancelled() {
-            return GenerateTitleReply::Cancelled;
+            return Err(title_error("cancelled", "The title request was cancelled"));
         }
         let (_, status, body) = match result {
             Ok(response) => response,
-            Err(error) => return title_failure(error),
+            Err(error) => return Err(title_failure(error)),
         };
         if !status.is_success() {
-            let reason = match body
+            let code = match body
                 .get("error")
                 .and_then(|error| error.get("code"))
                 .and_then(|code| code.as_str())
             {
-                Some("session_rename_disabled") => TitleUnavailableReason::Disabled,
-                Some("session_rename_not_entitled") => TitleUnavailableReason::NotEntitled,
-                Some("session_rename_quota_exhausted") => TitleUnavailableReason::QuotaExhausted,
-                _ => return GenerateTitleReply::Failed,
+                Some(
+                    "session_rename_disabled"
+                    | "session_rename_not_entitled"
+                    | "session_rename_quota_exhausted",
+                ) => "unavailable",
+                _ => "failed",
             };
-            return GenerateTitleReply::Unavailable { reason };
+            return Err(title_error(code, "The relay refused the title request"));
         }
-        match text(body.get("title"), ManagedError::InvalidResponse) {
-            Ok(title) => GenerateTitleReply::Generated { title },
-            Err(_) => GenerateTitleReply::Failed,
-        }
+        text(body.get("title"), ManagedError::InvalidResponse)
+            .map_err(|_| title_error("failed", "The relay returned no title"))
     }
 }
 
-fn title_failure(error: ManagedError) -> GenerateTitleReply {
-    let reason = match error {
-        ManagedError::Cancelled => return GenerateTitleReply::Cancelled,
-        ManagedError::ServiceReloading => TitleUnavailableReason::ServiceReloading,
+fn title_error(code: &str, message: &str) -> rutis::Error {
+    rutis_bridge::exports::failure("TitleError", code, message.into(), None)
+}
+
+fn title_failure(error: ManagedError) -> rutis::Error {
+    match error {
+        ManagedError::Cancelled => title_error("cancelled", "The title request was cancelled"),
+        ManagedError::ServiceReloading => title_error("closed", "The account owner is unloading"),
         ManagedError::TokenMissing
         | ManagedError::RefreshRejected
         | ManagedError::InvalidStore
@@ -139,8 +170,7 @@ fn title_failure(error: ManagedError) -> GenerateTitleReply {
         | ManagedError::AccountResetBlocked
         | ManagedError::IdentityRejected
         | ManagedError::ConfigError
-        | ManagedError::AccountChanged => TitleUnavailableReason::AccountUnavailable,
-        _ => return GenerateTitleReply::Failed,
-    };
-    GenerateTitleReply::Unavailable { reason }
+        | ManagedError::AccountChanged => title_error("unavailable", "The account is unavailable"),
+        _ => title_error("failed", "The title request failed"),
+    }
 }

@@ -64,7 +64,7 @@ struct Search<'a> {
     person: Person,
     reader: &'static str,
 }
-/// One line's history read through the tree: the shape `Branch::query` had,
+/// One line's history read through the tree: the shape the tree's `read` had,
 /// now that a line is reached by id.
 struct Line<'a> {
     tree: &'a TimelineTree,

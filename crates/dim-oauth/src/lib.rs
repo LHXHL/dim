@@ -1539,7 +1539,7 @@ impl DynPlugin for DimOAuthPlugin {
                 .tasks
                 .spawn(service.0.clone().initialize_account());
             ctx.provide_at(
-                rutis_bridge::session::host_key(dim_session_title::GENERATOR),
+                rutis_bridge::session::host_key("dimAccount"),
                 service.clone() as Arc<dyn rutis_bridge::session::HostDispatch>,
             )?;
             ctx.provide_as::<dyn ManagedProvider>(service)?;

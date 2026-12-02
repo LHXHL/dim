@@ -14,10 +14,8 @@ use dim_agent_capabilities::{
     timeline_tree::TimelineTree,
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry},
 };
-use dim_agent_runtime::{Names, RouteError, SessionScope, line_owner};
-use dim_agent_types::{
-    BranchDirectoryState, InputMessageData, ToolCall, ToolDefinition, ToolResult, ToolSource,
-};
+use dim_agent_runtime::{BranchDirectoryState, Names, RouteError, SessionScope, line_owner};
+use dim_agent_types::{InputMessageData, ToolCall, ToolDefinition, ToolResult, ToolSource};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde_json::{Value, json};

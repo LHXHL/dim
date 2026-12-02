@@ -2287,7 +2287,7 @@ pub(crate) fn result_text(result: &ToolResult) -> String {
 /// body escapes `<` and `>` but not `"`, so its text can hold a literal
 /// `kind="follow-up"` and must not answer for the marker.
 ///
-/// One follow-up input carries one block: Hooks writes it in `Branch::stop`
+/// One follow-up input carries one block: Hooks writes it when it stops the branch
 /// (`hooks/runner.rs`), one Queue input per round from
 /// `vec![raw(follow_up, None)]`. Both callers take the first match, so a
 /// second writer has to keep that shape or change this reader.

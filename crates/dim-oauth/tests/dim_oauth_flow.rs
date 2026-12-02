@@ -210,11 +210,9 @@ async fn title_call(
     root: &Ctx,
     provider: &str,
     cancel: CancellationToken,
-) -> dim_session_title::GenerateTitleReply {
+) -> Result<Value, String> {
     use rutis_bridge::session::{Value as V, host_key, settle};
-    let service = root
-        .get_at(&host_key(dim_session_title::GENERATOR))
-        .unwrap();
+    let service = root.get_at(&host_key("dimAccount")).unwrap();
     let callback = V::callback(move |_| {
         let cancel = cancel.clone();
         Ok(V::cancellable_future(async move {
@@ -224,53 +222,48 @@ async fn title_call(
     });
     let call = service
         .invoke(
-            "generate",
+            "title",
             V::List(vec![
-                json!({"providerId":provider,"text":"the opening user request"}).into(),
+                json!({"provider":provider,"text":"the opening user request"}).into(),
                 callback,
             ]),
         )
-        .unwrap();
-    serde_json::from_value(settle(call).await.unwrap().json().unwrap()).unwrap()
+        .map_err(|error| error.to_string())?;
+    settle(call)
+        .await
+        .map(|value| value.json().unwrap())
+        .map_err(|error| error.to_string())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn optional_title_service_owns_authentication_rejection_and_cancellation() {
-    use dim_session_title::{GenerateTitleReply as Reply, TitleUnavailableReason as Reason};
+async fn account_title_operation_owns_authentication_rejection_and_cancellation() {
     let fixture = oauth::start().await;
     let home = home();
     let Process { root, providers } = process(&home).await;
-    assert_eq!(
-        title_call(&root, "other-provider", cancel()).await,
-        Reply::Unavailable {
-            reason: Reason::UnsupportedProvider
-        }
+    let unsupported = title_call(&root, "other-provider", cancel())
+        .await
+        .unwrap_err();
+    assert!(
+        unsupported.contains("unsupported_provider"),
+        "{unsupported}"
     );
-    assert_eq!(
-        title_call(&root, PROVIDER, cancel()).await,
-        Reply::Unavailable {
-            reason: Reason::AccountUnavailable
-        }
-    );
+    let unavailable = title_call(&root, PROVIDER, cancel()).await.unwrap_err();
+    assert!(unavailable.contains("unavailable"), "{unavailable}");
     assert_eq!(fixture.service.calls("POST /v1/session/rename"), 0);
     let service = root
-        .get_at(&rutis_bridge::session::host_key(
-            dim_session_title::GENERATOR,
-        ))
+        .get_at(&rutis_bridge::session::host_key("dimAccount"))
         .unwrap();
     for request in [
-        json!({"providerId":PROVIDER,"text":""}),
-        json!({"providerId":PROVIDER,"text":"a".repeat(2001)}),
-        json!({"providerId":PROVIDER,"text":"valid","issuer":"https://injected.example"}),
+        json!({"provider":PROVIDER,"text":""}),
+        json!({"provider":PROVIDER,"text":"a".repeat(2001)}),
+        json!({"provider":PROVIDER,"text":"valid","issuer":"https://injected.example"}),
     ] {
-        assert!(service.invoke("generate", json!([request]).into()).is_err());
+        assert!(service.invoke("title", json!([request]).into()).is_err());
     }
     login(&providers, &fixture.base).await;
     assert_eq!(
-        title_call(&root, PROVIDER, cancel()).await,
-        Reply::Generated {
-            title: "Account title".into()
-        }
+        title_call(&root, PROVIDER, cancel()).await.unwrap(),
+        json!({"title": "Account title"})
     );
     {
         let requests = fixture.service.title_requests.lock().unwrap();
@@ -287,10 +280,8 @@ async fn optional_title_service_owns_authentication_rejection_and_cancellation()
         .unwrap()
         .push("access-0".into());
     assert_eq!(
-        title_call(&root, PROVIDER, cancel()).await,
-        Reply::Generated {
-            title: "Account title".into()
-        }
+        title_call(&root, PROVIDER, cancel()).await.unwrap(),
+        json!({"title": "Account title"})
     );
     assert_eq!(fixture.service.refreshes.load(Ordering::SeqCst), 1);
     assert_eq!(
@@ -304,19 +295,17 @@ async fn optional_title_service_owns_authentication_rejection_and_cancellation()
             .0,
         "access-1"
     );
-    for (code, reason) in [
-        ("session_rename_disabled", Reason::Disabled),
-        ("session_rename_not_entitled", Reason::NotEntitled),
-        ("session_rename_quota_exhausted", Reason::QuotaExhausted),
+    for code in [
+        "session_rename_disabled",
+        "session_rename_not_entitled",
+        "session_rename_quota_exhausted",
     ] {
         *fixture.service.title_response.lock().unwrap() = Some((
             axum::http::StatusCode::FORBIDDEN,
             json!({"error":{"code":code,"message":"private upstream message"}}),
         ));
-        assert_eq!(
-            title_call(&root, PROVIDER, cancel()).await,
-            Reply::Unavailable { reason }
-        );
+        let unavailable = title_call(&root, PROVIDER, cancel()).await.unwrap_err();
+        assert!(unavailable.contains("unavailable"), "{unavailable}");
     }
     assert!(
         providers
@@ -329,7 +318,8 @@ async fn optional_title_service_owns_authentication_rejection_and_cancellation()
     assert_eq!(fixture.service.refreshes.load(Ordering::SeqCst), 1);
     *fixture.service.title_response.lock().unwrap() =
         Some((axum::http::StatusCode::OK, json!({"title":4})));
-    assert_eq!(title_call(&root, PROVIDER, cancel()).await, Reply::Failed);
+    let failed = title_call(&root, PROVIDER, cancel()).await.unwrap_err();
+    assert!(failed.contains("failed"), "{failed}");
 
     fixture
         .service
@@ -353,7 +343,8 @@ async fn optional_title_service_owns_authentication_rejection_and_cancellation()
     .unwrap();
     cancellation.cancel();
     fixture.service.refresh_release.notify_one();
-    assert_eq!(pending.await.unwrap(), Reply::Cancelled);
+    let cancelled = pending.await.unwrap().unwrap_err();
+    assert!(cancelled.contains("cancelled"), "{cancelled}");
     assert_eq!(
         auth(&home)["nextApiOauth"]["access"],
         "access-2",
@@ -385,12 +376,14 @@ async fn optional_title_service_owns_authentication_rejection_and_cancellation()
         } else {
             cancellation.cancel();
         }
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(10), pending)
-                .await
-                .unwrap()
-                .unwrap(),
-            Reply::Cancelled
+        let cancelled = tokio::time::timeout(Duration::from_secs(10), pending)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            cancelled.contains("cancelled") || cancelled.contains("closed"),
+            "{cancelled}"
         );
         fixture.service.title_release.notify_waiters();
     }

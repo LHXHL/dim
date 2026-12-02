@@ -4,7 +4,7 @@ Owner: [prompt.rs](../../../../crates/dim-agent-capabilities/src/prompt.rs) and
 [prompt_state.rs](../../../../crates/dim-agent-capabilities/src/prompt_state.rs).
 Loads and adopts prompt/model/tool configuration in timeline order, exposes
 ConfigureControl and projects adopted prompt and configuration state.
-`Branch::get<PromptSnapshot>()` reads the last adopted `context/configured` without
+The branch's `Prompt` state cell (`get<PromptSnapshot>()`) reads the last adopted `context/configured` without
 replaying history. Prompt owns the current projection and its effective entry references under one
 lock. Recovery reads the latest v2 effective references and adoption revisions,
 then at most one committed adoption after changed_through, checked against the saved revision. Missing legacy references require the explicit owner migration, never normal history replay. Configuration is obtained
