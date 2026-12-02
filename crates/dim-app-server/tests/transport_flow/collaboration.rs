@@ -8981,7 +8981,7 @@ async fn member_approval_cancellation_and_policy_tightening_never_execute_a_late
                             .service::<dim_agent_capabilities::approval::Approval>(&branch)
                             .ok()?;
                         let mut pending = false;
-                        approval.replay(|_| pending = true);
+                        for _ in approval.pending() { pending = true }
                         pending.then_some(())
                     }).await;
                     child = Some(branch);

@@ -279,7 +279,8 @@ contributes no root, so nobody's own tool directory is widened.
 
 `spawn_confined(spec, confinement, cancel).await` starts a host-owned helper, a
 program a plugin runs for itself rather than a command an agent decided, under
-its own boundary. The Process isolation switch governs agent commands; a
+its own boundary. It is the only entry: the confined run itself is a method of
+this module, not part of the owner's public face. The Process isolation switch governs agent commands; a
 host-owned helper is always confined where the platform can confine, whatever
 that switch says. The operation reads no setting, and no setting or policy
 default changes for it.

@@ -18,19 +18,30 @@ cache or event.
 
 ### Permission data face
 
-The branch service `permission` exposes the owner's plain policy decision:
+The branch service `permission` exposes the owner's judgement and its two
+writes:
 
 ```text
-permission.check(call: {name, input}, risk: string | null, cancelled: () => void | Promise<void>)
-  -> {decision: "allow"} | {decision: "ask", reason: string} | {decision: "deny", reason: string}
-  -> error {code: "Failed" | "Cancelled", message}
+permission.decide(request: {call: {name, input}, risk: string | null, source?: BranchSource},
+                  cancelled: () => void | Promise<void>)
+  -> {decision: {decision: "allow" | "ask" | "deny", reason?}, advisorApproval: boolean}
+  -> error {code: "Cancelled", message} | {code: "Closed", message}
+permission.update(expected: number, policy: PermissionPolicy) -> number
+  -> error {code: "Conflict", current} | {code: "Closed"} | {code: "Failed", message}
+permission.advise(name: string, advise: (request: AdviceRequest) => Promise<AdviceReply>) -> {}
+  -> error {code: "Failed", message}
 ```
 
-The Rust binding is `Permission::check`. It uses the same dispatched policy,
-command rules and file facts as `decide`. It does not ask advisors or admit a
-tool: Approval owns admission and the caller's batch cancellation. Completing
-the cancellation function cancels the pending read; failures retain `HostError`
-codes. Hosts must signal cancellation before abandoning a wire call.
+`decide` uses the dispatched policy, the command rules and the file facts of the
+moment. A request that carries a `source` is an admission: it also asks the
+branch's advisors, and `advisorApproval` says whether their question cannot be
+answered by a policy change. A request without a source is the plain decision
+Approval's rechecks ask. A failed fact or rule read is a business `deny`; only
+the caller's cancellation and a closing branch are errors. Completing the
+cancellation function cancels the pending read, and hosts must signal
+cancellation before abandoning a wire call. `update` writes
+`permission/changed` at the expected version; `advise` registers an advisor for
+as long as the calling part runs.
 
 ### Policy contract
 
@@ -73,24 +84,26 @@ part.
 ### Tool advice
 
 A branch part may register an advisor with the branch's Permission while it
-runs, with `Permission::register_advice(ctx, name, advise)`; the registration
-is an effect of that part, so it is withdrawn when the part unloads, and a
-second advisor of the same name fails. Hooks' `HooksBranch` registers `hooks`
-for `PreToolUse` ([Hooks A.6.1](../../../design/plugins/Hooks.md#a61-tool-advice-in-permission)).
+runs, with the face's `advise({name}, advise)`: the advisor is the function the
+part passes, and the registration is an effect of that part, so it is
+withdrawn when the part unloads, and a second advisor of the same name fails.
+Hooks' `HooksBranch` registers `hooks` for `PreToolUse`
+([Hooks A.6.1](../../../design/plugins/Hooks.md#a61-tool-advice-in-permission)).
 
-`Approval::admit` calls `Permission::admit_decision(call, source, risk, cancel)`,
-and only the admission decision asks advisors: `decide` stays the plain
-decision, so the recheck after an answer, and every other caller of `decide`,
-asks none. `admit_decision` settles policy, command rules and file facts
+`approval.admit` asks `permission.decide` with the call's source, and only a
+request that carries a source asks advisors: a request without one stays the
+plain decision, so the recheck after an answer, and every other caller of
+`decide`, asks none. `decide` settles policy, command rules and file facts
 first; when its own result is not a deny it asks the advisors registered at
 that moment, in name order, each with the call, its source, its risk and its
-own `allow` or `ask`. Advice combines as any deny, then any ask, then any
-allow, and without advice the decision stands: advice never overrides a deny,
-because it is not asked then. An advisor error counts as no advice.
+own `allow` or `ask` (`Decision`, as the reply carries it). Advice combines as
+any deny, then any ask, then any allow, and without advice the decision stands:
+advice never overrides a deny, because it is not asked then. An advisor error
+counts as no advice.
 
 Cancelling the caller's batch drops a pending advice, so the admission fails
-as cancelled without waiting for the advisor to look at its token, as a
-cancelled command-rules read does. An advisor withdrawn while its advice is
+as cancelled without waiting for the advisor to answer, as a cancelled
+command-rules read does. An advisor withdrawn while its advice is
 pending has that advice dropped and counted as none, so Permission decides
 alone. ToolExecutor and the event formats are unchanged: a denied call's error
 text is the advisor's, written by ToolExecutor in its existing batch result.
@@ -333,7 +346,10 @@ re-evaluate every waiting call on that branch, without a new client response.
 ```text
 approval.pending() -> ApprovalRequestData[]
 approval.pendingSummary() -> {count, oldestAt?}
-approval.decide(requestId: string, decision: "allow" | "deny") -> {}
+approval.admit(request: {call: {name, input}, source: BranchSource, risk: string | null},
+               cancelled: () => void | Promise<void>) -> {}
+  -> error {code: "Denied", reason} | {code: "Cancelled", reason} | {code: "Closed", message}
+approval.decide(request: {approvalId: string, decision: "allow" | "deny"}) -> {}
   -> error {code: "Unknown" | "Cancelled" | "Closed", message}
 ```
 
@@ -341,12 +357,12 @@ approval.decide(requestId: string, decision: "allow" | "deny") -> {}
 request order, as their `approval/request` payloads. `pendingSummary` counts requests once their
 batch is published and gives the earliest creation time among those still
 awaiting a decision, in Unix milliseconds. When the set changes, Approval signals its Session ID for the
-[control connection attention watch](../../../design/appserver/session-catalog.md#341-watching-attention-and-locating-branches). `decide` is
-[`Approval::respond`](../../../../crates/dim-agent-capabilities/src/approval.rs):
-it commits `approval/respond` and answers once the branch dispatched it, so an
-`Unknown` refusal means the request is absent or already resolved. `admit`
-stays typed: it carries the caller's batch token, and its request records the
-call's source.
+[control connection attention watch](../../../design/appserver/session-catalog.md#341-watching-attention-and-locating-branches). `decide` commits `approval/respond` and answers once the branch dispatched it,
+so an `Unknown` refusal means the request is absent or already resolved.
+`admit` is the admission: it runs `permission.decide` with the call's source,
+waits for the user's answer when the decision is `ask`, and rechecks whenever
+the policy changes. A `cancelled` admission is the caller's batch ending; a
+`denied` one is the policy's or the user's reason.
 
 ### Events and lifetime
 
@@ -416,7 +432,9 @@ Without an accepted response, cancellation may instead mean that the new policy 
 longer requires a question. A client
 that attaches after a response is committed but before Approval consumes it is
 replayed the request without that response; its own `approval.respond` then
-fails with `invalid_params`, which ends the prompt.
+fails with `invalid_params`, which ends the prompt. The attach reads each
+line's `approval.pending` and sends those requests before it forwards later
+events.
 
 ### Tests
 

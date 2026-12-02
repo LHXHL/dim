@@ -1,21 +1,6 @@
 {
   "allow": [
     {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-capabilities/src/approval.rs",
-      "item": "Approval::admit"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-capabilities/src/approval.rs",
-      "item": "Approval::replay"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-capabilities/src/approval.rs",
-      "item": "Approval::respond"
-    },
-    {
       "kind": "host-dispatch",
       "file": "crates/dim-agent-capabilities/src/auxiliary_model.rs",
       "item": "AuxiliaryModel"
@@ -56,11 +41,6 @@
       "item": "HostPlatform::start_shell"
     },
     {
-      "kind": "rust-only-method",
-      "file": "crates/dim-agent-capabilities/src/host_platform/confined.rs",
-      "item": "HostPlatform::spawn_confined_process"
-    },
-    {
       "kind": "host-dispatch",
       "file": "crates/dim-agent-capabilities/src/input_queue/face.rs",
       "item": "SubmitChecks"
@@ -79,26 +59,6 @@
       "kind": "host-dispatch",
       "file": "crates/dim-agent-capabilities/src/permission.rs",
       "item": "CommandRules"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-capabilities/src/permission.rs",
-      "item": "Permission::admit_decision"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-capabilities/src/permission.rs",
-      "item": "Permission::decide"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-capabilities/src/permission.rs",
-      "item": "Permission::register_advice"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-capabilities/src/permission.rs",
-      "item": "Permission::update"
     },
     {
       "kind": "service-skip",
@@ -184,11 +144,6 @@
       "kind": "rust-only-method",
       "file": "crates/dim-agent-capabilities/src/wait.rs",
       "item": "Wait::subscription"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-capabilities/src/workspace_tools/background.rs",
-      "item": "BackgroundExec::start"
     },
     {
       "kind": "session-forwarding",

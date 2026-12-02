@@ -666,12 +666,12 @@ Owner: [workspace_tools/background.rs](../../../../crates/dim-agent-capabilities
 Owns every task it registers — a detached `exec` command, a persistent shell's
 background job and a shell command that outlived its foreground wait — with their
 terminal records and bounded completion notices on the calling branch. It also
-settles abandoned exec facts. `ShellSession` hands its tasks to `start` and keeps
-its queue and occupancy; the owner records every shell task's terminal and is the
-one stop entry for both task kinds. See [Shell exec recovery](../../../design/shell-exec-recovery.md)
+settles abandoned exec facts. `ShellSession` hands its tasks over with `adopt` and
+keeps its queue and occupancy; the owner records every shell task's terminal and
+is the one stop entry for both task kinds. See [Shell exec recovery](../../../design/shell-exec-recovery.md)
 for the profile and generation handoff.
 
-`start` carries an optional task `title` into `exec/started` alongside the unchanged command-derived `description`. `session.exec.pending` returns that same title in each `PendingExec` item. The fact and inventory field are optional strings: missing values deserialize as absent and absent values are omitted on serialization. Existing persisted facts and inventories without a title remain readable. Persistence uses [native format v48](../../../design/appserver/native-storage-format.md#v48-task-titles), a marker-only, one-way upgrade that makes older strict readers reject the store at startup; ShellInput's command facts have no supplied title. This adds no state owner or service face and changes neither execution nor cancellation. The existing `toolHost`, `timelineTree` and `backgroundExec` faces retain their operations.
+`adopt` carries an optional task `title` into `exec/started` alongside the unchanged command-derived `description`. `session.exec.pending` returns that same title in each `PendingExec` item. The fact and inventory field are optional strings: missing values deserialize as absent and absent values are omitted on serialization. Existing persisted facts and inventories without a title remain readable. Persistence uses [native format v48](../../../design/appserver/native-storage-format.md#v48-task-titles), a marker-only, one-way upgrade that makes older strict readers reject the store at startup; ShellInput's command facts have no supplied title. This adds no state owner or service face and changes neither execution nor cancellation. The existing `toolHost`, `timelineTree` and `backgroundExec` faces retain their operations.
 
 ### Data face
 
@@ -680,12 +680,15 @@ the typed `BackgroundExec` serves it and stays the Rust binding.
 
 | Method | Positional arguments | Reply | Errors |
 | --- | --- | --- | --- |
+| `adopt` | `(request)`: `{turnId, requestId, callId, taskId, hostTaskId, description, title?, outputPath}` | `string`: the branch's task id, after a `before` hook may have rewritten it | `closing`, `timeline` |
 | `output` | `(taskId)` | `string`: the live tail preview | `unknown`, `closed` |
 | `outputPage` | `(taskId, cursor, limit)` | `{text, bytes, nextCursor?, truncated}` | `unknown`, `unavailable`, `closed`, `invalidLimit`, `read` |
 | `wait` | `(taskId, timeoutMs)` | the `exec/ended` record `{task_id, status, result}` | `unknown`, `closed`, `timeout`, `read` |
 | `stop` | `(taskId)` | the `exec/ended` record | `unknown`, `closed`, `read` |
 
-`taskId` is a task this branch started. `output` reads the live capture; it is
+`adopt` is the handover: the exec tool and `ShellSession` start the process in
+`HostPlatform` and hand over its task ids, so the owner never receives a live
+process. `taskId` is a task this branch started. `output` reads the live capture; it is
 `unknown` for an ended or replayed task, whose registered file stays readable by
 `outputPage`. `outputPage` reads that file by byte cursor: `limit` rejects 0 and
 clamps to 4 MiB, `bytes` is what the page consumed, and the next cursor is
@@ -701,9 +704,9 @@ neither wakes. A shell command is interrupted in its persistent shell; its
 terminal is the interrupted wrapper line's own status, so an interrupted command
 followed by `|| true` ends `completed`, and a line the shell aborts ends with the
 owner's shell reset. A stopped shell command does wake. Cancellation is the caller dropping the call: a dropped `outputPage`
-drops the read and a dropped `wait` releases the watch. `start` needs the live
-process, so it is the caller's own operation — the `exec` tool and `ShellSession` —
-and is not on the face.
+drops the read and a dropped `wait` releases the watch. `adopt` carries the task
+ids of a process another owner started, so the branch's own parts hand a task
+over with data only.
 
 Historical `outputPage`, `wait` and `stop` calls use the owner's bounded task-fact reads, without rebuilding a historical task cache. `wait` returns a historical terminal record without waiting for execution; `timeoutMs` governs the completion wait for a live task. Failed reads or inconsistent required facts answer `read`, not `unknown`. Dropping a historical call cancels its read.
 
@@ -728,7 +731,7 @@ Produces `exec/ended` and tagged `input/message` wake notices; consumes
 a branch close cancels them without a wake. Explicit task stop, a reload of this
 capability and a Session close cancel and release process trees before
 settlement; an idle unload is refused while a task runs. Each task holds its
-Session from `start`, before `exec/started`, until its supervisor has appended
+Session from `adopt`, before `exec/started`, until its supervisor has appended
 `exec/ended`; that end keeps the branch busy until its wake is posted. A start
 that gets no hold (the Session is closing) is refused as in a closing branch,
 and a refused start stops its command. Tracked tasks are joined on unload.

@@ -682,8 +682,8 @@ Codex 的 `apply_patch` 没有别名：它的输入是补丁，而 Dim 的 `writ
 
 | 中立 | Rust |
 | --- | --- |
-| 准入决定 | `Permission::admit_decision(call, source: &BranchSource, risk, cancel)`，由 `Approval::admit` 使用；`decide` 保留给复核 |
-| `permission.registerAdvice` | trait `AdviseTool`，含 `advise(ToolAdviceRequest, CancellationToken) -> HostFuture<ToolAdviceReply>`；`Permission::register_advice(ctx, name, Arc<dyn AdviseTool>)`，经分支的 `Keyed<Permission>` 调用，保存在一张 `Registrations` 表中，随调用方撤下；`HooksBranch` 登记 `hooks`；Permission 每次准入时调用它持有的建议方（A.6.1） |
+| 准入决定 | 带调用来源（`BranchSource`）的 `permission.decide` 请求，由 `approval.admit` 使用；不带来源的请求即复核 |
+| `permission.advise` | advisor 是注册方传入的函数（`AdviceRequest -> AdviceReply`），在分支的 `Permission` 上按名字登记，保存在 `Registrations` 表中，随注册方撤下；`HooksBranch` 登记 `hooks`；Permission 每次准入时调用它持有的建议方（A.6.1） |
 | `submitChecks` | Session 服务 `SubmitChecks`，是登记在 Session 组中的名字，也是 `PublicService`，所以 Rpc 经 `Session::session_service::<SubmitChecks>()` 读取它；由 InputQueue 的 Session 部件提供；`SubmitChecks::register(ctx, name, Arc<dyn CheckSubmission>)`，含 `check(SubmitCheckRequest, CancellationToken) -> HostFuture<SubmitCheckReply>`，保存在一张 `Registrations` 表中，随调用方撤下；`HooksSession` 经 `Keyed<SubmitChecks>` 登记 `hooks`；`Connection::submit`、`Connection::create_branch` 与 `InputMethods` 在 `Session::input`、`Session::branch` / 撤回指令准入之前调用已登记的检查（A.6.2） |
 | `input_blocked` | `RpcError::app(-32000, "input_blocked", message)`；`data` 只有 `{appError}` |
 | `warnings` | `dim_agent_types::input` 中的 `SubmitWarning { check: String, message: String }`，序列化为 `{check, message}`，不做重命名；由 `SubmitResult` 与 `tree_protocol::CreateResult` 携带，并在 withdraw 回复的 `serde_json` 对象上设置 |

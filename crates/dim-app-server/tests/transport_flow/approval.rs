@@ -1,5 +1,10 @@
 use super::*;
-use dim_agent_capabilities::approval::{AdmitCall, Approval};
+use dim_agent_capabilities::approval::{AdmitRequest, Approval, DecideRequest};
+
+/// A call no batch cancels: this flow drives cancellation through the RPC layer.
+fn never_cancelled() -> dim_agent_capabilities::host::CancelledFn {
+    std::sync::Arc::new(|| Box::pin(std::future::pending()))
+}
 use dim_agent_capabilities::permission::{CommandRules, ReadCommandRules};
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::tool_executor::ToolExecutor;
@@ -683,9 +688,12 @@ async fn a_policy_change_ends_pending_questions_for_every_attached_client() {
             session
                 .service::<Approval>("main")
                 .unwrap()
-                .respond(request_id.as_str().unwrap(), ApprovalDecision::Allow)
+                .decide(DecideRequest::new(
+                    request_id.as_str().unwrap().to_owned(),
+                    ApprovalDecision::Allow
+                ))
                 .await,
-            Err(dim_agent_capabilities::approval::ApprovalRespondError::Unknown)
+            Err(dim_agent_capabilities::approval::DecideError::Unknown)
         );
         let mut attached = Client::new_version(&server, ws, 3).await;
         assert_ok(
@@ -902,19 +910,19 @@ async fn automatic_admission_waits_for_its_terminal_to_be_stored() {
         let admission = tokio::spawn(async move {
             approval
                 .admit(
-                    AdmitCall {
-                        source: dim_agent_types::BranchSource::Tool {
+                    AdmitRequest::new(
+                        dim_agent_types::ApprovalCallData {
+                            name: "exec".into(),
+                            input: serde_json::from_value(json!({"command":"git push"})).unwrap(),
+                        },
+                        dim_agent_types::BranchSource::Tool {
                             turn_id: "turn".into(),
                             request_id: "request".into(),
                             call_id: "call".into(),
                         },
-                        call: dim_agent_types::ApprovalCallData {
-                            name: "exec".into(),
-                            input: serde_json::from_value(json!({"command":"git push"})).unwrap(),
-                        },
-                    },
-                    Some("execute_process"),
-                    CancellationToken::new(),
+                        Some("execute_process"),
+                    ),
+                    never_cancelled(),
                 )
                 .await
         });

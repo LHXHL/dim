@@ -74,7 +74,8 @@ request, and `Stop` at a completed turn.
 
 It also registers the advisor `hooks` with the branch's Permission
 ([Permission](Permission.md), Hooks A.6.1), which is how `PreToolUse` reaches
-the admission: `Permission::admit_decision` asks it while it decides a call,
+the admission: `permission.decide` asks it while it decides a call that carries
+a source,
 and the advisor reads the sources, runs the matching `PreToolUse` handlers
 concurrently, and answers with the combination A.5 fixes — any deny, then any
 ask, then any allow, and the first deny in catalog order is the reason, so the

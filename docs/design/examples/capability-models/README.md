@@ -34,7 +34,7 @@
 | --- | --- | --- |
 | 1a Permission | 两个更新带同一个 expected；登记版本先于消费版本，只有消费后答复 | [PermissionState](PermissionState.tla)：`Write/Publish/Consume` 对应 update/consume；`Versions/NoLostUpdate/DispatchedPolicy/ReplyAfterDispatch` |
 | 1b Permission | 继承祖先策略不继承本分支版本；恢复取最后策略 | 同模型 `Ancestor/Restore`，`InheritedVersion`；祖先查询返回正确策略是查询契约前提 |
-| 1c Permission | 自身 Deny 不咨询 advisor；已收集 Deny 优先，Ask 保留，取消停止收集 | [AdmissionAdvice](AdmissionAdvice.tla)：`Advice/Withdraw/Finish` 对应 admit_decision；检查 `OwnDenyWins/AcceptedDenyWins/AskPreserved/NoAdviceAfterCancel`。错误答复归 none，已完成答复不因后来撤销注册倒退 |
+| 1c Permission | 自身 Deny 不咨询 advisor；已收集 Deny 优先，Ask 保留，取消停止收集 | [AdmissionAdvice](AdmissionAdvice.tla)：`Advice/Withdraw/Finish` 对应带来源的 `permission.decide`；检查 `OwnDenyWins/AcceptedDenyWins/AskPreserved/NoAdviceAfterCancel`。错误答复归 none，已完成答复不因后来撤销注册倒退 |
 | 2a Approval | 多个响应可以提交，只能一个取走 pending；自动结算不得越过已提交响应；持久发布前不返回准入 | [ApprovalOrdering](../approval-model/ApprovalOrdering.tla)，六个不变量；对应 pending take、捕获位置复核与发布等待 |
 | 2b Approval | 重载只选择未结束请求，补取消，不重新提问或执行工具 | 恢复选择，关联 approval_id；旧 native future 的退出仍依赖调用方取消，不由 pending 清空推出 |
 | 3a ToolExecutor | 准入可并行；运行必须等前段全部结算；Exclusive 不和别的调用同时运行 | [ToolSegments](../tool-model/ToolSegments.tla)：`Settle/Advance` 对应 Settled::drop/执行段推进；计数、前缀、顺序、排他及观察取消后的启动检查 |

@@ -1,10 +1,10 @@
 use dim_agent_capabilities::{
     adapters::{DefaultPrepareModelPlugin, EchoModel, MockTools},
-    approval::{AdmitCall, Approval},
+    approval::{AdmitRequest, Approval, DecideRequest},
     defaults,
     host::*,
     input_queue::{InputQueue, PendingRequest},
-    permission::Permission,
+    permission::{Decision, DecisionError, DecisionRequest, Permission},
     wait::{Wait, WaitResult},
 };
 use dim_agent_runtime::testing::MinimalHost;
@@ -20,6 +20,39 @@ use std::{
     time::Duration,
 };
 use tokio_util::sync::CancellationToken;
+
+/// Judges one call as the branch's own rechecks do, without a source, and
+/// answers the verdict the flow asserts on.
+async fn judge(
+    permission: &Permission,
+    call: &ApprovalCallData,
+    risk: Option<&str>,
+    cancel: &CancellationToken,
+) -> Result<Decision, DecisionError> {
+    permission
+        .decide(
+            DecisionRequest {
+                call: call.clone(),
+                risk: risk.map(str::to_owned),
+                source: None,
+            },
+            cancelled_fn(cancel),
+        )
+        .await
+        .map(|reply| reply.decision)
+}
+
+/// The caller's cancellation, as the function a data method takes.
+fn cancelled_fn(token: &CancellationToken) -> dim_agent_capabilities::host::CancelledFn {
+    let token = token.clone();
+    std::sync::Arc::new(move || {
+        let token = token.clone();
+        Box::pin(async move {
+            token.cancelled().await;
+            Ok(())
+        })
+    })
+}
 
 struct HandsItsContext {
     name: &'static str,
@@ -177,17 +210,17 @@ async fn approval_decide_answers_the_admission_the_typed_service_started() {
         tokio::spawn(async move {
             approval
                 .admit(
-                    AdmitCall {
-                        source: BranchSource::Host {
-                            operation_id: "faces".into(),
-                        },
-                        call: ApprovalCallData {
+                    AdmitRequest::new(
+                        ApprovalCallData {
                             name: "echo".into(),
                             input: Default::default(),
                         },
-                    },
-                    None,
-                    CancellationToken::new(),
+                        BranchSource::Host {
+                            operation_id: "faces".into(),
+                        },
+                        None,
+                    ),
+                    cancelled_fn(&CancellationToken::new()),
                 )
                 .await
         })
@@ -269,8 +302,7 @@ async fn permission_check_returns_the_typed_decision() {
         name: "echo".into(),
         input: Default::default(),
     };
-    let typed = permission
-        .decide(&call_data, None, &CancellationToken::new())
+    let typed = judge(&permission, &call_data, None, &CancellationToken::new())
         .await
         .unwrap();
     let wire = call(

@@ -1,6 +1,7 @@
 //! Hook points through the public Session interfaces and real commands
 //! (`docs/design/plugins/Hooks.md`, appendix D).
 use dim_agent_capabilities::{
+    approval::DecideRequest,
     defaults,
     execution_settings::ExecutionSettingsHost,
     history::HistoryRenderer,
@@ -1905,7 +1906,10 @@ async fn a_user_answer_cancels_the_hook_and_does_not_delay_the_next_point() {
     session
         .service::<dim_agent_capabilities::approval::Approval>("main")
         .unwrap()
-        .respond(&approval_id, ApprovalDecision::Deny)
+        .decide(DecideRequest::new(
+            &approval_id.to_owned(),
+            ApprovalDecision::Deny,
+        ))
         .await
         .unwrap();
     // A cancelled PermissionRequest must not hold the branch's next point:
@@ -2018,7 +2022,10 @@ async fn a_permission_request_does_not_wait_for_a_running_post_tool_hook() {
     session
         .service::<dim_agent_capabilities::approval::Approval>("main")
         .unwrap()
-        .respond(&approval_id, ApprovalDecision::Deny)
+        .decide(DecideRequest::new(
+            &approval_id.to_owned(),
+            ApprovalDecision::Deny,
+        ))
         .await
         .unwrap();
     std::fs::write(&release, "").unwrap();
@@ -2064,7 +2071,10 @@ async fn notification_runs_on_an_approval_and_writes_nothing() {
     session
         .service::<dim_agent_capabilities::approval::Approval>("main")
         .unwrap()
-        .respond(&approval_id, ApprovalDecision::Deny)
+        .decide(DecideRequest::new(
+            &approval_id.to_owned(),
+            ApprovalDecision::Deny,
+        ))
         .await
         .unwrap();
     session.idle("main").await.unwrap();
@@ -4130,7 +4140,7 @@ async fn answer(session: &Session, approval_id: &str, decision: ApprovalDecision
     session
         .service::<dim_agent_capabilities::approval::Approval>("main")
         .unwrap()
-        .respond(approval_id, decision)
+        .decide(DecideRequest::new(&approval_id.to_owned(), decision))
         .await
         .unwrap();
 }
