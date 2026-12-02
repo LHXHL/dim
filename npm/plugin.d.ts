@@ -278,6 +278,8 @@ export interface Sessions {
    * restorable Session exists. Reads only; never acquires or restores a
    * Session. */
   exists(request: { sessionId: string }): Promise<SessionsResult<{ exists: boolean }>>;
+  /** The current host bound on a new Session's policy. */
+  permissionDefaults(request: Record<string, never>): Promise<SessionsResult<import('./branch-services.js').PermissionPolicy>>;
   /** The line the Session's conversation is on; reads the tree's current
    * default and no history page. */
   defaultBranchId(request: { sessionId: string }): Promise<SessionsResult<{ defaultBranchId: string }>>;

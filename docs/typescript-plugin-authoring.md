@@ -96,7 +96,7 @@ type and reads the reply as that operation's reply type.
 | Persist a process plugin's own data | `pluginFiles`, process | Implemented when the host supplies an authorized product root and provisions parent directories; use its native transactions and lifecycle scope. |
 | Start or drive another Session | `sessions`, process | Implemented by Agents; every method is typed. `call({sessionId, lineId?, service, method, args})` reaches a Session's or a line's data face by id ([Calling a Session or line by id](#calling-a-session-or-line-by-id)). |
 | Publish events to subscribed branches | `eventHub`, process | Implemented by EventHub: `declare` and `publish`, served to the calling row. Inject it: the row loads only while EventHub runs and declares at `apply`. |
-| Read current branch permissions or host defaults | `sessionPermissions`, process | Generated from Agents: `permission({sessionId, branchId})` and `permissionDefaults({})`. |
+| Read current branch permissions or host defaults | `sessionPermissions` / `sessions`, process | Generated from Agents: `sessionPermissions.permission({sessionId, branchId})` and `sessions.permissionDefaults({})`. |
 | Read or set a Session's title | `sessionMetadata`, process | Implemented by SessionStore: `read` and the revision-checked `setTitle` ([title metadata](design/appserver/session-title-metadata.md)). SessionTitle is the title's one writer; other plugins only read. |
 | Read/update business configuration | `settings`, process | Owner registration, read/write and Settings event delivery implemented; a row registers its sources with `register` in its `apply`. |
 | Read/save Workflow definition files | `workflowFiles`, process | Generated `read/list/replace/createDirectory`; fixed project directories and the calling row's read-only packages ([contract](design/p6-p7-bindings.md#3-workflow-definition-files)). |
@@ -526,15 +526,15 @@ owners. The SDK types their envelope and JSON data without asserting that one
 event payload describes every domain. For complete publication, paging, failure
 and cleanup semantics, use the [sessions contract](design/appserver/sessions-service.md).
 
-For permission reads, declare `inject: ['sessionPermissions']` and use
-`ctx.use<SessionPermissions>('sessionPermissions')`. `permission({sessionId, branchId})`
-acquires/restores the target and returns its dispatched `{version, policy}`;
-`permissionDefaults({})` reads the host bound without creating a Session. Both
-use Agents' stable directory and look up the current index per call. There is
-no policy cache or fallback when the branch's Permission is unavailable.
-Versions retain `number | bigint`. These generated methods return values
-directly and throw `SessionsErrorThrown` with the owner's code, message and serde
-data; they do not return the legacy `sessions` envelope. Neither read grants
+For permission reads, declare `inject: ['sessionPermissions', 'sessions']` and use
+`ctx.use<SessionPermissions>('sessionPermissions')` with `ctx.use<Sessions>('sessions')`.
+`sessionPermissions.permission({sessionId, branchId})` acquires/restores the target and
+returns its dispatched `{version, policy}`; `sessions.permissionDefaults({})` reads the host
+bound without creating a Session. Both use Agents' stable directory and look up the current
+index per call. There is no policy cache or fallback when the branch's Permission is
+unavailable. Versions retain `number | bigint`. The generated permission methods return
+values directly and throw `SessionsErrorThrown` with the owner's code, message and serde
+data; `sessions.permissionDefaults` keeps the `sessions` envelope. Neither read grants
 permissions or makes a later Settings write or input atomic with that read.
 
 Process rows using `workflowFiles` declare it in `inject` and use

@@ -14,7 +14,9 @@ The facts service is owned by the Session part in
 `PermissionState` is serializable for read-only generated host exports. Agents'
 `sessionPermissions.permission` reads this same dispatched state through the
 Session facade and holds its Session lease; it adds no Permission dependency,
-cache or event.
+cache or event. That read has no landing of its own in the Agents face: the
+target keeps `PermissionState` readable by line id, and `sessions` carries only
+the host's default bound (`sessions.permissionDefaults`).
 
 ### Permission data face
 

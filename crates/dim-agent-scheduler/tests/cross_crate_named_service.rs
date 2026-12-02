@@ -1,5 +1,5 @@
-//! A native process plugin outside App Server reads `sessionPermissions` by
-//! its service name, the way the TypeScript Scheduler does.
+//! A native process plugin outside App Server reads `sessions` by its service
+//! name, the way the TypeScript Scheduler does.
 use dim_agent_capabilities::defaults;
 use dim_agent_runtime::{AgentBuilder, AgentConfig};
 use dim_app_server::{ServerConfig, serve};
@@ -28,7 +28,7 @@ impl DynPlugin for Probe {
                 for _ in 0..200 {
                     match rutis_bridge::session::call_service::<Value>(
                         &ctx,
-                        "sessionPermissions",
+                        "sessions",
                         "permissionDefaults",
                         (json!({}),),
                     )
@@ -52,7 +52,7 @@ impl DynPlugin for Probe {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_native_process_plugin_reads_session_permissions_by_name() {
+async fn a_native_process_plugin_reads_permission_defaults_by_name() {
     let home = tempfile::tempdir().unwrap();
     std::fs::set_permissions(
         home.path(),
@@ -90,7 +90,7 @@ async fn a_native_process_plugin_reads_session_permissions_by_name() {
     assert!(value.get("error").is_none(), "{value}");
     assert_eq!(
         value,
-        json!({"preset":"read-only","allowedTools":[],"disallowedTools":[]}),
+        json!({"ok":true,"value":{"preset":"read-only","allowedTools":[],"disallowedTools":[]}}),
         "the reply is the host's default policy"
     );
     server.shutdown();

@@ -50,7 +50,7 @@ mod web_entry;
 mod workspace_files;
 mod worktrees;
 
-use agents::{AgentIndex, AgentsPlugin};
+use agents::{AgentIndex, AgentsPlugin, Sessions};
 pub use agents::{SessionDeleted, SessionPermissions, SessionRef, SessionsError};
 use collaboration::CollaborationPlugin;
 use connection::{ConnectionHub, ConnectionPlugin, RpcPlugin};
@@ -1666,6 +1666,7 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
     catalog.register_shared("store");
     register::<worktrees::ManagedWorktrees>(catalog, None);
     register::<AgentIndex>(catalog, None);
+    register::<Sessions>(catalog, None);
     register::<rutis_loader::Loader>(catalog, None);
     catalog.register_shared(dim_agent_runtime::names::name_of::<
         collaboration::CollaborationDirectory,

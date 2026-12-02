@@ -101,8 +101,8 @@ Dim service names follow the identity and shape rules in [rutis usage §3](rutis
 
 | Name | Scope | Provider | Crosses languages today | Notes |
 | --- | --- | --- | --- | --- |
-| `sessions` | process | Agents | yes | Start or drive another Session |
-| `sessionPermissions` | process | Agents | yes | Marked `#[rutis::service]` |
+| `sessions` | process | Agents | yes | Typed `#[rutis::service]`: start or drive another Session |
+| `sessionPermissions` | process | Agents | yes | Marked `#[rutis::service]`; `permissionDefaults` moved to `sessions` |
 | `sessionMetadata` | process | SessionStore | yes | SessionTitle is the title's one writer |
 | `settings` | process | Settings | yes | Business configuration |
 | `auxiliaryModel` | process | the profile's model-selection owner | yes | Auxiliary model requests |

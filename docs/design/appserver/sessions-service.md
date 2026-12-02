@@ -14,13 +14,16 @@ merged in [#94](https://github.com/arcships/dim/pull/94)). Contract:
 process scope, inside the existing Agents plugin. Consumers: [Scheduler](../plugins/Scheduler.md) (P6) and
 [Workflow](../plugins/Workflow.md) (P7), both TypeScript.
 
-The [target process binding](../contracts/process-owner-operations.md) places `permission` and `permissionDefaults` directly on `sessions`. Consumers change their injection from `sessionPermissions` to `sessions` and retain the values and typed errors of both reads. Retire the old name with its consumers.
+> **Superseded in part ([#2020](https://github.com/arcships/dim/issues/2020)).** `sessions` is
+> now a typed `#[rutis::service]`, and `permissionDefaults` is one of its operations; the
+> read-only `sessionPermissions` service keeps only `permission`, whose landing is the
+> Permission owner's read-by-line operation. The catalogue of the old dispatch shape below is
+> history, not the current contract.
 
-Before that migration, Agents provides the generated read-only `sessionPermissions` service from
-its stable directory: `permission({sessionId, branchId})` returns live
-`PermissionState`, and `permissionDefaults({})` returns the current host bound.
-Those calls return values or throw generated `RustError`, while `sessions`
-retains its existing envelope. See [native access §2](../p6-p7-bindings.md#2-read-only-permission-access).
+`sessions.permissionDefaults({})` returns the current host bound. The read-only
+`sessionPermissions` service from Agents' stable directory still answers
+`permission({sessionId, branchId})`, the live `PermissionState`; that call returns a value or
+throws a generated `RustError`. See [native access §2](../p6-p7-bindings.md#2-read-only-permission-access).
 
 Input ownership in §5, §6.2 and §8.3–8.4 follows the accepted
 [native access contract](../p6-p7-bindings.md#4-native-report-settlement): admitted

@@ -2208,11 +2208,6 @@ export interface SessionPermissions {
    * @throws {SessionsErrorThrown}
    */
   permission(request: SessionRef): Promise<PermissionState>
-  /**
-   * Reads the current host bound without creating or choosing a Session.
-   * @throws {SessionsErrorThrown}
-   */
-  permissionDefaults(request: Empty2): Promise<import('./plugin.js').PermissionPolicy>
 }
 
 /**
