@@ -16,8 +16,8 @@ dim-app-server process tree (account build `dimcode`, product home set)
         ├── Provider service: catalog cache, model credentials
         └── managedSearch.search (data face for Web plugin)
 
-DimOAuth independently provides `sessionTitleGenerator` for SessionTitle. That optional named
-service and its cancellation protocol are defined by [SessionTitle](../../../docs/design/plugins/SessionTitle.md#33-generation-routing-and-optional-service).
+DimOAuth provides the account face `dimAccount` (`availability`, `subscribe`, `search`, `title`) for Web
+and SessionTitle. The title operation and its cancellation protocol are defined by [SessionTitle](../../../docs/design/plugins/SessionTitle.md#33-generation-routing-and-optional-account).
 Its account request implementation is described in the [runtime contract](runtime-contract.md#session-title-generation).
 It neither extends `ManagedProvider` nor introduces routing in Provider or AuxiliaryModel.
 ```
@@ -47,7 +47,7 @@ It neither extends `ManagedProvider` nor introduces routing in Provider or Auxil
 | Principles §1 | A process plugin of the App Server; the ManagedProviders plugin registers its own account methods and search face. |
 | ADR 002 D1–D3 | Process scope; its only dependency, FileStorage, is a declared process service. |
 | ADR 002 D4 | Registration is structural (build inputs and product home); there are no business settings. |
-| ADR 002 D5 | `ManagedProvider` retains its accepted Rust-only deviation. The independent `sessionTitleGenerator` service uses a language-neutral request/reply contract and the existing HostDispatch binding. |
+| ADR 002 D5 | `ManagedProvider` retains its accepted Rust-only deviation. The account face's `title` operation uses a language-neutral request/reply contract and the existing HostDispatch binding. |
 
 ## 4. Requirements raised to mechanism owners
 
