@@ -865,7 +865,7 @@ impl Owners {
         if kinds.contains(&Kind::Ui)
             && let Some(ui) = self.ctx.get_at(&self.ui)
         {
-            held.extend(ui.plugins());
+            held.extend(ui.plugins().plugins);
         }
         held
     }
@@ -886,10 +886,17 @@ impl Owners {
             match self.ctx.get_at(&self.ui) {
                 Some(ui) => {
                     if let Err(error) = ui
-                        .register(plugin, &manifest.name, manifest.ui.as_ref())
+                        .register(crate::ui_extensions::RegisterRequest {
+                            plugin: plugin.to_owned(),
+                            name: manifest.name.clone(),
+                            package: manifest
+                                .ui
+                                .as_ref()
+                                .map(crate::ui_extensions::manifest::PackageData::from),
+                        })
                         .await
                     {
-                        outcome.refused.push(refused(Kind::Ui, error));
+                        outcome.refused.push(refused(Kind::Ui, error.to_string()));
                     }
                 }
                 None if manifest.ui.is_some() => outcome.skipped.push(Kind::Ui),
@@ -992,7 +999,10 @@ impl Owners {
         if kinds.contains(&Kind::Ui)
             && let Some(ui) = self.ctx.get_at(&self.ui)
         {
-            ui.withdraw(plugin).await;
+            ui.withdraw(crate::ui_extensions::PluginRequest {
+                plugin: plugin.to_owned(),
+            })
+            .await;
         }
         for kind in kinds {
             self.clear_refusal(plugin, *kind);
@@ -1043,7 +1053,11 @@ impl Owners {
     async fn refused(&self, plugin: &str, manifest: &Manifest) -> Vec<Refusal> {
         let mut found = Vec::new();
         if let Some(ui) = self.ctx.get_at(&self.ui)
-            && let Some(error) = ui.plugin_refusal(plugin)
+            && let Some(error) = ui
+                .refusal(crate::ui_extensions::PluginRequest {
+                    plugin: plugin.to_owned(),
+                })
+                .message
         {
             found.push(refused(Kind::Ui, error));
         }

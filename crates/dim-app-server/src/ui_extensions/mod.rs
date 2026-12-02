@@ -11,7 +11,7 @@ use dim_agent_capabilities::{
     methods::{Interruption, MethodCall, MethodDecl, params, reply},
 };
 use dim_agent_runtime::{Names, PartRegistry, PartScope};
-use manifest::{Package, Panel};
+use manifest::{Package, PackageData, Panel};
 use resources::{Reads, ResourceError, UiResourcesPlugin, file_error, gone, read_page};
 use rutis::{
     Ctx,
@@ -26,7 +26,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
-use tokio::{io::AsyncWriteExt, sync::watch};
+use tokio::io::AsyncWriteExt;
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -88,20 +88,83 @@ impl Configuration {
     }
 }
 
-pub struct UiExtensions {
-    configuration: Arc<Configuration>,
-    files: Arc<FileStorage>,
-    cache: PathBuf,
-    catalog: Mutex<Catalog>,
-    changes: watch::Sender<u64>,
-    updating: tokio::sync::Mutex<()>,
-    reads: Reads,
+/// The content revision changed: the connection owner notifies the clients
+/// that read the directory.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct ExtensionsChanged {
+    pub revision: u64,
 }
+impl rutis::Event for ExtensionsChanged {
+    const NAME: &'static str = "uiExtensions/changed";
+    type Value = ();
+    fn name(&self) -> &str {
+        Self::NAME
+    }
+}
+
+/// One plugin id, as the content operations name it.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PluginRequest {
+    pub plugin: String,
+}
+
+/// The registered plugin ids, refused ones included.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginsReply {
+    pub plugins: Vec<String>,
+}
+
+/// One plugin's refusal, if its last registration was refused.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefusalReply {
+    pub message: Option<String>,
+}
+
+/// Registers a plugin's UI content: the plugin id, its display name and the
+/// package declaration. No package withdraws it.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RegisterRequest {
+    pub plugin: String,
+    pub name: String,
+    #[serde(default)]
+    pub package: Option<PackageData>,
+}
+
+/// What a content operation refuses with: `{code, message}`.
+#[derive(Debug, Serialize, thiserror::Error)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum UiExtensionsError {
+    #[error("{message}")]
+    InvalidParams { message: String },
+    #[error("{message}")]
+    ResourceUnavailable { message: String },
+}
+
+#[rutis::service]
 impl UiExtensions {
+    /// The registered plugin ids.
+    pub fn plugins(&self) -> PluginsReply {
+        PluginsReply {
+            plugins: self.plugin_names(),
+        }
+    }
+
+    /// The refusal of `request.plugin`'s last registration.
+    pub fn refusal(&self, request: PluginRequest) -> RefusalReply {
+        RefusalReply {
+            message: self.refusal_of(&request.plugin),
+        }
+    }
+
+    /// The content directory and its revision.
     pub fn directory(&self) -> Directory {
         let catalog = self.catalog.lock().unwrap();
         Directory {
-            revision: *self.changes.borrow(),
+            revision: self.revision.load(Ordering::SeqCst),
             extensions: catalog
                 .entries
                 .values()
@@ -110,10 +173,44 @@ impl UiExtensions {
             errors: catalog.errors.values().cloned().collect(),
         }
     }
-    pub fn subscribe(&self) -> watch::Receiver<u64> {
-        self.changes.subscribe()
+
+    /// Registers `request.plugin`'s declaration; a package that cannot be
+    /// registered withdraws the plugin's old generation and answers the
+    /// refusal.
+    pub async fn register(&self, request: RegisterRequest) -> Result<(), UiExtensionsError> {
+        let package = match request.package {
+            Some(package) => Some(
+                package
+                    .into_package()
+                    .map_err(|message| UiExtensionsError::InvalidParams { message })?,
+            ),
+            None => None,
+        };
+        self.register_package(&request.plugin, &request.name, package.as_ref())
+            .await
+            .map_err(|message| UiExtensionsError::ResourceUnavailable { message })
     }
-    pub fn plugins(&self) -> Vec<String> {
+
+    /// Withdraws `request.plugin`'s content.
+    pub async fn withdraw(&self, request: PluginRequest) {
+        self.withdraw_plugin(&request.plugin).await;
+    }
+}
+
+pub struct UiExtensions {
+    configuration: Arc<Configuration>,
+    files: Arc<FileStorage>,
+    cache: PathBuf,
+    catalog: Mutex<Catalog>,
+    /// The published content revision; every change bumps it and emits
+    /// [`ExtensionsChanged`].
+    revision: AtomicU64,
+    ctx: std::sync::OnceLock<Ctx>,
+    updating: tokio::sync::Mutex<()>,
+    reads: Reads,
+}
+impl UiExtensions {
+    fn plugin_names(&self) -> Vec<String> {
         let catalog = self.catalog.lock().unwrap();
         catalog
             .entries
@@ -122,7 +219,7 @@ impl UiExtensions {
             .cloned()
             .collect()
     }
-    pub fn plugin_refusal(&self, plugin: &str) -> Option<String> {
+    fn refusal_of(&self, plugin: &str) -> Option<String> {
         self.catalog
             .lock()
             .unwrap()
@@ -131,16 +228,20 @@ impl UiExtensions {
             .map(|error| error.message.clone())
     }
     fn changed(&self) {
-        self.changes.send_replace(self.configuration.revision());
+        let revision = self.configuration.revision();
+        self.revision.store(revision, Ordering::SeqCst);
+        if let Some(ctx) = self.ctx.get() {
+            let _ = ctx.emit(ExtensionsChanged { revision });
+        }
     }
-    pub async fn register(
+    async fn register_package(
         &self,
         plugin: &str,
         name: &str,
         package: Option<&Package>,
     ) -> Result<(), String> {
         let Some(package) = package else {
-            self.withdraw(plugin).await;
+            self.withdraw_plugin(plugin).await;
             return Ok(());
         };
         let _update = self.updating.lock().await;
@@ -181,7 +282,7 @@ impl UiExtensions {
         }
         prepared.map(|_| ())
     }
-    pub async fn withdraw(&self, plugin: &str) {
+    async fn withdraw_plugin(&self, plugin: &str) {
         let _update = self.updating.lock().await;
         self.configuration.sources.lock().unwrap().remove(plugin);
         let old = {
@@ -481,10 +582,12 @@ impl DynPlugin for UiExtensionsPlugin {
                 files,
                 cache,
                 catalog: Mutex::default(),
-                changes: watch::channel(self.configuration.revision()).0,
+                revision: AtomicU64::new(self.configuration.revision()),
+                ctx: std::sync::OnceLock::new(),
                 updating: tokio::sync::Mutex::new(()),
                 reads: Reads::new(ctx.cancellation_token()),
             });
+            let _ = service.ctx.set(ctx.clone());
             let cleanup = service.clone();
             ctx.effect(move || async move {
                 cleanup.close().await;
@@ -497,7 +600,10 @@ impl DynPlugin for UiExtensionsPlugin {
                 .map_err(|error| ErrorKind::PluginFailed(error.into()))?;
             let sources = self.configuration.sources.lock().unwrap().clone();
             for (plugin, (name, package)) in sources {
-                if let Err(error) = service.register(&plugin, &name, Some(&package)).await {
+                if let Err(error) = service
+                    .register_package(&plugin, &name, Some(&package))
+                    .await
+                {
                     tracing::warn!(%plugin, %error, "UI content restore refused");
                 }
             }
