@@ -523,8 +523,8 @@ pub struct Line(Arc<crate::BranchRuntime>);
 
 impl Line {
     #[cfg(feature = "testing")]
-    pub(crate) fn of(branch: crate::Branch) -> Self {
-        Self(branch.0)
+    pub(crate) fn of(branch: Arc<crate::BranchRuntime>) -> Self {
+        Self(branch)
     }
     /// A face object for this line: the same operations the branch scope
     /// serves by name, as the branch scope's own copy. Built per call so the

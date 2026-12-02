@@ -246,10 +246,6 @@ impl BranchRuntime {
             self.lifecycle.advance(BranchPhase::Active);
         }
     }
-    /// The facade handed to callers inside the tree.
-    pub fn branch(self: &Arc<Self>) -> Branch {
-        Branch(self.clone())
-    }
     /// The line's data face, which [`TimelineFactory::build`] provides in the
     /// branch scope.
     pub fn face(self: &Arc<Self>) -> TimelineContext {

@@ -211,11 +211,6 @@
       "item": "Session::service"
     },
     {
-      "kind": "branch-type",
-      "file": "crates/dim-agent-runtime/src/branch.rs",
-      "item": "Branch"
-    },
-    {
       "kind": "service-skip",
       "file": "crates/dim-agent-runtime/src/config.rs",
       "item": "BranchLifecycle::branch_id"

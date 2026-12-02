@@ -30,18 +30,18 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 /// ```
 ///
 /// ```compile_fail
-/// use dim_agent_runtime::{Branch, Dispatcher};
-/// fn invalid(branch: &Branch) {
-///     let _ = branch.service::<Dispatcher>();
+/// use dim_agent_runtime::{Dispatcher, Session};
+/// fn invalid(session: &Session) {
+///     let _ = session.service::<Dispatcher>("main");
 /// }
 /// ```
 ///
-/// A branch facade reads history but cannot write arbitrary events:
+/// A line is reached by id, and only a data face crosses that read:
 ///
 /// ```compile_fail
-/// use dim_agent_runtime::Branch;
-/// fn invalid(branch: &Branch) {
-///     let _ = branch.timeline();
+/// use dim_agent_runtime::{Session, Timeline};
+/// fn invalid(session: &Session) {
+///     let _ = session.service::<Timeline>("main");
 /// }
 /// ```
 pub trait PublicService: Send + Sync + 'static {}

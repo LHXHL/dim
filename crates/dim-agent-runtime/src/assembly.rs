@@ -1193,7 +1193,7 @@ impl SessionAssembly {
             .ctx
             .get_at::<dyn TimelineLifecycle>(&loaded.scope.key::<dyn TimelineLifecycle>())
             .ok_or_else(|| crate::AgentError::Closed(self.id.clone()))?;
-        tree.published(id).map(|branch| branch.0)
+        tree.published(id)
     }
 
     /// What a route reads of this Session's assembly to decide whether it may

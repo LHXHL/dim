@@ -1855,8 +1855,8 @@ pub fn message(blocks: Vec<InputBlock>, mode: InputMode) -> EventKind {
     EventKind::InputMessage(input_message(blocks, mode))
 }
 
-/// The [`InputMessageData`] behind [`message`], for committing through a
-/// [`dim_agent_runtime::Branch`] handle.
+/// The [`InputMessageData`] behind [`message`], for committing through the
+/// line's input entry.
 pub fn input_message(blocks: Vec<InputBlock>, mode: InputMode) -> InputMessageData {
     InputMessageData {
         handover: None,

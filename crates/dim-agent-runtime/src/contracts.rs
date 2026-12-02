@@ -1,7 +1,8 @@
-use crate::{Branch, Result};
+use crate::{BranchRuntime, Result};
 use dim_agent_types::{ModelFailureKind, ModelSelection, PromptScope};
 use rutis::host::BoxFuture;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use std::sync::Arc;
 use tokio::sync::watch;
 
@@ -210,7 +211,7 @@ pub trait TimelineLifecycle: Send + Sync + 'static {
     /// line that ended, and [`AgentError::UnknownBranch`] for an id this
     /// Session never had, all decided under one tree state lock so a
     /// concurrent end cannot read as unknown.
-    fn published(&self, id: &str) -> Result<Branch>;
+    fn published(&self, id: &str) -> Result<Arc<BranchRuntime>>;
     /// The identities of the lines the tree holds, in directory order.
     fn published_ids(&self) -> Vec<String>;
     /// The fixed head of an ended line, `None` for an open, ending or unknown
