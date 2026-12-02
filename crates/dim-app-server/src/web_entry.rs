@@ -37,7 +37,11 @@ const PORT_ATTEMPTS: u16 = 100;
 const COOKIE: &str = "dim_web";
 const FREE_FAILURES: u32 = 5;
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
-const CSP: &str = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'";
+macro_rules! web_csp {
+    ($script:literal) => {
+        concat!("default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'", $script)
+    };
+}
 
 /// Process-wide owner of the entry; at most one is open. The daemon-owned
 /// `enabled` switch and the local connections that called `web.open` (the
@@ -494,10 +498,9 @@ async fn guard_host(
 
 async fn secure_headers(mut response: Response) -> Response {
     let headers = response.headers_mut();
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(CSP),
-    );
+    headers
+        .entry(header::CONTENT_SECURITY_POLICY)
+        .or_insert(HeaderValue::from_static(web_csp!("")));
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -692,6 +695,12 @@ fn send(path: &str, asset: Asset, cache: &'static str, request: &HeaderMap) -> R
         }),
     )
         .into_response();
+    if path == "/index.html" {
+        response.headers_mut().insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(web_csp!("; script-src 'self' 'wasm-unsafe-eval'")),
+        );
+    }
     if asset.gzip && accepts_gzip {
         response
             .headers_mut()

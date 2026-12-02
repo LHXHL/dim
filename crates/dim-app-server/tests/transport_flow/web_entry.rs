@@ -153,9 +153,15 @@ async fn web_entry_serves_the_frontend_to_local_callers_only() {
     let (status, head, body) = http(&address, get(&address, "/assets/app-1.js")).await;
     assert_eq!(status, 200);
     assert!(head.to_ascii_lowercase().contains("immutable"), "{head}");
+    assert!(!head.contains("wasm-unsafe-eval"), "{head}");
     assert_eq!(body, "export {}");
     let (status, head, body) = http(&address, get(&address, "/chat/new")).await;
     assert_eq!(status, 200);
+    assert!(
+        head.contains("script-src 'self' 'wasm-unsafe-eval'"),
+        "{head}"
+    );
+    assert!(!head.contains("'unsafe-eval'"), "{head}");
     assert!(!head.to_ascii_lowercase().contains("content-encoding"));
     assert!(body.starts_with("<!doctype html>"), "{body}");
 

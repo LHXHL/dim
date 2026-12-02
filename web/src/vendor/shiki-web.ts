@@ -1,8 +1,7 @@
 // Curated stand-in for shiki's default entry, aliased in vite.config.ts.
 //
-// Highlighting runs on the JavaScript regex engine: the Oniguruma engine needs
-// WebAssembly compilation, which the web entry's CSP (no 'wasm-unsafe-eval')
-// refuses. `shiki/wasm` is aliased to a stub so its blob is never bundled.
+// Highlighting runs on the JavaScript regex engine. `shiki/wasm` is aliased to
+// a stub so the unused Oniguruma binary is never bundled.
 //
 // The default entry ships all 235 grammars and 65 themes as lazy chunks, which
 // the CLI binary pays for in full even though a chat only ever highlights the

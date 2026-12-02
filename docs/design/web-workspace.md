@@ -77,7 +77,7 @@ Tokens never appear in logs, diagnostics, the Timeline or protocol replies other
 | `GET /assets/*` | None | The frontend directory's files (confined to it; or, with `embedded-web`, the embedded build, gzip when the browser accepts it); `Cache-Control: max-age=31536000, immutable` |
 | other `GET` | None | `index.html` (SPA fallback), `Cache-Control: no-store` |
 
-Every response carries `Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'`, plus `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`.
+Every response carries `Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'`, plus `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`. Only the workspace's `index.html` document, including SPA routes that serve it, adds `script-src 'self' 'wasm-unsafe-eval'` for the bundled Markdown parser. JavaScript evaluation and inline scripts remain disabled.
 
 ### 2.4 Assets
 
@@ -164,8 +164,34 @@ The frontend directory is fixed when the daemon starts (§2.4); a daemon started
 
 For a Scheduler tool call, the transcript summary identifies the recorded action and schedule form. A `loop start` shows one-shot or recurring timing and whether the task is persistent. Preserve the recorded `schedule`, `wakeup` and `loop next` names and results in historical rows. The Scheduled tasks page uses the operator methods. [Scheduler tool contract](plugins/Scheduler.md#a2-tool-loop)
 
-Completed Mermaid fences in assistant Markdown fit the chat width and follow the workspace theme. The inline diagram offers only an enlarge action; the full-screen view supports zoom, pan and reset, and Escape returns to the chat.
-An unfinished fence or a diagram that cannot be rendered remains visible as source. Diagram SVG stays in the browser's image context in both views.
+### Session chat
+
+PinaCode's Web chat is the presentation reference for the main conversation and each Line. Dim's Session and Line projection and commands remain the source of truth. The React timeline does not depend on the separate desktop chat package.
+
+```text
+                                          [user message + attachments]
+                                                   [message actions]
+   [work group ▸ thinking, tool calls, output and diffs]
+   Assistant Markdown, with code controls and contained tables
+   [Mermaid fence · diagram/source]  (click diagram to enlarge)
+   [message actions]
+                 [return to latest]   (only while away from the end)
+   [queue / approval / question, when present]
+   [composer                                      send / stop]
+```
+
+| Surface | Behavior |
+| --- | --- |
+| Message bodies | Adopt PinaCode's Words-based rendering for sent text, live and settled assistant text, and reasoning. Render Markdown with document context: references or footnotes must not disappear because the definition arrives in a later block. Keep code, tables, and other wide content within the message column. Text is untrusted: sanitize parsed markup before rendering it, scope fragment IDs to the message, and keep Dim's workspace paths as copy actions rather than browser navigation. |
+| Mermaid | Use Pele, as PinaCode does. Show source while a message streams, then offer the diagram, a source toggle, and click-to-enlarge preview. Failure leaves the source readable. Preserve the author’s direction, fit the inline width, disable diagram links and external resources, keep output SVG in an image context, and support zoom, pan, and Escape in the preview. |
+| Rows and actions | Match PinaCode's message, attachment and expandable work-group layout, including actions at the message rather than in a global toolbar. Keep Dim's available actions and their eligibility, including copy, quote, Branch and Fork; do not present PinaCode's destructive rewind as a Dim action or bypass confirmation. Keep pending prompts and composer state backed by the same Dim commands. |
+| Scrolling | Match PinaCode's reading experience with a virtualized transcript: follow live output only at the end, keep the reader's anchor during history prepend and disclosure changes, and offer a jump back to live output. Preserve Dim's bounded history window and per-Line draft and reading position. |
+
+Words uses the workspace document's [WebAssembly policy](#23-http-surface). A browser that cannot compile WebAssembly still shows readable message source. The renderer consumes the existing projection, adding no service face or protocol operation.
+
+Verify the packaged Web entry in desktop and narrow layouts and in both themes. Replay the same transcript live and from history; include cross-block references, Chinese emphasis, a long code line, a wide table, Mermaid source/diagram/preview and parse failure, tool calls across a page boundary, attachment-only messages, message actions, and a switched Line that has received new output. Check that rendered content cannot execute script or load a diagram resource and that active prompts retain their draft and send/stop behavior.
+
+### Workspace controls
 
 The new Session composer lists known workspaces in one picker, with their names and absolute paths. Its search also accepts a new absolute path as a choice. Confirming a directory changes the draft's workspace without sending the draft; dismissing the picker leaves the workspace unchanged.
 

@@ -1,79 +1,46 @@
-import mermaid from "mermaid"
-import { CodeBlock, Streamdown, type DiagramPlugin, type MermaidErrorComponentProps } from "streamdown"
+import { Code, Workflow } from "lucide-react"
+import { renderAsync } from "pele/lazy"
+import { type ReactNode, useEffect, useState } from "react"
+import { ImagePreview } from "./image-preview"
 import { appLocale, translate } from "./i18n"
 import { appearance, useStoreValue } from "./stores"
 
-let rendering = Promise.resolve()
-const diagram: DiagramPlugin = {
-  language: "mermaid",
-  name: "mermaid",
-  type: "diagram",
-  getMermaid(config) {
-    return {
-      initialize: mermaid.initialize,
-      render(id, code) {
-        const result = rendering.then(async () => {
-          mermaid.initialize({
-            theme: "base",
-            themeVariables: config?.themeVariables,
-            fontFamily: "system-ui, sans-serif",
-            flowchart: { useMaxWidth: false, nodeSpacing: 25, rankSpacing: 35, padding: 12 },
-            startOnLoad: false,
-            securityLevel: "strict",
-            suppressErrorRendering: true,
-            htmlLabels: false,
-          })
-          const { svg } = await mermaid.render(id, code)
-          const root = new DOMParser().parseFromString(svg, "image/svg+xml").documentElement
-          const [, , width = 0, height = 0] = (root.getAttribute("viewBox") ?? "").trim().split(/[\s,]+/).map(Number)
-          if (!(width > 0 && height > 0 && Number.isFinite(width) && Number.isFinite(height))) {
-            throw new Error("Invalid Mermaid diagram dimensions")
-          }
-          const source = encodeURIComponent(svg)
-          return { svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" style="max-width:none"><image width="${width}" height="${height}" href="data:image/svg+xml,${source}"/></svg>` }
-        })
-        rendering = result.then(() => {}, () => {})
-        return result
-      },
-    }
-  },
-}
-
-function MermaidSource({ chart }: MermaidErrorComponentProps) {
-  return <CodeBlock code={chart} language="mermaid" />
-}
-
-const plugins = { mermaid: diagram }
-const controls = { code: false, table: false, mermaid: { copy: false, download: false } }
-const themes = {
-  light: {
-    background: "#ffffff", primaryColor: "#edf3ef", primaryTextColor: "#25342c", primaryBorderColor: "#85998d",
-    lineColor: "#687d72", tertiaryColor: "#f7f9f7", tertiaryTextColor: "#25342c", tertiaryBorderColor: "#b9c8bf", edgeLabelBackground: "#f7f9f7",
-  },
-  dark: {
-    darkMode: true,
-    background: "#101010", primaryColor: "#222826", primaryTextColor: "#ededed", primaryBorderColor: "#586b62",
-    lineColor: "#9ba8a1", tertiaryColor: "#181d1b", tertiaryTextColor: "#ededed", tertiaryBorderColor: "#343e39", edgeLabelBackground: "#171717",
-  },
-} as const
-const mermaidOptions = {
-  light: { config: { themeVariables: themes.light }, errorComponent: MermaidSource },
-  dark: { config: { themeVariables: themes.dark }, errorComponent: MermaidSource },
-}
-
-export default function MermaidDiagram({ code }: { code: string }) {
+export default function MermaidDiagram({ code, source, copy }: { code: string; source: ReactNode; copy: ReactNode }) {
   const theme = useStoreValue(() => appearance.resolvedTheme)
   useStoreValue(() => appLocale.value)
-  let fence = "```"
-  for (const [run] of code.matchAll(/`+/g)) if (run.length >= fence.length) fence = run + "`"
-  return <div className="rw-mermaid">
-    <Streamdown mode="static" data-theme={theme} plugins={plugins} controls={controls} mermaid={mermaidOptions[theme]} translations={{
-      mermaidAriaLabel: translate("chat.mermaidDiagram"),
-      viewFullscreen: translate("chat.mermaidOpen"),
-      exitFullscreen: translate("chat.mermaidClose"),
-      zoomIn: translate("chat.mermaidZoomIn"),
-      zoomOut: translate("chat.mermaidZoomOut"),
-      resetView: translate("chat.mermaidReset"),
-    }}>{`${fence}mermaid\n${code}\n${fence}`}</Streamdown>
+  const [showCode, setShowCode] = useState(false)
+  const [result, setResult] = useState<{ code: string; theme: string; src: string | null }>()
+
+  useEffect(() => {
+    let obsolete = false
+    void renderAsync(code.trim(), { links: false, images: false, autoDirection: false }).then(({ svg }) => {
+      if (obsolete) return
+      const root = new DOMParser().parseFromString(svg, "image/svg+xml").documentElement as unknown as SVGSVGElement
+      if (root.localName !== "svg") throw new Error("Invalid diagram")
+      const tokens = getComputedStyle(document.documentElement)
+      for (const [name, token] of Object.entries({
+        fg: "ink", bg: "paper", muted: "muted", line: "muted", surface: "wash", "surface-alt": "app", border: "muted",
+      })) root.style.setProperty(`--pele-${name}`, tokens.getPropertyValue(`--rw-${token}`).trim())
+      const image = encodeURIComponent(new XMLSerializer().serializeToString(root))
+      setResult({ code, theme, src: `data:image/svg+xml,${image}` })
+    }).catch(() => {
+      if (!obsolete) setResult({ code, theme, src: null })
+    })
+    return () => { obsolete = true }
+  }, [code, theme])
+
+  const diagram = result?.code === code && result.theme === theme ? result : undefined
+  const label = translate(showCode ? "chat.mermaidShowDiagram" : "chat.mermaidShowSource")
+  return <div className="rw-code-fence rw-mermaid">
+    <div className="rw-code-header">
+      <span>mermaid</span>
+      {diagram?.src && <button type="button" aria-label={label} title={label} aria-pressed={showCode} onClick={() => setShowCode(!showCode)}>
+        {showCode ? <Workflow size={16} /> : <Code size={16} />}
+      </button>}
+      {copy}
+    </div>
+    {!showCode && diagram?.src
+      ? <ImagePreview src={diagram.src} label={translate("chat.mermaidDiagram")} openLabel={translate("chat.mermaidOpen")} />
+      : <>{diagram?.src === null && <p className="rw-mermaid-error">{translate("chat.mermaidFallback")}</p>}{source}</>}
   </div>
 }

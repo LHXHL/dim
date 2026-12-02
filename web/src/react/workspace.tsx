@@ -1,7 +1,6 @@
 import { Button, Drawer, ListBox, Modal, Popover } from "@heroui/react"
 import { ArrowLeft, ArrowUp, Check, ChevronDown, ChevronRight, Folder, GitBranch, Menu, PanelLeftClose, Search, SquarePen, X } from "lucide-react"
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from "react"
-import { createPortal } from "react-dom"
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type FormEvent } from "react"
 import { appLocale, translate } from "./i18n"
 import { dimMarkPath } from "../components/brand-mark"
 import { useNewSessionModel } from "../features/chat/new-session-model"
@@ -567,7 +566,6 @@ function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDire
     const parentSession = parentId === undefined ? undefined : sessions.byId.get(parentId)
     return parentId === undefined ? undefined : { id: parentId, title: parentSession ? titleFor(parentSession) : parentId }
   }, [id, memberParentId]))
-  const [centerSlot, setCenterSlot] = useState<HTMLDivElement | null>(null)
   const [visited, setVisited] = useState<ReadonlySet<string>>(new Set())
   const { directory, error: directoryError } = useExtensionDirectory()
   const selected = useStoreValue(readExtensionSelection)
@@ -618,7 +616,7 @@ function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDire
                 {active && hasDelegations && <DelegationsMenu sessionId={id} revision={view.delegationRevision} openMember={openMember} />}
               </div>}
             </header>
-            <div className="rw-conversation-slot" ref={setCenterSlot}>
+            <div className="rw-conversation-slot">
               {!centerExists && <p className="rw-branch-unavailable">
                 {view.retryingCentre || view.status === "failed" ? <>
                   {view.error && <span className="rw-error" role="alert">{view.error}</span>}
@@ -630,6 +628,11 @@ function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDire
                   <button type="button" onClick={() => openSession(id)}>{text("Return to conversation", "返回会话")}</button>
                 </> : <span role="status">{text("Loading conversation…", "正在加载会话……")}</span>}
               </p>}
+              {[...conversations].map((branchId) => <div key={branchId} hidden={branchId !== center}>
+                <BranchConversation session={view} branchId={branchId} sessionReadOnly={readOnly} active={active && branchId === center}
+                  connected={connected} openLine={openBranch} openSession={openSession} newSession={newSession} scheduled={scheduled}
+                  openSettings={openSettings} />
+              </div>)}
             </div>
           </div>
           {showExtension && <aside className="rw-workspace-extension" aria-label="Session extension">
@@ -639,42 +642,18 @@ function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDire
                 requestAnimationFrame(() => extensionTrigger.current?.focus())
               }} />
           </aside>}
-          {[...conversations].map((branchId) => {
-            const slot = branchId === center ? centerSlot : null
-            return <ConversationSurface key={branchId} slot={slot}>
-              <BranchConversation session={view} branchId={branchId} sessionReadOnly={readOnly} slot={slot} active={active && branchId === center}
-                connected={connected} openLine={openBranch} openSession={openSession} newSession={newSession} scheduled={scheduled}
-                openSettings={openSettings} />
-            </ConversationSurface>
-          })}
         </>
       : <p className="rw-session-status" role="status">{view?.status === "closed" ? "This session is closed." : "Loading conversation…"}</p>}
   </div>
 }
 
-function ConversationSurface({ slot, children }: { slot: HTMLDivElement | null; children: ReactNode }) {
-  const [surface] = useState(() => document.createElement("div"))
-  const scrollTop = useRef(0)
-  useLayoutEffect(() => {
-    const viewport = surface.querySelector<HTMLElement>(".rw-viewport")
-    if (surface.isConnected && viewport && viewport.clientHeight > 0) scrollTop.current = viewport.scrollTop
-    if (slot !== null) {
-      slot.append(surface)
-      if (viewport) viewport.scrollTop = scrollTop.current
-    } else surface.remove()
-  }, [slot, surface])
-  useLayoutEffect(() => () => surface.remove(), [surface])
-  return createPortal(children, surface)
-}
-
 type ConversationAction = { kind: "fork" | "branch"; cut: number; text: string; onApply?: () => void }
 
-function BranchConversation({ session, branchId, active, sessionReadOnly, slot, connected, openLine, openSession, newSession, scheduled, openSettings }: {
+function BranchConversation({ session, branchId, active, sessionReadOnly, connected, openLine, openSession, newSession, scheduled, openSettings }: {
   session: SessionView
   branchId: string
   active: boolean
   sessionReadOnly: boolean
-  slot: HTMLDivElement | null
   connected: boolean
   openLine: (id: string) => void
   openSession: (id: string) => void
@@ -710,7 +689,7 @@ function BranchConversation({ session, branchId, active, sessionReadOnly, slot, 
     setAction(undefined)
   }
 
-  return <><Timeline sessionId={session.sessionId} active={active} slot={slot} rows={branch?.rows ?? []} queued={branch?.queued ?? []} earlier={branch?.earlier ?? false}
+  return <><Timeline sessionId={session.sessionId} active={active} rows={branch?.rows ?? []} queued={branch?.queued ?? []} earlier={branch?.earlier ?? false}
     loadingEarlier={branch?.loadingEarlier ?? false} historyError={branch?.historyError ?? ""} connected={connected} retry={branch?.retry}
     actions={{
       quote: canCompose ? (text) => composer.current?.quote(text) : undefined,

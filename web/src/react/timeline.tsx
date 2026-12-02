@@ -1,18 +1,15 @@
 import { Button, Popover } from "@heroui/react"
 import { useVirtualizer } from "@tanstack/react-virtual"
 import { ArrowDown, Check, ChevronRight, Copy, GitBranch, GitFork, List, Quote } from "lucide-react"
-import { lazy, Suspense, type ComponentProps, type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
-import { CodeBlock, defaultComponents, defaultRehypePlugins, Streamdown, type CustomRendererProps } from "streamdown"
-import type { Root } from "hast"
-import { visit } from "unist-util-visit"
+import { lazy, Suspense, type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { copyText } from "../clipboard"
-import { markdownLinkPath } from "../features/chat/markdown-links"
 import { resolveToolDisplay } from "../features/chat/tool-display"
 import type { TranslationKey } from "../i18n/en"
 import type { TimelineRow } from "../projection"
 import { failureDetails, retryAnnouncement, retrySeconds, retryStatus } from "../failures"
 import type { ModelRetryProgress, QueuedInput } from "../rpc/protocol"
-import { skillSegments } from "../skill-token"
+import { Markdown } from "./chat-markdown"
+import { ImagePreview } from "./image-preview"
 import { translate } from "./i18n"
 
 const ToolDiff = lazy(() => import("./tool-diff"))
@@ -21,7 +18,8 @@ type ToolRow = Extract<TimelineRow, { kind: "tool" }>
 type ReasoningRow = Extract<TimelineRow, { kind: "thinking" }>
 type TranscriptItem = Exclude<TimelineRow, ToolRow | ReasoningRow>
 export type UserMessage = Extract<TimelineRow, { kind: "user" }>
-type TimelineItem = TranscriptItem | ReasoningRow | { kind: "execution"; key: string; steps: ToolRow[] }
+type WorkStep = ToolRow | ReasoningRow
+type TimelineItem = TranscriptItem | { kind: "execution"; key: string; steps: WorkStep[] }
 type MessageActions = {
   quote?: (text: string) => void
   branch?: (row: UserMessage) => void
@@ -35,18 +33,23 @@ function atEnd(element: HTMLElement | null): boolean {
   return element !== null && element.scrollHeight - element.clientHeight - element.scrollTop <= endTolerance
 }
 
-function groupExecution(rows: readonly TimelineRow[], queued: readonly QueuedInput[]): TimelineItem[] {
+function groupExecution(rows: readonly TimelineRow[], queued: readonly QueuedInput[], previousKeys: ReadonlyMap<string, string>): TimelineItem[] {
   const held = new Set(queued.map(({ id }) => id))
   const items: TimelineItem[] = []
   for (const row of rows) {
     if (row.kind === "user" && (row.pending === "submitted" || held.has(row.inputId))) continue
-    if (row.kind !== "tool") {
+    if (row.kind !== "tool" && row.kind !== "thinking") {
       items.push(row)
       continue
     }
     const previous = items.at(-1)
     if (previous?.kind === "execution") previous.steps.push(row)
     else items.push({ kind: "execution", key: `execution:${row.key}`, steps: [row] })
+  }
+  for (const item of items) {
+    if (item.kind !== "execution") continue
+    const key = item.steps.find((step) => previousKeys.has(step.key))?.key
+    if (key !== undefined) item.key = previousKeys.get(key)!
   }
   return items
 }
@@ -56,7 +59,6 @@ type TimelineProps = {
   rows: readonly TimelineRow[]
   queued: readonly QueuedInput[]
   active: boolean
-  slot: HTMLDivElement | null
   earlier: boolean
   loadingEarlier: boolean
   historyError: string
@@ -68,7 +70,7 @@ type TimelineProps = {
   children: ReactNode
 }
 
-export function Timeline({ sessionId, rows, queued, active, slot, earlier, loadingEarlier, historyError, connected, loadEarlier, actions, retry, children }: TimelineProps) {
+export function Timeline({ sessionId, rows, queued, active, earlier, loadingEarlier, historyError, connected, loadEarlier, actions, retry, children }: TimelineProps) {
   const viewport = useRef<HTMLDivElement>(null)
   const historyBar = useRef<HTMLDivElement>(null)
   const [historyHeight, setHistoryHeight] = useState(0)
@@ -77,13 +79,18 @@ export function Timeline({ sessionId, rows, queued, active, slot, earlier, loadi
   const [historyVisible, setHistoryVisible] = useState(false)
   const [outlineOpen, setOutlineOpen] = useState(false)
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set())
-  const items = useMemo(() => groupExecution(rows, queued), [rows, queued])
+  const previousWorkKeys = useRef(new Map<string, string>())
+  const items = useMemo(() => groupExecution(rows, queued, previousWorkKeys.current), [rows, queued])
+  useLayoutEffect(() => {
+    previousWorkKeys.current = new Map(items.flatMap((item) => item.kind === "execution" ? item.steps.map((step) => [step.key, item.key] as const) : []))
+  }, [items])
   const markers = useMemo(() => items.flatMap((row, index) => row.kind === "user" ? [{ row, index }] : []), [items])
   const showHistoryBar = earlier || historyError !== ""
   const jumping = useRef(false)
   const readInFlight = useRef(false)
   const pagedAutomatically = useRef(false)
   const lastRow = useRef(rows.at(-1))
+  const readingOffset = useRef(0)
   const loadHistory = useRef(loadEarlier)
   loadHistory.current = loadEarlier
 
@@ -125,32 +132,24 @@ export function Timeline({ sessionId, rows, queued, active, slot, earlier, loadi
     overscan: 5,
   })
   const visibleItems = virtualizer.getVirtualItems()
-  const initialized = useRef(false)
-  useLayoutEffect(() => {
-    if (items.length && !initialized.current) {
-      initialized.current = true
-      jumping.current = !virtualizer.isAtEnd(1)
-      virtualizer.scrollToEnd()
-    }
-  }, [items.length, virtualizer])
   const followsEnd = useRef(following)
   followsEnd.current = following
+  const hasRows = items.length !== 0
   useLayoutEffect(() => {
-    if (!active || slot === null) return
-    const frame = requestAnimationFrame(() => {
-      if (followsEnd.current) {
-        jumping.current = !virtualizer.isAtEnd(1)
-        virtualizer.scrollToEnd()
-      }
-    })
-    return () => cancelAnimationFrame(frame)
-  }, [active, slot, virtualizer])
+    if (!active || !hasRows || !viewport.current) return
+    const element = viewport.current
+    if (followsEnd.current) {
+      jumping.current = !virtualizer.isAtEnd(endTolerance)
+      virtualizer.scrollToEnd()
+    } else element.scrollTop = readingOffset.current
+  }, [active, hasRows, virtualizer])
 
   useLayoutEffect(() => {
     const previous = lastRow.current
     const last = rows.at(-1)
     lastRow.current = last
-    if (!following && last && last.key !== previous?.key) setNewOutput(true)
+    if (!following && last && (last.key !== previous?.key ||
+      (last.kind === "assistant" || last.kind === "thinking") && previous?.kind === last.kind && last.text !== previous.text)) setNewOutput(true)
   }, [rows, following])
 
   useEffect(() => {
@@ -158,7 +157,7 @@ export function Timeline({ sessionId, rows, queued, active, slot, earlier, loadi
   }, [active, connected, historyVisible, following, earlier, loadingEarlier, historyError])
 
   async function readHistory() {
-    if (loadingEarlier || readInFlight.current) return
+    if (!connected || loadingEarlier || readInFlight.current) return
     setFollowing(false)
     jumping.current = false
     readInFlight.current = true
@@ -203,6 +202,7 @@ export function Timeline({ sessionId, rows, queued, active, slot, earlier, loadi
         onScroll={(event) => {
           if (!active) return
           const element = event.currentTarget
+          readingOffset.current = element.scrollTop
           const remaining = element.scrollHeight - element.clientHeight - element.scrollTop
           if (remaining <= endTolerance) {
             jumping.current = false
@@ -221,7 +221,7 @@ export function Timeline({ sessionId, rows, queued, active, slot, earlier, loadi
         {showHistoryBar && (
           <div className="rw-history" ref={historyBar}>
             {historyError && <p role="alert">{historyError}</p>}
-            <Button size="sm" variant="tertiary" isPending={loadingEarlier} onPress={() => void readHistory()}>
+            <Button size="sm" variant="tertiary" isPending={loadingEarlier} isDisabled={!connected} onPress={() => void readHistory()}>
               {historyError ? "Retry loading history" : "Load earlier messages"}
             </Button>
           </div>
@@ -236,9 +236,7 @@ export function Timeline({ sessionId, rows, queued, active, slot, earlier, loadi
               <li className="rw-timeline-row" key={entry.key} data-index={entry.index} ref={virtualizer.measureElement}>
                 {item.kind === "execution"
                   ? <Execution item={item} sessionId={sessionId} expanded={expanded} toggle={toggle} />
-                  : item.kind === "thinking"
-                    ? <Reasoning row={item} open={expanded.has(item.key)} onToggle={(open) => toggle(item.key, open)} />
-                    : <TranscriptRow row={item} sessionId={sessionId} actions={actions} />}
+                  : <TranscriptRow row={item} sessionId={sessionId} actions={actions} />}
               </li>
             )
           })}
@@ -392,21 +390,29 @@ function Execution({ item, sessionId, expanded, toggle }: {
   toggle: (key: string, open: boolean) => void
 }) {
   const open = expanded.has(item.key)
-  const descriptions = item.steps.map((step) => ({ step, ...describeTool(step) }))
+  const descriptions = item.steps.flatMap((step) => step.kind === "tool" ? [describeTool(step)] : [])
+  const thoughts = item.steps.filter((step) => step.kind === "thinking").length
   const summary = Object.entries(activityCounts).flatMap(([category, format]) => {
     const count = descriptions.filter((description) => description.category === category).length
     return count ? [format(count)] : []
   }).join(", ").replace(/^./, (letter) => letter.toUpperCase())
-  const running = item.steps.some((step) => step.pending)
-  const failed = item.steps.some((step) => step.result?.isError === true)
+  const running = item.steps.some((step) => step.kind === "tool" ? step.pending : step.streaming)
+  const failed = item.steps.some((step) => step.kind === "tool" && step.result?.isError === true)
+  if (item.steps.length === 1 && item.steps[0]?.kind === "thinking") {
+    const step = item.steps[0]
+    return <Reasoning row={step} open={expanded.has(step.key)} onToggle={(open) => toggle(step.key, open)} />
+  }
   return <details className="rw-execution" open={open} onToggle={(event) => toggle(item.key, event.currentTarget.open)}>
     <summary>
-      <span className="rw-activity-label">{summary}</span>
+      <span className="rw-activity-label">{[thoughts > 0 && "Reasoning", summary].filter(Boolean).join(" · ")}</span>
       <ChevronRight size={15} />
       {running ? <small>Running</small> : failed && <small className="rw-error">Failed</small>}
     </summary>
     {open && <ol className="rw-execution-body">
-      {descriptions.map(({ step, verb, target, range, command, title }) => <li key={step.key}>
+      {item.steps.map((step) => {
+        if (step.kind === "thinking") return <li key={step.key}><Reasoning row={step} open={expanded.has(step.key)} onToggle={(open) => toggle(step.key, open)} /></li>
+        const { verb, target, range, command, title } = describeTool(step)
+        return <li key={step.key}>
         <details className="rw-tool" open={expanded.has(step.key)} onToggle={(event) => toggle(step.key, event.currentTarget.open)}>
           <summary>
             {(!title || step.input.runInBackground === true) && <span>{verb}</span>}
@@ -426,58 +432,14 @@ function Execution({ item, sessionId, expanded, toggle }: {
             {step.result?.images?.map((image, index) => <Image key={`${image.source.fileId}:${index}`} sessionId={sessionId} fileId={image.source.fileId} />)}
           </div>}
         </details>
-      </li>)}
+      </li>})}
     </ol>}
   </details>
 }
 
 function Image({ sessionId, fileId }: { sessionId: string; fileId: string }) {
-  return <img className="rw-attachment" alt="Conversation attachment" loading="lazy" src={`/api/sessions/${encodeURIComponent(sessionId)}/files/${encodeURIComponent(fileId)}`} />
-}
-
-const copyPathFragment = "#user-content-dim-copy-workspace-path"
-const markdownPlugins = [() => (tree: Root) => {
-  visit(tree, "element", (node) => {
-    if (node.tagName !== "a" || typeof node.properties.href !== "string" || node.properties.href.startsWith("//")) return
-    const path = markdownLinkPath(node.properties.href)
-    if (!path) return
-    node.properties.href = copyPathFragment
-    node.properties.title = path
-  })
-}, ...Object.values(defaultRehypePlugins)]
-
-function MarkdownLink(props: ComponentProps<typeof defaultComponents.a>) {
-  const path = props.href === copyPathFragment ? props.title : undefined
-  const [feedback, setFeedback] = useState<"chat.pathCopied" | "chat.copyFailed">()
-  useEffect(() => {
-    if (feedback === undefined) return
-    const timer = setTimeout(() => setFeedback(undefined), 2000)
-    return () => clearTimeout(timer)
-  }, [feedback])
-  if (path === undefined) return <defaultComponents.a {...props} />
-  return <><button type="button" className="rw-copy-path" title={path} onClick={() => {
-    void copyText(path).then(() => setFeedback("chat.pathCopied"), () => setFeedback("chat.copyFailed"))
-  }}>{props.children} <small><Copy size={12} aria-hidden="true" /> {translate("chat.copyPath")}</small></button>
-    <span role="status">{feedback && ` · ${translate(feedback)}`}</span></>
-}
-
-const markdownComponents = { a: MarkdownLink }
-
-const MermaidDiagram = lazy(() => import("./mermaid-diagram"))
-
-function MermaidFence({ code, language, isIncomplete }: CustomRendererProps) {
-  const source = <CodeBlock code={code} language={language} isIncomplete={isIncomplete} />
-  return isIncomplete ? source : <Suspense fallback={source}>
-    <MermaidDiagram code={code} />
-  </Suspense>
-}
-
-const markdownRenderers = { renderers: [{ language: "mermaid", component: MermaidFence }] }
-
-function Markdown({ text, streaming = false }: { text: string; streaming?: boolean }) {
-  return <div className="rw-markdown">
-    <Streamdown components={markdownComponents} rehypePlugins={markdownPlugins} plugins={markdownRenderers} isAnimating={streaming} controls={false}>{text}</Streamdown>
-  </div>
+  return <ImagePreview className="rw-attachment" label="Conversation attachment" openLabel="Enlarge attachment" lazy
+    src={`/api/sessions/${encodeURIComponent(sessionId)}/files/${encodeURIComponent(fileId)}`} />
 }
 
 function MessageControls({ text, actions, user }: { text: string; actions?: MessageActions; user?: UserMessage }) {
@@ -519,8 +481,7 @@ function TranscriptRow({ row, sessionId, actions }: { row: TranscriptItem; sessi
   switch (row.kind) {
     case "user":
       return <article className="rw-user" aria-label="Your message">
-        {row.text && <div className="rw-user-bubble">{skillSegments(row.text).map(({ text, skill }, index) =>
-          skill ? <span className="rw-skill-mark" key={index}>{text}</span> : text)}</div>}
+        {row.text && <div className="rw-user-bubble"><Markdown text={row.text} user /></div>}
         {row.images?.map((image, index) => <Image key={`${image.source.fileId}:${index}`} sessionId={sessionId} fileId={image.source.fileId} />)}
         {row.pending === "applied" && <small className="rw-muted">{translate("chat.inputPending")}</small>}
         <MessageControls text={row.text} actions={actions} user={row} />
