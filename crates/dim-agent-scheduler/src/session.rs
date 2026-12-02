@@ -433,7 +433,7 @@ pub(crate) fn loop_stop_target(params: LoopStopParams) -> Result<(String, String
 /// The model's `schedule` arguments, exactly as the declaration reads them.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ToolRequest {
+struct ScheduleArgs {
     action: ToolAction,
     #[serde(default)]
     job_id: Option<String>,
@@ -595,7 +595,7 @@ impl ToolHandler for ScheduleTool {
             {
                 return Ok(ToolResult::error(UNAVAILABLE));
             }
-            let request: ToolRequest = match serde_json::from_value(Value::Object(call.input)) {
+            let request: ScheduleArgs = match serde_json::from_value(Value::Object(call.input)) {
                 Ok(request) => request,
                 Err(error) => {
                     return Ok(ToolResult::error(format!(
@@ -631,11 +631,11 @@ impl ScheduleTool {
     /// One tool call as the owner's operation (A.2, A.3).
     async fn call(
         &self,
-        request: ToolRequest,
+        request: ScheduleArgs,
         branch_id: &str,
     ) -> Result<(String, Value), SchedulerError> {
         let action = request.action;
-        let job_id = |request: &ToolRequest| {
+        let job_id = |request: &ScheduleArgs| {
             request
                 .job_id
                 .clone()
