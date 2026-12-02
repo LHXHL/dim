@@ -32,7 +32,7 @@ Prompt 是 Timeline 级 rutis Plugin，依赖通过 `Deps` 声明。来源 I/O �
 
 初始配置在分支启动时采用：Prompt 处理 `branch/start`（恢复时 `branch/resume`）时加载来源，分发完成后分支才接受输入。新 Session 的根分支整体采用初始配置；链上还没有已采用配置、且初始配置带有模型的分支开场时同样整体采用（切点早于父线采用的线、升级前已存的线在下次开场时补写）；其余分支只比较规则与状态来源，不重新采用 system 与模型。初始失败回滚已建立资源。常规 turn 结束不取消分支级刷新；关闭拒绝新更新并等待实际加载收尾。
 
-宿主通过 `defaults::install_with_prompt` 提供 `LoadPrompt` 和可选初始 `ConfigureUpdate`，运行期通过 `Session::configure` 刷新。宿主返回 `None` 表示撤销，返回错误表示保留旧版本。`Superseded` 在被替代加载真实收尾后返回；`Adopted` 在整组采用事件完成分发后返回。子分支可以在自身历史中撤销或替换继承的来源，不修改父分支。
+宿主通过 `defaults::install_with_prompt` 提供 `LoadPrompt` 和可选初始 `ConfigureUpdate`，运行期通过分支所有者的 `prompt.configure` 刷新。宿主返回 `None` 表示撤销，返回错误表示保留旧版本。`Superseded` 在被替代加载真实收尾后返回；`Adopted` 在整组采用事件完成分发后返回。子分支可以在自身历史中撤销或替换继承的来源，不修改父分支。
 
 `prompt/configure-request` 与 `prompt/configure-result` 只由 Prompt 自己消费，用来让配置操作与分支事件同序；加载结果只在内存里。Prompt 卸载或进程重启时，未完成的配置操作以错误返回给调用方，总线上留下的请求没有对应结果，也不需要补写：重载后的 Prompt 不重建未决操作，其他状态机不读取这两个事件，它们不影响任何后续决定。
 

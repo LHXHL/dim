@@ -3050,3 +3050,85 @@ async fn configure(
         })
         .await
 }
+
+#[tokio::test]
+async fn one_configure_adopts_a_read_value_reads_a_target_and_retires_a_source() {
+    let host = Arc::new(Prompts(Mutex::new(BTreeMap::from([(
+        "loaded".into(),
+        Reply::Entry(entry("loaded", "1", "loaded one")),
+    )]))));
+    let agent = MinimalHost::start(&builder(host)).await.unwrap();
+    let session = agent
+        .create_session(SessionConfig::default(), Default::default())
+        .await
+        .unwrap();
+    let scope = PromptScope::Branch {
+        timeline: "main".into(),
+    };
+    let target = |source: &str| PromptSourceTarget {
+        source: source.into(),
+        scope: scope.clone(),
+    };
+    let prompt = session
+        .service::<dim_agent_capabilities::prompt::Prompt>("main")
+        .unwrap();
+    assert_eq!(
+        prompt
+            .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(configuration("one")),
+                sources: vec![dim_agent_capabilities::prompt::PromptSourceAdoption {
+                    target: target("given"),
+                    entry: Some(entry("given", "1", "given one")),
+                }],
+                reload: vec![target("loaded")],
+            })
+            .await
+            .unwrap(),
+        ConfigureOutcome::Adopted
+    );
+    let adopted = |session: &Session| {
+        session
+            .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>("main")
+            .unwrap()
+            .unwrap()
+            .entries
+    };
+    let entries = adopted(&session);
+    assert_eq!(
+        entries
+            .get(&("given".into(), scope.clone()))
+            .map(|entry| entry.body.as_str()),
+        Some("given one"),
+        "the value the caller read is adopted as given"
+    );
+    assert_eq!(
+        entries
+            .get(&("loaded".into(), scope.clone()))
+            .map(|entry| entry.body.as_str()),
+        Some("loaded one"),
+        "a reload target is read by the owner inside the operation"
+    );
+    assert_eq!(
+        prompt
+            .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                sources: vec![dim_agent_capabilities::prompt::PromptSourceAdoption {
+                    target: target("given"),
+                    entry: None,
+                }],
+                ..Default::default()
+            })
+            .await
+            .unwrap(),
+        ConfigureOutcome::Adopted
+    );
+    let entries = adopted(&session);
+    assert!(
+        !entries.contains_key(&("given".into(), scope.clone())),
+        "an absent given value retires the source"
+    );
+    assert!(
+        entries.contains_key(&("loaded".into(), scope.clone())),
+        "a source this configure did not name keeps its entry"
+    );
+    agent.close().await.unwrap();
+}

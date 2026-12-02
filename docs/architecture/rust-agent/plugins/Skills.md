@@ -255,7 +255,7 @@ The `skills` check is covered by `crates/dim-app-server/tests/transport_flow/ski
 
 Owner: [skills/session.rs](../../../../crates/dim-agent-capabilities/src/skills/session.rs).
 Provides `skillsBranch`, the read-only Session skill list reached through a branch, and
-requests adoption of a changed list through `ConfigureControl`; initial adoption belongs to Prompt.
+requests adoption of a changed list through `prompt.configure`; initial adoption belongs to Prompt.
 
 ### Data face
 
@@ -284,7 +284,7 @@ dispatched face is not an entry in the generated `Services` map.
 | --- | --- |
 | `S:SessionSkills` | Private typed key for the current view and change watch within the Skills owner. |
 | `B:BranchLifecycle` | This branch\'s phase, and its `session_id`/`branch_id` for Rust-only reads.
-| `B:dyn ConfigureControl` | Adopt the changed list as prompt configuration. |
+| `B:Prompt` | Adopt the changed list through `prompt.configure`. |
 
 ### Events and lifetime
 

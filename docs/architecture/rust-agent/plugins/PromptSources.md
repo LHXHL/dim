@@ -92,9 +92,10 @@ from branch adoption.
 | `S:SessionScope` | The Session's own scope: `describe()` gives its id, restoration, configuration and owning Agent.
 | `S:PromptRegistry` | Register each of its sources by name, until this part unloads. |
 
-The Session's live reply-language cell is `S:SessionLanguage`; its `get` is the `sessionLanguage`
-data face, which a part of another language reads by name. The face has no write: an update also
-writes the Session record and has Prompt adopt the source, which stays the App Server's method.
+The Session's live reply-language cell is `S:SessionLanguage`; its `get` and `update` are the
+`sessionLanguage` Session data face, read and changed by name. `update` replaces the live value
+under the language gate and answers the value in force; the Session record is written by the owner
+of the store before it, and each loaded branch adopts the value through `prompt.configure`.
 
 The policy texts — `dim/base`'s identity and rules, the shell guidance and the
 file-encoding guidance — are the plugin's factory configuration: an optional
@@ -127,8 +128,8 @@ and date. Base and Session System entries stay adopted. Profile adoption uses
 `session_entry` to construct or revoke the same `dim/session` entry as creation.
 The part provides the Session's `SessionLanguage` cell, initialized from
 `SessionConfig.language`; the language source reads that live value on each
-load, and the branch part re-exposes the cell as `PromptSourcesBranch` for the
-Session methods that change it.
+load. The Session methods change it through `sessionLanguage.update`; no branch
+part re-exposes the cell.
 
 ### Rule check
 
@@ -158,7 +159,7 @@ was applied (`a_branch_opened_after_the_value_was_applied_holds_one_block`).
 Owner: [prompt_sources.rs](../../../../crates/dim-agent-capabilities/src/prompt_sources.rs).
 Periodically compares checked instruction, environment, date and reply-language
 sources against the branch's adopted prompt entries and asks Prompt to adopt
-differences, and re-exposes the Session's reply-language cell on the branch.
+the differences. It publishes no service.
 
 ### Dependencies
 
@@ -167,8 +168,8 @@ differences, and re-exposes the Session's reply-language cell on the branch.
 | `S:PromptHost` | Load the current source contents. |
 | `B:BranchLifecycle` | This branch\'s phase, and its `session_id`/`branch_id` for Rust-only reads.
 | `B:StateCell<PromptSnapshot>` | Compare with already adopted entries. |
-| `B:Prompt` | Adopt already loaded changed source values through the existing Prompt owner. |
-| `S:SessionLanguage` | The Session's reply-language cell, re-exposed on this branch. |
+| `B:Prompt` | Adopt already loaded changed source values through `prompt.configure`. |
+| `S:SessionLanguage` | The Session's language gate, held across a language check and its adoption. |
 
 ### Events and lifetime
 

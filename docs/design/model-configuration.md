@@ -528,8 +528,9 @@ the Session already gives for an operation on it, an unknown branch
 methods are v3 and are listed through `session.methods`: a v1 or v2 client has
 `unknown_method`.
 
-This is Prompt configuration behavior, not runtime infrastructure. Neither
-`ConfigureControl` nor `ConfigureUpdate` changes. Source-name-only loading cannot
+This is Prompt configuration behavior, not runtime infrastructure. `ConfigureUpdate`
+stays what a branch adopts when it opens; the runtime change goes through Prompt's
+`configure` operation. Source-name-only loading cannot
 carry selected profile text without mutating a shared source behind another
 request's back; frozen values avoid that staging state and additional locks.
 

@@ -126,7 +126,7 @@ Proposed target operations: [Resource and repository operations](contracts/resou
 | `fileStorage` | `FilePath`、根与代次 | 数据面 `fsHost`：工具部分 `resolve`/`read`/`write`/`edit`/`glob`/`grep`/`mentions`，存储部分 `stat`/`readBytes`/`openRead`/`readAt`/`closeRead`/`lock`/`unlock`/`backup`/`createDirectory`/`replace`/`list`/`remove`（§4，#1297）；`fileStorage` 是提供方和 binding |
 | `sqliteStorage` | 连接与事务 | Session 行走 `store`；原生 Agent、Provider 和 Settings 的记录操作直接调用 `sqliteStorage`，连接与事务由 SQLite 插件持有。`sqliteStorage.storageReport({})` 返回 SQLite 文件和 WAL 的容量指标（[存储契约](appserver/native-storage-format.md)） |
 | `timelineStore` | 连接与批次 | Session 作用域的 `timelineStore` 数据面（resource-faces §9 允许与仓储族分名）：`createSession`/`sessionConfig`/`releaseSession`/`rollbackSession`/`append`（同步受理）/`commits`、`closeCommits`（按分支序的完成通知）/`head`/`branches`/`readPage`/`readSegments`/`query`/`trace`/`batchEnd`/`batchEndAt`/`saveSnapshot`/`latestSnapshot`；`TimelineStore` trait 是 binding（#1298） |
-| `promptSourcesBranch` | 分支 prompt 装配 | 按 #1292 确认公共操作与装配内部职责。 |
+| `promptSourcesBranch` | 分支 prompt 装配 | 已删除：回复语言的读写是 Session 值 `sessionLanguage.get`/`update`，分支装配没有公开操作（#2027-B）。 |
 
 这些行按当前对象形状分组。前四行的数据契约由 [resource and store data faces](resource-faces.md) 定义（#1295/#1297/#1298）。其余行按 #1292 逐批确定操作面。
 
@@ -169,15 +169,14 @@ Proposed target operations: [Session and branch operations](contracts/runtime-ow
 
 | 名字 | scope | provider | reason | 动作 |
 | --- | --- | --- | --- | --- |
-| `agentLoop` | branch | Loop | hot-path | 已提供 `compactCommand` 数据操作；其余方法待按 #1292 迁移 |
-| `loopState` | branch | Loop | hot-path | 待迁移；按 #1292 定义操作面 |
-| `prompt` | branch | Prompt | hot-path | 已提供 `adoptSources` 数据操作；其余方法待按 #1292 迁移 |
-| `contextPreparation` | branch | ContextPreparation | hot-path | 已提供 `usageNow` 数据操作；owner 标 `owner-api`，其余方法待按 #2027-B 迁移 |
+| `agentLoop` | branch | Loop | hot-path | 已提供 `compact` 数据操作；`stopTurn`、`state` 与 `observe` 随 #2027-C 迁移 |
+| `loopState` | branch | Loop | hot-path | #2027-C 用 `agentLoop.state` 与 `observe` 取代 |
+| `prompt` | branch | Prompt | hot-path | 已提供 `configure` 数据操作，三个旧入口合成这一个；`adoptedConfiguration`、`adoptedEntries` 随 #2027-B 迁移 |
+| `contextPreparation` | branch | ContextPreparation | hot-path | 已提供 `usage` 数据操作；`prepare`、`validate`、`compact` 随 #2027-B 迁移 |
 | `contextUsage` | branch | ContextUsage | hot-path | 本地请求计数器、请求引用与按序统计；`session.context.usage` 是 App Server RPC。按 #1292 确认是否需要独立插件操作。 |
 | `toolBinding` | branch | ToolBinding | hot-path | 待迁移；按 #1292 定义操作面 |
 | `toolExecutor` | branch | ToolExecutor | hot-path | 待迁移；按 #1292 定义操作面 |
 | `configurationPublisher` | branch | ContextPreparation | hot-path | 待迁移；按 #1292 定义操作面 |
-| `configureControl` | branch | Prompt | hot-path | 待迁移；按 #1292 定义操作面 |
 | `fileReads` | branch | FileReads | hot-path | 已提供 `establishedAt`/`binding`/`setBinding`/`writeBinding`；其余方法待按 #1292 迁移 |
 | `historyRenderer` | session | SessionScope | hot-path | 待迁移；按 #1292 定义操作面 |
 | `contextModelHost` | session | SessionScope | hot-path | 待迁移；按 #1292 定义操作面 |

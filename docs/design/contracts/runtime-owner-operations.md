@@ -6,8 +6,9 @@
 | --- | --- |
 | Branch management, input and history callers → `timelineTree` | `create/end/info/input/list/page/query` retain their existing signatures on the single Session tree face. Creation returns the branch ID. |
 | Language readers → PromptSources | `sessionLanguage.get`. |
-| Language updates → App Server | [`session.language.update`](session-access.md) accepts the existing language code or clear action. The owner serializes persistence, live-state replacement and Prompt adoption on main and loaded branches before replying. |
+| Language updates → PromptSources and App Server | `sessionLanguage.update(language?) → {language}` replaces the live value under the language gate and answers the value in force; [`session.language.update`](session-access.md) writes the Session record first, then has every loaded branch adopt it through `prompt.configure`. |
 | Prompt → PromptRegistry; guide and tool contributors → their registries | `initialPromptConfiguration.get`, `promptHost.load`, `guideEntries.register`, `toolRegistry.register`, `toolSourcesView.get/observe`. |
+| Prompt adopters → Prompt | `prompt.configure({model?, sources? [{target, entry?}], reload? [target]}) → unchanged, adopted or superseded`. A source value the caller read is adopted, absent retires it, and a source listed for reload is read by the owner inside the operation. One operation replaced `adoptSources`, `ConfigureControl` and `Session::configure`. |
 | Session and branch parts → their lifecycle; branch fact consumers → Dispatcher | `sessionLifecycle.activated/closing/hold/release`, `branchLifecycle.activated/closing`, `dispatcher.listen/consume/committed`. |
 
 ## New rutis APIs on existing owners
@@ -21,14 +22,14 @@
 | Goal → timelineTree | `inputs(id, inputs) → committed events`. One validated atomic batch for the Goal record and trigger. |
 | Branch-detail RPC → timelineTree | `display(id) → {entry,purpose?,cutMessages?,end?}`. |
 | History RPC and line-read tools → timelineTree | `batchEnd(id, sequence) → void`, `pageEnd(id, after, limit, through) → sequence`, and `page` at the same cutoff. Preserve complete batches and the fixed head of ended lines. |
-| Context RPC → target branch | `agentLoop.compact` and `contextUsage.read`. |
+| Context RPC → target branch | `agentLoop.compact({}) → sequence` and `contextPreparation.usage({}) → usage or a usage error`. |
 | Goal and Shell admission → timelineTree | `directory({id})` returns the matching directory entry or the unknown-branch error using a single-branch lookup. Goal reads ended history through `query`; writes retain the ended/unknown errors. |
 | InputQueue and Collaboration approvals → target branch | `timelineTree.input`, `inputQueue.withdraw` after submission checks, and `approval.pending/decide` on the selected branch. |
 | PromptSuggestion → ContextUsage; Report and Agent configuration → Prompt | `contextUsage.read`, `prompt.adoptedConfiguration({}) → adopted configuration or null`. Report also uses `timelineTree.read` at the selected head for evidence. |
 | Prompt, ToolBinding, EnvironmentClients and EnvironmentSettings → the branch-private `BranchOpening` (Rust-only, not a service name) | `admit(receipt)` / `admit_with(completion) → void`. Opening waits for admitted receipts under its existing deadline and propagates their errors. On a branch that opens without an opening input, the environment completions append their snapshot and wait for the branch to dispatch it, so the snapshot and the `input/applied` the queue writes for it are inside the sealed opening; a child line's identity input is written after the opening, so those completions append nothing there and the published branch's first pass appends instead. |
 | Fault producers and Session observers → `sessionLifecycle` | `reportFault(error) → void`, `failure({}) → SessionFault or null`, `observeFault(listener) → id`, `release(id) → boolean`. The listener receives the current failure (initially null) and subsequent reports. Caller unload releases the observation. The first fault wins until a storage failure supersedes it; the first storage failure wins. A fault reported before the Session publishes fails its assembly: the creation or restore reply is that error, no Session is published, a new Session is rolled back and a failed restore is released. After publication the Session records the fault and closes. |
 | Check providers and input admission → SubmitChecks | `register(name, check) → void`; `check({entry, branchId, user?, mode}, cancelled) → proceed{blocks, warnings} or block{message}`. Run in name order through the first block. Interrupted checks write nothing. |
-| Compaction, stop and activity callers → `agentLoop` | `agentLoop.compact({}) → sequence`, `stopTurn({turnId, reason}) → sequence or null`; `agentLoop.state({}) → {phase, turnId?}`, `observe(listener)` delivers that snapshot. |
+| Compaction, stop and activity callers → `agentLoop` | `agentLoop.compact({}) → sequence or a compact error with a kind`, `stopTurn({turnId, reason}) → sequence or null`; `agentLoop.state({}) → {phase, turnId?}`, `observe(listener)` delivers that snapshot. |
 
 ### Calls from a Session to a selected branch
 
