@@ -24,10 +24,8 @@ use dim_app_server::{
 use jiff::{SignedDuration, Timestamp};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
-use rutis_bridge::session::{
-    Error as BridgeError, HostDispatch, Reference, Reply, Value as BridgeValue, host_key,
-};
-use serde::{Deserialize, de::DeserializeOwned};
+use rutis_bridge::session::HostDispatch;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::HashSet, sync::Arc};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -684,7 +682,7 @@ struct ManagementPatch {
 
 /// A management save's target (design §2.1): the stored shape, except that an
 /// omitted session `branch_id` is resolved when the save commits.
-#[derive(Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum TargetInput {
     Session {

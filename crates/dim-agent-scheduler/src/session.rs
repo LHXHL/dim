@@ -384,9 +384,8 @@ pub(crate) struct LoopStopParams {
     pub(crate) loop_id: String,
 }
 
-/// The one parse of a loop start, shared by the `session.loop.start` handler
-/// and the `loops` data face's `start`, so both answer the same errors and
-/// both read an omitted branch's default once (timeline branches §20.22).
+/// The one parse of a loop start: an omitted branch's default is read once
+/// (timeline branches §20.22).
 pub(crate) async fn loop_start_request(
     shared: &Shared,
     params: LoopStartParams,
@@ -409,7 +408,8 @@ pub(crate) async fn loop_start_request(
     })
 }
 
-/// The one parse of a loop list scope, shared by the handler and the face.
+/// The one parse of a loop list scope, which reads an omitted branch's
+/// default once.
 pub(crate) async fn loop_list_scope(
     shared: &Shared,
     params: LoopListParams,
@@ -423,33 +423,11 @@ pub(crate) async fn loop_list_scope(
     Ok((params.session_id, branch))
 }
 
-/// The one parse of a loop stop target, shared by the handler and the face.
+/// The one parse of a loop stop target.
 pub(crate) fn loop_stop_target(params: LoopStopParams) -> Result<(String, String), RpcError> {
     nonempty(&params.session_id, "sessionId")?;
     nonempty(&params.loop_id, "loopId")?;
     Ok((params.session_id, params.loop_id))
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct LoopNextParams {
-    pub(crate) session_id: String,
-    pub(crate) loop_id: String,
-    /// Seconds until the round is due; absent uses the tool's default.
-    #[serde(default)]
-    pub(crate) delay_seconds: Option<i64>,
-}
-
-/// The one parse of a loop `next`, shared by the handler and the face. The
-/// delay default is the tool's, so one absence rule serves both entry points.
-pub(crate) fn loop_next_target(params: LoopNextParams) -> Result<(String, String, i64), RpcError> {
-    nonempty(&params.session_id, "sessionId")?;
-    nonempty(&params.loop_id, "loopId")?;
-    Ok((
-        params.session_id,
-        params.loop_id,
-        params.delay_seconds.unwrap_or(300),
-    ))
 }
 
 /// The model's `schedule` arguments, exactly as the declaration reads them.
