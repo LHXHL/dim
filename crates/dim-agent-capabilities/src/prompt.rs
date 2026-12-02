@@ -5,9 +5,8 @@ pub mod testing;
 use crate::{
     context_block,
     context_preparation::{ConfigurationPublisher, ToolSetAdoption},
-    host::HostError,
     prompt_guide::GuideEntries,
-    prompt_sources::PromptSources,
+    prompt_sources::{PromptLoadError, PromptSources},
     prompt_state::PromptSnapshot,
 };
 use dim_agent_runtime::*;
@@ -243,7 +242,7 @@ impl Prompt {
                 "outcome",
                 match &value {
                     Ok(_) if !cancel.is_cancelled() => "returned",
-                    Ok(_) | Err(HostError::Cancelled(_)) => "interrupted",
+                    Ok(_) | Err(PromptLoadError::Cancelled { .. }) => "interrupted",
                     Err(_) => "failure",
                 },
             );
@@ -251,7 +250,9 @@ impl Prompt {
                 span.record("prompt_version", entry.version.as_str());
             }
             let value = match value {
-                Err(HostError::Cancelled(_)) if cancel.is_cancelled() => return Ok(loaded),
+                Err(PromptLoadError::Cancelled { .. }) if cancel.is_cancelled() => {
+                    return Ok(loaded);
+                }
                 Err(other) => {
                     return Err(AgentError::InvalidInput(format!(
                         "prompt source {} failed: {other}",

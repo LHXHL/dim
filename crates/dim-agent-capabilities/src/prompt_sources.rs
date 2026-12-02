@@ -491,6 +491,36 @@ pub fn targets<'a>(sources: impl IntoIterator<Item = &'a str>) -> Vec<PromptSour
         .collect()
 }
 
+/// Why a load answered no entry (the face's `PromptLoadError`): the source
+/// failed, or the call was cancelled while it loaded.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error)]
+#[serde(tag = "code", rename_all = "camelCase")]
+pub enum PromptLoadError {
+    #[error("{message}")]
+    Failed { message: String },
+    #[error("{message}")]
+    Cancelled { message: String },
+}
+
+impl PromptLoadError {
+    fn from_host(error: HostError) -> Self {
+        match error {
+            HostError::Cancelled(message) => Self::Cancelled { message },
+            other => Self::Failed {
+                message: other.to_string(),
+            },
+        }
+    }
+
+    /// The host failure this face's answer stands for.
+    pub fn into_host(self) -> HostError {
+        match self {
+            Self::Cancelled { message } => HostError::Cancelled(message),
+            Self::Failed { message } => HostError::failed(message),
+        }
+    }
+}
+
 /// Why a registration was refused.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error)]
 #[serde(tag = "code", rename_all = "snake_case")]
@@ -629,22 +659,23 @@ impl PromptSources {
         &self,
         target: PromptSourceTarget,
         cancelled: CancelledFn,
-    ) -> std::result::Result<Option<PromptEntry>, HostError> {
+    ) -> std::result::Result<Option<PromptEntry>, PromptLoadError> {
         let source = match self.sources.get(&target.source) {
             Some(registration) => registration.value,
             None => match &self.host {
                 Some(host) => host.clone(),
                 None => {
-                    return Err(HostError::failed(format!(
-                        "unknown prompt source: {}",
-                        target.source
-                    )));
+                    return Err(PromptLoadError::Failed {
+                        message: format!("unknown prompt source: {}", target.source),
+                    });
                 }
             },
         };
         let cancel = CancellationToken::new();
         let _finish = cancel.clone().drop_guard();
-        call_until_cancelled(cancelled, cancel.clone(), source.load(target, cancel)).await
+        call_until_cancelled(cancelled, cancel.clone(), source.load(target, cancel))
+            .await
+            .map_err(PromptLoadError::from_host)
     }
 
     /// What a branch adopts when it opens: every source registered now and
