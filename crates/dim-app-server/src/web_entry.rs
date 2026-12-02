@@ -617,7 +617,7 @@ async fn upgrade(
         return error(StatusCode::UNAUTHORIZED, "unauthorized", "Sign in again");
     }
     let hub = site.hub.clone();
-    if hub.control.shutdown().is_cancelled() {
+    if !hub.control.is_ready() {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     let closing = site.stopping.clone();

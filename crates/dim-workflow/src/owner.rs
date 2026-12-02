@@ -15,6 +15,25 @@ use dim_agent_capabilities::methods::{
 use dim_agent_runtime::{AgentBuilder, Names, PartRegistry, PartScope, PublicService};
 use dim_agent_types::{PermissionPolicy, PermissionPreset};
 use dim_app_server::ProcessActivity;
+
+/// Process admission for one operation, released when it ends. The face
+/// exposes ids; the operation's holder owns the settlement.
+pub(crate) struct Activity(Arc<ProcessActivity>, u64);
+
+impl Activity {
+    /// Takes admission for one operation; `None` when closing has begun, so
+    /// the caller must not accept it.
+    pub(crate) fn take(activity: &Arc<ProcessActivity>) -> Option<Self> {
+        Some(Self(activity.clone(), activity.hold()?))
+    }
+}
+
+impl Drop for Activity {
+    fn drop(&mut self) {
+        self.0.release(self.1);
+    }
+}
+
 use dim_app_server::methods::ManagementMethods;
 use dim_app_server::plugin_files::{FileScope, PluginFileError, PluginFiles};
 use dim_app_server::settings::{Settings, WorkflowFiles};
@@ -175,7 +194,7 @@ impl Shared {
         if self.closing.is_cancelled() {
             return false;
         }
-        let Some(hold) = self.activity.take_hold() else {
+        let Some(hold) = Activity::take(&self.activity) else {
             return false;
         };
         self.tasks.spawn(async move {
@@ -194,7 +213,7 @@ impl Shared {
         if self.closing.is_cancelled() {
             return None;
         }
-        let hold = self.activity.take_hold()?;
+        let hold = Activity::take(&self.activity)?;
         Some(self.tasks.spawn(async move {
             let _hold = hold;
             task.await;
@@ -307,10 +326,8 @@ impl WorkflowRuns {
     async fn call_checked(&self, request: RunRequest) -> Result<RunReply, WorkflowError> {
         let shared = &self.shared;
         shared.available()?;
-        let _hold = shared
-            .activity
-            .take_hold()
-            .ok_or_else(WorkflowError::service_reloading)?;
+        let _hold =
+            Activity::take(&shared.activity).ok_or_else(WorkflowError::service_reloading)?;
         let cwd = request.caller.cwd.clone();
         match request.action {
             RunAction::List => {
@@ -426,7 +443,7 @@ impl DynPlugin for WorkflowPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let activity = ctx.require_at(&self.activity)?;
-            let startup = activity.take_hold().ok_or_else(|| {
+            let startup = Activity::take(&activity).ok_or_else(|| {
                 Error::from(rutis::host::ErrorKind::PluginFailed(
                     "Process admission is paused".into(),
                 ))
@@ -514,7 +531,7 @@ impl DynPlugin for WorkflowPlugin {
                     if startup_owner.closing.is_cancelled() {
                         return;
                     }
-                    let Some(hold) = startup_owner.activity.take_hold() else {
+                    let Some(hold) = Activity::take(&startup_owner.activity) else {
                         return;
                     };
                     engine::retain(&startup_owner).await;
@@ -657,9 +674,7 @@ async fn dispatch(
     shared
         .available()
         .map_err(|error| RpcError::service(&error.code, error.message))?;
-    let _hold = shared
-        .activity
-        .take_hold()
+    let _hold = Activity::take(&shared.activity)
         .ok_or_else(|| RpcError::service("service_reloading", "Process admission is paused"))?;
     match call.method.as_str() {
         "workflow.list" => {

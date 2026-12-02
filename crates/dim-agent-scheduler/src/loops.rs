@@ -397,7 +397,7 @@ impl Loops {
     /// refresh, as `change` and the pass do, so the refresh can never store a
     /// snapshot read before another holder's write.
     pub async fn start(&self, request: StartRequest) -> Result<Loop, SchedulerError> {
-        let _activity = self.shared.activity.take_hold().ok_or_else(|| {
+        let _activity = crate::Activity::take(&self.shared.activity).ok_or_else(|| {
             SchedulerError::new("service_reloading", "Process admission is paused")
         })?;
         #[cfg(feature = "testing")]
@@ -465,7 +465,7 @@ impl Loops {
         loop_id: &str,
         delay_seconds: i64,
     ) -> Result<Loop, SchedulerError> {
-        let _activity = self.shared.activity.take_hold().ok_or_else(|| {
+        let _activity = crate::Activity::take(&self.shared.activity).ok_or_else(|| {
             SchedulerError::new("service_reloading", "Process admission is paused")
         })?;
         let at = self.shared.now() + SignedDuration::from_secs(clamp_next(delay_seconds));
@@ -491,7 +491,7 @@ impl Loops {
         session_id: &str,
         loop_id: &str,
     ) -> Result<(Loop, bool), SchedulerError> {
-        let _activity = self.shared.activity.take_hold().ok_or_else(|| {
+        let _activity = crate::Activity::take(&self.shared.activity).ok_or_else(|| {
             SchedulerError::new("service_reloading", "Process admission is paused")
         })?;
         let clock = self.shared.clock.clone();
@@ -785,7 +785,7 @@ impl Loops {
         if !self.any_live() {
             return Ok(());
         }
-        let Some(_activity) = self.shared.activity.take_hold() else {
+        let Some(_activity) = crate::Activity::take(&self.shared.activity) else {
             return Ok(());
         };
         let _hold = self.shared.loops.lock().await;
@@ -953,7 +953,7 @@ impl Loops {
         if !self.any_live() {
             return Ok(Lookup::Settled);
         }
-        let Some(_activity) = self.shared.activity.take_hold() else {
+        let Some(_activity) = crate::Activity::take(&self.shared.activity) else {
             // Paused admission is transient: the pass never ran, so this is not
             // an answer about any round.
             return Ok(Lookup::NextTick);

@@ -120,9 +120,7 @@ pub(crate) async fn publish(
     request: PublishRequest,
 ) -> Result<Value, EventHubError> {
     validate_publish(&request)?;
-    let activity = shared
-        .activity
-        .take_hold()
+    let activity = crate::Activity::take(&shared.activity)
         .ok_or_else(|| EventHubError::new("service_reloading", "Process admission is paused"))?;
     let owner = ctx.instance();
     let declaration = shared
@@ -823,7 +821,7 @@ async fn reconcile_closed(shared: &Shared, deliveries: &[Delivery]) {
 /// subscriptions in one transaction, at most eight reads at a time (design
 /// §3.4). Any error keeps them.
 pub(crate) async fn reconcile(shared: Arc<Shared>) {
-    let Some(_activity) = shared.activity.take_hold() else {
+    let Some(_activity) = crate::Activity::take(&shared.activity) else {
         return;
     };
     let mut sessions: Vec<String> = Vec::new();

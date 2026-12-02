@@ -118,7 +118,7 @@ impl Shared {
         origin: crate::model::Origin,
         request: SubscribeRequest,
     ) -> Result<Value, EventHubError> {
-        let _activity = self.activity.take_hold().ok_or_else(|| {
+        let _activity = crate::Activity::take(&self.activity).ok_or_else(|| {
             EventHubError::new("service_reloading", "Process admission is paused")
         })?;
         crate::subscribe::subscribe(self, origin, request).await
@@ -128,7 +128,7 @@ impl Shared {
         &self,
         request: UnsubscribeRequest,
     ) -> Result<Value, EventHubError> {
-        let _activity = self.activity.take_hold().ok_or_else(|| {
+        let _activity = crate::Activity::take(&self.activity).ok_or_else(|| {
             EventHubError::new("service_reloading", "Process admission is paused")
         })?;
         crate::subscribe::unsubscribe(self, &request.subscription_id).await

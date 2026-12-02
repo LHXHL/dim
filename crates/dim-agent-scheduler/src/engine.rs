@@ -158,9 +158,7 @@ async fn record(
     window: String,
     missed: bool,
 ) -> Result<Option<Delivery>, SchedulerError> {
-    let activity = shared
-        .activity
-        .take_hold()
+    let activity = crate::Activity::take(&shared.activity)
         .ok_or_else(|| SchedulerError::new("service_reloading", "Process admission is paused"))?;
     let _settling = shared.settling.lock().await;
     let accepted = job.clone();
@@ -288,7 +286,7 @@ pub async fn accept(shared: Arc<Shared>, job_id: &str) -> Result<Delivery, Sched
 /// and otherwise one `missed` record covers the gap. An `at` job is disabled
 /// once its instant has passed.
 pub async fn tick(shared: &Arc<Shared>) -> Result<(), SchedulerError> {
-    let Some(_activity) = shared.activity.take_hold() else {
+    let Some(_activity) = crate::Activity::take(&shared.activity) else {
         return Ok(());
     };
     let cancel = CancellationToken::new();
@@ -568,7 +566,7 @@ fn stop_time_passed(run: &Delivery, now: Timestamp) -> bool {
 /// so the next pass retries.
 pub async fn prune(shared: Arc<Shared>) {
     {
-        let Some(_activity) = shared.activity.take_hold() else {
+        let Some(_activity) = crate::Activity::take(&shared.activity) else {
             shared
                 .retention
                 .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -774,7 +772,7 @@ async fn stop_at(shared: Arc<Shared>, run_id: String, session_id: String, deadli
         return;
     }
     loop {
-        let Some(_activity) = shared.activity.take_hold() else {
+        let Some(_activity) = crate::Activity::take(&shared.activity) else {
             if !shared.pause(std::time::Duration::from_secs(1)).await {
                 return;
             }
@@ -964,7 +962,7 @@ async fn settle_target_gone(
 /// attempt per pass; a record whose stored count is already at the bound
 /// settles `lost` without one (D21).
 pub async fn settle_delivering(shared: &Arc<Shared>) {
-    let Some(_activity) = shared.activity.take_hold() else {
+    let Some(_activity) = crate::Activity::take(&shared.activity) else {
         return;
     };
     let _pass = shared.settling.lock().await;

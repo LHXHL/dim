@@ -17,7 +17,27 @@ mod watch;
 pub mod testing;
 
 use dim_agent_runtime::{AgentBuilder, Names};
+use dim_app_server::ProcessActivity;
 use rutis::host::DynPlugin;
+use std::sync::Arc;
+
+/// Process admission for one operation, released when it ends. The face
+/// exposes ids; the operation's holder owns the settlement.
+pub(crate) struct Activity(Arc<ProcessActivity>, u64);
+
+impl Activity {
+    /// Takes admission for one operation; `None` when closing has begun, so
+    /// the caller must not accept it.
+    pub(crate) fn take(activity: &Arc<ProcessActivity>) -> Option<Self> {
+        Some(Self(activity.clone(), activity.hold()?))
+    }
+}
+
+impl Drop for Activity {
+    fn drop(&mut self) {
+        self.0.release(self.1);
+    }
+}
 
 pub use document::ScheduleDocument;
 pub use loops::{LOOPS_FILE, Loop, LoopState, Loops};

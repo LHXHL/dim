@@ -104,7 +104,7 @@ async fn an_idle_shutdown_is_refused_for_process_work_and_accepted_once_the_firs
     .await;
     let activity = captured.get().unwrap();
     let first = activity.hold().unwrap();
-    let second = activity.take_hold().unwrap();
+    let second = activity.hold().unwrap();
     let mut client = Client::new_version(&server, false, 3).await;
     assert_eq!(
         client.rpc("daemon.ping", json!({})).await["result"]["sessions"],
@@ -121,7 +121,7 @@ async fn an_idle_shutdown_is_refused_for_process_work_and_accepted_once_the_firs
         );
         assert_ok(&client.rpc("daemon.ping", json!({})).await);
     }
-    drop(second);
+    assert!(activity.release(second));
     let created = client.rpc("session.create", create(json!([]))).await;
     assert_ok(&created);
     let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
@@ -134,10 +134,7 @@ async fn an_idle_shutdown_is_refused_for_process_work_and_accepted_once_the_firs
     );
     assert_ok(&client.rpc("daemon.shutdown", json!({"ifIdle":true})).await);
     assert_eq!(server.join().await.unwrap(), ShutdownReason::Graceful);
-    assert!(
-        activity.take_hold().is_none(),
-        "completed shutdown stays closed"
-    );
+    assert!(activity.hold().is_none(), "completed shutdown stays closed");
 }
 
 /// The daemon an idle shutdown would disturb is counted and kept: another

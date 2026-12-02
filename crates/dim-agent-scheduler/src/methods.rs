@@ -37,7 +37,7 @@ const DEFAULT_HISTORY_LIMIT: u32 = 20;
 const MAX_HISTORY_LIMIT: u32 = 50;
 
 pub(crate) type DeliveryHolds =
-    Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<dim_app_server::ProcessHold>>>>;
+    Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<crate::Activity>>>>;
 
 /// Process owner of the `schedule` namespace.
 pub struct SchedulerPlugin {
@@ -104,7 +104,7 @@ impl DynPlugin for SchedulerPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let activity = ctx.require_at(&self.activity)?;
-            let startup = Arc::new(activity.take_hold().ok_or_else(|| {
+            let startup = Arc::new(crate::Activity::take(&activity).ok_or_else(|| {
                 rutis::Error::from(rutis::host::ErrorKind::PluginFailed(
                     "Process admission is paused".into(),
                 ))
@@ -1254,7 +1254,7 @@ impl ScheduleJobs {
         caller: Caller,
     ) -> Result<JobReply, SchedulerError> {
         let shared = &*self.shared;
-        let _activity = shared.activity.take_hold().ok_or_else(|| {
+        let _activity = crate::Activity::take(&shared.activity).ok_or_else(|| {
             SchedulerError::new("service_reloading", "Process admission is paused")
         })?;
         let cancel = CancellationToken::new();

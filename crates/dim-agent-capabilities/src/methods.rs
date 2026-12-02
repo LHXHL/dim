@@ -1013,9 +1013,38 @@ impl MethodTable {
         Ok(())
     }
 
+    /// Dispatches one call of `name` through the namespace that holds it. A
+    /// registered namespace admits the call; a withdrawn one asks `withdrawn`
+    /// about the row that registered it before reading the table again, which
+    /// is where a reloading row is told apart from an unavailable one; a name
+    /// no namespace held is `unknown_method`. The lookup, the admission and
+    /// the answer for a withdrawn namespace are one operation of this table.
+    pub fn call(
+        &self,
+        name: String,
+        params: Value,
+        site: Option<CallSite>,
+        entry_stopping: CancellationToken,
+        progress: impl Fn(Value) + Send + Sync + 'static,
+        withdrawn: impl Fn(Option<&str>) -> Result<(), RpcError>,
+    ) -> Result<Accepted, RpcError> {
+        let provider = match self.owner(&name) {
+            Owner::Active(provider) => provider,
+            Owner::Left { row } => {
+                withdrawn(row.as_deref())?;
+                match self.owner(&name) {
+                    Owner::Active(provider) => provider,
+                    _ => return Err(RpcError::unknown_method()),
+                }
+            }
+            Owner::None => return Err(RpcError::unknown_method()),
+        };
+        provider.accept(name, params, site, entry_stopping, progress)
+    }
+
     /// The owner of `name`: the longest registered or withdrawn namespace
     /// that holds it. A name outside the declaration grammar has none.
-    pub fn owner(&self, name: &str) -> Owner {
+    fn owner(&self, name: &str) -> Owner {
         if !valid_name(name) {
             return Owner::None;
         }
@@ -1040,14 +1069,6 @@ impl MethodTable {
             (Some(entry), None) => Owner::Active(entry.value.provider.clone()),
             (_, Some((_, row))) => Owner::Left { row },
             (None, None) => Owner::None,
-        }
-    }
-
-    /// The provider of `name` registered now, if any.
-    pub fn provider(&self, name: &str) -> Option<Arc<MethodProvider>> {
-        match self.owner(name) {
-            Owner::Active(provider) => Some(provider),
-            Owner::Left { .. } | Owner::None => None,
         }
     }
 
@@ -1099,51 +1120,42 @@ impl MethodTable {
 }
 
 /// `register(namespace, declarations, call)` for other languages: the
-/// registration belongs to the calling row.
-pub struct ForeignMethods(pub Arc<MethodTable>);
-impl HostDispatch for ForeignMethods {
-    fn methods(&self) -> Option<serde_json::Value> {
-        Some(json!({ "register": "async" }))
+/// registration belongs to the calling row. The tables that own a namespace
+/// set expose this operation themselves, so no second type exposes it.
+pub fn register_foreign(table: &MethodTable, args: BridgeValue) -> Reply {
+    let caller = rutis_bridge::session::caller_row()
+        .map(|row| row.ctx().clone())
+        .ok_or_else(|| {
+            BridgeError::value(
+                "register needs the calling row's context: only a row of a language runtime can call it",
+            )
+        })?;
+    let mut args = match args {
+        BridgeValue::Undefined => Vec::new(),
+        args => args.list()?,
+    };
+    if args.len() > 3 {
+        return Err(BridgeError::value(format!(
+            "expected at most 3 arguments, received {}",
+            args.len()
+        )));
     }
-    fn invoke(&self, method: &str, args: BridgeValue) -> Reply {
-        if method != "register" {
-            return Err(BridgeError::value(format!("no method {method}")));
-        }
-        let caller = rutis_bridge::session::caller_row()
-            .map(|row| row.ctx().clone())
-            .ok_or_else(|| {
-                BridgeError::value(
-                    "register needs the calling row's context: only a row of a language runtime can call it",
-                )
-            })?;
-        let mut args = match args {
-            BridgeValue::Undefined => Vec::new(),
-            args => args.list()?,
-        };
-        if args.len() > 3 {
-            return Err(BridgeError::value(format!(
-                "expected at most 3 arguments, received {}",
-                args.len()
-            )));
-        }
-        args.resize(3, BridgeValue::Undefined);
-        let mut args = args.into_iter();
-        let namespace: String = rutis_bridge::session::decode_value(args.next().expect("three"))?;
-        let declarations = args.next().expect("three").json()?;
-        let Some(BridgeValue::Reference(call)) = args.next().filter(
-            |call| matches!(call, BridgeValue::Reference(reference) if reference.is_function()),
-        ) else {
-            return Err(BridgeError::value(
-                "register needs a namespace, its declarations and its call function",
-            ));
-        };
-        let registered = self
-            .0
-            .register_foreign(&caller, &namespace, declarations, call)
-            .map(|()| BridgeValue::Undefined)
-            .map_err(|error| BridgeError::value(error.to_string()));
-        Ok(BridgeValue::future(async move { registered }))
-    }
+    args.resize(3, BridgeValue::Undefined);
+    let mut args = args.into_iter();
+    let namespace: String = rutis_bridge::session::decode_value(args.next().expect("three"))?;
+    let declarations = args.next().expect("three").json()?;
+    let Some(BridgeValue::Reference(call)) = args.next().filter(
+        |call| matches!(call, BridgeValue::Reference(reference) if reference.is_function()),
+    ) else {
+        return Err(BridgeError::value(
+            "register needs a namespace, its declarations and its call function",
+        ));
+    };
+    let registered = table
+        .register_foreign(&caller, &namespace, declarations, call)
+        .map(|()| BridgeValue::Undefined)
+        .map_err(|error| BridgeError::value(error.to_string()));
+    Ok(BridgeValue::future(async move { registered }))
 }
 
 /// One declared method as the reservation question reads it: the name, whether
@@ -1187,12 +1199,6 @@ impl ReservedMethods {
     pub fn new(check: Check) -> Self {
         Self(check)
     }
-
-    /// The check a [`MethodTable`] consults for the Session's own
-    /// registrations.
-    pub(crate) fn check_type(&self) -> Check {
-        self.0.clone()
-    }
 }
 
 #[rutis::service]
@@ -1230,6 +1236,18 @@ impl std::ops::Deref for SessionMethods {
     }
 }
 
+impl HostDispatch for SessionMethods {
+    fn methods(&self) -> Option<serde_json::Value> {
+        Some(json!({ "register": "async" }))
+    }
+    fn invoke(&self, method: &str, args: BridgeValue) -> Reply {
+        if method != "register" {
+            return Err(BridgeError::value(format!("no method {method}")));
+        }
+        register_foreign(&self.0, args)
+    }
+}
+
 /// Session part: the Session's method table, at its native key and, for
 /// other languages, at its dispatcher key.
 pub struct SessionMethodsPlugin {
@@ -1262,18 +1280,40 @@ impl DynPlugin for SessionMethodsPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let check: Check = match &self.reserved {
-                Some(reserved) => ctx.require_at(reserved)?.check_type(),
+                Some(reserved) => {
+                    let reserved = ctx.require_at(reserved)?;
+                    Arc::new(move |namespace, declarations| {
+                        reserved
+                            .check(ReservedMethodsRequest {
+                                namespace: namespace.to_owned(),
+                                declarations: declarations
+                                    .iter()
+                                    .map(|decl| ReservedMethod {
+                                        name: decl.name.clone(),
+                                        mutating: decl.mutating,
+                                        notifications: decl.notifications.clone(),
+                                    })
+                                    .collect(),
+                            })
+                            .map_err(|error| {
+                                rutis::Error::from(ErrorKind::PluginFailed(
+                                    error.to_string().into(),
+                                ))
+                            })
+                    })
+                }
                 None => Arc::new(|_, _| Ok(())),
             };
             let table = Arc::new(MethodTable::new(check));
+            let methods = Arc::new(SessionMethods(table));
             ctx.provide_at::<dyn HostDispatch>(
                 host_key_in(
                     &dim_agent_runtime::names::name_of::<SessionMethods>(),
                     self.session,
                 ),
-                Arc::new(ForeignMethods(table.clone())),
+                methods.clone(),
             )?;
-            ctx.provide_at(self.table.clone(), Arc::new(SessionMethods(table)))?;
+            ctx.provide_at(self.table.clone(), methods)?;
             Ok(Effect::Done)
         })
     }
