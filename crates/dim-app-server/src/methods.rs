@@ -4,8 +4,8 @@
 //! depends on no provider, so a provider that is reloading, Pending or Failed
 //! affects only its own namespace. Accepted calls belong to their provider.
 use dim_agent_capabilities::methods::{
-    Accepted, CallSite, Check, MethodDecl, MethodTable, Owner, ReservedMethods,
-    ReservedMethodsRequest, RpcError, SessionMethods, valid_name, within,
+    Accepted, CallSite, Check, MethodDecl, MethodTable, ReservedMethods, ReservedMethodsRequest,
+    RpcError, SessionMethods, valid_name, within,
 };
 use dim_agent_runtime::Session;
 use rutis::Ctx;
@@ -157,7 +157,7 @@ impl rutis::Plugin for ManagementMethodsPlugin {
         let table = Arc::new(MethodTable::new(ManagementMethods::check()));
         let methods = Arc::new(ManagementMethods {
             table: table.clone(),
-            loader: ctx.require_at(&self.loader)?,
+            loader: (*ctx.require_at(&self.loader)?).clone(),
         });
         ctx.provide_at(
             rutis_bridge::session::host_key(
