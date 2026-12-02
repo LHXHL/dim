@@ -3516,11 +3516,20 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
     );
     let (action, id, release) = guard("the source loads", events.recv()).await.unwrap();
     assert_eq!((action.as_str(), id.as_str()), ("load", "abandoned"));
+    let named = |snapshot: &serde_json::Value| -> Vec<String> {
+        snapshot["result"]["initial"]["sources"]
+            .as_array()
+            .expect("the initial sources")
+            .iter()
+            .map(|target| target["source"].as_str().expect("a source name").to_owned())
+            .collect()
+    };
+    let snapshot = client
+        .rpc("session.promptfixture.snapshot", json!({"sessionId":first}))
+        .await;
     assert_eq!(
-        client
-            .rpc("session.promptfixture.snapshot", json!({"sessionId":first}))
-            .await["result"]["names"],
-        json!(["dim/skills/instructions", "dim/skills/list", "fixture"])
+        named(&snapshot),
+        ["dim/skills/instructions", "dim/skills/list", "fixture"]
     );
     assert!(
         events.try_recv().is_err(),
@@ -3572,7 +3581,10 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
     }
     let pending = tokio::spawn(async move {
         native
-            .load(held("withdrawn"), CancellationToken::new())
+            .load(
+                held("withdrawn"),
+                dim_agent_capabilities::host::cancelled_fn(CancellationToken::new()),
+            )
             .await
     });
     let (action, id, release) = guard("the source loads", events.recv()).await.unwrap();
@@ -3585,15 +3597,15 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
         .rpc("session.promptfixture.snapshot", json!({"sessionId":first}))
         .await;
     assert_eq!(
-        withdrawn["result"]["names"],
-        json!(["dim/skills/instructions", "dim/skills/list"])
+        named(&withdrawn),
+        ["dim/skills/instructions", "dim/skills/list"]
     );
     assert_eq!(
         serde_json::from_value::<Option<dim_agent_runtime::ConfigureUpdate>>(
             withdrawn["result"]["initial"].clone()
         )
         .unwrap(),
-        initial.get()
+        native.initial()
     );
     assert!(
         !withdrawn["result"]["initial"]["sources"]

@@ -18,8 +18,7 @@ The publisher receives explicit adopted state instead of rebuilding history.
 | Service | Purpose |
 | --- | --- |
 | `B:ConfigurationPublisher` | Atomically publish configuration and final input content. |
-| `S:promptSources` | Load named prompt sources. |
-| `S:promptSources.initial` | Initial source/model selection. |
+| `S:promptSources` | Load named prompt sources, and the initial source/model selection (`initial`). |
 | `B:BranchLifecycle` | This branch\'s phase, and its `session_id`/`branch_id` for Rust-only reads.
 | `B:BranchOpening` | Queue the initial adoption receipt the opening waits for. |
 | `B:BranchLifecycle` | This branch\'s phase, and its `session_id`/`branch_id` for Rust-only reads.
