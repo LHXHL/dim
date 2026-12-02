@@ -336,6 +336,9 @@ export function WorkspaceApp() {
   const selected = active === undefined ? undefined : sessions.byId.get(active)
   const selectedTitle = active === undefined ? undefined : selected ? titleFor(selected) : openedMembers.get(active)?.title ?? titleFor(undefined)
   const conversationSummary = conversation.kind === "session" ? sessions.byId.get(conversation.id) : undefined
+  const memberParentId = (conversationSummary?.origin === "internal" ? conversationSummary.parentSessionId : undefined)
+    ?? (conversation.kind === "session" ? openedMembers.get(conversation.id)?.parentId : undefined)
+  const sessionReadOnly = conversationSummary === undefined || conversationSummary.origin === "internal" || memberParentId !== undefined
   useEffect(() => {
     document.title = settingsOpen ? `${text("Settings", "设置")} — Dim` : active === undefined ? "Dim" : `${selectedTitle} — Dim`
   }, [active, selectedTitle, settingsOpen, locale])
@@ -364,7 +367,7 @@ export function WorkspaceApp() {
     retryBranches: (id: string) => { if (phase === "connected") void discoverBranches(id) },
     openBranch,
     createBranch: (sessionId: string, branchId: string) => {
-      if (active !== sessionId || phase !== "connected" || !connection.supports("session.branch_create")) return undefined
+      if (active !== sessionId || sessionReadOnly || phase !== "connected" || !connection.supports("session.branch_create")) return undefined
       const session = chat.views[sessionId]
       const branch = branchId === session?.defaultBranchId ? session : session?.branches[branchId]
       const cut = branch?.lastTurnEnd
@@ -482,8 +485,8 @@ export function WorkspaceApp() {
             <Button variant="secondary" onPress={() => select(undefined)}>Open a new session</Button>
           </section>}
           {conversation.kind === "session" && <SessionPane key={conversation.id} id={conversation.id} active={!settingsOpen} branch={conversation.branchId}
-            memberParentId={(conversationSummary?.origin === "internal" ? conversationSummary.parentSessionId : undefined)
-              ?? openedMembers.get(conversation.id)?.parentId}
+            readOnly={sessionReadOnly} memberParentId={memberParentId}
+            sessionDirectoryError={conversationSummary === undefined && memberParentId === undefined ? directoryError : ""}
             connected={phase === "connected"} openSession={select}
             openMember={(memberId, title) => openDelegatedMember(memberId, title, conversation.id)}
             openBranch={(branchId) => {
@@ -498,7 +501,7 @@ export function WorkspaceApp() {
             }} />}
         </div>
       </main>
-      {newBranch && <ConversationActionDialog action={{ kind: "branch", cut: newBranch.cut, text: "" }}
+      {newBranch && active === newBranch.sessionId && !sessionReadOnly && <ConversationActionDialog action={{ kind: "branch", cut: newBranch.cut, text: "" }}
         close={() => setNewBranch(undefined)} run={async (action, prompt) => {
           const id = await chat.createLine(newBranch.sessionId, newBranch.branchId, action.cut, prompt)
           openBranch(newBranch.sessionId, id)
@@ -519,11 +522,13 @@ function ParentSessionLink({ id, title, open }: { id: string; title: string; ope
   }}>{text(`Parent · ${title}`, `父会话 · ${title}`)}</a>
 }
 
-function SessionPane({ id, active, branch, memberParentId, connected, openSession, openMember, openBranch, newSession, scheduled, openSettings }: {
+function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDirectoryError, connected, openSession, openMember, openBranch, newSession, scheduled, openSettings }: {
   id: string
   active: boolean
   branch?: string
+  readOnly: boolean
   memberParentId?: string
+  sessionDirectoryError: string
   connected: boolean
   openSession: (id: string) => void
   openMember: (id: string, title: string) => void
@@ -547,13 +552,9 @@ function SessionPane({ id, active, branch, memberParentId, connected, openSessio
   const selected = useStoreValue(readExtensionSelection)
   const width = useStoreValue(readDetailWidth)
   const extensionTrigger = useRef<HTMLButtonElement>(null)
-  // The directory the sidebar shows leaves members out, so the whole one says
-  // what this Session is: a delegated member reads its Session as read-only.
-  const summary = useStoreValue(useCallback(() => sessions.byId.get(id), [id]))
-  const memberReadOnly = memberParentId !== undefined || summary?.origin === "internal"
   const locale = useStoreValue(readLocale)
-  const textForMember = locale === "zh-CN" ? "只读" : "Read-only"
-  const showExtension = active && selected !== undefined && !memberReadOnly
+  const text = (en: string, zh: string) => locale === "zh-CN" ? zh : en
+  const showExtension = active && selected !== undefined && !readOnly
   const extension = directory?.extensions.find(({ pluginName }) => pluginName === selected?.pluginName)
   const panel = extension?.panels.find(({ id }) => id === selected?.panelId)
   const center = branch ?? view?.defaultBranchId ?? ROOT_BRANCH_ID
@@ -567,7 +568,7 @@ function SessionPane({ id, active, branch, memberParentId, connected, openSessio
     setVisited((previous) => previous.has(center) ? previous : new Set([...previous, center]))
   }, [id, active, center, centerExists, view?.defaultBranchId])
 
-  const hasExtensions = !memberReadOnly && (directory?.extensions.some(({ panels }) => panels.length > 0) || directory?.errors.length || directoryError || showExtension)
+  const hasExtensions = !readOnly && (directory?.extensions.some(({ panels }) => panels.length > 0) || directory?.errors.length || directoryError || showExtension)
   const hasDelegations = view?.methods.includes("session.collaboration.pending") && view.methods.includes("session.collaboration.finished")
   return <div className="rw-session" data-active={active} data-extension={showExtension} inert={!active}
     style={showExtension ? { "--rw-extension-width": `${width}px` } as CSSProperties : undefined}>
@@ -576,9 +577,14 @@ function SessionPane({ id, active, branch, memberParentId, connected, openSessio
           <div className="rw-conversation">
             <header className="rw-session-heading">
               {centerName && <p className="rw-centered-line" title={centerName}><GitBranch size={15} /> <span>{centerName}</span></p>}
-              {(parent || memberReadOnly || hasExtensions || hasDelegations) && <div className="rw-conversation-header rw-conversation-tools">
+              {(parent || readOnly || hasExtensions || hasDelegations) && <div className="rw-conversation-header rw-conversation-tools">
                 {parent && <ParentSessionLink {...parent} open={openSession} />}
-                {memberReadOnly && <span className="rw-muted rw-member-readonly">{textForMember}</span>}
+                {readOnly && <span className="rw-muted rw-member-readonly">{text("Read-only", "只读")}</span>}
+                {sessionDirectoryError && <span className="rw-extension-error">
+                  <small className="rw-error" role="alert">{text("Could not load the session directory", "无法加载会话目录")}: {sessionDirectoryError}</small>
+                  <Button size="sm" variant="tertiary" isDisabled={!connected}
+                    onPress={() => { void sessions.refresh() }}>{text("Retry session directory", "重试加载会话目录")}</Button>
+                </span>}
                 {hasExtensions && <ExtensionMenu sessionId={id} directory={directory} directoryError={directoryError} connected={connected} active={active} trigger={extensionTrigger}
                   select={(value) => {
                     ui.extension = value
@@ -590,8 +596,14 @@ function SessionPane({ id, active, branch, memberParentId, connected, openSessio
               </div>}
             </header>
             <div className="rw-conversation-slot" ref={setCenterSlot}>
-              {!centerExists && view.status === "ready" && <p className="rw-branch-unavailable" role="status">
-                This branch is unavailable. <button type="button" onClick={() => openSession(id)}>Return to conversation</button>
+              {!centerExists && <p className="rw-branch-unavailable">
+                {view.status === "failed" ? <>
+                  <span className="rw-error" role="alert">{view.error}</span>
+                  <button type="button" disabled={!connected} onClick={() => chat.retryCentre(id)}>{text("Retry loading line", "重试加载分支")}</button>
+                </> : view.status === "ready" ? <>
+                  <span role="status">{text("This branch is unavailable.", "此分支不可用。")}</span>
+                  <button type="button" onClick={() => openSession(id)}>{text("Return to conversation", "返回会话")}</button>
+                </> : <span role="status">{text("Loading conversation…", "正在加载会话……")}</span>}
               </p>}
             </div>
           </div>
@@ -605,7 +617,7 @@ function SessionPane({ id, active, branch, memberParentId, connected, openSessio
           {[...conversations].map((branchId) => {
             const slot = branchId === center ? centerSlot : null
             return <ConversationSurface key={branchId} slot={slot}>
-              <BranchConversation session={view} branchId={branchId} memberReadOnly={memberReadOnly} slot={slot} active={active && branchId === center}
+              <BranchConversation session={view} branchId={branchId} sessionReadOnly={readOnly} slot={slot} active={active && branchId === center}
                 connected={connected} openLine={openBranch} openSession={openSession} newSession={newSession} scheduled={scheduled}
                 openSettings={openSettings} />
             </ConversationSurface>
@@ -632,11 +644,11 @@ function ConversationSurface({ slot, children }: { slot: HTMLDivElement | null; 
 
 type ConversationAction = { kind: "fork" | "branch"; cut: number; text: string; onApply?: () => void }
 
-function BranchConversation({ session, branchId, active, memberReadOnly, slot, connected, openLine, openSession, newSession, scheduled, openSettings }: {
+function BranchConversation({ session, branchId, active, sessionReadOnly, slot, connected, openLine, openSession, newSession, scheduled, openSettings }: {
   session: SessionView
   branchId: string
   active: boolean
-  memberReadOnly: boolean
+  sessionReadOnly: boolean
   slot: HTMLDivElement | null
   connected: boolean
   openLine: (id: string) => void
@@ -649,11 +661,14 @@ function BranchConversation({ session, branchId, active, memberReadOnly, slot, c
   const [action, setAction] = useState<ConversationAction>()
   const isDefault = branchId === session.defaultBranchId
   const branch = isDefault ? session : session.branches[branchId]
+  const loading = branch === undefined || branch.status === "loading"
+  const centreFailed = loading && session.status === "failed"
+  const failed = centreFailed || branch?.status === "failed"
   const state = session.lines.find((line) => line.id === branchId)?.state.kind
   const readOnly = state === "creation-failed" || state === "ending" || state?.startsWith("ended") === true
   const ready = connected && branch?.status === "ready"
   const pending = session.approvals.some((entry) => entry.branchId === branchId) || session.questions.some((entry) => entry.branchId === branchId)
-  const canCompose = ready && !readOnly && !memberReadOnly && !pending
+  const canCompose = ready && !readOnly && !sessionReadOnly && !pending
   const canBranch = canCompose && (branchId === ROOT_BRANCH_ID || branchId === session.defaultBranchId) && connection.supports("session.branch_create")
   const forkCut = branch?.lastTurnEnd
 
@@ -674,18 +689,18 @@ function BranchConversation({ session, branchId, active, memberReadOnly, slot, c
       quote: canCompose ? (text) => composer.current?.quote(text) : undefined,
       branch: canBranch
         ? (row) => setAction({ kind: "branch", cut: row.cut, text: row.text }) : undefined,
-      fork: ready && !memberReadOnly && branchId === ROOT_BRANCH_ID && connection.supports("session.fork") ? (row) => setAction({ kind: "fork", cut: row.cut, text: row.text }) : undefined,
+      fork: ready && !sessionReadOnly && branchId === ROOT_BRANCH_ID && connection.supports("session.fork") ? (row) => setAction({ kind: "fork", cut: row.cut, text: row.text }) : undefined,
     }}
     loadEarlier={() => chat.loadEarlier(session.sessionId, branchId)}>
-    {(branch === undefined || branch.status === "loading") && <p role="status">Loading conversation…</p>}
-    {branch?.status === "failed" && <>
-      <p className="rw-error" role="alert">{branch.error}</p>
+    {loading && !failed && <p role="status">Loading conversation…</p>}
+    {failed && <>
+      <p className="rw-error" role="alert">{centreFailed ? session.error : branch?.error}</p>
       <Button size="sm" variant="tertiary" isDisabled={!connected}
-        onPress={() => isDefault ? chat.retryCentre(session.sessionId) : chat.retryLine(session.sessionId, branchId)}>
+        onPress={() => isDefault || centreFailed ? chat.retryCentre(session.sessionId) : chat.retryLine(session.sessionId, branchId)}>
         Retry loading line
       </Button>
     </>}
-    {!memberReadOnly && <Composer ref={composer} session={session} branchId={branchId} connected={connected} readOnly={readOnly} actions={{
+    {!sessionReadOnly && <Composer ref={composer} session={session} branchId={branchId} connected={connected} readOnly={readOnly} actions={{
       newSession, scheduled,
       branch: canBranch ? async (words) => {
         if (branch?.lastTurnEnd === undefined) throw new Error(translate("lines.noFinishedTurn"))
@@ -697,7 +712,7 @@ function BranchConversation({ session, branchId, active, memberReadOnly, slot, c
       settings: openSettings,
     }} />}
   </Timeline>
-  {active && !memberReadOnly && action && <ConversationActionDialog action={action} close={() => setAction(undefined)} run={perform} />}
+  {active && !sessionReadOnly && action && <ConversationActionDialog action={action} close={() => setAction(undefined)} run={perform} />}
   </>
 }
 

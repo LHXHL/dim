@@ -514,6 +514,38 @@ test("a retry loads the side lines an earlier sync left waiting", async t => {
   assert.equal(chat.views.session.branches.worker.status, "ready", "the retry loads the side line the earlier sync queued")
 })
 
+test("reconnecting lets a side read settle but does not start the next queued line until the centre loads", async t => {
+  const oldWorker = deferred()
+  const newRoot = deferred()
+  const started = []
+  let reconnecting = false
+  const workers = ["worker", "other"].map(branchId => ({ branchId, parentBranchId: "main", branchPoint: 0, head: 1, state: "open" }))
+  const chat = session(t, ({ branchId }) => {
+    started.push(branchId)
+    if (branchId === "worker" && !reconnecting) return oldWorker.promise
+    if (branchId === "main" && reconnecting) return newRoot.promise
+    return page([input(1, `${branchId} on the new connection`)], 1)
+  }, {
+    "session.branches": () => ({ branches: workers, defaultBranchId: "main" }),
+  })
+  await until(() => chat.views.session.status === "ready")
+  chat.ensureLine("session", "worker")
+  chat.ensureLine("session", "other")
+  reconnecting = true
+  const reconnect = chat.resync()
+  assert.deepEqual(started, ["main", "worker"], "the previous side read still owns the history window")
+  oldWorker.reject(new ConnectionLost("the old connection closed"))
+  await until(() => started.length >= 3)
+  assert.deepEqual(started, ["main", "worker", "main"], "the queued side line yields to the centre read")
+  newRoot.resolve(page([input(1, "main on the new connection")], 1))
+  await reconnect
+  await until(() => workers.every(({ branchId }) => chat.views.session.branches[branchId]?.status === "ready"))
+  assert.deepEqual(chat.views.session.rows.map(row => row.text), ["main on the new connection"])
+  for (const { branchId } of workers) {
+    assert.deepEqual(chat.views.session.branches[branchId].rows.map(row => row.text), [`${branchId} on the new connection`])
+  }
+})
+
 test("committed default-line notifications switch the transcript after the replacement is read", { timeout: 5000 }, async t => {
   const rootWindow = deferred()
   const rootRequested = deferred()
@@ -720,6 +752,24 @@ test("panel activity includes stopping siblings and excludes ended branches", as
   receive(chat, "main", event(2, { kind: "branch-ended", branchId: "worker", source: { kind: "host", operationId: "end" } }))
   await flush()
   assert.equal(chat.views.session.sessionRunning, false)
+})
+
+test("reconnect replaces the sidebar's running markers with the lines' fresh turn states", async t => {
+  const workers = ["worker", "other"].map(branchId => ({ branchId, parentBranchId: "main", branchPoint: 0, head: 1, state: "open" }))
+  let active = "worker"
+  const chat = session(t, () => page([], 1), {
+    "session.branches": () => ({ branches: workers, defaultBranchId: "main" }),
+    "session.turn.get": params => ({ ...params, turn: { sequence: 1, ended: params.branchId !== active }, output: undefined }),
+  })
+  const states = () => chat.views.session.lines.filter(line => line.id !== "main").map(line => [line.id, line.state.kind])
+  await until(() => chat.views.session.status === "ready")
+  for (const { branchId } of workers) chat.ensureLine("session", branchId)
+  await until(() => chat.views.session.branches.other?.status === "ready")
+  assert.deepEqual(states(), [["worker", "working"], ["other", "waiting"]])
+  active = "other"
+  await chat.resync()
+  await until(() => chat.views.session.branches.other?.status === "ready")
+  assert.deepEqual(states(), [["worker", "waiting"], ["other", "working"]])
 })
 
 test("initial reads stop at four raw pages, preserve invisible cursors and load earlier only on request", async t => {
@@ -1074,28 +1124,53 @@ test("the root opens as its own line while another line is the centre", async t 
   assert.deepEqual(chat.views.session.questions.map(ask => [ask.branchId, ask.requestId]), [["main", "req-main"]], "the root's pending question is restored for its own line")
 })
 
-test("a resync that discovers a moved default shows its pending question once", async t => {
+for (const movedRemotely of [false, true]) test(`the former default keeps its transcript and questions after a ${movedRemotely ? "remote" : "local"} move`, async t => {
   let defaultId = "main"
-  const chat = session(t, params => params.branchId === "worker"
-    ? page([input(1, "on the line")], 1)
-    : page([input(1, "on the root")], 1), {
-    "session.branches": () => ({ branches: [{ branchId: "worker", parentBranchId: "main", branchPoint: 0, head: 1, state: "open" }], defaultBranchId: defaultId }),
+  let rootHead = 1
+  let rootReads = 0
+  const chat = session(t, ({ branchId }) => {
+    if (branchId === "worker") return page([input(1, "on the line")], 1)
+    rootReads++
+    const events = [input(1, "on the root")]
+    if (rootHead > 1) events.push(input(rootHead, "during the disconnect"))
+    return page(events, rootHead)
+  }, {
+    "session.branches": () => ({ defaultBranchId: defaultId, branches: [
+      { branchId: "main", head: rootHead, state: "open" },
+      { branchId: "worker", parentBranchId: "main", branchPoint: 0, head: 1, state: "open" },
+    ] }),
+    "session.branch_set_default": ({ branchId }) => { defaultId = branchId; return branchId },
     "session.question.pending": params => ({
       branchId: params.branchId,
       through: params.through,
-      asks: params.branchId === "worker" ? [{ requestId: "req-1", callId: "call-1", questions: [{ id: "q-1", question: "Which?", options: [{ label: "Yes" }, { label: "No" }], multiSelect: false, allowCustom: false }] }] : [],
+      asks: [{ requestId: `${params.branchId}-${params.through}`, callId: "call-1", questions: [{ id: "q-1", question: "Which?", options: [{ label: "Yes" }, { label: "No" }], multiSelect: false, allowCustom: false }] }],
       next: null,
     }),
   })
-  await flush()
-  chat.ensureLine("session", "worker")
-  await flush()
-  assert.equal(chat.views.session.questions.filter(ask => ask.branchId === "worker").length, 1, "the opened line holds its question once")
-  defaultId = "worker"
+  const questionIds = () => chat.views.session.questions.map(ask => ask.requestId).sort()
+  await until(() => chat.views.session.status === "ready")
+  if (movedRemotely) {
+    chat.ensureLine("session", "worker")
+    await until(() => chat.views.session.branches.worker?.status === "ready")
+    defaultId = "worker"
+  } else {
+    await chat.setDefaultBranch("session", "worker")
+    assert.equal(chat.views.session.defaultBranchId, "worker")
+    assert.equal(chat.views.session.branches.main?.status, "ready", "the former default is still an opened line")
+    assert.deepEqual(chat.views.session.branches.main.rows.map(row => row.text), ["on the root"])
+    assert.deepEqual(questionIds(), ["main-1", "worker-1"])
+    receive(chat, "main", input(2, "live on the former default"))
+    await until(() => chat.views.session.branches.main.rows.length === 2)
+    assert.deepEqual(chat.views.session.branches.main.rows.map(row => row.text), ["on the root", "live on the former default"])
+    assert.equal(rootReads, 1, "the retained transcript keeps consuming without another history request")
+  }
+
+  rootHead = 3
   await chat.resync()
-  await flush()
+  await until(() => chat.views.session.branches.main?.status === "ready")
   assert.equal(chat.views.session.defaultBranchId, "worker")
-  assert.equal(chat.views.session.questions.filter(ask => ask.branchId === "worker").length, 1, "the newly centred line's question appears once")
+  assert.deepEqual(chat.views.session.branches.main.rows.map(row => row.text), ["on the root", "during the disconnect"])
+  assert.deepEqual(questionIds(), ["main-3", "worker-1"], "both lines show the questions at their own restored cutoff once")
 })
 
 test("a reconnect whose goal read fails keeps an approval it queued", async t => {
