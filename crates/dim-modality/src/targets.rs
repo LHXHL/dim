@@ -1,7 +1,7 @@
 use crate::{OcrLookup, Reason, catalog_category, engine::Shared, evaluate};
+use dim_agent_capabilities::host::{CancelledFn, call_until_cancelled};
 use dim_agent_capabilities::methods::RpcError;
 use dim_agent_types::ModelId;
-use rutis_bridge::session::{Error as BridgeError, HostDispatch, Reply, Value, arg};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -65,7 +65,7 @@ impl ModalityTargets {
     /// Resolves from current Settings and Provider reads without creating a task
     /// or resolving a credential. An unavailable default never selects another
     /// model. Cancelling or dropping this read releases only this call's work.
-    pub async fn resolve(
+    async fn resolve_inner(
         &self,
         request: TargetRequest,
         cancel: CancellationToken,
@@ -144,42 +144,22 @@ impl ModalityTargets {
     }
 }
 
-impl HostDispatch for ModalityTargets {
-    fn methods(&self) -> Option<serde_json::Value> {
-        Some(serde_json::json!({"resolve": "async"}))
-    }
-
-    fn invoke(&self, method: &str, args: Value) -> Reply {
-        if method != "resolve" {
-            return Err(BridgeError::value(format!(
-                "unknown modalityTargets method {method}"
-            )));
-        }
-        let invalid = |message: String| {
-            rutis_bridge::exports::failure("modalityTargets", "invalid_params", message, None)
-        };
-        let args = args.list().map_err(|error| invalid(error.to_string()))?;
-        let [request] = args.as_slice() else {
-            return Err(invalid("resolve expects one request object".into()));
-        };
-        let request: TargetRequest = serde_json::from_value(
-            request
-                .clone()
-                .json()
-                .map_err(|error| invalid(error.to_string()))?,
+#[rutis::service(name = "modalityTargets")]
+impl ModalityTargets {
+    /// The current target for one operation, or the snapshot's reasons it
+    /// cannot be used. The caller's `cancelled` ends this read's work.
+    pub async fn resolve(
+        &self,
+        request: TargetRequest,
+        cancelled: CancelledFn,
+    ) -> Result<TargetReply, TargetError> {
+        let cancel = CancellationToken::new();
+        let _dropped = cancel.clone().drop_guard();
+        call_until_cancelled(
+            cancelled,
+            cancel.clone(),
+            self.resolve_inner(request, cancel),
         )
-        .map_err(|error| invalid(error.to_string()))?;
-        let targets = self.clone();
-        Ok(Value::cancellable_future(async move {
-            match targets.resolve(request, CancellationToken::new()).await {
-                Ok(reply) => arg(&reply),
-                Err(error) => Err(rutis_bridge::exports::failure(
-                    "modalityTargets",
-                    &error.code,
-                    error.message,
-                    None,
-                )),
-            }
-        }))
+        .await
     }
 }

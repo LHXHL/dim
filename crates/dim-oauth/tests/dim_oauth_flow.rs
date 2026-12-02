@@ -211,33 +211,23 @@ async fn title_call(
     root: &Ctx,
     provider: &str,
     cancel: CancellationToken,
-) -> dim_session_title::GenerateTitleReply {
-    use rutis_bridge::session::{Value as V, host_key, settle};
-    let service = root
-        .get_at(&host_key(dim_session_title::GENERATOR))
-        .unwrap();
-    let callback = V::callback(move |_| {
-        let cancel = cancel.clone();
-        Ok(V::cancellable_future(async move {
-            cancel.cancelled().await;
-            Ok(V::Undefined)
-        }))
-    });
-    let call = service
-        .invoke(
-            "generate",
-            V::List(vec![
-                json!({"providerId":provider,"text":"the opening user request"}).into(),
-                callback,
-            ]),
+) -> dim_app_server::account::TitleReply {
+    root.get::<dim_app_server::account::DimAccount>()
+        .unwrap()
+        .title(
+            dim_app_server::account::TitleRequest {
+                provider_id: provider.into(),
+                text: "the opening user request".into(),
+            },
+            dim_agent_capabilities::host::cancelled_by(cancel),
         )
-        .unwrap();
-    serde_json::from_value(settle(call).await.unwrap().json().unwrap()).unwrap()
+        .await
+        .unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn optional_title_service_owns_authentication_rejection_and_cancellation() {
-    use dim_session_title::{GenerateTitleReply as Reply, TitleUnavailableReason as Reason};
+    use dim_app_server::account::{TitleReply as Reply, TitleUnavailableReason as Reason};
     let fixture = oauth::start().await;
     let home = home();
     let Process { root, providers } = process(&home).await;
@@ -254,18 +244,34 @@ async fn optional_title_service_owns_authentication_rejection_and_cancellation()
         }
     );
     assert_eq!(fixture.service.calls("POST /v1/session/rename"), 0);
+    let account = root.get::<dim_app_server::account::DimAccount>().unwrap();
+    for text in ["".to_owned(), "a".repeat(2001)] {
+        let error = account
+            .title(
+                dim_app_server::account::TitleRequest {
+                    provider_id: PROVIDER.into(),
+                    text,
+                },
+                dim_agent_capabilities::host::cancelled_by(cancel()),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "invalid_request");
+    }
     let service = root
-        .get_at(&rutis_bridge::session::host_key(
-            dim_session_title::GENERATOR,
+        .get_at::<dyn rutis_bridge::session::HostDispatch>(&rutis_bridge::session::host_key(
+            "dimAccount",
         ))
         .unwrap();
-    for request in [
-        json!({"providerId":PROVIDER,"text":""}),
-        json!({"providerId":PROVIDER,"text":"a".repeat(2001)}),
-        json!({"providerId":PROVIDER,"text":"valid","issuer":"https://injected.example"}),
-    ] {
-        assert!(service.invoke("generate", json!([request]).into()).is_err());
-    }
+    assert!(
+        service
+            .invoke(
+                "title",
+                json!([{"providerId":PROVIDER,"text":"valid","issuer":"https://injected.example"}])
+                    .into(),
+            )
+            .is_err()
+    );
     login(&providers, &fixture.base).await;
     assert_eq!(
         title_call(&root, PROVIDER, cancel()).await,
@@ -525,14 +531,14 @@ async fn device_login_publishes_identity_catalog_usage_and_leases() {
     assert_eq!(usage.features[0].key, "web_search");
 
     let searched = root
-        .get::<dim_app_server::managed_provider::ManagedSearch>()
+        .get::<dim_app_server::account::DimAccount>()
         .unwrap()
         .search(
             dim_app_server::managed_provider::WebSearchRequest {
                 query: "dim query".into(),
                 count: 5,
             },
-            &cancel(),
+            dim_agent_capabilities::host::cancelled_by(cancel()),
         )
         .await
         .unwrap();

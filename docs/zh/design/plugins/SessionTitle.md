@@ -32,11 +32,11 @@ App Server 测试不依赖 SessionTitle，仅覆盖通用宿主行为。验证�
 | 历史 | 使用已实现的进程 sessions.history，不读取私有 TimelineTree，也不使用分支（C5）绑定。 |
 | 配置 | 沿用具名 Settings 和原行来源声明，仅用户作用域（A.3/A12）。每次决定读取 settings.read({source:"session-title",scope:"user"})，直接使用已校验并补默认值的文档。 |
 | 元数据/通知 | S5b #60/#96 定义进程服务 `sessionMetadata`（`read` 与 `setTitle`，都是异步）、它的错误 `conflict`/`not_found`/`storage`、交接点，以及 v3 列表字段 `title`/`titleSource`/`titleRevision`（[标题元数据](../appserver/session-title-metadata.md)）；A.2 复述该合同。每次提交后 SessionStore 调用 `session_broadcast::notify`，Rpc 把记录以 `session.notice {sessionId, source, kind, data}` 转发给已附加的 v3 客户端（C6 #49/#85，[Session 广播通知](../appserver/session-notices.md)）。名称、模式、交接和错误遵循 S5b。 |
-| 辅助请求 | 该配置中模型选择的所有者已实现 AuxiliaryModel 及具名 `auxiliaryModel.complete` HostDispatch/catalog 绑定：产品配置里是 Provider，model-config 配置里是 ConfiguredModels。通过普通 C4 依赖注入；凭据仍归该所有者（[S4 §4.3](../appserver/auxiliary-model.md#43-具名绑定)）。 |
+| 辅助请求 | 该配置中模型选择的所有者已实现 AuxiliaryModel 及具名 `providerService.complete` HostDispatch/catalog 绑定：产品配置里是 Provider，model-config 配置里是 ConfiguredModels。通过普通 C4 依赖注入；凭据仍归该所有者（[S4 §4.3](../appserver/auxiliary-model.md#43-具名绑定)）。 |
 | 策略 | A1–A12 定义首版实现。附录 D 要求公开流程验收；文档 CI 不表示运行时验收。 |
 
 C7 #50 已确认无需新增机制（#86）。S4 自行持有凭据/连接解析。所需提供者缺失沿用既有 Pending 规则，包括 rename 在内整个 Session 部分
-不可用，原生 Session 继续工作；只有 sessionTitleGenerator 为可选读取（§3.3），rename 保持原有必需服务。
+不可用，原生 Session 继续工作；只有 dimAccount.title 为可选读取（§3.3），rename 保持原有必需服务。
 
 C4 叶子回调在自身 Session 的通道上筛选 main 采用记录，登记自持任务后返回，不等待 Settings、历史或
 模型。原生 EventReader 只交付已发布事件，SessionBroadcast 转发该 Dispatcher 流。因此
@@ -50,8 +50,8 @@ atLeast 与 through，直接使用原生 HistoryPage/AgentEvent。S2 稳定目�
 `sessionMethods`，并在 `apply` 中把 `session.rename` 注册到它；它不提供服务。
 插件仅依赖 Settings 与 sessionMetadata 的既有公开 Rust 绑定；历史回复在本插件的命名服务边界解析一次。插件行为与跨插件标题流程位于插件 crate 的 tests，使用公开客户端与宿主 API；App Server 测试不依赖该 crate，也不隐式安装标题插件。`apply` 读取 Session 标识和创建配置，
 登记观察/清理，不启动异步初始化任务；创建配置不可变。同一部分注入必需依赖：进程服务
-`sessions`、`settings`、`sessionMetadata` 和 `auxiliaryModel`，以及 Session 服务 `sessionScope`、
-`sessionScope`、`sessionLifecycle` 和 `sessionMethods`。可选的 `sessionTitleGenerator`
+`sessions`、`settings`、`sessionMetadata` 和 `providerService`，以及 Session 服务 `sessionScope`、
+`sessionScope`、`sessionLifecycle` 和 `sessionMethods`。可选的 `dimAccount.title`
 遵循[必需/可选绑定契约](../rutis-usage.md#3-按名字的服务)，在使用时按名字读取，不注入，也不影响 Ready。
 产品装配独立于外语插件行安装原生插件。
 必需服务的提供者缺失时，依照既有依赖规则仅影响 SessionTitle 的可用性，不影响 Session 的执行能力。
@@ -96,7 +96,7 @@ flowchart LR
 | 部件 | 作用域 | 依赖 | 提供 |
 | --- | --- | --- | --- |
 | `session-title` | 进程 | Settings 和部件注册表 | 注册 Settings 来源及 Session 部分 |
-| `SessionTitle` | Session | Session 服务 `sessionScope`、`sessionScope`、`sessionLifecycle` 和 `sessionMethods`；进程 sessions 历史、Settings、标题元数据 `sessionMetadata`（S5b）和必需的 `auxiliaryModel`（提供者缺失使整行 Pending）；按需读取可选的 `sessionTitleGenerator` | 把 session.rename 注册到 sessionMethods |
+| `SessionTitle` | Session | Session 服务 `sessionScope`、`sessionScope`、`sessionLifecycle` 和 `sessionMethods`；进程 sessions 历史、Settings、标题元数据 `sessionMetadata`（S5b）和必需的 `providerService`（提供者缺失使整行 Pending）；按需读取可选的 `dimAccount.title` | 把 session.rename 注册到 sessionMethods |
 
 依赖位于 Session 或外层进程。C4/S2/Settings 已提供观察、前缀读取和配置；S5b 提供标题元数据，C6 提供通知；该配置的模型选择所有者提供具名辅助模型操作。插件的行在其 apply 中登记来源。真实提供者重载会取消该行工作（ADR 002 D3），S2 索引重载不会。业务数据更新不重载插件（D4）。
 
@@ -173,8 +173,8 @@ Rpc 与处理任何 Session 方法一样解析 Session，必要时加载它。�
 
 ### 3.3 生成分流与可选服务
 
-SessionTitle 拥有分流与降级策略。显式配置的标题模型直接走 `auxiliaryModel`；否则在使用时读取
-进程级可选服务 `sessionTitleGenerator`，传入固定历史前缀中已采纳模型的 providerId 和首条输入文本。
+SessionTitle 拥有分流与降级策略。显式配置的标题模型直接走 `providerService`；否则在使用时读取
+进程级可选服务 `dimAccount.title`，传入固定历史前缀中已采纳模型的 providerId 和首条输入文本。
 服务缺失、失败或重载不阻塞 SessionTitle 装载和手动改名，不根据全局默认模型或已有登录凭据分流。
 
 服务契约由 SessionTitle 定义：异步 `generate({providerId, text}, cancelled?)`。文本非空且至多
@@ -266,7 +266,7 @@ revision 检查就是复检：手动标题总是胜出。
 | 原则 §4 第 4 条（核心不带业务含义） | §9 中已交付的 C6 Session 广播通知是通用记录，任何拥有 Session 进程级状态的所有者都可使用。 |
 | 原则 §4 第 5 条（批次） | 触发在消费 `input/applied` 时按序处理它。 |
 | 原则 §4 第 6 条（上下文只含交接后的事件） | SessionTitle 不向模型上下文添加内容；辅助请求只含被采用的输入文本。 |
-| 原则 §4 第 7 条（仅公开事件与服务） | 使用 Session 广播、固定历史前缀、SessionStore、AuxiliaryModel、Settings 和可选 sessionTitleGenerator（§3.3），不读取其他插件内部状态。 |
+| 原则 §4 第 7 条（仅公开事件与服务） | 使用 Session 广播、固定历史前缀、SessionStore、AuxiliaryModel、Settings 和可选 dimAccount.title（§3.3），不读取其他插件内部状态。 |
 | 原则 §4 第 8 条（向机制所有者提需求） | C6 和 S5b 已交付 §9 的通知与元数据合同。对 #4 无需求：SessionTitle 使用 Session 服务、Session 通道和具名进程服务，沿用既有所有者合同。对其他插件的需求（SessionStore 标题元数据和发出通知、Rpc 转发通知）列在[总体设计附录 B.2](../overview.md#b2-app-server-进程插件)。 |
 | 原则 §4 第 9 条（只有后续决定要用的事实才进 Timeline） | 标题是 SessionStore 的进程级状态：不进 Timeline，通过 `setTitle` 修改，以 Session 广播通知送达 UI。 |
 | 原则 §1（Capability 与 App Server 边界） | SessionTitle 是 Session 部分，不注入 Dispatcher 或 Timeline，因此不属于 Capability；Rpc 只分派 `session.rename`，并从 SessionStore 读取标题字段。 |
@@ -293,7 +293,7 @@ SessionTitle 使用这些已交付合同。
 
 **#4：无。** 观察沿用 Session 服务和 Session 通道；历史、Settings、`sessionMetadata` 和辅助模型均为进程服务。SessionTitle 不注入分支服务。
 
-**模型选择所有者（S4）：具名 `auxiliaryModel` 绑定。** Provider（产品）与 ConfiguredModels（model-config）将既有的 `AuxiliaryModel` 操作绑定为可供 C4 注入的服务（[S4 §4.3](../appserver/auxiliary-model.md#43-具名绑定)）。配置中没有这样的所有者时，普通的必需依赖让 SessionTitle 行保持 Pending。不需要 core 新机制。
+**模型选择所有者（S4）：具名 `providerService` 绑定。** Provider（产品）与 ConfiguredModels（model-config）将既有的 `AuxiliaryModel` 操作绑定为可供 C4 注入的服务（[S4 §4.3](../appserver/auxiliary-model.md#43-具名绑定)）。配置中没有这样的所有者时，普通的必需依赖让 SessionTitle 行保持 Pending。不需要 core 新机制。
 
 **DimOAuth：**实现 §3.3 定义的可选生成服务；账号请求和结算由其运行时契约定义，不需要修改 Provider 或 Core 机制。
 

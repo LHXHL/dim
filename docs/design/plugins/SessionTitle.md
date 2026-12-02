@@ -45,7 +45,7 @@ only outcome and duration.
 
 C7 #50 is already unnecessary (#86). S4 owns its own credential/connection resolution. Missing
 required providers keep the Session part Pending under existing rules, including rename; native
-Session use continues. Only `sessionTitleGenerator` is optional (§3.3); rename retains its required owner services.
+Session use continues. Only `dimAccount.title` is optional (§3.3); rename retains its required owner services.
 
 The C4 leaf callback filters `main` adoption on its own Session's channel, registers an owned task and returns;
 it does not await Settings, queries or model work. SessionBroadcast forwards published Dispatcher events.
@@ -73,7 +73,7 @@ The plugin depends on the existing public Rust Settings and sessionMetadata bind
 
 The part injects its required dependencies: the process services
 `settings`, `sessionMetadata` and `providerService`, and the Session services branch queries, `sessionScope`,
-`sessionScope`, `sessionLifecycle` and `sessionMethods`. The optional `sessionTitleGenerator`
+`sessionScope`, `sessionLifecycle` and `sessionMethods`. The optional `dimAccount.title`
 is read by name when used, without injection or a readiness gate, under the
 [required/optional binding contract](../rutis-usage.md#3-services-by-name).
 The product assembly installs the native
@@ -110,7 +110,7 @@ flowchart LR
   ST -->|"listen: input/applied on main"| SB
   ST -->|"query required fields at T >= N"| TT
   ST --> CFG
-  ST -->|"optional generate(providerId, text)"| GEN["sessionTitleGenerator (DimOAuth)"]
+  ST -->|"optional generate(providerId, text)"| GEN["dimAccount.title (DimOAuth)"]
   ST -->|"complete(model, text)"| AUX
   ST -->|"setTitle with revision"| META
   META -->|"title notice"| SB
@@ -123,7 +123,7 @@ flowchart LR
 | Part | Scope | Depends on | Provides |
 | --- | --- | --- | --- |
 | `session-title` | Process | Settings and part registry | Registers the Settings source and Session part |
-| `SessionTitle` | Session | Session services `sessionScope`, `sessionScope`, `sessionLifecycle` and `sessionMethods`; Session branch queries; process Settings, title metadata `sessionMetadata` (S5b) and required `providerService` (a profile without an owner of model selection keeps the row Pending); optional `sessionTitleGenerator` read at use | Registers session.rename with sessionMethods |
+| `SessionTitle` | Session | Session services `sessionScope`, `sessionScope`, `sessionLifecycle` and `sessionMethods`; Session branch queries; process Settings, title metadata `sessionMetadata` (S5b) and required `providerService` (a profile without an owner of model selection keeps the row Pending); optional `dimAccount.title` read at use | Registers session.rename with sessionMethods |
 
 Dependencies stay in the Session or enclosing process. Session observation, branch queries and Settings supply observation, field reads and configuration; S5b supplies title metadata and C6 the notices; the profile's model-selection owner supplies the named auxiliary operation. The plugin's row registers its source in its `apply`. Real provider reloads cancel the row's work (ADR 002 D3); SessionStore index reload does not. Business data changes never reload the plugin (D4).
 
@@ -201,7 +201,7 @@ Rpc resolves the Session as for any Session method, loading it if needed. On `co
 ### 3.3 Generation routing and optional service
 
 SessionTitle owns routing. An explicit Settings `model` goes directly to `providerService.invoke`.
-Otherwise it reads the process service `sessionTitleGenerator` at use time, without a required
+Otherwise it reads the process service `dimAccount.title` at use time, without a required
 dependency, and passes the provider of the latest adopted model in the fixed history prefix.
 It never routes from a global default or from the existence of account credentials. A missing,
 failed or reloading optional provider does not gate SessionTitle or manual rename.
@@ -333,7 +333,7 @@ The first eligible input's text is sent only to the generation paths selected by
 | Principles §4 rule 4 (no business meaning in core) | The delivered C6 Session broadcast notice in §9 is a generic record for any owner of process-level Session state. |
 | Principles §4 rule 5 (batch) | The trigger acts on `input/applied` when it is consumed, in sequence order. |
 | Principles §4 rule 6 (context from handed-over events) | SessionTitle adds nothing to model context; the auxiliary request contains only adopted input text. |
-| Principles §4 rule 7 (public events and services only) | It uses the Session broadcast, fixed-prefix read, SessionStore `setTitle`, `providerService`, optional `sessionTitleGenerator` (§3.3) and Settings, all public. |
+| Principles §4 rule 7 (public events and services only) | It uses the Session broadcast, fixed-prefix read, SessionStore `setTitle`, `providerService`, optional `dimAccount.title` (§3.3) and Settings, all public. |
 | Principles §4 rule 8 (requirements to mechanism owners) | C6 and S5b deliver the notice and metadata contracts in §9. None for #4: SessionTitle uses the Session services, the Session channel and named process services through existing owner contracts. Requirements to other plugins (SessionStore title metadata and notice emission, Rpc forwarding of notices) are listed in [overview Appendix B.2](../overview.md#b2-app-server-process-plugins). |
 | Principles §4 rule 9 (only facts later decisions use) | The title is process-level SessionStore state: it never enters the Timeline, changes through `setTitle` and reaches UIs as a Session broadcast notice. |
 | Principles §1 (Capability and App Server boundary) | SessionTitle is a Session part, not a Capability: it injects neither Dispatcher nor Timeline; Rpc only dispatches `session.rename` and reads title fields from SessionStore. |
@@ -505,7 +505,7 @@ auxiliary binding use the owner contracts in §0. The optional service contract 
 | Published branch properties | Required `Key<TimelineTree>`; `TimelineTree::read("main", TimelineQuery)` with branch scope, `include_publishing: false` and one-row `QuerySelect::Fields` results. Configuration paths are `data.settings.providerId` and `data.settings.modelId`. |
 | Title metadata | `SessionMetadataService::read` and `SessionMetadataService::set_title` |
 | Auxiliary call | `ProviderService.invoke(InvokeRequest, cancelled_by(token))` with `mode: Once` |
-| Optional generation | `ctx.get_at(&host_key("sessionTitleGenerator"))` at use; `HostDispatch.generate` with a cancellable callback promise, using the request/reply types exported by `dim-session-title` |
+| Optional generation | `ctx.get::<DimAccount>()` at use; `title(TitleRequest, cancelled_by(token))` with its request/reply types from `dim-app-server::account` |
 | Session broadcast listener | Listener on `session_channel(session_id)` for `Event` records, removed by `ctx.effect` |
 | Generation task | Spawned under `ctx.effect` |
 

@@ -1047,7 +1047,7 @@ async fn cancelling_target_reads_releases_only_the_callers_pending_work() {
             operation: "recognize".into(),
             model: None,
         },
-        cancel,
+        dim_agent_capabilities::host::cancelled_by(cancel),
     );
     tokio::pin!(native);
     let activity = fixture.activity();
@@ -1127,7 +1127,7 @@ async fn resolve_target(ctx: &Ctx, request: Value) -> Value {
     let native = targets
         .resolve(
             serde_json::from_value(request.clone()).unwrap(),
-            CancellationToken::new(),
+            dim_agent_capabilities::host::cancelled_by(CancellationToken::new()),
         )
         .await
         .unwrap();
@@ -1261,7 +1261,7 @@ async fn target_reads_follow_defaults_and_provider_changes_without_media_executi
     let after_removal = targets
         .resolve(
             serde_json::from_value(understand.clone()).unwrap(),
-            CancellationToken::new(),
+            dim_agent_capabilities::host::cancelled_by(CancellationToken::new()),
         )
         .await
         .unwrap();

@@ -122,7 +122,7 @@ export interface ModalityTargetError extends Error {
 }
 /** Process service `modalityTargets`; current operation selection, without credentials or execution. */
 export interface ModalityTargets {
-  resolve(request: { category: string; operation: string; model?: ModelId | null }): Promise<ModalityTargetReply>;
+  resolve(request: { category: string; operation: string; model?: ModelId | null }, cancelled?: () => Promise<void>): Promise<ModalityTargetReply>;
 }
 
 export type PermissionPreset = 'read-only' | 'workspace-write' | 'full-access';
@@ -624,12 +624,31 @@ export interface SessionFiles {
 }
 export interface StoredSessionFile { fileId: string; path: string; bytes: number }
 
-/** Process data face owned by the managed provider; credentials remain with the owner. */
-export interface ManagedSearch {
-  /** Rejects with unavailable or search_failed; abandoning the call cancels the request. */
-  search(request: { query: string; count: number }): Promise<{
+export type AccountTitleReply =
+  { kind: 'generated'; title: string } |
+  { kind: 'unavailable'; reason: 'unsupported_provider' | 'account_unavailable' | 'disabled' | 'not_entitled' | 'quota_exhausted' | 'service_reloading' } |
+  { kind: 'failed' } |
+  { kind: 'cancelled' };
+/** A route's credential value and generation; `ticket` is the value a rejection names. */
+export interface AccountCredential {
+  generation: string; ticket: string;
+  protocol: string; baseUrl: string; headers: Record<string, string>; bearer: string;
+  account: JsonObject;
+}
+/** The Dim account owner's process data face; credentials remain with the owner. */
+export interface DimAccount {
+  availability(): Promise<{ available: boolean }>;
+  /** Resolves on the owner's next availability change. */
+  subscribe(cancelled?: () => Promise<void>): Promise<{ available: boolean }>;
+  catalog(cancelled?: () => Promise<void>): Promise<{ account: JsonObject; models: JsonObject[] }>;
+  credential(request: { providerId: string; modelId: string }, cancelled?: () => Promise<void>): Promise<AccountCredential>;
+  /** A stale generation is a no-op, so it never signs out its successor. */
+  rejected(request: { generation: string; ticket: string }, cancelled?: () => Promise<void>): Promise<void>;
+  /** Rejects with unavailable or failed; abandoning the call cancels the request. */
+  search(request: { query: string; count: number }, cancelled?: () => Promise<void>): Promise<{
     results: { title: string; url: string; snippet: string; publishedAt?: string }[]
-  }>
+  }>;
+  title(request: { providerId: string; text: string }, cancelled?: () => Promise<void>): Promise<AccountTitleReply>;
 }
 
 export interface WorktreeDirectory { repository: string; root: string }

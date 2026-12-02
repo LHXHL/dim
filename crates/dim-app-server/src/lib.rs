@@ -1,3 +1,4 @@
+pub mod account;
 mod agent_records;
 mod agents;
 mod approval;
@@ -1677,10 +1678,11 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
     register::<settings::SettingsService>(catalog, None);
     register::<settings::Settings>(catalog, None);
     register::<storage::SessionMetadataService>(catalog, None);
-    register::<managed_provider::ManagedSearch>(catalog, None);
     register::<dyn managed_provider::ManagedProvider>(catalog, None);
     register::<codex_oauth::OpenAICodexOAuthService>(catalog, None);
     register::<grok_oauth::GrokOAuthService>(catalog, None);
+    register::<account::DimAccount>(catalog, None);
+    catalog.register_shared("dimAccount");
     register::<provider::ProviderSecretHost>(catalog, None);
     catalog.register::<provider::ProviderService>("providerOwner");
     catalog.register_shared("mcpService");
@@ -1700,7 +1702,6 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
         "sessions",
         "sessionMetadata",
         "sessionFiles",
-        "managedSearch",
         "settings",
         "ocrHelper",
     ] {

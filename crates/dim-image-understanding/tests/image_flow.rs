@@ -431,6 +431,10 @@ impl Fixture {
         );
         defaults::tool_host(&mut builder, Arc::new(ReadImage));
         names::register::<dim_modality::ModalityAdapterService>(builder.catalog_mut(), None);
+        dim_agent_runtime::names::register::<dim_modality::ModalityTargets>(
+            builder.catalog_mut(),
+            None,
+        );
         builder.catalog_mut().register_shared("modalityTargets");
         let observed = script.clone();
         builder.optional_plugin(move |names| {

@@ -137,7 +137,7 @@ impl ImageUnderstanding {
                     operation: "understand".into(),
                     model: None,
                 },
-                cancel.clone(),
+                dim_agent_capabilities::host::cancelled_by(cancel.clone()),
             )
             .await
         {

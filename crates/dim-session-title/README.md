@@ -10,8 +10,8 @@ on this plugin or an additional native history entry.
 The process part owns its Settings declaration and Session part registration. Each Session part
 owns observation, generation tasks, routing, cancellation and manual rename. Persistent title
 state and revision checks belong to SessionStore. The public generation request/reply types and
-the optional `sessionTitleGenerator` contract belong here; DimOAuth implements that service
-without providing a fallback or writing Session state.
+the optional title operation belong here; DimOAuth answers `dimAccount.title` without providing
+a fallback or writing Session state.
 
 Inputs, outputs, errors, configuration, lifecycle and the rule check are defined in the
 [SessionTitle design](../../docs/design/plugins/SessionTitle.md). Public flows live in `tests/`,

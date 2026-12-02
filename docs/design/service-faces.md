@@ -92,7 +92,7 @@ Preserve the owner's cancellation, ordering and lifecycle semantics when moving 
 | `loops` | `loops.start/next/list/stop` | 形状按 [Scheduler](plugins/Scheduler.md#126-interfaces) §12.6；`start`、`next`、`stop` 是迁改，`list` 是读取。投递 pass、恢复与 `settle_delivering` 不在此面。 |
 | `sessionFiles` | `sessionFiles.put/import/read/size/register/owns/owned_paths` | 形状按 [Session files](appserver/session-files.md) §9.1，`SessionFiles` 是进程内绑定。 |
 | `commandRules` | `commandRules.read` | Session 命令规则读取，按 [命令规则](appserver/permission-command-rules.md#41-language-neutral-adr-002-d5) §4.1。 |
-| `managedSearch` | `managedSearch.search` | 凭据由实现持有，见 §4.6。 |
+| `dimAccount` | `dimAccount.search` | 凭据由实现持有，见 §4.6。 |
 | `sessionScope` | `sessionScope.describe()` | 形状见 §4.8。 |
 | `sessionLanguage` | `sessionLanguage.get()` | 形状见 §4.8。 |
 | `skillsConfig` | `skillsConfig.get()` | 形状见 §4.8。 |
@@ -187,7 +187,7 @@ Proposed target operations: [Session and branch operations](contracts/runtime-ow
 
 ### 3.6 入口、凭据与宿主资源
 
-按 #1292 逐批确定各项的公共操作，并按 §2.6 迁移登记。状态、资源和凭据留在各自的 owner。`managedSearch` 的搜索操作见 §4.6。`skillsCatalog` 的插件内容操作见 [Skills owner 契约](../architecture/rust-agent/plugins/Skills.md#plugin-content-data-face)。
+按 #1292 逐批确定各项的公共操作，并按 §2.6 迁移登记。状态、资源和凭据留在各自的 owner。`dimAccount` 的搜索操作见 §4.6。`skillsCatalog` 的插件内容操作见 [Skills owner 契约](../architecture/rust-agent/plugins/Skills.md#plugin-content-data-face)。
 
 | 名字 | scope | provider | reason |
 | --- | --- | --- | --- |
@@ -253,19 +253,21 @@ workflowRuns.call(RunRequest)
 
 进程内绑定和 wire 的行为一致性由 `session_files_flow.rs` 与 `attachments_flow.rs` 验证。
 
-### 4.6 `managedSearch`
+### 4.6 `dimAccount`
 
-`managedSearch` 只公开搜索操作：
+`dimAccount` 是账户所有者的数据面：`availability`、`subscribe`、`catalog`、`credential`、`rejected`，DimOAuth 另有 `search` 与 `title`。
+
+搜索操作：
 
 ```text
-managedSearch.search {query, count}
+dimAccount.search {query, count}
   -> {results: [{title, url, snippet, publishedAt?}]}
   -> error {code: unavailable | search_failed, message}
 ```
 
 - 取消是协议动作（调用方丢弃调用或发 bridge cancel），不是请求字段。
-- `ManagedProviders` 在 owner 内处理登录、凭据和租约。搜索调用迁到 `managedSearch` 后，批次按 §2.6 收敛旧登记（[#1398](https://github.com/arcships/dim/pull/1398)）。
-- Web 的搜索使用 `managedSearch`；进程内绑定直接调用同一类型化操作，wire 在边界解码与编码。绑定与 wire 共用取消行为，丢弃调用取消本次搜索，不取消调用方的父 token。Web 的 settings 仍走 `settings`。
+- `ManagedProviders` 在 owner 内处理登录、凭据和租约；`dimAccount.credential` 返回带 generation 的值与 rejection ticket，`rejected` 只结算同一代。
+- Web 的搜索使用 `dimAccount`；进程内绑定直接调用同一类型化操作，wire 在边界解码与编码。绑定与 wire 共用取消行为，丢弃调用取消本次搜索，不取消调用方的父 token。Web 的 settings 仍走 `settings`。
 
 ### 4.7 `wakeups`
 

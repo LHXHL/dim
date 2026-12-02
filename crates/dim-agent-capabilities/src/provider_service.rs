@@ -310,17 +310,7 @@ pub trait ProviderOperations: Send + Sync + 'static {
     }
 }
 
-/// The caller's cancellation as the face takes it: the function completes
-/// when `token` is cancelled.
-pub fn cancelled_by(token: CancellationToken) -> CancelledFn {
-    std::sync::Arc::new(move || {
-        let token = token.clone();
-        Box::pin(async move {
-            token.cancelled().await;
-            Ok(())
-        })
-    })
-}
+pub use crate::host::cancelled_by;
 
 fn unsupported(operation: &str) -> HostError {
     HostError::classified(

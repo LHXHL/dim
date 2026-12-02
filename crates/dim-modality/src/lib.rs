@@ -1280,12 +1280,7 @@ impl DynPlugin for ModalityPlugin {
                 cleanup.shutdown().await;
                 Ok(())
             })?;
-            let targets = Arc::new(ModalityTargets::new(shared.clone()));
-            ctx.provide_at(Key::<ModalityTargets>::of(), targets.clone())?;
-            ctx.provide_at(
-                rutis_bridge::session::host_key("modalityTargets"),
-                targets as Arc<dyn rutis_bridge::session::HostDispatch>,
-            )?;
+            ctx.provide(ModalityTargets::new(shared.clone()))?;
             shared.spawn_scheduler();
             // Startup on every apply (A.6): settle the records this
             // generation cannot continue before the methods are visible.
@@ -1528,6 +1523,7 @@ impl std::fmt::Debug for InstallOptions {
 /// host executable to observe the OCR path.
 pub fn install_with(builder: &mut AgentBuilder, options: InstallOptions) {
     dim_agent_runtime::names::register::<ModalityAdapterService>(builder.catalog_mut(), None);
+    dim_agent_runtime::names::register::<ModalityTargets>(builder.catalog_mut(), None);
     builder.catalog_mut().register_shared("modalityTargets");
     builder.optional_plugin(move |names| {
         Ok(Box::new(ModalityPlugin::new(names, options.clone())?) as Box<dyn DynPlugin>)

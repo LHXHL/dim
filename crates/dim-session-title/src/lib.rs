@@ -14,13 +14,14 @@ use dim_agent_types::{
     SystemPrompt, UserInput, markup::runtime_context,
 };
 use dim_app_server::{
+    account::{DimAccount, TitleReply, TitleRequest},
     settings::{Settings, SettingsScope, SourceDeclaration},
     storage::{MetadataError, SessionMetadataService, Title, TitleSource},
 };
 use regex::Regex;
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
-use rutis_bridge::session::{Value as ServiceValue, arg, host_key, settle};
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -36,34 +37,10 @@ const SOURCE: &str = "session-title";
 pub fn install(builder: &mut AgentBuilder) {
     builder.plugin(|names| Ok(Box::new(SessionTitlePlugin::new(names)?)));
 }
-pub const GENERATOR: &str = "sessionTitleGenerator";
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct GenerateTitleRequest {
-    pub provider_id: String,
-    pub text: String,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum GenerateTitleReply {
-    Generated { title: String },
-    Unavailable { reason: TitleUnavailableReason },
-    Failed,
-    Cancelled,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum TitleUnavailableReason {
-    UnsupportedProvider,
-    AccountUnavailable,
-    Disabled,
-    NotEntitled,
-    QuotaExhausted,
-    ServiceReloading,
-}
+pub use dim_app_server::account::{
+    TitleReply as GenerateTitleReply, TitleRequest as GenerateTitleRequest, TitleUnavailableReason,
+};
 
 const SYSTEM: &str = "Write a short title for this conversation: at most 8 words, in the language of the user's message, no quotes, no trailing punctuation. Reply with the title only.";
 static PUNCTUATION: LazyLock<Regex> = LazyLock::new(|| {
@@ -628,41 +605,24 @@ impl Owner {
         }
         if explicit.is_none()
             && let Some(model) = &adopted
-            && let Some(service) = self.ctx.get_at(&host_key(GENERATOR))
+            && let Some(account) = self.ctx.get::<DimAccount>()
         {
-            let request = GenerateTitleRequest {
+            let request = TitleRequest {
                 provider_id: model.provider_id.clone(),
                 text: text.into(),
             };
-            let cancelled = cancel.clone();
-            let callback = ServiceValue::callback(move |_| {
-                let cancelled = cancelled.clone();
-                Ok(ServiceValue::cancellable_future(async move {
-                    cancelled.cancelled().await;
-                    Ok(ServiceValue::Undefined)
-                }))
-            });
-            let reply = async {
-                let reply = service.invoke(
-                    "generate",
-                    ServiceValue::List(vec![arg(&request)?, callback]),
-                )?;
-                let data = settle(reply).await?.json()?;
-                serde_json::from_value::<GenerateTitleReply>(data)
-                    .map_err(|error| rutis_bridge::session::Error::value(error.to_string()))
-            }
-            .await;
+            let reply = account.title(request, cancelled_by(cancel.clone())).await;
             if cancel.is_cancelled() {
                 return Err(());
             }
             match reply {
-                Ok(GenerateTitleReply::Generated { title }) => {
+                Ok(TitleReply::Generated { title }) => {
                     let title = title_text(&title, max_length);
                     if !title.is_empty() {
                         return Ok(title);
                     }
                 }
-                Ok(GenerateTitleReply::Cancelled) => return Err(()),
+                Ok(TitleReply::Cancelled) => return Err(()),
                 _ => {}
             }
         }
