@@ -314,3 +314,54 @@ async fn a_plain_shutdown_ignores_other_connections() {
     assert_ok(&requester.rpc("daemon.shutdown", json!({})).await);
     assert_eq!(server.join().await.unwrap(), ShutdownReason::Graceful);
 }
+
+/// The process face answers holds and shutdown once: an id settles once,
+/// `closing` resolves with the request, and the one `shutdown` request
+/// resolves with the host's cleanup before it ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_process_face_settles_holds_and_requests_shutdown_once() {
+    let captured = Arc::new(std::sync::OnceLock::new());
+    let (server, _) = launch_with(Arc::new(MockTools), ServerConfig::default(), {
+        let captured = captured.clone();
+        move |builder| {
+            builder.plugin(move |names| {
+                Ok(Box::new(ProcessOwner {
+                    activity: names.key()?,
+                    captured: captured.clone(),
+                }) as Box<dyn rutis::host::DynPlugin>)
+            });
+        }
+    })
+    .await;
+    let activity = captured.get().unwrap().clone();
+    let first = activity.hold().expect("the host published");
+    let second = activity.hold().expect("the host published");
+    assert_eq!(activity.holds(), 2);
+    assert!(activity.release(first));
+    assert!(!activity.release(first), "a released hold stays released");
+    assert_eq!(activity.holds(), 1);
+
+    let closing = {
+        let activity = activity.clone();
+        tokio::spawn(async move { activity.closing().await })
+    };
+    assert!(!closing.is_finished(), "closing has not begun");
+
+    let reply = activity
+        .shutdown(dim_app_server::ShutdownRequest { force: false })
+        .await
+        .expect("the first request is accepted");
+    assert!(reply.success, "cleanup succeeded");
+    assert_eq!(server.join().await.unwrap(), ShutdownReason::Graceful);
+    closing.await.unwrap();
+    assert!(
+        matches!(
+            activity
+                .shutdown(dim_app_server::ShutdownRequest { force: false })
+                .await,
+            Err(dim_app_server::ShutdownError::Conflict { .. })
+        ),
+        "a second request conflicts"
+    );
+    assert!(activity.hold().is_none(), "closing admits no new work");
+}

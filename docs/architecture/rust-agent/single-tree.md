@@ -45,7 +45,7 @@ Session 与分支装配通过 loader 的 `instance_rows` 查询本实例当前�
 ```text
 rutis root
 └─ rutis-loader（根下唯一的插件；以下每项都是它的一行，模块名即插件名）
-    ├─ ServerControl
+    ├─ ProcessActivity
     ├─ FileStorage
     ├─ Aimux ──► ModelHost / request 对象                   （--model-config PATH 或产品配置）
     ├─ ConfiguredModels ──► 开发目录与 resolver              （--model-config PATH）
@@ -133,7 +133,7 @@ loader 的 `create_instance` 仍先等待行 settled；异步 apply 一直不返
 
 | Plugin | 拥有 | 提供 | `Deps` |
 | --- | --- | --- | --- |
-| `ServerControlPlugin` | 就绪门闩、正常/强制关闭意图、监听器故障 | `ServerControl` | — |
+| `ServerControlPlugin` | 就绪门闩、关闭意图与完成、准入计数、监听器故障 | `ProcessActivity` | — |
 | `FileStoragePlugin` | 文件操作准入、锁租约、在途 I/O 和原子替换清理 | `FileStorage` | — |
 | `SqliteStoragePlugin` | 共享数据库连接、事务、原生 schema 门禁、文件维护锁与关停 | `SqliteStorage` | —；启动参数固定数据库路径 |
 | `SessionStorePlugin` | 原生会话目录、Timeline 落盘/恢复及写入任务 | `store` 数据接口、`sessionFiles`、`sessionMetadata`、`worktreeAssociations`，以及原生 `SessionStore` / `TimelineStore` 绑定 | `SqliteStorage` |
@@ -153,11 +153,11 @@ loader 的 `create_instance` 仍先等待行 settled；异步 apply 一直不返
 | `AgentScope`（`agent` 实例中的行） | 一个 `Agent`（Session 建在同一 Agent 实例里）与承载监听的子插件 `Sessions`；`AgentHost`（agent、agentId、default、profile、承载监听的 ctx）；apply 登记进目录 | 经 `AgentDirectory` 登记 | `AgentDirectory`、`Loader`；`TimelineStore` 由已配置的 AgentBuilder 传入 |
 | `CollaborationDirectoryPlugin` | Team 关系与临时 Agent 归属的目录 | `CollaborationDirectory` | — |
 | `CollaborationPlugin` | 成员关系、临时 Agent 归属、参与 Session 的关闭观察任务 | `Collaboration` | `AgentIndex`、`CollaborationDirectory` |
-| `ConnectionPlugin` | Connection index, admission limits and transport tasks | `ConnectionHub` | `ServerControl` |
-| `RpcPlugin` | Built-in commands, per-call routing of contributed methods and reply drainage | Registers RpcService with ConnectionHub; unregisters and drains on unload | `AgentIndex`, Collaboration gate, `ConnectionHub`, `ServerControl`, `ManagementMethods`; reads the management table, each Session's `SessionMethods` table and, in the product profile, Provider per call, without depending on any provider |
+| `ConnectionPlugin` | Connection index, admission limits and transport tasks | `ConnectionHub` | `ProcessActivity` |
+| `RpcPlugin` | Built-in commands, per-call routing of contributed methods and reply drainage | Registers RpcService with ConnectionHub; unregisters and drains on unload | `AgentIndex`, Collaboration gate, `ConnectionHub`, `ProcessActivity`, `ManagementMethods`; reads the management table, each Session's `SessionMethods` table and, in the product profile, Provider per call, without depending on any provider |
 | `ManagementMethodsPlugin` | The process's management method table: the namespaces process plugins register | `ManagementMethods` | — |
 | Management contributions | Owner-specific declarations, wire validation, business calls and their accepted calls, provided by the business plugin itself | Namespaces registered with `ManagementMethods`; an owner's unload withdraws them, interrupts its `Report` calls and waits for its `Drain` calls, without reloading Rpc | `ManagementMethods` and each owner's existing business dependencies |
-| `TransportPlugin` | Unix/WS 监听器、socket 文件、accept 任务 | `ListenAddresses` | `ConnectionHub`、`ServerControl`；原生数据库启用时另注入 `SqliteStorage`，确保数据库独占锁就绪后才绑定端点 |
+| `TransportPlugin` | Unix/WS 监听器、socket 文件、accept 任务 | `ListenAddresses` | `ConnectionHub`、`ProcessActivity`；原生数据库启用时另注入 `SqliteStorage`，确保数据库独占锁就绪后才绑定端点 |
 
 `AgentsPlugin` 提供 `AgentIndex`（`agent` 分组行由 `serve` 写入）；默认 agentId 由首代固定在 `AgentDirectory`。默认 Agent 与运行时创建的 Agent 都由索引经 `create_instance("agent")` 创建，`AgentScope` 只依赖 `AgentDirectory` 与 loader，二者不重载，所以 `AgentScope` 只在其 Agent 被关闭或进程停止时卸载；`AgentsPlugin` 重载只替换目录逻辑，新一代从目录接管已有 Agent。启用 Session 执行时，每一代（启动、显式 restart 与依赖驱动的重载）在提供 `AgentIndex` 之前装载尚未运行的存储 Agent（无存储记录时为默认 Agent）并登记存储的 Session 归属；此前 `sessions` 返回 `reloading`，不会把健康的存储 Session 判为没有归属。`AgentScope` 先载入子插件 `Sessions`（监听宿主），再登记 effect：先从目录注销，再经 `Agent::close()` 完成各 Session 的业务结算。业务结算不依赖树的祖先关系：显式 `agent.close` 与进程关闭第一阶段先在普通任务上下文结算，再关闭 Agent 实例；effect 幂等地重复结算。多个 Agent 平等并存、互不串扰，hosting 不含 Agent 间关系。
 
@@ -296,7 +296,7 @@ Dispatcher 与 before 的精确名称、`*`、`领域/*` 只过滤同一分支�
 ## 启动
 
 1. `serve(builder, config)` 校验配置，建立 root 并注册全部进程 Plugin；Plugin 构造器只接收配置。
-2. `TransportPlugin` 绑定监听器并登记清理；accept 任务等待 `ServerControl` 的就绪门闩。
+2. `TransportPlugin` 绑定监听器并登记清理；accept 任务等待 `ProcessActivity` 的就绪门闩。
 3. 全部进程 Plugin Active 后（`Agents` 的 Active 含上述归属登记），门闩打开，`serve` 返回 `RunningServer` 与真实监听地址。启动作用域连续 `startup_timeout` 没有行变为 Active 才超时；持续进展可超过该总时长，详见 [rutis 使用约定](../../design/rutis-usage.md#a3-settled-questions)。
 4. 任一 Plugin 失败或超期：门闩不打开，root shutdown 并等待回滚，返回原始错误并汇总清理错误；不留下 socket、登录轮询或 Session。
 5. `serve` 在交出 `RunningServer` 前被丢弃时，同样请求 root shutdown。
@@ -307,7 +307,7 @@ Dispatcher 与 before 的精确名称、`*`、`领域/*` 只过滤同一分支�
 
 正常关闭由 `daemon.shutdown`、进程信号、`RunningServer::shutdown` 或 `RunningServer` 被丢弃触发，由 `serve` 建立的协调任务执行；等待方放弃不取消该任务：
 
-1. `ServerControl` 停止 RPC 准入并等待已受理的 shutdown 处理器（含强制应答写出）；停止新连接、请求与 Session 创建，accept 任务退出并关闭监听器。发起非强制 `daemon.shutdown` 的连接只把最终应答的写端交给协调任务，自身离开插件图。
+1. `ProcessActivity` 停止 RPC 准入并等待已受理的 shutdown 处理器（含强制应答写出）；停止新连接、请求与 Session 创建，accept 任务退出并关闭监听器。发起非强制 `daemon.shutdown` 的连接只把最终应答的写端交给协调任务，自身离开插件图。
 2. 全部 `Agent::close()`（并行，错误汇总）：等待已受理的构建、Session、分支及模型/工具操作结算；随后排空命令任务。
 3. `ConnectionHub` 通知连接关闭并等待读写任务退出。
 4. 协调任务执行 `Ctx::shutdown()`（含存储与插件释放）；`RunningServer::join` 返回该结果。此后才向非强制 `daemon.shutdown` 写出成功应答（v3 `hello.features` 含 `daemon.shutdown.completed`）；清理失败返回 `shutdown_failed`，不暴露释放错误细节；连接 EOF 不代表成功。
@@ -393,7 +393,7 @@ Dispatcher 与 before 的精确名称、`*`、`领域/*` 只过滤同一分支�
 
 | 重载 | 随之重载 | 结果 |
 | --- | --- | --- |
-| `ServerControl` | Connection、Rpc、Transport | 连接断开，监听器重绑；Session 与协议 instanceId 保留；不提供显式 restart |
+| `ProcessActivity` | Connection、Rpc、Transport | 连接断开，监听器重绑；Session 与协议 instanceId 保留；不提供显式 restart |
 | `Provider` | 其实际下游；不含 Rpc 与 Agents | 二者每次调用时读取 Provider 与 `ModelSelectionHost`：重载期间 `provider.*` 返回 `service_reloading`（Rpc 按 loader 行状态区分重载中与未启用），`session.create`、`session.model.update` 与成员创建得到可重试错误；连接保持；Session 历史保留；Aimux 不依赖 Provider |
 | `Agents` | Rpc、Collaboration 及依赖协作服务的 Session 能力 | 只替换目录逻辑：Agent、Session、serverInstanceId 与连接保留；依赖协作服务的能力按能力重载协议重载，进行中的协作请求以 `capability reloading` 失败结算，对成员只发出停止、不等其结算；重载结算只作用于本 Session 持有的资源：只有成员关系仍以本 Session 为 leader 时才停止该成员，分叉复制来的请求不停止源 Session 的成员，守护进程重启后关系不存在，也不停止任何成员（[#127](https://github.com/arcships/dim/issues/127)）；窗口期请求得到 `service_reloading` |
 | `Connection` | Rpc、Transport | 连接断开，监听器重绑；Session 保留，client 重新 attach |

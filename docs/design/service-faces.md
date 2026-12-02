@@ -78,7 +78,6 @@ Preserve the owner's cancellation, ordering and lifecycle semantics when moving 
 | 名字 | 处理 |
 | --- | --- |
 | `managementMethods` | 数据面，shared 名字与 dispatcher 一同注册。 |
-| `localId` | 数据面，由 root 提供 `get`。 |
 | `rutis/loader` | 插件管理数据面；`LoaderService` 是提供方的私有 Rust 类型，不是另一个服务名。 |
 | `PluginMounter` 类型键 | rutis-loader 与 rutis-bridge 内部挂载插件定义的装配键，不是公共服务目录项。 |
 
@@ -191,7 +190,6 @@ Proposed target operations: [Session and branch operations](contracts/runtime-ow
 
 | 名字 | scope | provider | reason |
 | --- | --- | --- | --- |
-| `serverControl` | process | ServerControl | control |
 | `connectionHub` | process | Connection | control |
 | `grokOAuthService` | process | GrokOAuth | secret |
 | `openAICodexOAuthService` | process | OpenAICodexOAuth | secret |

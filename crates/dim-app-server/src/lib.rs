@@ -54,10 +54,10 @@ use agents::{AgentIndex, AgentsPlugin};
 pub use agents::{SessionDeleted, SessionPermissions, SessionRef, SessionsError};
 use collaboration::CollaborationPlugin;
 use connection::{ConnectionHub, ConnectionPlugin, RpcPlugin};
-pub use control::ProcessActivity;
 #[cfg(feature = "testing")]
 pub use control::PublicationHold;
-use control::{ProcessActivity, ServerControlPlugin};
+use control::ServerControlPlugin;
+pub use control::{ProcessActivity, ProcessFault, ShutdownError, ShutdownReply, ShutdownRequest};
 use dim_agent_runtime::{
     Agent, AgentBuilder, AgentError, Modules, SessionConfig, StartupProgress, register_part,
     wait_active,
