@@ -5,7 +5,7 @@ use dim_app_server::account::{
     CredentialReply, CredentialRequest, DimAccount, RejectedRequest, TitleReply, TitleRequest,
 };
 use dim_app_server::managed_provider::{
-    CredentialLease, ManagedCatalog, ManagedProvider, WebSearchRequest, WebSearchResponse,
+    ManagedCatalog, ManagedProvider, WebSearchRequest, WebSearchResponse,
 };
 use tokio_util::sync::CancellationToken;
 
