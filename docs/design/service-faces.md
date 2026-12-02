@@ -305,7 +305,7 @@ store.associateWorktree {sessionId, repository, root, subtree} -> {}
 
 - `sessionScope` 在 runtime 的 catalog 注册 shared instance；`SessionScope` 已经提供值，`describe()` 返回 `{sessionId, restored, config, agent}` 快照。 配置快照直接使用所有者的数据定义，接收端允许未知字段；公开类型名称的迁移见[插件配置类型兼容性说明](../release/README.md#plugin-configuration-type-compatibility)。
 - `skillsConfig`、`collaborationConfig` 的注册从 typed 改成 shared instance；值仍由 `install_with_config` 的 `session_value` 提供。
-- `sessionLanguage` 只把读做成面；值由 PromptSources 的 Session part 提供，branch 通过 `PromptSourcesBranch::language()` 读同一个 cell。写入不暴露，避免绕过 Session 记录和 Prompt 的采用。
+- `sessionLanguage` 的面是 `get`、`set` 与 `version`；值由 PromptSources 的 Session part 提供。`set` 换活值并推进版本，Session 记录仍由 App Server 写、由它随后让每个已加载线采用该来源；分支的周期检查比较版本，避免采用更新前的旧值。
 - FileAccess 通过 `store.associateWorktree` 调用 SessionStore；Rust 与跨语言调用共享同一写入操作。迁移调用方时移除 `worktreeAssociations`。路径校验和原子关联由 SessionStore 负责。
 - 测试：`crates/dim-agent-capabilities/tests/legacy_session_faces.rs` 与 `crates/dim-app-server/tests/legacy_session_faces.rs` 比较 typed binding 与 wire 的同一操作。
 

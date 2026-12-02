@@ -125,10 +125,12 @@ existing refresh/adoption flow also picks up exec shell preference changes.
 Explicit refresh, like periodic checks, refreshes only instructions, environment
 and date. Base and Session System entries stay adopted. Profile adoption uses
 `session_entry` to construct or revoke the same `dim/session` entry as creation.
-The part provides the Session's `SessionLanguage` cell, initialized from
+The part provides the Session's `SessionLanguage` face, initialized from
 `SessionConfig.language`; the language source reads that live value on each
-load, and the branch part re-exposes the cell as `PromptSourcesBranch` for the
-Session methods that change it.
+load. The App Server's `session.language.update` writes the Session record, then
+calls `sessionLanguage.set`, then has each loaded line adopt the source; a check
+that read the value before an update compares `sessionLanguage.version()` and
+reads again rather than adopting an older value.
 
 ### Rule check
 
@@ -158,7 +160,7 @@ was applied (`a_branch_opened_after_the_value_was_applied_holds_one_block`).
 Owner: [prompt_sources.rs](../../../../crates/dim-agent-capabilities/src/prompt_sources.rs).
 Periodically compares checked instruction, environment, date and reply-language
 sources against the branch's adopted prompt entries and asks Prompt to adopt
-differences, and re-exposes the Session's reply-language cell on the branch.
+differences.
 
 ### Dependencies
 
@@ -168,7 +170,7 @@ differences, and re-exposes the Session's reply-language cell on the branch.
 | `B:BranchLifecycle` | This branch\'s phase, and its `session_id`/`branch_id` for Rust-only reads.
 | `B:StateCell<PromptSnapshot>` | Compare with already adopted entries. |
 | `B:Prompt` | Adopt already loaded changed source values through the existing Prompt owner. |
-| `S:SessionLanguage` | The Session's reply-language cell, re-exposed on this branch. |
+| `S:SessionLanguage` | The Session's reply language and its version, so an update that lands during a check wins. |
 
 ### Events and lifetime
 
