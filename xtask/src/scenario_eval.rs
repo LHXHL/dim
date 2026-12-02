@@ -319,8 +319,8 @@ use dim_agent_types::{
 use dim_app_server::RunningServer;
 use dim_client::{Client, ConnectionConfig, Message as WireMessage, Server as WireServer};
 use dim_event_hub::{
-    DeclareRequest, EventHub, ListRequest, Origin, PublishRequest, SubscribeRequest, SubscribeTarget,
-    TypeDeclaration,
+    DeclareRequest, EventHub, ListRequest, Origin, PublishRequest, SubscribeRequest,
+    SubscribeTarget, TypeDeclaration,
 };
 use futures_util::StreamExt;
 use rutis::Ctx;
@@ -8263,12 +8263,13 @@ async fn fire_events_triggered(
 /// Whether a subscription's `types` name `source`: an exact type of the
 /// source or its `<source>.*` pattern (EventHub design A.3).
 fn subscription_names_source(subscription: &dim_event_hub::Subscription, source: &str) -> bool {
-    subscription.types.iter().any(|pattern| {
-        match pattern.strip_suffix(".*") {
+    subscription
+        .types
+        .iter()
+        .any(|pattern| match pattern.strip_suffix(".*") {
             Some(pattern_source) => pattern_source == source,
             None => pattern.split_once('.').map(|(source, _)| source) == Some(source),
-        }
-    })
+        })
 }
 
 /// Whether an `afterSubscribedSeconds` event is due: that many seconds after

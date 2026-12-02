@@ -14,7 +14,6 @@ use dim_agent_capabilities::methods::{Owner, RpcError};
 use dim_agent_runtime::testing::MinimalHost;
 use dim_agent_runtime::{AgentBuilder, AgentConfig, Names, PartRegistry};
 use dim_agent_types::InputMode;
-use dim_app_server::methods::{ManagementMethods, ManagementMethodsPlugin};
 use dim_app_server::plugin_files::PluginFilesPlugin;
 use dim_event_hub::{
     DeclareRequest, EventHub, EventHubError, EventHubPlugin, InstanceState, TypeDeclaration,
@@ -610,7 +609,6 @@ pub struct Fixture {
     pub dir: PathBuf,
     pub sessions: FakeSessions,
     pub producer: Arc<ProducerState>,
-    pub management: Arc<ManagementMethods>,
     /// The `eventhub` row, kept so a test can restart it (design §2.1).
     hub: FiberView,
     hub_key: Key<EventHub>,
@@ -645,9 +643,6 @@ impl Fixture {
         let build = rutis_loader::resolve::Build::default();
         let names = Names::copy(&catalog, &build);
         (&root.plugin(PluginFilesPlugin::new(&names, 0).unwrap()))
-            .await
-            .unwrap();
-        (&root.plugin(ManagementMethodsPlugin::new(&names).unwrap()))
             .await
             .unwrap();
         root.provide_as::<PartRegistry>(Arc::new(PartRegistry::default()))
@@ -700,13 +695,11 @@ impl Fixture {
                 .unwrap();
             hub
         };
-        let management = root.get::<ManagementMethods>().unwrap();
         Self {
             root,
             dir,
             sessions,
             producer,
-            management,
             hub,
             hub_key,
         }
@@ -732,33 +725,12 @@ impl Fixture {
         (state, view)
     }
 
-    /// Calls one `eventhub.*` method through its provider, the way Rpc does.
-    pub async fn call(&self, method: &str, params: Json) -> Result<Json, RpcError> {
-        let provider = match self.management.owner(method) {
-            Owner::Active(provider) => provider,
-            _ => panic!("{method} has no provider"),
-        };
-        let accepted = provider
-            .accept(
-                method.to_owned(),
-                params,
-                None,
-                CancellationToken::new(),
-                |_| {},
-            )
-            .unwrap();
-        let reply = accepted.reply.await.unwrap();
-        let _ = accepted.settled.await;
-        reply
-    }
-
-    /// The `eventhub.subscriptions` list.
-    pub async fn subscriptions(&self, session: Option<&str>) -> Vec<Json> {
-        let params = match session {
-            Some(session) => json!({ "sessionId": session }),
-            None => json!({}),
-        };
-        self.call("eventhub.subscriptions", params).await.unwrap()["subscriptions"]
+    /// The `eventHub.list` answer, read through the face.
+    pub fn subscriptions(&self, session: Option<&str>) -> Vec<Json> {
+        let reply = self.face().list(dim_event_hub::ListRequest {
+            session_id: session.map(str::to_owned),
+        });
+        serde_json::to_value(&reply).unwrap()["subscriptions"]
             .as_array()
             .cloned()
             .unwrap_or_default()
@@ -769,26 +741,70 @@ impl Fixture {
         session: &str,
         types: &[&str],
         mode: Option<&str>,
-    ) -> Result<String, RpcError> {
-        let mut params = json!({
-            "types": types,
-            "target": { "sessionId": session, "branchId": "main" },
-        });
-        if let Some(mode) = mode {
-            params["mode"] = json!(mode);
-        }
-        let reply = self.call("eventhub.subscribe", params).await?;
-        Ok(reply["subscriptionId"].as_str().unwrap().to_owned())
+    ) -> Result<String, EventHubError> {
+        let reply = self
+            .face()
+            .subscribe(dim_event_hub::SubscribeRequest {
+                origin: dim_event_hub::Origin::Client,
+                types: types.iter().map(|pattern| (*pattern).to_owned()).collect(),
+                matches: None,
+                target: dim_event_hub::SubscribeTarget {
+                    session_id: session.to_owned(),
+                    branch_id: Some("main".into()),
+                },
+                mode: mode.and_then(|mode| serde_json::from_value(json!(mode)).ok()),
+            })
+            .await?;
+        Ok(reply.subscription_id)
     }
 
-    /// Removes one subscription through its management method.
-    pub async fn unsubscribe(&self, subscription_id: &str) -> Result<(), RpcError> {
-        self.call(
-            "eventhub.unsubscribe",
-            json!({ "subscriptionId": subscription_id }),
-        )
-        .await?;
-        Ok(())
+    /// Removes one subscription through the face, naming the Session the
+    /// record belongs to.
+    /// [`subscribe`](Self::subscribe) with an attribute match.
+    pub async fn subscribe_with_matches(
+        &self,
+        session: &str,
+        types: &[&str],
+        matches: Option<std::collections::BTreeMap<String, String>>,
+    ) -> Result<String, EventHubError> {
+        let reply = self
+            .face()
+            .subscribe(dim_event_hub::SubscribeRequest {
+                origin: dim_event_hub::Origin::Client,
+                types: types.iter().map(|pattern| (*pattern).to_owned()).collect(),
+                matches,
+                target: dim_event_hub::SubscribeTarget {
+                    session_id: session.to_owned(),
+                    branch_id: Some("main".into()),
+                },
+                mode: None,
+            })
+            .await?;
+        Ok(reply.subscription_id)
+    }
+
+    pub async fn unsubscribe(&self, subscription_id: &str) -> Result<(), EventHubError> {
+        let session_id = self
+            .subscriptions(None)
+            .into_iter()
+            .find(|subscription| subscription["id"] == json!(subscription_id))
+            .and_then(|subscription| {
+                subscription["target"]["sessionId"]
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .ok_or_else(|| {
+                EventHubError::new(
+                    "subscription_unknown",
+                    format!("no subscription {subscription_id}"),
+                )
+            })?;
+        self.face()
+            .unsubscribe(dim_event_hub::UnsubscribeRequest {
+                session_id,
+                subscription_id: subscription_id.to_owned(),
+            })
+            .await
     }
 
     /// The subscription file's path on disk.
@@ -847,7 +863,6 @@ pub struct LoaderFixture {
     pub host: MinimalHost,
     pub sessions: FakeSessions,
     pub producer: Arc<ProducerState>,
-    pub management: Arc<ManagementMethods>,
     dir: tempfile::TempDir,
 }
 
@@ -871,9 +886,6 @@ impl LoaderFixture {
         *builder.catalog_mut() = dim_app_server::catalog();
         builder
             .plugin(|names| Ok(Box::new(PluginFilesPlugin::new(names, 0)?) as Box<dyn DynPlugin>));
-        builder.plugin(|names| {
-            Ok(Box::new(ManagementMethodsPlugin::new(names)?) as Box<dyn DynPlugin>)
-        });
         dim_event_hub::install(&mut builder);
         let producer = Arc::new(ProducerState::default());
         let part = producer.clone();
@@ -902,34 +914,20 @@ impl LoaderFixture {
         .await
         .expect("the loader host assembles");
         wait_for("the eventHub service", || producer.hub().is_some()).await;
-        let management = host.root().get::<ManagementMethods>().unwrap();
         Self {
             host,
             sessions,
             producer,
-            management,
             dir,
         }
     }
 
-    /// Calls one `eventhub.*` method through its provider, the way Rpc does.
-    pub async fn call(&self, method: &str, params: Json) -> Result<Json, RpcError> {
-        let provider = match self.management.owner(method) {
-            Owner::Active(provider) => provider,
-            _ => panic!("{method} has no provider"),
-        };
-        let accepted = provider
-            .accept(
-                method.to_owned(),
-                params,
-                None,
-                CancellationToken::new(),
-                |_| {},
-            )
-            .unwrap();
-        let reply = accepted.reply.await.unwrap();
-        let _ = accepted.settled.await;
-        reply
+    /// EventHub's face, read from the loader's root.
+    fn face(&self) -> Arc<dim_event_hub::EventHub> {
+        self.host
+            .root()
+            .get::<dim_event_hub::EventHub>()
+            .expect("EventHub provides its face")
     }
 
     pub async fn subscribe(
@@ -937,33 +935,52 @@ impl LoaderFixture {
         session: &str,
         types: &[&str],
         mode: Option<&str>,
-    ) -> Result<String, RpcError> {
-        let mut params = json!({
-            "types": types,
-            "target": { "sessionId": session, "branchId": "main" },
+    ) -> Result<String, EventHubError> {
+        let reply = self
+            .face()
+            .subscribe(dim_event_hub::SubscribeRequest {
+                origin: dim_event_hub::Origin::Client,
+                types: types.iter().map(|pattern| (*pattern).to_owned()).collect(),
+                matches: None,
+                target: dim_event_hub::SubscribeTarget {
+                    session_id: session.to_owned(),
+                    branch_id: Some("main".into()),
+                },
+                mode: mode.and_then(|mode| serde_json::from_value(json!(mode)).ok()),
+            })
+            .await?;
+        Ok(reply.subscription_id)
+    }
+
+    pub async fn unsubscribe(&self, subscription_id: &str) -> Result<(), EventHubError> {
+        let session_id = self
+            .subscriptions(None)
+            .into_iter()
+            .find(|subscription| subscription["id"] == json!(subscription_id))
+            .and_then(|subscription| {
+                subscription["target"]["sessionId"]
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .ok_or_else(|| {
+                EventHubError::new(
+                    "subscription_unknown",
+                    format!("no subscription {subscription_id}"),
+                )
+            })?;
+        self.face()
+            .unsubscribe(dim_event_hub::UnsubscribeRequest {
+                session_id,
+                subscription_id: subscription_id.to_owned(),
+            })
+            .await
+    }
+
+    pub fn subscriptions(&self, session: Option<&str>) -> Vec<Json> {
+        let reply = self.face().list(dim_event_hub::ListRequest {
+            session_id: session.map(str::to_owned),
         });
-        if let Some(mode) = mode {
-            params["mode"] = json!(mode);
-        }
-        let reply = self.call("eventhub.subscribe", params).await?;
-        Ok(reply["subscriptionId"].as_str().unwrap().to_owned())
-    }
-
-    pub async fn unsubscribe(&self, subscription_id: &str) -> Result<(), RpcError> {
-        self.call(
-            "eventhub.unsubscribe",
-            json!({ "subscriptionId": subscription_id }),
-        )
-        .await?;
-        Ok(())
-    }
-
-    pub async fn subscriptions(&self, session: Option<&str>) -> Vec<Json> {
-        let params = match session {
-            Some(session) => json!({ "sessionId": session }),
-            None => json!({}),
-        };
-        self.call("eventhub.subscriptions", params).await.unwrap()["subscriptions"]
+        serde_json::to_value(&reply).unwrap()["subscriptions"]
             .as_array()
             .cloned()
             .unwrap_or_default()

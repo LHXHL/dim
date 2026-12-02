@@ -3,7 +3,10 @@
 use crate::support;
 
 use dim_agent_types::ToolCall;
-use dim_event_hub::{PublishRequest, ToTarget};
+use dim_event_hub::{
+    EventHub, ListRequest, Origin, PublishRequest, SubscribeRequest, SubscribeTarget, ToTarget,
+    UnsubscribeRequest,
+};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
@@ -47,7 +50,7 @@ async fn a_published_event_reaches_a_subscribed_branch() {
         .declare(im_declaration("Messages from the IM service."))
         .await
         .unwrap();
-    let subscription = subscribe(&mut client, &session, vec!["im.*"], None).await;
+    let subscription = subscribe(&server, &session, vec!["im.*"], None).await;
 
     let receipt = producer.publish(im_event("7f3a")).await.unwrap();
     assert_eq!(receipt["eventId"], json!("7f3a"), "{receipt}");
@@ -87,7 +90,7 @@ async fn a_republished_event_is_delivered_once() {
     let mut client = connect(&server).await;
     let session = create_session(&mut client, home.path()).await;
     producer.declare(im_declaration("")).await.unwrap();
-    let subscription = subscribe(&mut client, &session, vec!["im.*"], None).await;
+    let subscription = subscribe(&server, &session, vec!["im.*"], None).await;
 
     let first = producer.publish(im_event("same")).await.unwrap();
     let second = producer.publish(im_event("same")).await.unwrap();
@@ -162,8 +165,8 @@ async fn to_targets_and_subscriptions_choose_the_strongest_mode() {
 
     // One append and one steer subscription: one steer input, both ids.
     let session = create_session(&mut client, home.path()).await;
-    let append = subscribe(&mut client, &session, vec!["im.*"], Some("append")).await;
-    let steer = subscribe(&mut client, &session, vec!["im.message"], Some("steer")).await;
+    let append = subscribe(&server, &session, vec!["im.*"], Some("append")).await;
+    let steer = subscribe(&server, &session, vec!["im.message"], Some("steer")).await;
     let receipt = producer.publish(im_event("strongest")).await.unwrap();
     assert_eq!(
         receipt["deliveries"].as_array().unwrap().len(),
@@ -211,7 +214,7 @@ async fn gone_and_failed_deliveries_change_the_subscriptions() {
 
     // Unloaded target: the input restores it and is delivered.
     let cold = create_session(&mut client, home.path()).await;
-    subscribe(&mut client, &cold, vec!["im.*"], None).await;
+    subscribe(&server, &cold, vec!["im.*"], None).await;
     let agent = server.agent().unwrap();
     unload(&agent, &cold).await;
     let receipt = producer.publish(im_event("cold")).await.unwrap();
@@ -225,7 +228,7 @@ async fn gone_and_failed_deliveries_change_the_subscriptions() {
     // branch ends; closing the Session is not an end.
     let ended = create_session(&mut client, home.path()).await;
     let child = open_branch(&server, &mut client, &ended).await;
-    subscribe_on(&mut client, &ended, &child, vec!["im.*"], None).await;
+    subscribe_on(&server, &ended, &child, vec!["im.*"], None).await;
     client
         .rpc(
             "session.branch_end",
@@ -238,12 +241,12 @@ async fn gone_and_failed_deliveries_change_the_subscriptions() {
     assert_eq!(delivery["status"], json!("gone"), "{receipt}");
     assert_eq!(delivery["code"], json!("branch_missing"), "{receipt}");
     assert_eq!(delivery["branchId"], json!(child), "{receipt}");
-    assert!(listed(&mut client, &ended).await.is_empty());
+    assert!(listed(&server, &ended).await.is_empty());
 
     // Closed Session with rows: failed, the subscription stays, the failure
     // is visible.
     let closed = create_session(&mut client, home.path()).await;
-    let subscription = subscribe(&mut client, &closed, vec!["im.*"], None).await;
+    let subscription = subscribe(&server, &closed, vec!["im.*"], None).await;
     client
         .rpc("session.close", json!({"sessionId": closed}))
         .await
@@ -252,7 +255,7 @@ async fn gone_and_failed_deliveries_change_the_subscriptions() {
     let delivery = delivery_for(&receipt, &closed);
     assert_eq!(delivery["status"], json!("failed"), "{receipt}");
     assert_eq!(delivery["code"], json!("session_closed"), "{receipt}");
-    let listed_now = listed(&mut client, &closed).await;
+    let listed_now = listed(&server, &closed).await;
     assert_eq!(listed_now.len(), 1, "{listed_now:?}");
     assert_eq!(listed_now[0]["id"], json!(subscription));
     assert_eq!(
@@ -277,7 +280,7 @@ async fn an_overflowing_body_is_a_session_file() {
     let mut client = connect(&server).await;
     let session = create_session(&mut client, home.path()).await;
     producer.declare(im_declaration("")).await.unwrap();
-    subscribe(&mut client, &session, vec!["im.*"], None).await;
+    subscribe(&server, &session, vec!["im.*"], None).await;
 
     let tail = format!("TAIL-{}", "z".repeat(60));
     let body = format!("{}\n{}", "x".repeat(6000), tail);
@@ -315,11 +318,12 @@ async fn subscribing_writes_and_retires_the_sources_guide() {
     let home = home();
     let model = Arc::new(Script::default());
     let (server, producer) = start(home.path(), model.clone()).await;
+    let hub = hub(&server);
     let mut client = connect(&server).await;
     let session = create_session(&mut client, home.path()).await;
     let guide = "Events from the IM service. Answer with the im tool.";
     producer.declare(im_declaration(guide)).await.unwrap();
-    let subscription = subscribe(&mut client, &session, vec!["im.*"], None).await;
+    let subscription = subscribe(&server, &session, vec!["im.*"], None).await;
 
     let keys: Value = client
         .rpc(
@@ -350,27 +354,29 @@ async fn subscribing_writes_and_retires_the_sources_guide() {
         )
         .await
         .unwrap();
-    let error = client
-        .rpc(
-            "eventhub.subscribe",
-            json!({
-                "types": ["im.*"],
-                "target": {"sessionId": ended, "branchId": child},
-            }),
-        )
+    let error = hub
+        .subscribe(SubscribeRequest {
+            origin: Origin::Client,
+            types: vec!["im.*".into()],
+            matches: None,
+            target: SubscribeTarget {
+                session_id: ended.clone(),
+                branch_id: Some(child),
+            },
+            mode: None,
+        })
         .await
         .unwrap_err();
-    assert_eq!(dim_client::app_error(&error), Some("branch_missing"));
-    assert!(listed(&mut client, &ended).await.is_empty());
+    assert_eq!(error.code, "branch_missing");
+    assert!(listed(&server, &ended).await.is_empty());
 
     // Unsubscribing the last subscription of the source retires its guide.
-    client
-        .rpc(
-            "eventhub.unsubscribe",
-            json!({"subscriptionId": subscription}),
-        )
-        .await
-        .unwrap();
+    hub.unsubscribe(UnsubscribeRequest {
+        session_id: session.clone(),
+        subscription_id: subscription,
+    })
+    .await
+    .unwrap();
     let keys: Value = client
         .rpc(
             "session.keys",
@@ -404,10 +410,11 @@ async fn subscribing_writes_and_retires_the_sources_guide() {
 /// connection, is not offered to Session method lists, and is absent from the
 /// web entry's management allowlist.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_management_namespace_manages_subscriptions() {
+async fn the_face_answers_sources_and_lists_subscriptions() {
     let home = home();
     let model = Arc::new(Script::default());
     let (server, producer) = start(home.path(), model.clone()).await;
+    let hub = hub(&server);
     let mut client = connect(&server).await;
     let session = create_session(&mut client, home.path()).await;
     producer
@@ -415,18 +422,16 @@ async fn the_management_namespace_manages_subscriptions() {
         .await
         .unwrap();
 
-    let sources: Value = client.rpc("eventhub.sources", json!({})).await.unwrap();
+    let sources = hub.sources();
+    let sources = serde_json::to_value(&sources).unwrap();
     let source = &sources["sources"][0];
     assert_eq!(source["source"], json!("im"), "{sources}");
     assert_eq!(source["guide"], json!("The IM guide."), "{sources}");
     assert_eq!(source["types"][0]["type"], json!("im.message"), "{sources}");
     assert_eq!(source["types"][0]["mode"], json!("queue"), "{sources}");
 
-    let subscription = subscribe(&mut client, &session, vec!["im.*"], None).await;
-    let all: Value = client
-        .rpc("eventhub.subscriptions", json!({}))
-        .await
-        .unwrap();
+    let subscription = subscribe(&server, &session, vec!["im.*"], None).await;
+    let all = serde_json::to_value(&hub.list(ListRequest { session_id: None })).unwrap();
     assert_eq!(all["subscriptions"].as_array().unwrap().len(), 1, "{all}");
     assert_eq!(all["subscriptions"][0]["id"], json!(subscription));
     assert_eq!(all["subscriptions"][0]["origin"], json!("client"));
@@ -435,14 +440,13 @@ async fn the_management_namespace_manages_subscriptions() {
         json!(session)
     );
 
-    client
-        .rpc(
-            "eventhub.unsubscribe",
-            json!({"subscriptionId": subscription}),
-        )
-        .await
-        .unwrap();
-    assert!(listed(&mut client, &session).await.is_empty());
+    hub.unsubscribe(UnsubscribeRequest {
+        session_id: session.clone(),
+        subscription_id: subscription,
+    })
+    .await
+    .unwrap();
+    assert!(listed(&server, &session).await.is_empty());
 
     // Session method lists leave management names to the management plane.
     let methods: Value = client
@@ -491,18 +495,21 @@ async fn a_declared_type_is_required() {
         producer.publish(other).await.unwrap_err().code,
         "unknown_type"
     );
-    let error = client
-        .rpc(
-            "eventhub.subscribe",
-            json!({
-                "types": ["im.other"],
-                "target": {"sessionId": session, "branchId": "main"},
-            }),
-        )
+    let error = hub
+        .subscribe(SubscribeRequest {
+            origin: Origin::Client,
+            types: vec!["im.other".into()],
+            matches: None,
+            target: SubscribeTarget {
+                session_id: session.clone(),
+                branch_id: Some("main".into()),
+            },
+            mode: None,
+        })
         .await
         .unwrap_err();
-    assert_eq!(dim_client::app_error(&error), Some("unknown_type"));
-    assert!(listed(&mut client, &session).await.is_empty());
+    assert_eq!(error.code, "unknown_type");
+    assert!(listed(&server, &session).await.is_empty());
 
     drop(client);
     server.shutdown();
@@ -520,31 +527,31 @@ async fn deleting_a_subscribed_session_removes_its_subscriptions() {
     producer.declare(im_declaration("")).await.unwrap();
 
     let loaded = create_session(&mut client, home.path()).await;
-    subscribe(&mut client, &loaded, vec!["im.*"], None).await;
+    subscribe(&server, &loaded, vec!["im.*"], None).await;
     client
         .rpc("session.delete", json!({"sessionId": loaded}))
         .await
         .unwrap();
-    assert!(listed(&mut client, &loaded).await.is_empty());
+    assert!(listed(&server, &loaded).await.is_empty());
 
     let unloaded = create_session(&mut client, home.path()).await;
-    subscribe(&mut client, &unloaded, vec!["im.*"], None).await;
+    subscribe(&server, &unloaded, vec!["im.*"], None).await;
     let agent = server.agent().unwrap();
     unload(&agent, &unloaded).await;
     client
         .rpc("session.delete", json!({"sessionId": unloaded}))
         .await
         .unwrap();
-    assert!(listed(&mut client, &unloaded).await.is_empty());
+    assert!(listed(&server, &unloaded).await.is_empty());
 
     // A close keeps them: it is not a delete.
     let closed = create_session(&mut client, home.path()).await;
-    subscribe(&mut client, &closed, vec!["im.*"], None).await;
+    subscribe(&server, &closed, vec!["im.*"], None).await;
     client
         .rpc("session.close", json!({"sessionId": closed}))
         .await
         .unwrap();
-    assert_eq!(listed(&mut client, &closed).await.len(), 1);
+    assert_eq!(listed(&server, &closed).await.len(), 1);
 
     drop(client);
     server.shutdown();
@@ -566,10 +573,11 @@ async fn a_delete_announces_after_its_gate_is_released() {
     let mut client = connect(&server).await;
     producer.declare(im_declaration("")).await.unwrap();
     let session = create_session(&mut client, home.path()).await;
-    subscribe(&mut client, &session, vec!["im.*"], None).await;
+    subscribe(&server, &session, vec!["im.*"], None).await;
 
+    let hub = hub(&server);
     let mut deleter = connect(&server).await;
-    let mut subscriber = connect(&server).await;
+    let _subscriber = connect(&server).await;
     let loaded = server.agent().unwrap().get_session(&session).unwrap();
     let connection = rusqlite::Connection::open(home.path().join("dimcode.sqlite")).unwrap();
     connection.execute_batch("BEGIN IMMEDIATE").unwrap();
@@ -594,12 +602,17 @@ async fn a_delete_announces_after_its_gate_is_released() {
 
     let target = session.clone();
     let subscribing = tokio::spawn(async move {
-        subscriber
-            .rpc(
-                "eventhub.subscribe",
-                json!({"types": ["im.*"], "target": {"sessionId": target, "branchId": "main"}}),
-            )
-            .await
+        hub.subscribe(SubscribeRequest {
+            origin: Origin::Client,
+            types: vec!["im.*".into()],
+            matches: None,
+            target: SubscribeTarget {
+                session_id: target,
+                branch_id: Some("main".into()),
+            },
+            mode: None,
+        })
+        .await
     });
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(
@@ -623,8 +636,8 @@ async fn a_delete_announces_after_its_gate_is_released() {
     // delete (design §3.3); nothing of it remains either way.
     match subscribed {
         Ok(reply) => assert!(
-            reply["subscriptionId"].is_string(),
-            "the subscribe answered: {reply}"
+            !reply.subscription_id.is_empty(),
+            "the subscribe answered: {reply:?}"
         ),
         Err(error) => assert!(
             format!("{error:?}").contains("session_closed"),
@@ -632,7 +645,7 @@ async fn a_delete_announces_after_its_gate_is_released() {
         ),
     }
     assert!(
-        listed(&mut client, &session).await.is_empty(),
+        listed(&server, &session).await.is_empty(),
         "the deleted Session keeps no subscription"
     );
 
@@ -655,7 +668,7 @@ async fn a_steered_event_ends_a_wait() {
         .declare(im_declaration("The IM guide."))
         .await
         .unwrap();
-    subscribe(&mut client, &session, vec!["im.*"], Some("steer")).await;
+    subscribe(&server, &session, vec!["im.*"], Some("steer")).await;
     model.push(vec![ToolCall {
         id: "wait-1".into(),
         name: "wait".into(),
@@ -696,7 +709,7 @@ async fn the_request_carries_the_marker_entry() {
         .declare(im_declaration("The IM guide."))
         .await
         .unwrap();
-    subscribe(&mut client, &session, vec!["im.*"], None).await;
+    subscribe(&server, &session, vec!["im.*"], None).await;
     producer.publish(im_event("entry")).await.unwrap();
     wait_for("the event's turn", || model.count() >= 1).await;
     let texts = model.texts();
@@ -750,7 +763,7 @@ async fn the_model_subscribes_through_the_tool() {
     let texts = model.texts();
     assert!(texts.contains("subscriptionId"), "{texts}");
 
-    let subscriptions = listed(&mut client, &session).await;
+    let subscriptions = listed(&server, &session).await;
     assert_eq!(subscriptions.len(), 1, "{subscriptions:?}");
     let subscription = &subscriptions[0];
     assert_eq!(subscription["origin"], json!("tool"), "{subscription}");
@@ -804,7 +817,7 @@ async fn the_tool_acts_on_its_own_session_only() {
         .declare(im_declaration("The IM guide."))
         .await
         .unwrap();
-    let b_subscription = subscribe(&mut client, &b, vec!["im.*"], None).await;
+    let b_subscription = subscribe(&server, &b, vec!["im.*"], None).await;
 
     // Turn one lists A's subscriptions. A's list result carries no trace of
     // B's, which no later request can hide.
@@ -847,11 +860,11 @@ async fn the_tool_acts_on_its_own_session_only() {
     let texts = model.texts();
     assert!(texts.contains("subscription_unknown"), "{texts}");
     assert_eq!(
-        listed(&mut client, &b).await.len(),
+        listed(&server, &b).await.len(),
         1,
         "B keeps its subscription"
     );
-    assert!(listed(&mut client, &a).await.is_empty(), "A stores nothing");
+    assert!(listed(&server, &a).await.is_empty(), "A stores nothing");
 
     drop(client);
     server.shutdown();
@@ -890,7 +903,7 @@ async fn a_branch_the_session_lacks_is_refused() {
     let texts = model.texts();
     assert!(texts.contains("branch_missing: "), "{texts}");
     assert!(
-        listed(&mut client, &session).await.is_empty(),
+        listed(&server, &session).await.is_empty(),
         "nothing is stored"
     );
 
@@ -942,7 +955,7 @@ async fn a_subscribe_without_a_valid_type_list_is_refused() {
         "{texts}"
     );
     assert!(
-        listed(&mut client, &session).await.is_empty(),
+        listed(&server, &session).await.is_empty(),
         "nothing is stored"
     );
 
@@ -1026,7 +1039,7 @@ async fn the_tool_declares_its_risk_per_action() {
         "unsubscribe is refused before the core: {texts}"
     );
     assert!(
-        listed(&mut client, &session).await.is_empty(),
+        listed(&server, &session).await.is_empty(),
         "nothing is stored"
     );
 
@@ -1063,8 +1076,10 @@ async fn the_host_without_event_hub_is_unchanged() {
         !tools.iter().any(|name| name == "events"),
         "no request offers an events tool: {tools:?}"
     );
-    let error = client.rpc("eventhub.sources", json!({})).await.unwrap_err();
-    assert_eq!(dim_client::app_error(&error), Some("unknown_method"));
+    assert!(
+        server.service::<EventHub>().is_none(),
+        "without EventHub the face is absent"
+    );
 
     drop(client);
     server.shutdown();
@@ -1086,7 +1101,7 @@ async fn turning_the_row_off_and_on_keeps_the_declaration() {
         .declare(im_declaration("Messages from the IM service."))
         .await
         .unwrap();
-    subscribe(&mut client, &session, vec!["im.*"], None).await;
+    subscribe(&server, &session, vec!["im.*"], None).await;
 
     client
         .rpc("plugin.disable", json!({"name": "eventhub"}))
@@ -1131,8 +1146,8 @@ async fn a_subscription_deleted_while_off_is_removed_at_the_next_apply() {
     let deleted = create_session(&mut client, home.path()).await;
     let closed = create_session(&mut client, home.path()).await;
     producer.declare(im_declaration("")).await.unwrap();
-    subscribe(&mut client, &deleted, vec!["im.*"], None).await;
-    subscribe(&mut client, &closed, vec!["im.*"], None).await;
+    subscribe(&server, &deleted, vec!["im.*"], None).await;
+    subscribe(&server, &closed, vec!["im.*"], None).await;
 
     client
         .rpc("plugin.disable", json!({"name": "eventhub"}))
@@ -1165,10 +1180,13 @@ async fn a_subscription_deleted_while_off_is_removed_at_the_next_apply() {
     // deleted Session's subscription.
     let listed: Value = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            let listed: Value = client
-                .rpc("eventhub.subscriptions", json!({}))
-                .await
-                .unwrap();
+            let listed = serde_json::to_value(
+                server
+                    .service::<EventHub>()
+                    .expect("EventHub provides its face")
+                    .list(ListRequest { session_id: None }),
+            )
+            .unwrap();
             let gone = !listed["subscriptions"]
                 .as_array()
                 .unwrap()
@@ -1218,7 +1236,13 @@ async fn node_a_typescript_row_declares_and_publishes_through_the_service() {
     // through it.
     let mut sources = Vec::new();
     for _ in 0..600 {
-        let reply: Value = client.rpc("eventhub.sources", json!({})).await.unwrap();
+        let reply = serde_json::to_value(
+            server
+                .service::<EventHub>()
+                .expect("EventHub provides its face")
+                .sources(),
+        )
+        .unwrap();
         sources = reply["sources"].as_array().cloned().unwrap_or_default();
         if sources
             .iter()
@@ -1235,7 +1259,7 @@ async fn node_a_typescript_row_declares_and_publishes_through_the_service() {
         "the TypeScript row declared its source: {sources:?}"
     );
 
-    subscribe(&mut client, &session, vec!["tsproducer.*"], None).await;
+    subscribe(&server, &session, vec!["tsproducer.*"], None).await;
     // The row reloads with EventHub, declares and publishes `ts-1` again; it
     // subscribed after the first publish, so this one reaches the branch.
     client
@@ -1309,15 +1333,21 @@ async fn a_publish_without_a_branch_reaches_the_default_branch() {
         "the root takes nothing"
     );
 
-    let reply: Value = client
-        .rpc(
-            "eventhub.subscribe",
-            json!({"types": ["im.*"], "target": {"sessionId": session}}),
-        )
+    let reply = hub
+        .subscribe(SubscribeRequest {
+            origin: Origin::Client,
+            types: vec!["im.*".into()],
+            matches: None,
+            target: SubscribeTarget {
+                session_id: session.clone(),
+                branch_id: None,
+            },
+            mode: None,
+        })
         .await
         .unwrap();
-    let subscription = reply["subscriptionId"].as_str().unwrap();
-    let listed = listed(&mut client, &session).await;
+    let subscription = reply.subscription_id;
+    let listed = listed(&server, &session).await;
     assert_eq!(listed.len(), 1, "{listed:?}");
     assert_eq!(
         listed[0]["target"]["branchId"],
