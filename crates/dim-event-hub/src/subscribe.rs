@@ -11,6 +11,7 @@ use crate::{
 };
 use dim_agent_types::markup::escaped;
 use jiff::Timestamp;
+use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// At most this many subscriptions per Session (design §2.2).
