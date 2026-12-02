@@ -36,7 +36,7 @@
     "minimax-cn-coding-plan": { "source": "remote", "vendorNamespace": "minimax" },
     "minimax": { "source": "remote", "keepDefaultModel": true, "mediaModels": ["image-01", "video-01", "speech-02-hd", "music-01"], "vendorNamespace": "minimax" },
     "minimax-coding-plan": { "source": "remote", "vendorNamespace": "minimax" },
-    "huggingface": { "source": "remote", "chatUnavailable": [{ "ids": ["Qwen/Qwen3.8-Flash-Next"], "reason": "the model card reports no Inference Provider deployment" }] },
+    "huggingface": { "source": "remote" },
     "github": { "source": "local", "reason": "models endpoint; upstream github-copilot is a different product" },
     "nvidia": { "source": "remote" },
     "fireworks": { "source": "remote", "upstreamId": "fireworks-ai", "chatUnavailable": [{ "ids": ["accounts/fireworks/models/nemotron-3-ultra-nvfp4"], "reason": "Fireworks lists this id for dedicated deployments only, not Serverless" }] },

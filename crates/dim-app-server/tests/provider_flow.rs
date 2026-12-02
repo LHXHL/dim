@@ -2653,7 +2653,7 @@ async fn bundled_chat_unavailability_marks_the_route_without_ruling_out_another_
     let resolver = root.get::<ProviderConnectionResolver>().unwrap();
     let cancel = CancellationToken::new();
     let bundled = BundledCatalog::load().unwrap();
-    for id in ["openrouter", "fireworks", "huggingface"] {
+    for id in ["openrouter", "fireworks"] {
         let seeded = provider
             .management(id.into(), None, &cancel)
             .await
@@ -2688,12 +2688,6 @@ async fn bundled_chat_unavailability_marks_the_route_without_ruling_out_another_
             "accounts/fireworks/routers/deepseek-v4p1-flash-1017-flex",
             "accounts/fireworks/routers/deepseek-v4p1-flash-1017-flex",
             "accounts/fireworks/models/nemotron-3-ultra-nvfp4",
-        ),
-        (
-            "huggingface",
-            "NousResearch/Hermes-4-405B",
-            "NousResearch/Hermes-4-405B",
-            "Qwen/Qwen3.8-Flash-Next",
         ),
     ];
     let listed = selectable
@@ -2809,7 +2803,6 @@ async fn bundled_chat_unavailability_marks_the_route_without_ruling_out_another_
     dedicated.models = [
         "accounts/fireworks/models/nemotron-3-ultra-nvfp4",
         "mistralai/mistral-small-2603:batch",
-        "Qwen/Qwen3.8-Flash-Next",
     ]
     .map(|id| model(id, 1000))
     .to_vec();
@@ -2822,7 +2815,6 @@ async fn bundled_chat_unavailability_marks_the_route_without_ruling_out_another_
     for model_id in [
         "accounts/fireworks/models/nemotron-3-ultra-nvfp4",
         "mistralai/mistral-small-2603:batch",
-        "Qwen/Qwen3.8-Flash-Next",
     ] {
         assert!(
             listed.iter().any(|model| {
