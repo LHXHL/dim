@@ -25,6 +25,28 @@ static FILES: OnceLock<Mutex<HashMap<usize, File>>> = OnceLock::new();
 static IMAGES: OnceLock<PathBuf> = OnceLock::new();
 static INTERRUPT: AtomicBool = AtomicBool::new(false);
 static WAL_BYTES: AtomicU64 = AtomicU64::new(0);
+static COUNT_READS: AtomicBool = AtomicBool::new(false);
+static READ_BYTES: AtomicU64 = AtomicU64::new(0);
+static WAL_FRAME_SIZE: AtomicU64 = AtomicU64::new(0);
+static WAL_FRAMES: AtomicU64 = AtomicU64::new(0);
+
+pub fn install_read_tracking() {
+    COUNT_READS.store(true, Ordering::Relaxed);
+    install_tracking();
+}
+
+pub fn take_read_bytes() -> u64 {
+    READ_BYTES.swap(0, Ordering::Relaxed)
+}
+
+pub fn track_wal_pages(page_size: u32) {
+    WAL_FRAME_SIZE.store(u64::from(page_size) + 24, Ordering::Relaxed);
+}
+
+pub fn wal_page_writes() -> u64 {
+    WAL_FRAMES.load(Ordering::Relaxed)
+}
+
 static WAL_SYNCS: Mutex<Vec<Instant>> = Mutex::new(Vec::new());
 static CHECKPOINTS: AtomicU64 = AtomicU64::new(0);
 static WRITER_CPU: Mutex<Vec<(ThreadId, Duration, Duration)>> = Mutex::new(Vec::new());
@@ -93,7 +115,7 @@ pub fn measurement() -> Measurement {
 }
 
 #[cfg(unix)]
-fn thread_cpu() -> Option<Duration> {
+pub(super) fn thread_cpu() -> Option<Duration> {
     let mut time = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -104,8 +126,26 @@ fn thread_cpu() -> Option<Duration> {
 }
 
 #[cfg(not(unix))]
-fn thread_cpu() -> Option<Duration> {
+pub(super) fn thread_cpu() -> Option<Duration> {
     None
+}
+
+unsafe extern "C" fn read(
+    file: *mut ffi::sqlite3_file,
+    buffer: *mut std::ffi::c_void,
+    amount: i32,
+    offset: i64,
+) -> i32 {
+    let original = FILES.get().unwrap().lock().unwrap()[&(file as usize)].original;
+    let result = unsafe {
+        (*(original as *const ffi::sqlite3_io_methods))
+            .xRead
+            .unwrap()(file, buffer, amount, offset)
+    };
+    if result == ffi::SQLITE_OK {
+        READ_BYTES.fetch_add(amount as u64, Ordering::Relaxed);
+    }
+    result
 }
 
 unsafe extern "C" fn write(
@@ -132,6 +172,16 @@ unsafe extern "C" fn write(
     };
     if wal && result == ffi::SQLITE_OK {
         WAL_BYTES.fetch_add(amount as u64, Ordering::Relaxed);
+        if let Some(frame_size) = std::num::NonZeroU64::new(WAL_FRAME_SIZE.load(Ordering::Relaxed))
+        {
+            // Count the last payload byte of each frame touched by a write.
+            // The WAL begins with a 32-byte header and can reuse frame offsets.
+            let start = offset as u64;
+            let end = start + amount as u64;
+            let frames =
+                end.saturating_sub(32) / frame_size - start.saturating_sub(32) / frame_size;
+            WAL_FRAMES.fetch_add(frames, Ordering::Relaxed);
+        }
     }
     result
 }
@@ -152,6 +202,9 @@ unsafe extern "C" fn open(
             methods.xSync = Some(sync);
             methods.xClose = Some(close);
             methods.xWrite = Some(write);
+            if COUNT_READS.load(Ordering::Relaxed) {
+                methods.xRead = Some(read);
+            }
             let wrapper = Box::into_raw(methods);
             let path = (!name.is_null())
                 .then(|| PathBuf::from(CStr::from_ptr(name).to_str().expect("measurement path")));
