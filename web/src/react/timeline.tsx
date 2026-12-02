@@ -11,7 +11,7 @@ import { resolveToolDisplay } from "../features/chat/tool-display"
 import type { TranslationKey } from "../i18n/en"
 import type { TimelineRow } from "../projection"
 import { failureDetails, retryAnnouncement, retrySeconds, retryStatus } from "../failures"
-import type { ModelRetryProgress } from "../rpc/protocol"
+import type { ModelRetryProgress, QueuedInput } from "../rpc/protocol"
 import { skillSegments } from "../skill-token"
 import { translate } from "./i18n"
 
@@ -35,9 +35,11 @@ function atEnd(element: HTMLElement | null): boolean {
   return element !== null && element.scrollHeight - element.clientHeight - element.scrollTop <= endTolerance
 }
 
-function groupExecution(rows: readonly TimelineRow[]): TimelineItem[] {
+function groupExecution(rows: readonly TimelineRow[], queued: readonly QueuedInput[]): TimelineItem[] {
+  const held = new Set(queued.map(({ id }) => id))
   const items: TimelineItem[] = []
   for (const row of rows) {
+    if (row.kind === "user" && (row.pending === "submitted" || held.has(row.inputId))) continue
     if (row.kind !== "tool") {
       items.push(row)
       continue
@@ -52,6 +54,7 @@ function groupExecution(rows: readonly TimelineRow[]): TimelineItem[] {
 type TimelineProps = {
   sessionId: string
   rows: readonly TimelineRow[]
+  queued: readonly QueuedInput[]
   active: boolean
   slot: HTMLDivElement | null
   earlier: boolean
@@ -65,7 +68,7 @@ type TimelineProps = {
   children: ReactNode
 }
 
-export function Timeline({ sessionId, rows, active, slot, earlier, loadingEarlier, historyError, connected, loadEarlier, actions, retry, children }: TimelineProps) {
+export function Timeline({ sessionId, rows, queued, active, slot, earlier, loadingEarlier, historyError, connected, loadEarlier, actions, retry, children }: TimelineProps) {
   const viewport = useRef<HTMLDivElement>(null)
   const historyBar = useRef<HTMLDivElement>(null)
   const [historyHeight, setHistoryHeight] = useState(0)
@@ -74,7 +77,7 @@ export function Timeline({ sessionId, rows, active, slot, earlier, loadingEarlie
   const [historyVisible, setHistoryVisible] = useState(false)
   const [outlineOpen, setOutlineOpen] = useState(false)
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set())
-  const items = useMemo(() => groupExecution(rows), [rows])
+  const items = useMemo(() => groupExecution(rows, queued), [rows, queued])
   const markers = useMemo(() => items.flatMap((row, index) => row.kind === "user" ? [{ row, index }] : []), [items])
   const showHistoryBar = earlier || historyError !== ""
   const jumping = useRef(false)
@@ -519,6 +522,7 @@ function TranscriptRow({ row, sessionId, actions }: { row: TranscriptItem; sessi
         {row.text && <div className="rw-user-bubble">{skillSegments(row.text).map(({ text, skill }, index) =>
           skill ? <span className="rw-skill-mark" key={index}>{text}</span> : text)}</div>}
         {row.images?.map((image, index) => <Image key={`${image.source.fileId}:${index}`} sessionId={sessionId} fileId={image.source.fileId} />)}
+        {row.pending === "applied" && <small className="rw-muted">{translate("chat.inputPending")}</small>}
         <MessageControls text={row.text} actions={actions} user={row} />
       </article>
     case "assistant": return <article className="rw-assistant" aria-label="Assistant">

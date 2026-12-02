@@ -1131,16 +1131,19 @@ switches it, so a missing or unknown stored value means `steer`.
 | Failed withdrawal | The gesture stops where it is: no later message is withdrawn and the run is not stopped, and the messages recalled so far stay in the composer with the reason |
 | Moved centre | The gesture belongs to the line it started on, and it finishes there: the recalled draft is that line's, so a centre that moved mid-gesture neither abandons the submit nor loses the stop. Nothing is written to the line the centre moved to |
 | Guards | An empty draft with nothing held is a no-op. A run that already took every held message, with no draft behind them, stops nothing: the composer says the message was adopted, as Remove does. While that stop is out, no other action sends anything and the ordinary Stop is unavailable, because the gesture owns that stop; a second trigger sends no second stop: one reply decides one submit. A command or `@` menu open takes `Ctrl+Enter` as Enter itself, and text composition (IME) never reaches the gesture |
-| Destination | After a submit during a run the composer says where it went, `Sent into the running turn` or `Held for the next turn`, and clears the line when the run ends or when the run takes the held message out of the queue. A held message's row is the queue strip's, not a second notice |
+| Destination | In React, a Steer appears in the transcript on `input/applied`, with a pending label on that row until `input/consumed`. There is no separate Steer notice. A queued submit can still acknowledge `Held for the next turn`; the notice clears when the message leaves the queue or the run ends |
 | Preference | `Appearance` → `Send during a run`, saved in this browser beside the theme and font size, applying immediately. Browser storage that refuses the write keeps the choice for this page and says it will not survive a reload |
 
 An idle line always submits as `queue`, whatever the default: the mode decides
 which of a run's two destinations a draft takes, and an idle line has only one.
 
-Queued messages sit above the composer in a scrollable strip. Each entry has
-a lightly shaded rounded row with its available actions beside the preview.
-Its actions need a live line: a line that has ended offers none, as it offers
-no composer.
+The React queue strip above the composer lists only held operator Queue inputs,
+not Steer inputs or inputs that have already been applied. A held message is not
+duplicated in the transcript. A Steer awaiting consumption has no withdrawal
+or conversion action, as in the [TUI](cli-commands.md#queue-strip). Each queue
+entry has a lightly shaded rounded row with its available actions beside the
+preview. Its actions need a live line: a line that has ended offers none, as it
+offers no composer.
 
 ```text
 ┌──────────────────────────────────────────────────────────┐

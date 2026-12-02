@@ -3,6 +3,7 @@ import { ArrowLeft, ArrowUp, Check, ChevronDown, ChevronRight, Folder, GitBranch
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from "react"
 import { createPortal } from "react-dom"
 import { appLocale, translate } from "./i18n"
+import { dimMarkPath } from "../components/brand-mark"
 import { useNewSessionModel } from "../features/chat/new-session-model"
 import { ROOT_BRANCH_ID, type SessionSummary } from "../rpc/protocol"
 import { useArchiveStore } from "../stores/archive"
@@ -709,7 +710,7 @@ function BranchConversation({ session, branchId, active, sessionReadOnly, slot, 
     setAction(undefined)
   }
 
-  return <><Timeline sessionId={session.sessionId} active={active} slot={slot} rows={branch?.rows ?? []} earlier={branch?.earlier ?? false}
+  return <><Timeline sessionId={session.sessionId} active={active} slot={slot} rows={branch?.rows ?? []} queued={branch?.queued ?? []} earlier={branch?.earlier ?? false}
     loadingEarlier={branch?.loadingEarlier ?? false} historyError={branch?.historyError ?? ""} connected={connected} retry={branch?.retry}
     actions={{
       quote: canCompose ? (text) => composer.current?.quote(text) : undefined,
@@ -719,13 +720,13 @@ function BranchConversation({ session, branchId, active, sessionReadOnly, slot, 
     }}
     loadEarlier={() => chat.loadEarlier(session.sessionId, branchId)}>
     {loading && !failed && !retrying && <p role="status">Loading conversation…</p>}
-    {(failed || retrying) && <>
+    {(failed || retrying) && <div className="rw-line-load-error">
       {failed && <p className="rw-error" role="alert">{centreFailed ? session.error : branch?.error}</p>}
       <Button size="sm" variant="tertiary" isDisabled={!connected || retrying}
         onPress={() => retryCentre ? chat.retryCentre(session.sessionId) : chat.retryLine(session.sessionId, branchId)}>
         {translate(retrying ? "lines.retrying" : "lines.retryLoading")}
       </Button>
-    </>}
+    </div>}
     {!sessionReadOnly && <Composer ref={composer} session={session} branchId={branchId} connected={connected} active={active} readOnly={readOnly} actions={{
       newSession, scheduled,
       branch: canBranch ? async (words) => {
@@ -856,7 +857,10 @@ function NewSession({ workspaces, preferredWorkspace, enabled, onCreated }: {
   }
 
   return <section className="rw-new">
-    <h1>{translate("sidebar.newSession")}</h1>
+    <h1 className="rw-new-greeting">
+      <svg viewBox="0 0 45 32" aria-hidden="true"><path fill="currentColor" d={dimMarkPath} /></svg>
+      <span>{translate("composer.newSessionGreeting")}</span>
+    </h1>
     <form className="rw-composer rw-new-composer" onSubmit={(event) => { void send(event) }}>
       <textarea aria-label={translate("chat.composer")} placeholder={translate("composer.sendMessage")}
         value={draft} rows={4} readOnly={busy} onChange={(event) => setDraft(event.target.value)}

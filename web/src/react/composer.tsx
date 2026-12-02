@@ -1,5 +1,5 @@
 import { Button, Dropdown } from "@heroui/react"
-import { ArrowUp, ChevronDown, FileText, Image as ImageIcon, Paperclip, Square, X } from "lucide-react"
+import { ArrowUp, Check, ChevronDown, FileText, Image as ImageIcon, ListOrdered, Paperclip, Square, X } from "lucide-react"
 import { useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState, type FormEvent, type Ref } from "react"
 import { alwaysCommand, fileGrant } from "../approvals"
 import { RpcError } from "../rpc/client"
@@ -61,7 +61,7 @@ export function Composer({ session, connected, branchId, active = true, readOnly
   const [error, setError] = useState("")
   const [notice, setNotice] = useState("")
   const [stopping, setStopping] = useState(false)
-  const [destination, setDestination] = useState<{ mode: SubmitMode; id: string }>()
+  const [destination, setDestination] = useState<string>()
   const heldDestination = useRef("")
   const run = useRef(0)
   const [focused, setFocused] = useState(false)
@@ -89,13 +89,10 @@ export function Composer({ session, connected, branchId, active = true, readOnly
   const hasAttachment = session.methods.includes("attachment.put")
   const prompt = approval !== undefined || questions.length > 0
   const queued = branch?.queued ?? []
-  // A held message says where it went until the queue shows it took the submit,
-  // and stays quiet once it leaves the queue: the running turn has it.
   useEffect(() => {
     if (destination === undefined) return
-    if (queued.some(({ id }) => id === destination.id)) {
-      if (destination.mode === "queue") heldDestination.current = destination.id
-    } else if (heldDestination.current === destination.id) setDestination(undefined)
+    if (queued.some(({ id }) => id === destination)) heldDestination.current = destination
+    else if (heldDestination.current === destination) setDestination(undefined)
   }, [destination, queued])
   const canWithdraw = enabled && !readOnly && session.methods.includes("session.input.withdraw")
   const hasDraft = draft.trim() !== "" || files.length > 0 || pastes.length > 0 || restored.length > 0
@@ -276,10 +273,10 @@ export function Composer({ session, connected, branchId, active = true, readOnly
 
   function submit(mode: SubmitMode) {
     if (enabled && !prompt && !readOnly && hasDraft && !store.read().busy && !composing && !handleCommand()) {
-      const origin = branch?.running ? run.current : undefined
+      const origin = branch?.running && mode === "queue" ? run.current : undefined
       void operate(async () => {
         const id = await submitDraft(draft, restored, mode)
-        if (id !== undefined && origin === run.current) setDestination({ id, mode })
+        if (id !== undefined && origin === run.current) setDestination(id)
       })
     }
   }
@@ -325,21 +322,26 @@ export function Composer({ session, connected, branchId, active = true, readOnly
   }
 
   return <>
+    {queued.length > 0 && <p className="rw-queue-label" aria-hidden="true">
+      <ListOrdered size={14} />{translate("queue.title")} <span>{queued.length}</span>
+    </p>}
     {queued.length > 0 && <ul className="rw-queue" aria-label={translate("queue.title")}>
       {queued.map((input, index) => <li key={input.id}>
         <span onMouseEnter={(event) => {
           const preview = event.currentTarget
           preview.title = preview.scrollWidth > preview.clientWidth ? input.text : ""
         }}>{input.text || "Attachment"}</span>
-        {index === 0 && branch?.running && <Button size="sm" variant="secondary" isDisabled={!canWithdraw || busy}
+        {index === 0 && branch?.running && <Button size="sm" variant="ghost" className="rw-queue-steer" isDisabled={!canWithdraw || busy}
           onPress={() => withdraw(input, true)}>{translate("queue.steer")}</Button>}
-        <Button size="sm" variant="tertiary" isDisabled={!canWithdraw || busy}
+        <Button size="sm" variant="ghost" isDisabled={!canWithdraw || busy}
           aria-label={translate("queue.removeNumber", { number: index + 1 })} onPress={() => withdraw(input, false)}>{translate("queue.remove")}</Button>
       </li>)}
     </ul>}
     {(error || failure) && <p className="rw-error" role="alert">{error || failure}</p>}
     {notice && <p className="rw-command-result" role="status">{notice}</p>}
-    {branch?.running && destination && <p className="rw-muted" role="status">{translate(destination.mode === "steer" ? "composer.sentIntoRun" : "composer.heldForNextTurn")}</p>}
+    {branch?.running && destination && <p className="rw-send-destination" role="status">
+      <Check size={14} aria-hidden="true" />{translate("composer.heldForNextTurn")}
+    </p>}
     {approval && <Approval key={approval.requestId} request={approval} sessionId={session.sessionId} enabled={enabled && !readOnly} methods={session.methods} />}
     {!approval && questions.map((question) => <Question key={`${question.requestId}:${question.callId}`} question={question} sessionId={session.sessionId} enabled={enabled && !readOnly} />)}
     {prompt && branch?.running && <div className="rw-prompt-stop">
@@ -480,12 +482,12 @@ export function Composer({ session, connected, branchId, active = true, readOnly
           {!branch?.running && focused && hasDraft && !busy && !composing && !menuOpen && !mentions.open &&
             <span className="rw-compose-hint">{translate("composer.newlineHint")}</span>}
           {branch?.running &&
-            <Button size="sm" variant="tertiary" isDisabled={!enabled || stopping || branch.stopping}
+            <Button size="sm" variant="ghost" isDisabled={!enabled || stopping || branch.stopping}
               onPress={() => { void stopRun() }}><Square size={13} />{translate(stopping || branch.stopping ? "composer.stoppingResponse" : "composer.stopResponse")}</Button>}
           <Button type="submit" size="sm" variant="primary" isIconOnly={!branch?.running} aria-label={branch?.running ? undefined : translate("composer.send")}
             isDisabled={!enabled || !hasDraft} isPending={busy}>{branch?.running ? translate(`composer.${sendMode}`) : <ArrowUp size={19} />}</Button>
           {branch?.running && active && !prompt && !readOnly && <Dropdown>
-            <Button type="button" size="sm" variant="tertiary" isIconOnly isDisabled={!enabled}
+            <Button type="button" size="sm" variant="ghost" isIconOnly isDisabled={!enabled}
               aria-label={translate("composer.moreSendActions")}><ChevronDown size={15} aria-hidden="true" /></Button>
             <Dropdown.Popover placement="top end">
               <Dropdown.Menu aria-label={translate("composer.moreSendActions")}>

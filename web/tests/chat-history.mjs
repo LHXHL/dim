@@ -23,11 +23,12 @@ registerHooks({
 })
 const { useChatStore } = await import("../src/stores/chat.ts")
 const { RpcError, RpcClient, ConnectionLost } = await import("../src/rpc/client.ts")
-const { readBranches, readNotification } = await import("../src/rpc/read.ts")
+const { readBranches, readNotification, readPendingInputs } = await import("../src/rpc/read.ts")
 const event = (sequence, content) => ({ id: `e${sequence}`, sequence, createAt: sequence, content })
 const input = (sequence, text) => event(sequence, { kind: "input", text, content: [{ type: "text", text }], blocks: [] })
 const goalInput = (sequence, text) => event(sequence, { kind: "input", text, content: [{ type: "text", text }], blocks: [{ type: "raw", text, key: "goal:1", retire: false }] })
 const page = (events, through, nextAfter = through, done = true) => ({ events, through, nextAfter, done })
+const pendingInput = (inputId, text, mode = "queue", applied = false, hasRawBlocks = false) => ({ inputId, user: { content: [{ type: "text", text }] }, mode, applied, hasRawBlocks })
 const flush = () => new Promise(resolve => setTimeout(resolve, 25))
 /** Waits for a publish the store schedules on its own timer, rather than guessing how long it takes. */
 const until = async (condition, timeout = 2000) => {
@@ -44,8 +45,10 @@ function session(t, history, reads = {}, display = true, transcript = false) {
   globalThis.historyStores = {
     connection: { supports: name => (!["session.history.display.tail", "session.history.display.transcript"].includes(name) || transcript) && name !== "session.permission.get" && (display || !["session.history.display", "session.history.detail"].includes(name)), client: { async call(method, params) {
       if (method === "session.input.pending" || method === "session.question.pending") {
-        assert.deepEqual(Object.keys(params).filter(key => !["sessionId", "branchId", "through", "after"].includes(key)), [], "pending reads reject unknown wire fields")
+        const allowed = ["sessionId", "branchId", "through", "after", ...(method === "session.input.pending" ? ["includeBlockPresence"] : [])]
+        assert.deepEqual(Object.keys(params).filter(key => !allowed.includes(key)), [], "pending reads reject unknown wire fields")
       }
+      if (method === "session.input.pending") return readPendingInputs(reads[method]?.(params) ?? { ...params, inputs: [], next: null })
       if (reads[method]) return reads[method](params)
       if (method === "session.history" || method === "session.history.display") return history(params)
       if (method === "session.attach") return { providerId: "test", modelId: "test" }
@@ -53,7 +56,6 @@ function session(t, history, reads = {}, display = true, transcript = false) {
       if (method === "session.branches") return { branches: [{ branchId: "worker", parentBranchId: "main", branchPoint: 0, head: 0, state: "open" }], defaultBranchId: "main" }
       if (method === "session.branch.get") return { ...params, parentBranchId: "main", branchPoint: 0, head: 0, state: "open" }
       if (method === "session.model.get") return { branchId: params.branchId, through: params.through ?? 0 }
-      if (method === "session.input.pending") return { ...params, inputs: [], next: null }
       if (method === "session.question.pending") return { ...params, asks: [], next: null }
       if (method === "session.turn.get") return { ...params, turn: undefined, output: undefined }
       return undefined
@@ -794,7 +796,7 @@ test("initial reads stop at four raw pages, preserve invisible cursors and load 
 test("a window keeps an oversized wire page whole and restores controls from owner reads", async t => {
   let questions = 0
   const chat = session(t, () => ({ ...page(Array.from({ length: 350 }, (_, n) => input(2000 + n, `row ${n}`)), 3000), nextBefore: 2000 }), {
-    "session.input.pending": p => ({ ...p, inputs: [{ id: "old-input", text: "queued before window", user: { content: [{ type: "text", text: "queued before window" }] } }], next: null }),
+    "session.input.pending": p => ({ ...p, inputs: [pendingInput("old-input", "queued before window")], next: null }),
     "session.question.pending": p => {
       questions++
       return { ...p, asks: p.branchId === "worker" ? [{ requestId: "old-request", callId: "old-call", questions: [{ id: "q", question: "Still waiting?", options: [], multiSelect: false, allowCustom: true }] }] : [], next: null }
@@ -858,17 +860,40 @@ test("an unsupported server reports the missing window capability without readin
   assert.match(chat.views.session.error, /bounded conversation history/)
 })
 
-test("adoption leaves an unconsumed input pending until consumption or deletion", async t => {
-  const chat = session(t, () => page([], 10), {
-    "session.input.pending": p => ({ ...p, inputs: [{ id: "pending", text: "held", user: { content: [{ type: "text", text: "held" }] } }], next: null }),
+test("only held operator Queue messages are actionable, while applied input waits in the transcript", async t => {
+  const steer = (sequence, id, text) => readNotification("session.event", {
+    sessionId: "session", branchId: "main", event: { id, sequence, create_at: sequence, type: "input", name: "message", data: { mode: "steer", user: { content: [{ type: "text", text }] } } },
   })
-  await flush()
-  receive(chat, "main", event(11, { kind: "input-applied", inputId: "pending" }))
-  await flush()
-  assert.equal(chat.views.session.queued[0].id, "pending")
-  receive(chat, "main", event(12, { kind: "input-consumed", inputId: "pending" }))
-  await flush()
-  assert.deepEqual(chat.views.session.queued, [])
+  const chat = session(t, () => page([input(3, "Held follow-up"), steer(8, "applied-steer", "Applied steer").event], 10), {
+    "session.input.pending": p => {
+      assert.equal(p.includeBlockPresence, true)
+      return { ...p, inputs: [pendingInput("e3", "Held follow-up"), pendingInput("applied-steer", "Applied steer", "steer", true),
+        pendingInput("steer-in-flight", "Steer in flight", "steer"), pendingInput("scheduled", "Scheduled message", "queue", false, true)], next: null }
+    },
+  })
+  const view = () => chat.views.session
+  const held = () => view().queued.map(item => item.id)
+  const progress = id => view().rows.find(row => row.inputId === id)?.pending
+  await until(() => view().status !== "loading")
+  assert.equal(view().status, "ready", view().error)
+  assert.deepEqual(held(), ["e3"])
+  assert.equal(progress("applied-steer"), "applied", "the pending read restores an application missing from the history window")
+
+  chat.receive(steer(11, "live-steer", "Live steer"))
+  await until(() => progress("live-steer") === "submitted")
+  assert.equal(progress("live-steer"), "submitted")
+  assert.deepEqual(held(), ["e3"], "an in-flight Steer never enters the queue")
+  receive(chat, "main", event(12, { kind: "input-applied", inputId: "live-steer" }))
+  receive(chat, "main", event(13, { kind: "input-applied", inputId: "e3" }))
+  await until(() => progress("e3") === "applied")
+  assert.deepEqual(held(), [])
+  assert.equal(progress("e3"), "applied")
+  assert.equal(progress("live-steer"), "applied")
+  assert.deepEqual(view().rows.map(row => row.text), ["Applied steer", "Live steer", "Held follow-up"])
+  receive(chat, "main", event(14, { kind: "input-consumed", inputId: "live-steer" }))
+  await until(() => progress("live-steer") === undefined)
+  assert.equal(progress("live-steer"), undefined)
+  assert.ok(view().rows.some(row => row.inputId === "live-steer" && !row.settled), "consumption clears pending without waiting for the turn to end")
 })
 
 test("empty visible windows still pin the raw head before held live events", { timeout: 5000 }, async t => {

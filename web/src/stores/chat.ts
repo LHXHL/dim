@@ -707,14 +707,17 @@ export const useChatStore = defineStore("chat", () => {
   async function restoreControls(channel: Channel, branchId: string, projection: Projection, through: number): Promise<void> {
     const asks = await pendingQuestions(channel, branchId, through)
     const inputs: QueuedInput[] = []
+    const applied: string[] = []
+    const includeBlockPresence = useConnectionStore().supports("session.input.pending.blockPresence")
     let after: unknown
     do {
-      const page = await client().call("session.input.pending", { sessionId: channel.view.sessionId, branchId, through, ...(after == null ? {} : { after }) }, readPendingInputs)
+      const page = await client().call("session.input.pending", { sessionId: channel.view.sessionId, branchId, through, ...(includeBlockPresence ? { includeBlockPresence } : {}), ...(after == null ? {} : { after }) }, readPendingInputs)
       if (page.branchId !== branchId || page.through !== through) throw new ProtocolError("Input snapshot changed")
       inputs.push(...page.inputs)
+      applied.push(...page.applied)
       after = page.next
     } while (after != null)
-    projection.restoreControls(inputs, asks, through)
+    projection.restoreControls(inputs, asks, through, applied)
     const turn = await client().call("session.turn.get", { sessionId: channel.view.sessionId, branchId, through }, readTurn)
     if (turn.branchId !== branchId || turn.through !== through) throw new ProtocolError("Turn snapshot changed")
     if (turn.output !== undefined) projection.activeOutput(turn.output)

@@ -656,6 +656,11 @@ function branchCut(value: unknown, at: string): number | undefined {
   }
 }
 
+function inputMode(value: unknown, at: string) {
+  if (value === "queue" || value === "steer" || value === "append") return value
+  return fail(at, "an input mode")
+}
+
 function content(type: string, name: string, data: Json, at: string): EventContent {
   switch (`${type}/${name}`) {
     case "collaboration/request":
@@ -673,7 +678,8 @@ function content(type: string, name: string, data: Json, at: string): EventConte
       }
       const user = obj(data.user, `${at}.user`)
       const { content: operator, text, skills, hooks } = operatorContent(user.content, `${at}.user.content`)
-      return { kind: "input", text, user: readUserInput(user, `${at}.user`), content: operator, skills: skills.length === 0 ? undefined : skills, ...(hooks === 0 ? {} : { hooks }), blocks }
+      const mode = data.mode == null ? "queue" : inputMode(data.mode, `${at}.mode`)
+      return { kind: "input", text, user: readUserInput(user, `${at}.user`), mode, content: operator, skills: skills.length === 0 ? undefined : skills, ...(hooks === 0 ? {} : { hooks }), blocks }
     }
     case "input/applied":
       return { kind: "input-applied", inputId: str(data, "input_id", at) }
@@ -1117,7 +1123,7 @@ export function readAttached(value: unknown): ModelId {
   return modelId(obj(value, "session.attach").model, "session.attach.model")
 }
 
-export type InputPage = { branchId: string; through: number; inputs: import("./protocol").QueuedInput[]; next: unknown }
+export type InputPage = { branchId: string; through: number; inputs: import("./protocol").QueuedInput[]; applied: string[]; next: unknown }
 
 function delegation(start: Json, at: string): Delegation {
   const request = obj(start.request, `${at}.request`)
@@ -1162,15 +1168,22 @@ export function readFinishedDelegations(value: unknown): Delegation[] {
 export function readPendingInputs(value: unknown): InputPage {
   const at = "session.input.pending"
   const source = obj(value, at)
+  const applied: string[] = []
   const inputs = arr(source.inputs, `${at}.inputs`).flatMap((item, index) => {
     const rowAt = `${at}.inputs[${index}]`
     const row = obj(item, rowAt)
     if (row.user === null) return []
+    const id = str(row, "inputId", rowAt)
+    if (bool(row, "applied", rowAt)) {
+      applied.push(id)
+      return []
+    }
+    if (inputMode(row.mode, `${rowAt}.mode`) !== "queue" || row.hasRawBlocks === true) return []
     const user = readUserInput(obj(row.user, `${rowAt}.user`), `${rowAt}.user`)
     const { content, text, skills, hooks } = operatorContent(user.content, `${rowAt}.user.content`)
-    return [{ id: str(row, "inputId", rowAt), sequence: num(row, "sequence", rowAt), text, skills, ...(hooks === 0 ? {} : { hooks }), content, user }]
+    return [{ id, sequence: num(row, "sequence", rowAt), text, skills, ...(hooks === 0 ? {} : { hooks }), content, user }]
   })
-  return { branchId: str(source, "branchId", at), through: num(source, "through", at), inputs, next: source.next }
+  return { branchId: str(source, "branchId", at), through: num(source, "through", at), inputs, applied, next: source.next }
 }
 
 export type QuestionPage = { branchId: string; through: number; asks: Array<{ requestId: string; callId: string; questions: AskQuestion[] }>; next: unknown }

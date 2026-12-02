@@ -24,7 +24,7 @@ export type TimelineRow =
    * withdrawn input leaves no row: `input/deleted` removes it, as a steer
    * withdrawal sends the message again as a new input.
    */
-  | { kind: "user"; key: string; text: string; images?: import("./rpc/protocol").ImageBlock[]; skills?: string[]; hooks?: number; at: number; sequence: number; cut: number; inputId: string; settled: boolean }
+  | { kind: "user"; key: string; text: string; images?: import("./rpc/protocol").ImageBlock[]; skills?: string[]; hooks?: number; at: number; sequence: number; cut: number; inputId: string; settled: boolean; pending?: "submitted" | "applied" }
   | { kind: "assistant"; key: string; text: string; streaming: boolean }
   | { kind: "thinking"; key: string; text: string; streaming: boolean; elapsedMs?: number }
   | { kind: "tool"; key: string; callId: string; name: string; input: Record<string, unknown>; pending: boolean; result?: ToolResult; mcp?: McpToolIdentity }
@@ -124,9 +124,11 @@ export class Projection {
     return this.asks
   }
 
-  restoreControls(inputs: readonly QueuedInput[], asks: typeof this.asks, through: number): void {
+  restoreControls(inputs: readonly QueuedInput[], asks: typeof this.asks, through: number, applied: readonly string[] = []): void {
     this.held = new Map(inputs.map(input => [input.id, input]))
     for (const input of inputs) if (!this.inputs.has(input.id)) this.inputs.set(input.id, { kind: "held" })
+    for (const id of applied) this.inputs.set(id, { kind: "applied" })
+    this.updateUserRows()
     this.asks = asks
     this.controlCursor = through
   }
@@ -137,8 +139,11 @@ export class Projection {
     const content = event.content
     switch (content.kind) {
       case "input":
-        if (content.user !== undefined) this.held.set(event.id, { id: event.id, sequence: event.sequence, text: content.text ?? "", skills: content.skills, hooks: content.hooks, content: content.content, user: content.user })
+        if (content.user !== undefined && (content.mode ?? "queue") === "queue" && content.blocks.length === 0) {
+          this.held.set(event.id, { id: event.id, sequence: event.sequence, text: content.text ?? "", skills: content.skills, hooks: content.hooks, content: content.content, user: content.user })
+        }
         break
+      case "input-applied":
       case "input-consumed":
       case "input-deleted": this.held.delete(content.inputId); break
       case "tool-call":
@@ -187,13 +192,22 @@ export class Projection {
             cut: Math.max(0, event.sequence - 1),
             inputId: event.id,
             settled: false,
+            ...(content.mode === "steer" ? { pending: "submitted" as const } : {}),
           })
           this.inputs.set(event.id, { kind: "held" })
         }
         break
-      case "input-applied":
+      case "input-applied": {
         if (this.inputs.get(content.inputId)?.kind !== "settled") this.inputs.set(content.inputId, { kind: "applied" })
+        const index = this.rows.findIndex(row => row.kind === "user" && row.inputId === content.inputId)
+        if (index >= 0 && index < this.rows.length - 1) {
+          const row = this.rows[index]!
+          this.removeRow(index)
+          this.push(row)
+        }
+        this.updateUserRows(content.inputId)
         break
+      }
       case "input-deleted": {
         this.inputs.delete(content.inputId)
         const index = this.rows.findIndex((row) => row.kind === "user" && row.inputId === content.inputId)
@@ -202,6 +216,7 @@ export class Projection {
       }
       case "input-consumed":
         if (this.inputs.get(content.inputId)?.kind !== "settled") this.inputs.set(content.inputId, { kind: "consumed", at: event.sequence })
+        this.updateUserRows(content.inputId)
         break
       case "source-input": {
         const notice = branchNotice(content.text, content.mode)
@@ -319,7 +334,7 @@ export class Projection {
       case "turn-end": {
         this.lastTurnEnd = event.sequence
         for (const [id, progress] of this.inputs) if (progress.kind === "consumed" && progress.at < event.sequence) this.inputs.set(id, { kind: "settled" })
-        this.settleRows()
+        this.updateUserRows()
         for (const requestId of [...this.thoughts.keys()]) this.closeThinking(requestId, event.createAt)
         for (const requestId of [...this.answers.keys()]) this.closeAnswer(requestId)
         // A request whose end this line applied never writes again, so what
@@ -456,15 +471,17 @@ export class Projection {
     for (const [key, index] of this.tools) this.tools.set(key, index + count)
     for (const [key, index] of this.lines) this.lines.set(key, index + count)
     this.rows = rows.map(row => ({ ...row, key: `${prefix}:${row.key}`, ...((row.kind === "assistant" || row.kind === "thinking") ? { streaming: false } : {}) })).concat(this.rows)
-    this.settleRows()
+    this.updateUserRows()
   }
 
-  /** Brings each user row's `settled` to its input's progress, replacing only the rows that change. */
-  private settleRows(): void {
+  private updateUserRows(inputId?: string): void {
     for (const [index, row] of this.rows.entries()) {
-      if (row.kind !== "user") continue
-      const settled = this.inputs.get(row.inputId)?.kind === "settled"
-      if (row.settled !== settled) this.update(index, { settled })
+      if (row.kind !== "user" || (inputId !== undefined && row.inputId !== inputId)) continue
+      const progress = this.inputs.get(row.inputId)?.kind
+      const settled = progress === "settled"
+      const pending = progress === "applied" ? "applied" : progress === "held" && row.pending === "submitted" ? "submitted" : undefined
+      if (row.settled !== settled || row.pending !== pending) this.update(index, { settled, pending })
+      if (inputId !== undefined) break
     }
   }
 
