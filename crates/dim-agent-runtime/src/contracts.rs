@@ -108,13 +108,6 @@ pub enum ConfigureOutcome {
     Superseded,
 }
 
-pub trait ConfigureControl: Send + Sync + 'static {
-    fn configure(
-        self: Arc<Self>,
-        update: ConfigureUpdate,
-    ) -> BoxFuture<'static, Result<ConfigureOutcome>>;
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BranchRecord {
     pub id: String,

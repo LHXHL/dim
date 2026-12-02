@@ -130,9 +130,6 @@ impl Branch {
     pub async fn idle(&self) -> Result<u64> {
         self.0.idle().await
     }
-    pub async fn configure(&self, update: ConfigureUpdate) -> Result<ConfigureOutcome> {
-        self.0.configure(update).await
-    }
     pub fn get<S: Clone + Send + Sync + 'static>(&self) -> Option<S> {
         self.0.state_cell::<S>().map(|s| s.get())
     }

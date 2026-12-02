@@ -548,26 +548,28 @@ impl Connection {
                         "Session advanced before temporary route adoption",
                     ));
                 }
-                let outcome = session
-                    .configure(
-                        dim_agent_runtime::ConfigureUpdate {
-                            model: Some(route.model.clone()),
-                            ..Default::default()
-                        },
-                        ROOT_BRANCH_ID,
-                    )
-                    .await?;
+                let outcome = crate::agents::configure_prompt(
+                    rpc.index.as_ref(),
+                    session.id(),
+                    ROOT_BRANCH_ID,
+                    dim_agent_capabilities::prompt::PromptConfigure {
+                        model: Some(route.model.clone()),
+                        ..Default::default()
+                    },
+                )
+                .await?;
                 configuration_outcome(outcome)?;
                 if let Err(error) = provider.retain_startup(&session, &route.model) {
-                    let rollback = session
-                        .configure(
-                            dim_agent_runtime::ConfigureUpdate {
-                                model: Some(model),
-                                ..Default::default()
-                            },
-                            ROOT_BRANCH_ID,
-                        )
-                        .await?;
+                    let rollback = crate::agents::configure_prompt(
+                        rpc.index.as_ref(),
+                        session.id(),
+                        ROOT_BRANCH_ID,
+                        dim_agent_capabilities::prompt::PromptConfigure {
+                            model: Some(model),
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
                     configuration_outcome(rollback)?;
                     return Err(provider_error(error));
                 }

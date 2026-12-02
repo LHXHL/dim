@@ -527,7 +527,7 @@ async fn prepared_requests_use_saved_boundaries_and_growth_after_compaction_and_
         .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
-    dim_agent_capabilities::prompt::configure_loaded(
+    configure(
         session.service::<Prompt>("main").unwrap(),
         Some(ModelSelection {
             provider_id: "fixture".into(),
@@ -879,7 +879,7 @@ async fn persisted_usage_reads_and_restores_without_projecting_history() {
             .await
             .unwrap();
         let session_id = session.id().to_owned();
-        dim_agent_capabilities::prompt::configure_loaded(
+        configure(
             session
                 .service::<dim_agent_capabilities::prompt::Prompt>("main")
                 .unwrap(),
@@ -1086,7 +1086,7 @@ async fn closing_during_usage_result_publication_is_not_a_statistics_fault() {
             .create_session(SessionConfig::default(), Default::default())
             .await
             .unwrap();
-        dim_agent_capabilities::prompt::configure_loaded(
+        configure(
             session
                 .service::<dim_agent_capabilities::prompt::Prompt>("main")
                 .unwrap(),
@@ -1178,7 +1178,7 @@ async fn unavailable_usage_counter_does_not_fault_resume_and_can_recover() {
         .await
         .unwrap();
     let id = session.id().to_owned();
-    dim_agent_capabilities::prompt::configure_loaded(
+    configure(
         session
             .service::<dim_agent_capabilities::prompt::Prompt>("main")
             .unwrap(),
@@ -1265,7 +1265,7 @@ async fn unsupported_usage_counter_does_not_fall_back_to_history_projection() {
         .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
-    dim_agent_capabilities::prompt::configure_loaded(
+    configure(
         session
             .service::<dim_agent_capabilities::prompt::Prompt>("main")
             .unwrap(),
@@ -2239,8 +2239,8 @@ async fn configuration_reference_read_failure_aborts_resume_and_allows_retry() {
         .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
-    let update = ConfigureUpdate {
-        sources: vec![PromptSourceTarget {
+    let update = dim_agent_capabilities::prompt::PromptConfigure {
+        reload: vec![PromptSourceTarget {
             source: "alpha".into(),
             scope: PromptScope::Branch {
                 timeline: "main".into(),
@@ -2253,10 +2253,11 @@ async fn configuration_reference_read_failure_aborts_resume_and_allows_retry() {
             config: None,
             metadata: None,
         }),
+        ..Default::default()
     };
     store.fail_configuration.store(true, Ordering::SeqCst);
     assert_eq!(
-        session.configure(update, "main").await.unwrap(),
+        prompt(&session).configure(update).await.unwrap(),
         ConfigureOutcome::Adopted
     );
     assert!(
@@ -2339,37 +2340,37 @@ async fn concurrent_system_adoptions_include_previous_unpublished_updates() {
         .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
-    session
-        .configure(
-            ConfigureUpdate {
-                sources: Vec::new(),
-                model: Some(ModelSelection {
-                    provider_id: "provider".into(),
-                    model_id: "model".into(),
-                    capability_snapshot: None,
-                    config: None,
-                    metadata: None,
-                }),
-            },
-            "main",
-        )
+    prompt(&session)
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            sources: Vec::new(),
+            model: Some(ModelSelection {
+                provider_id: "provider".into(),
+                model_id: "model".into(),
+                capability_snapshot: None,
+                config: None,
+                metadata: None,
+            }),
+            ..Default::default()
+        })
         .await
         .unwrap();
     for version in [1, 2] {
         host.0.store(version, Ordering::SeqCst);
-        let update = |source: &str| ConfigureUpdate {
-            sources: vec![PromptSourceTarget {
+        let prompt = prompt(&session);
+        let update = |source: &str| dim_agent_capabilities::prompt::PromptConfigure {
+            reload: vec![PromptSourceTarget {
                 source: source.into(),
                 scope: PromptScope::Branch {
                     timeline: "main".into(),
                 },
             }],
             model: None,
+            ..Default::default()
         };
         let (alpha, beta) = tokio::time::timeout(FLOW_GUARD, async {
             tokio::join!(
-                session.configure(update("alpha"), "main"),
-                session.configure(update("beta"), "main")
+                prompt.configure(update("alpha")),
+                prompt.configure(update("beta"))
             )
         })
         .await
@@ -3605,7 +3606,7 @@ async fn resuming_a_replacement_only_context_defers_missing_usage_until_a_reques
         .await
         .unwrap();
     let id = session.id().to_owned();
-    dim_agent_capabilities::prompt::configure_loaded(
+    configure(
         session.service::<Prompt>("main").unwrap(),
         Some(ModelSelection {
             provider_id: "test".into(),
@@ -3721,7 +3722,7 @@ async fn usage_upgrades_saved_numbers_or_initializes_once_without_historical_res
         .await
         .unwrap();
     let id = session.id().to_owned();
-    dim_agent_capabilities::prompt::configure_loaded(
+    configure(
         session.service::<Prompt>("main").unwrap(),
         Some(ModelSelection {
             provider_id: "test".into(),
@@ -4167,7 +4168,7 @@ async fn child_tool_results_do_not_change_usage_live_after_reload_or_compaction(
         .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
-    dim_agent_capabilities::prompt::configure_loaded(
+    configure(
         session.service::<Prompt>("main").unwrap(),
         Some(ModelSelection {
             provider_id: "test".into(),
@@ -4526,7 +4527,7 @@ async fn a_restore_asks_for_consumptions_only_for_the_inputs_it_adopts() {
         let scope = PromptScope::Branch {
             timeline: "main".into(),
         };
-        dim_agent_capabilities::prompt::configure_loaded(
+        configure(
             session.service::<Prompt>("main").unwrap(),
             Some(ModelSelection {
                 provider_id: "fixture".into(),
@@ -4741,7 +4742,7 @@ async fn a_change_naming_two_inputs_waits_for_both() {
         };
         // Two Context-delivered sources in one adoption: one change naming the
         // two blocks that deliver them.
-        dim_agent_capabilities::prompt::configure_loaded(
+        configure(
             session.service::<Prompt>("main").unwrap(),
             Some(ModelSelection {
                 provider_id: "fixture".into(),
@@ -4881,7 +4882,7 @@ async fn a_restore_reads_a_v1_checkpoints_boundary_from_source_through() {
     let scope = PromptScope::Branch {
         timeline: "main".into(),
     };
-    dim_agent_capabilities::prompt::configure_loaded(
+    configure(
         session.service::<Prompt>("main").unwrap(),
         None,
         vec![(
@@ -5938,4 +5939,34 @@ async fn usage_reuses_a_warm_request_and_prices_a_changed_tool_schema() {
     assert_eq!(settled.estimated_input_tokens, after.estimated_input_tokens);
     assert_eq!(counter.fixed.load(Ordering::SeqCst), priced);
     agent.close().await.unwrap();
+}
+
+/// The line's Prompt, for a test that changes its configuration.
+fn prompt(session: &Session) -> std::sync::Arc<dim_agent_capabilities::prompt::Prompt> {
+    session
+        .service::<dim_agent_capabilities::prompt::Prompt>("main")
+        .unwrap()
+}
+
+/// Has `prompt` adopt `model` and the source values a test read.
+async fn configure(
+    prompt: std::sync::Arc<dim_agent_capabilities::prompt::Prompt>,
+    model: Option<ModelSelection>,
+    sources: Vec<(PromptSourceTarget, Option<dim_agent_types::PromptEntry>)>,
+) -> Result<ConfigureOutcome> {
+    prompt
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model,
+            sources: sources
+                .into_iter()
+                .map(
+                    |(target, entry)| dim_agent_capabilities::prompt::PromptSourceAdoption {
+                        target,
+                        entry,
+                    },
+                )
+                .collect(),
+            reload: Vec::new(),
+        })
+        .await
 }

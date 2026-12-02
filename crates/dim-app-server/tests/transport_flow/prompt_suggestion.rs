@@ -426,7 +426,7 @@ impl Held {
             .unwrap();
         let mut metadata = settings.metadata.unwrap_or_default();
         metadata.trace_id = Some(uuid::Uuid::new_v4().to_string());
-        dim_agent_capabilities::prompt::configure_loaded(
+        configure(
             session
                 .service::<dim_agent_capabilities::prompt::Prompt>("main")
                 .unwrap(),
@@ -2292,4 +2292,27 @@ async fn a_switch_withdraws_a_running_suggestion_and_its_cached_turn() {
         "the old line's cached turn is cleared by the move and never admitted on the new one"
     );
     fixture.end().await;
+}
+
+/// Has `prompt` adopt `model` and the source values a test read.
+async fn configure(
+    prompt: std::sync::Arc<dim_agent_capabilities::prompt::Prompt>,
+    model: Option<ModelSelection>,
+    sources: Vec<(PromptSourceTarget, Option<dim_agent_types::PromptEntry>)>,
+) -> Result<ConfigureOutcome> {
+    prompt
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model,
+            sources: sources
+                .into_iter()
+                .map(
+                    |(target, entry)| dim_agent_capabilities::prompt::PromptSourceAdoption {
+                        target,
+                        entry,
+                    },
+                )
+                .collect(),
+            reload: Vec::new(),
+        })
+        .await
 }

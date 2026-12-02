@@ -1,6 +1,6 @@
 use crate::local_support;
 
-use dim_agent_capabilities::prompt_sources::{PromptSourcesConfig, refresh_update};
+use dim_agent_capabilities::prompt_sources::{PromptSourcesConfig, refresh};
 use dim_agent_runtime::testing::chain_events;
 use dim_agent_runtime::*;
 use dim_agent_types::*;
@@ -225,7 +225,12 @@ async fn agents_md_changes_arrive_as_rules_from_the_periodic_check() {
         !system.contains("RULE-ONE") && !system.contains("RULE-TWO")
     }));
     assert_eq!(
-        session.configure(refresh_update(), "main").await.unwrap(),
+        session
+            .service::<dim_agent_capabilities::prompt::Prompt>("main")
+            .unwrap()
+            .configure(refresh())
+            .await
+            .unwrap(),
         ConfigureOutcome::Unchanged
     );
 
@@ -323,7 +328,9 @@ async fn unreadable_project_instructions_keep_the_adopted_version() {
     }
     let before = prompt_changes(&chain_events(&session, "main", ..).await.unwrap()).len();
     let error = session
-        .configure(refresh_update(), "main")
+        .service::<dim_agent_capabilities::prompt::Prompt>("main")
+        .unwrap()
+        .configure(refresh())
         .await
         .unwrap_err()
         .to_string();

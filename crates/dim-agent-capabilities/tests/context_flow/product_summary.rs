@@ -1615,7 +1615,7 @@ async fn startup_summaries_keep_selection_and_strategy_reasoning_without_narrowi
             )
             .unwrap(),
         });
-        dim_agent_capabilities::prompt::configure_loaded(
+        configure(
             session.service::<Prompt>("main").unwrap(),
             Some(selected.clone()),
             Vec::new(),
@@ -1984,7 +1984,7 @@ async fn a_stored_allowance_from_before_the_rule_is_repaired_at_the_request() {
     agent.close().await.unwrap();
 }
 
-/// A selection identical to the one `configure_loaded` adopted, with a startup
+/// A selection identical to the one `configure` adopted, with a startup
 /// compaction window the way a CLI `--autocompact` launch carries it.
 fn startup_selection(adopted: ModelSelection, auto_compact_window: u64) -> ModelSelection {
     let mut selected = adopted;
@@ -2055,7 +2055,7 @@ async fn a_startup_window_at_a_fifth_of_the_window_compacts_instead_of_drifting(
         None,
     )
     .await;
-    dim_agent_capabilities::prompt::configure_loaded(
+    configure(
         session
             .service::<dim_agent_capabilities::prompt::Prompt>("main")
             .unwrap(),
@@ -2133,7 +2133,7 @@ async fn a_startup_window_scales_the_retained_tail_and_the_next_attempt() {
         None,
     )
     .await;
-    dim_agent_capabilities::prompt::configure_loaded(
+    configure(
         session
             .service::<dim_agent_capabilities::prompt::Prompt>("main")
             .unwrap(),
@@ -2213,7 +2213,7 @@ async fn the_regrowth_share_debounces_compactions_at_a_narrow_window() {
         None,
     )
     .await;
-    dim_agent_capabilities::prompt::configure_loaded(
+    configure(
         session
             .service::<dim_agent_capabilities::prompt::Prompt>("main")
             .unwrap(),
@@ -2283,7 +2283,7 @@ async fn the_summary_target_scales_with_the_compaction_budget() {
             .unwrap();
         session.idle("main").await.unwrap();
     }
-    dim_agent_capabilities::prompt::configure_loaded(
+    configure(
         session
             .service::<dim_agent_capabilities::prompt::Prompt>("main")
             .unwrap(),
@@ -2373,7 +2373,7 @@ async fn repeated_compaction_at_the_minimum_window_stays_on_time() {
         None,
     )
     .await;
-    dim_agent_capabilities::prompt::configure_loaded(
+    configure(
         session
             .service::<dim_agent_capabilities::prompt::Prompt>("main")
             .unwrap(),
@@ -2480,7 +2480,7 @@ async fn invariance_session(
         session.idle("main").await.unwrap();
     }
     if let Some(window) = window {
-        dim_agent_capabilities::prompt::configure_loaded(
+        configure(
             session
                 .service::<dim_agent_capabilities::prompt::Prompt>("main")
                 .unwrap(),
@@ -2840,4 +2840,27 @@ async fn product_session_on_session_prompt(
         .await
         .unwrap();
     (agent, session)
+}
+
+/// Has `prompt` adopt `model` and the source values a test read.
+async fn configure(
+    prompt: std::sync::Arc<dim_agent_capabilities::prompt::Prompt>,
+    model: Option<ModelSelection>,
+    sources: Vec<(PromptSourceTarget, Option<dim_agent_types::PromptEntry>)>,
+) -> Result<ConfigureOutcome> {
+    prompt
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model,
+            sources: sources
+                .into_iter()
+                .map(
+                    |(target, entry)| dim_agent_capabilities::prompt::PromptSourceAdoption {
+                        target,
+                        entry,
+                    },
+                )
+                .collect(),
+            reload: Vec::new(),
+        })
+        .await
 }

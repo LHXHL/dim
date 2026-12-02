@@ -31,6 +31,13 @@
     },
     { "old": "withdrawChecked", "new": "withdraw" },
     { "old": "sessions.pending", "new": "inputQueue.pending" },
+    { "old": "Session::configure", "new": "prompt.configure" },
+    { "old": "prompt.adoptSources", "new": "prompt.configure" },
+    {
+      "old": "ConfigureControl",
+      "new": "prompt.configure",
+      "note": "the owner's configure operation is the face, not a trait"
+    },
     { "old": "sessions.withdraw", "new": "inputQueue.withdraw" },
     { "old": "Session::branches", "new": "timelineTree.directory" },
     { "old": "Session::directory", "new": "timelineTree.directory" },

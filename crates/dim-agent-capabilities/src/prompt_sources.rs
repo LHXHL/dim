@@ -15,8 +15,8 @@ use crate::{
     tool_registry::ToolRegistry,
 };
 use dim_agent_runtime::{
-    AgentBuilder, BranchLifecycle, BranchPhase, ConfigureUpdate, Names, PromptSourceTarget,
-    ReplyLanguage, SessionConfig, SessionScope, StateCell,
+    AgentBuilder, BranchLifecycle, BranchPhase, Names, PromptSourceTarget, ReplyLanguage,
+    SessionConfig, SessionScope, StateCell,
 };
 use dim_agent_types::*;
 use rutis::Ctx;
@@ -117,19 +117,20 @@ const SOURCES: [&str; 7] = [
     LANGUAGE,
 ];
 
-/// Refreshes dynamic sources without replacing adopted System entries.
-pub fn refresh_update() -> ConfigureUpdate {
-    ConfigureUpdate {
-        sources: targets(CHECKED),
-        model: None,
+/// The configure request that has Prompt read the dynamic sources again,
+/// without replacing adopted System entries.
+pub fn refresh() -> crate::prompt::PromptConfigure {
+    crate::prompt::PromptConfigure {
+        reload: targets(CHECKED),
+        ..Default::default()
     }
 }
 
-/// The update that has Prompt adopt the reply-language state alone.
-pub fn language_update() -> ConfigureUpdate {
-    ConfigureUpdate {
-        sources: targets([LANGUAGE]),
-        model: None,
+/// The configure request that has Prompt read the reply-language source alone.
+pub fn language_update() -> crate::prompt::PromptConfigure {
+    crate::prompt::PromptConfigure {
+        reload: targets([LANGUAGE]),
+        ..Default::default()
     }
 }
 
@@ -791,13 +792,17 @@ impl DynPlugin for PromptSourcesBranchPlugin {
                     }
                     let _language_gate = language_changed.then_some(language_gate);
                     if !changed.is_empty() {
+                        let request = crate::prompt::PromptConfigure {
+                            model: None,
+                            sources: changed
+                                .into_iter()
+                                .map(|(target, entry)| crate::prompt::PromptSourceAdoption { target, entry })
+                                .collect(),
+                            reload: Vec::new(),
+                        };
                         tokio::select! {
                             _ = lifecycle.cancelled() => return,
-                            result = crate::prompt::configure_loaded(
-                                configure.clone(),
-                                None,
-                                changed,
-                            ) => {
+                            result = configure.clone().configure(request) => {
                                 if let Err(error) = result {
                                     tracing::warn!(%error, "changed prompt sources were not adopted");
                                 }

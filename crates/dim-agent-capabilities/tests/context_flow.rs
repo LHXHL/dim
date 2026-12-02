@@ -1061,7 +1061,7 @@ async fn a_final_request_transform_does_not_calibrate_the_canonical_context() {
         .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
-    dim_agent_capabilities::prompt::configure_loaded(
+    configure(
         session
             .service::<dim_agent_capabilities::prompt::Prompt>("main")
             .unwrap(),
@@ -2497,4 +2497,27 @@ async fn a_completed_compaction_keeps_its_replacement_in_the_prefix_check() {
         })
     ));
     agent.close().await.unwrap();
+}
+
+/// Has `prompt` adopt `model` and the source values a test read.
+async fn configure(
+    prompt: std::sync::Arc<dim_agent_capabilities::prompt::Prompt>,
+    model: Option<ModelSelection>,
+    sources: Vec<(PromptSourceTarget, Option<dim_agent_types::PromptEntry>)>,
+) -> Result<ConfigureOutcome> {
+    prompt
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model,
+            sources: sources
+                .into_iter()
+                .map(
+                    |(target, entry)| dim_agent_capabilities::prompt::PromptSourceAdoption {
+                        target,
+                        entry,
+                    },
+                )
+                .collect(),
+            reload: Vec::new(),
+        })
+        .await
 }

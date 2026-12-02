@@ -50,7 +50,7 @@ async fn prompt_resume_reads_effective_elements_and_recovers_a_committed_adoptio
             .collect::<Vec<_>>();
         store.take_node_loads();
         assert_eq!(
-            dim_agent_capabilities::prompt::configure_loaded(
+            configure(
                 prompt.clone(),
                 Some(ModelSelection {
                     provider_id: "test".into(),
@@ -77,9 +77,7 @@ async fn prompt_resume_reads_effective_elements_and_recovers_a_committed_adoptio
             .map(|(_, (target, _))| (target.clone(), None))
             .collect();
         assert_eq!(
-            dim_agent_capabilities::prompt::configure_loaded(prompt.clone(), None, revoked)
-                .await
-                .unwrap(),
+            configure(prompt.clone(), None, revoked).await.unwrap(),
             ConfigureOutcome::Adopted
         );
         let expected = session.get::<PromptSnapshot>("main").unwrap().unwrap();
@@ -142,7 +140,7 @@ async fn prompt_resume_reads_effective_elements_and_recovers_a_committed_adoptio
         drop(connection);
         let result = settled(
             "a failed result does not acknowledge the adoption",
-            dim_agent_capabilities::prompt::configure_loaded(
+            configure(
                 session
                     .service::<dim_agent_capabilities::prompt::Prompt>("main")
                     .unwrap(),
@@ -219,4 +217,27 @@ async fn prompt_resume_reads_effective_elements_and_recovers_a_committed_adoptio
         costs[1] < costs[0] * 2,
         "restore query work must not grow with the obsolete prompt arrays: {costs:?}"
     );
+}
+
+/// Has `prompt` adopt `model` and the source values a test read.
+async fn configure(
+    prompt: std::sync::Arc<dim_agent_capabilities::prompt::Prompt>,
+    model: Option<ModelSelection>,
+    sources: Vec<(PromptSourceTarget, Option<dim_agent_types::PromptEntry>)>,
+) -> Result<ConfigureOutcome> {
+    prompt
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model,
+            sources: sources
+                .into_iter()
+                .map(
+                    |(target, entry)| dim_agent_capabilities::prompt::PromptSourceAdoption {
+                        target,
+                        entry,
+                    },
+                )
+                .collect(),
+            reload: Vec::new(),
+        })
+        .await
 }

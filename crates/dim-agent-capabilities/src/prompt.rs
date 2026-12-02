@@ -108,6 +108,9 @@ enum Adoption {
 
 struct Pending {
     update: ConfigureUpdate,
+    /// The values the caller read, by target; the owner loads every other
+    /// source of `update` itself.
+    given: BTreeMap<Key, Option<PromptEntry>>,
     cancel: CancellationToken,
     started: bool,
     loaded: Option<Result<LoadedPrompts>>,
@@ -182,7 +185,7 @@ impl Prompt {
         &self,
         id: String,
         update: ConfigureUpdate,
-        loaded: Option<LoadedPrompts>,
+        given: BTreeMap<Key, Option<PromptEntry>>,
         reply: Option<oneshot::Sender<Result<ConfigureOutcome>>>,
     ) -> Result<()> {
         Self::validate_update(&update)?;
@@ -199,9 +202,10 @@ impl Prompt {
             id,
             Pending {
                 update,
+                given,
                 cancel: self.lifecycle.child_token(),
                 started: false,
-                loaded: loaded.map(Ok),
+                loaded: None,
                 waiting_through: None,
                 reply,
             },
@@ -222,15 +226,22 @@ impl Prompt {
         }
     }
 
+    /// The entries of `update.sources`: the values the caller read, and the
+    /// sources the owner loads itself.
     async fn load(
         &self,
         update: &ConfigureUpdate,
+        mut given: BTreeMap<Key, Option<PromptEntry>>,
         cancel: CancellationToken,
     ) -> Result<LoadedPrompts> {
         let mut loaded = Vec::with_capacity(update.sources.len());
         for target in &update.sources {
             if cancel.is_cancelled() {
                 return Ok(loaded);
+            }
+            if let Some(entry) = given.remove(&(target.source.clone(), target.scope.clone())) {
+                loaded.push((target.clone(), entry));
+                continue;
             }
             let span = tracing::info_span!(
                 "prompt.load",
@@ -293,7 +304,7 @@ impl Prompt {
     }
 
     fn start(self: &Arc<Self>, id: &str) -> Result<()> {
-        let (update, cancel, loaded) = {
+        let (update, cancel, given) = {
             let mut state = self.state.lock().unwrap();
             let Some(pending) = state.pending.get(id) else {
                 return Ok(());
@@ -332,17 +343,15 @@ impl Prompt {
                     "configure request consumed twice",
                 ));
             }
-            (update, cancel, pending.loaded.take())
+            (update, cancel, std::mem::take(&mut pending.given))
         };
         let owner = self.clone();
         let id = id.to_owned();
         self.tasks.spawn(async move {
             let result = if cancel.is_cancelled() {
                 Err(AgentError::Cancelled("prompt load".into()))
-            } else if let Some(loaded) = loaded {
-                loaded
             } else {
-                owner.load(&update, cancel.clone()).await
+                owner.load(&update, given, cancel.clone()).await
             };
             {
                 let mut state = owner.state.lock().unwrap();
@@ -667,29 +676,37 @@ impl Prompt {
         Ok(sequence)
     }
 
-    /// Adopts frozen source values and an optional model through the existing
-    /// configure command. Each entry has its target's source and scope.
-    async fn configure_loaded_inner(
+    /// Adopts the source values and model of `request` through the one
+    /// configure operation.
+    async fn configure_inner(
         self: Arc<Self>,
-        model: Option<ModelSelection>,
-        sources: Vec<(PromptSourceTarget, Option<PromptEntry>)>,
+        request: PromptConfigure,
     ) -> Result<ConfigureOutcome> {
-        for (target, entry) in &sources {
-            if let Some(entry) = entry {
-                validate_entry(target, entry)?;
+        let mut targets = Vec::with_capacity(request.sources.len() + request.reload.len());
+        let mut given = BTreeMap::new();
+        for source in request.sources {
+            if let Some(entry) = &source.entry {
+                validate_entry(&source.target, entry)?;
             }
+            given.insert(
+                (source.target.source.clone(), source.target.scope.clone()),
+                source.entry,
+            );
+            targets.push(source.target);
         }
+        targets.extend(request.reload);
         let update = ConfigureUpdate {
-            sources: sources.iter().map(|(target, _)| target.clone()).collect(),
-            model,
+            sources: targets,
+            model: request.model,
         };
-        self.submit(update, Some(sources)).await
+        Self::validate_update(&update)?;
+        self.submit(update, given).await
     }
 
     async fn submit(
         &self,
         update: ConfigureUpdate,
-        loaded: Option<LoadedPrompts>,
+        given: BTreeMap<Key, Option<PromptEntry>>,
     ) -> Result<ConfigureOutcome> {
         let id = Uuid::new_v4().to_string();
         let (send, receive) = oneshot::channel();
@@ -700,21 +717,12 @@ impl Prompt {
                 let EventKind::PromptConfigureRequest(data) = &event.kind else {
                     unreachable!("before preserves event kind")
                 };
-                self.register(data.operation_id.clone(), update, loaded, Some(send))
+                self.register(data.operation_id.clone(), update, given, Some(send))
             },
         )?;
         receive
             .await
             .map_err(|_| AgentError::fault("Prompt", "configure operation ended without result"))?
-    }
-}
-
-impl ConfigureControl for Prompt {
-    fn configure(
-        self: Arc<Self>,
-        update: ConfigureUpdate,
-    ) -> BoxFuture<'static, Result<ConfigureOutcome>> {
-        Box::pin(async move { self.submit(update, None).await })
     }
 }
 
@@ -731,7 +739,6 @@ pub struct PromptPlugin {
     guide: rutis::host::Key<GuideEntries>,
     state: rutis::host::Key<StateCell<PromptSnapshot>>,
     prompt: rutis::host::Key<Prompt>,
-    configure: rutis::host::Key<dyn ConfigureControl>,
 }
 impl PromptPlugin {
     pub fn new(names: &Names<'_>) -> std::result::Result<Self, Error> {
@@ -748,7 +755,6 @@ impl PromptPlugin {
             guide: names.key()?,
             state: names.state_cell()?,
             prompt: names.key()?,
-            configure: names.key()?,
         })
     }
 }
@@ -1074,23 +1080,26 @@ impl DynPlugin for PromptPlugin {
                 service.clone(),
             )?;
             ctx.provide_at::<Prompt>(self.prompt.clone(), service.clone())?;
-            ctx.provide_at::<dyn ConfigureControl>(self.configure.clone(), service)?;
             Ok(Effect::Done)
         })
     }
 }
-/// One adoption a caller asks a line's Prompt for: the model it adopts and the
-/// sources it delivers, by target.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+/// One configure a caller asks a line's Prompt for: the model it adopts, the
+/// source values it read itself, and the sources the owner reads.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct PromptAdoption {
+pub struct PromptConfigure {
     #[serde(default)]
     pub model: Option<ModelSelection>,
+    /// Sources whose value the caller read: `entry` absent retires it.
     #[serde(default)]
     pub sources: Vec<PromptSourceAdoption>,
+    /// Sources the owner reads while it configures.
+    #[serde(default)]
+    pub reload: Vec<PromptSourceTarget>,
 }
 
-/// One source an adoption delivers, and the entry it delivers or retires.
+/// One source a configure changes, and the entry it delivers or retires.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PromptSourceAdoption {
@@ -1101,23 +1110,19 @@ pub struct PromptSourceAdoption {
 
 #[rutis::service]
 impl Prompt {
-    /// Adopts `adoption` on this line: the same operation the `configure`
-    /// control performs, as data, for a caller that reaches the line by id.
-    pub async fn adopt_sources(
+    /// Changes this line's prompt configuration: the sources it adopts and the
+    /// model it runs. The one operation that adopts either; a caller that
+    /// reaches the line by id calls it as `prompt.configure`.
+    pub async fn configure(
         &self,
-        adoption: PromptAdoption,
+        request: PromptConfigure,
     ) -> std::result::Result<ConfigureOutcome, AgentError> {
         let this = self
             .this
             .get()
             .and_then(std::sync::Weak::upgrade)
             .ok_or_else(|| AgentError::Closed("Prompt".into()))?;
-        let sources = adoption
-            .sources
-            .into_iter()
-            .map(|source| (source.target, source.entry))
-            .collect();
-        this.configure_loaded_inner(adoption.model, sources).await
+        this.configure_inner(request).await
     }
 }
 
@@ -1212,7 +1217,7 @@ impl Prompt {
         self.opening_scopes(&mut current, &scopes, event.sequence)
             .await?;
         let cancel = self.lifecycle.child_token();
-        let load = self.load(&update, cancel.clone());
+        let load = self.load(&update, BTreeMap::new(), cancel.clone());
         tokio::pin!(load);
         let loaded = tokio::select! {
             result = &mut load => result?,
@@ -1408,15 +1413,6 @@ pub(crate) fn adopt_tools<'a>(
     cancel: CancellationToken,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ToolAdoptOutcome>> + Send + 'a>> {
     Box::pin(prompt.adopt_tools_inner(tools, cancel))
-}
-
-/// [`Prompt`]'s configured adoption, by value: the binding other parts call.
-pub async fn configure_loaded(
-    prompt: std::sync::Arc<Prompt>,
-    model: Option<ModelSelection>,
-    sources: Vec<(PromptSourceTarget, Option<PromptEntry>)>,
-) -> Result<ConfigureOutcome> {
-    prompt.configure_loaded_inner(model, sources).await
 }
 
 /// The line's first context, once its Prompt finished opening.

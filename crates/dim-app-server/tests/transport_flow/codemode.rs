@@ -174,7 +174,7 @@ async fn a_product_style_app_server_runs_codemode_and_writes_child_facts() {
     assert_ok(&created);
     let session = created["result"]["sessionId"].as_str().unwrap().to_owned();
     let loaded = server.agent().unwrap().get_session(&session).unwrap();
-    dim_agent_capabilities::prompt::configure_loaded(
+    configure(
         loaded
             .service::<dim_agent_capabilities::prompt::Prompt>("main")
             .unwrap(),
@@ -346,4 +346,27 @@ async fn a_v3_default_all_tools_session_does_not_mount_codemode() {
     );
     server.shutdown();
     server.join().await.unwrap();
+}
+
+/// Has `prompt` adopt `model` and the source values a test read.
+async fn configure(
+    prompt: std::sync::Arc<dim_agent_capabilities::prompt::Prompt>,
+    model: Option<ModelSelection>,
+    sources: Vec<(PromptSourceTarget, Option<dim_agent_types::PromptEntry>)>,
+) -> Result<ConfigureOutcome> {
+    prompt
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model,
+            sources: sources
+                .into_iter()
+                .map(
+                    |(target, entry)| dim_agent_capabilities::prompt::PromptSourceAdoption {
+                        target,
+                        entry,
+                    },
+                )
+                .collect(),
+            reload: Vec::new(),
+        })
+        .await
 }

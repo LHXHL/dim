@@ -739,7 +739,7 @@ async fn product_collaboration_adopts_profile_and_default_capabilities() {
         metadata.run_id = Some("old-run".into());
         metadata.trace_id = Some("old-trace".into());
         metadata.turn_id = Some("old-turn".into());
-        dim_agent_capabilities::prompt::configure_loaded(
+        configure(
             lead_session.service::<dim_agent_capabilities::prompt::Prompt>("main").unwrap(),
             Some(startup.clone()), Vec::new()).await.unwrap();
         let cut = lead_session.sequence("main").unwrap();
@@ -761,7 +761,7 @@ async fn product_collaboration_adopts_profile_and_default_capabilities() {
             if branch == "main" {
                 let revision = client.rpc("collaboration.model_policy", json!({})).await["result"]["revision"].as_str().unwrap().to_owned();
                 set(&mut client, &revision, policy.clone()).await;
-                dim_agent_capabilities::prompt::configure_loaded(
+                configure(
             lead_session.service::<dim_agent_capabilities::prompt::Prompt>("main").unwrap(),
             Some(startup.clone()), Vec::new()).await.unwrap();
             }
@@ -10008,4 +10008,27 @@ async fn recovery_without_the_delivered_input_stops_nothing() {
     server.shutdown();
     server.join().await.unwrap();
     let _ = std::fs::remove_dir_all(directory);
+}
+
+/// Has `prompt` adopt `model` and the source values a test read.
+async fn configure(
+    prompt: std::sync::Arc<dim_agent_capabilities::prompt::Prompt>,
+    model: Option<ModelSelection>,
+    sources: Vec<(PromptSourceTarget, Option<dim_agent_types::PromptEntry>)>,
+) -> Result<ConfigureOutcome> {
+    prompt
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model,
+            sources: sources
+                .into_iter()
+                .map(
+                    |(target, entry)| dim_agent_capabilities::prompt::PromptSourceAdoption {
+                        target,
+                        entry,
+                    },
+                )
+                .collect(),
+            reload: Vec::new(),
+        })
+        .await
 }

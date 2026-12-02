@@ -9,8 +9,8 @@ use crate::{
     tool_registry::{ToolConcurrency, ToolContribution, ToolHandler, ToolRegistry},
 };
 use dim_agent_runtime::{
-    BRANCH_GROUP, BranchLifecycle, ConfigureControl, ConfigureUpdate, Names, PromptSourceTarget,
-    SESSION_GROUP, SessionLifecycle, SessionLoader, SessionScope,
+    BRANCH_GROUP, BranchLifecycle, Names, PromptSourceTarget, SESSION_GROUP, SessionLifecycle,
+    SessionLoader, SessionScope,
 };
 use dim_agent_types::*;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, InstanceId, Key, TypeKey};
@@ -626,7 +626,7 @@ pub struct SkillsBranchPlugin {
     instance: InstanceId,
     skills: Key<SessionSkills>,
     phase: Key<BranchLifecycle>,
-    configure: Key<dyn ConfigureControl>,
+    configure: Key<crate::prompt::Prompt>,
     branch: Key<SkillsBranch>,
 }
 impl SkillsBranchPlugin {
@@ -671,13 +671,14 @@ impl DynPlugin for SkillsBranchPlugin {
                         _ = phase.closing() => return,
                         result = changed.changed() => if result.is_err() { return },
                     }
-                    let update = ConfigureUpdate {
-                        sources: targets([LIST]),
+                    let request = crate::prompt::PromptConfigure {
                         model: None,
+                        sources: Vec::new(),
+                        reload: targets([LIST]),
                     };
                     tokio::select! {
                         _ = lifecycle.cancelled() => return,
-                        result = configure.clone().configure(update) => if let Err(error) = result {
+                        result = configure.clone().configure(request) => if let Err(error) = result {
                             tracing::warn!(%error, "Skill list was not adopted");
                         },
                     }

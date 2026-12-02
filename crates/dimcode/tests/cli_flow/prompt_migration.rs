@@ -62,13 +62,9 @@ async fn legacy_session(database: &Path) -> String {
             order: 0,
         };
         assert_eq!(
-            dim_agent_capabilities::prompt::configure_loaded(
-                prompt.clone(),
-                None,
-                vec![(target.clone(), Some(entry))]
-            )
-            .await
-            .unwrap(),
+            configure(prompt.clone(), None, vec![(target.clone(), Some(entry))])
+                .await
+                .unwrap(),
             ConfigureOutcome::Adopted
         );
     }
@@ -194,4 +190,27 @@ async fn dimcode_migrates_the_branch_its_error_told_the_user_to_migrate() {
         printed.contains("Wrote 0"),
         "a repeated run reports no writes: {printed}"
     );
+}
+
+/// Has `prompt` adopt `model` and the source values a test read.
+async fn configure(
+    prompt: std::sync::Arc<dim_agent_capabilities::prompt::Prompt>,
+    model: Option<ModelSelection>,
+    sources: Vec<(PromptSourceTarget, Option<dim_agent_types::PromptEntry>)>,
+) -> Result<ConfigureOutcome> {
+    prompt
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model,
+            sources: sources
+                .into_iter()
+                .map(
+                    |(target, entry)| dim_agent_capabilities::prompt::PromptSourceAdoption {
+                        target,
+                        entry,
+                    },
+                )
+                .collect(),
+            reload: Vec::new(),
+        })
+        .await
 }

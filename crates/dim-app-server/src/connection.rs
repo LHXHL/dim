@@ -2035,15 +2035,16 @@ impl Connection {
                     provider_id: model.provider_id.clone(),
                     model_id: model.model_id.clone(),
                 };
-                let outcome = session
-                    .configure(
-                        dim_agent_runtime::ConfigureUpdate {
-                            model: Some(model.clone()),
-                            ..Default::default()
-                        },
-                        &branch,
-                    )
-                    .await?;
+                let outcome = crate::agents::configure_prompt(
+                    rpc.index.as_ref(),
+                    session.id(),
+                    &branch,
+                    dim_agent_capabilities::prompt::PromptConfigure {
+                        model: Some(model.clone()),
+                        ..Default::default()
+                    },
+                )
+                .await?;
                 let outcome = configuration_outcome(outcome)?;
                 if startup_admission.is_some() {
                     let retained = if scoped_admission.is_some() && self.closed.is_cancelled() {
@@ -2070,15 +2071,16 @@ impl Connection {
                                     metadata: model.metadata,
                                 },
                             );
-                            let rollback = session
-                                .configure(
-                                    dim_agent_runtime::ConfigureUpdate {
-                                        model: Some(previous),
-                                        ..Default::default()
-                                    },
-                                    &branch,
-                                )
-                                .await?;
+                            let rollback = crate::agents::configure_prompt(
+                                rpc.index.as_ref(),
+                                session.id(),
+                                &branch,
+                                dim_agent_capabilities::prompt::PromptConfigure {
+                                    model: Some(previous),
+                                    ..Default::default()
+                                },
+                            )
+                            .await?;
                             configuration_outcome(rollback)?;
                         }
                         return Err(error);
@@ -2099,12 +2101,13 @@ impl Connection {
                     Some(branch) => branch,
                     None => self.unnamed_branch(session).map_err(RpcError::from)?,
                 };
-                let outcome = session
-                    .configure(
-                        dim_agent_capabilities::prompt_sources::refresh_update(),
-                        &branch,
-                    )
-                    .await?;
+                let outcome = crate::agents::configure_prompt(
+                    rpc.index.as_ref(),
+                    session.id(),
+                    &branch,
+                    dim_agent_capabilities::prompt_sources::refresh(),
+                )
+                .await?;
                 Reply::Configuration(ConfigurationResult {
                     outcome: configuration_outcome(outcome)?,
                 })

@@ -1816,13 +1816,9 @@ async fn a_fork_of_a_branch_awaiting_prompt_migration_answers_its_instruction() 
             order: 0,
         };
         assert_eq!(
-            dim_agent_capabilities::prompt::configure_loaded(
-                prompt.clone(),
-                None,
-                vec![(target.clone(), Some(entry))]
-            )
-            .await
-            .unwrap(),
+            configure(prompt.clone(), None, vec![(target.clone(), Some(entry))])
+                .await
+                .unwrap(),
             ConfigureOutcome::Adopted
         );
     }
@@ -1936,4 +1932,27 @@ async fn fork_expecting(client: &mut Client, session: &str, at: u64, expected: V
         )
         .await;
     client.response_with_timeout(request, FORK_ANSWER).await
+}
+
+/// Has `prompt` adopt `model` and the source values a test read.
+async fn configure(
+    prompt: std::sync::Arc<dim_agent_capabilities::prompt::Prompt>,
+    model: Option<ModelSelection>,
+    sources: Vec<(PromptSourceTarget, Option<dim_agent_types::PromptEntry>)>,
+) -> Result<ConfigureOutcome> {
+    prompt
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model,
+            sources: sources
+                .into_iter()
+                .map(
+                    |(target, entry)| dim_agent_capabilities::prompt::PromptSourceAdoption {
+                        target,
+                        entry,
+                    },
+                )
+                .collect(),
+            reload: Vec::new(),
+        })
+        .await
 }

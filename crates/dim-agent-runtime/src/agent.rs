@@ -581,19 +581,6 @@ impl Session {
         crate::testing::lifecycle(self.id(), id);
         self.0.tree.published(id)
     }
-    pub async fn configure(
-        &self,
-        update: ConfigureUpdate,
-        branch: &str,
-    ) -> Result<ConfigureOutcome> {
-        if let Some(error) = self.0.owner.lifecycle.faults.failure() {
-            return Err(error);
-        }
-        if self.0.owner.closing.is_cancelled() {
-            return Err(AgentError::Closed(self.id().into()));
-        }
-        self.published(branch)?.configure(update).await
-    }
     /// The Session scope and its capability plugins; branches are reported separately.
     pub fn diagnostics(&self) -> Result<rutis::host::diagnostics::RuntimeDiagnostics> {
         let loaded = self.0.owner.loaded()?;

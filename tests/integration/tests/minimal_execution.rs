@@ -675,10 +675,9 @@ async fn new_persistent_shells_and_environment_refresh_use_current_preferences()
     };
     set_shell(alternate);
     session
-        .configure(
-            dim_agent_capabilities::prompt_sources::refresh_update(),
-            "main",
-        )
+        .service::<dim_agent_capabilities::prompt::Prompt>("main")
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt_sources::refresh())
         .await
         .unwrap();
     harness
