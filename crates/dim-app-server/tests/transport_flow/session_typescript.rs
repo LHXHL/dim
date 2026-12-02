@@ -3380,6 +3380,10 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
     );
     builder
         .session_data_value(Arc::new(CommandRules(Arc::new(NoCommandRules))))
+        .session_value(Arc::new(PromptSources::over(
+            Arc::new(dim_agent_capabilities::host::EmptyPromptHost),
+            None,
+        )))
         .require_feature(Feature::new("NativePromptProbe").session(
             "NativePromptProbe",
             move |names| {
