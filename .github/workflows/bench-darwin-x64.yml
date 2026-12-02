@@ -1,0 +1,182 @@
+name: Darwin x64 cross-build benchmark
+on:
+  push:
+    branches: [dimagent/bench-darwin-x64-alpha31-20261202]
+    paths: [.github/workflows/bench-darwin-x64.yml]
+permissions:
+  contents: read
+env:
+  SOURCE_SHA: e950a5ea3b181f252ab926d69693f7e983935e96
+  DIM_BUILD_PLATFORM: darwin-x64
+  DIM_BUILD_TARGET: x86_64-apple-darwin
+jobs:
+  build:
+    runs-on: [self-hosted, macOS, ARM64]
+    timeout-minutes: 155
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          path: bench-source-${{ github.run_id }}-${{ github.run_attempt }}
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version-file: bench-source-${{ github.run_id }}-${{ github.run_attempt }}/.node-version
+          package-manager-cache: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: bench-source-${{ github.run_id }}-${{ github.run_attempt }}/runtime/native-sharing/go.mod
+          cache: false
+      - name: Prepare isolated cold caches and verify ARM toolchain
+        working-directory: bench-source-${{ github.run_id }}-${{ github.run_attempt }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(uname -m)" = arm64
+          work=$(mktemp -d "$RUNNER_TEMP/dim-bench.XXXXXXXX")
+          for key in CARGO_HOME CARGO_TARGET_DIR GOMODCACHE GOCACHE; do
+            echo "$key=$work/$key" >> "$GITHUB_ENV"
+          done
+          echo "BENCH_DIR=$work" >> "$GITHUB_ENV"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          sysctl -n machdep.cpu.brand_string hw.logicalcpu hw.memsize
+          sw_vers
+          xcrun --sdk macosx --show-sdk-version
+          rustup target add "$DIM_BUILD_TARGET"
+          rustc -vV
+          go version
+          df -h "$work"
+      - name: Build cold and warm with separate release stamps
+        working-directory: bench-source-${{ github.run_id }}-${{ github.run_attempt }}
+        shell: bash
+        env:
+          CARGO_BUILD_JOBS: '2'
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_RELEASE_LTO: fat
+          RUSTC_WRAPPER: ''
+          RUSTC_WORKSPACE_WRAPPER: ''
+          DIM_OAUTH_CLIENT_ID_CN: preview-cn
+          DIM_OAUTH_CLIENT_ID_GLOBAL: preview-global
+          GOFLAGS: -modcacherw
+        run: |
+          set -euo pipefail
+          for cache in "$CARGO_HOME" "$CARGO_TARGET_DIR" "$GOMODCACHE" "$GOCACHE"; do
+            test ! -e "$cache"
+          done
+          for mode in cold warm; do
+            export DIM_BUILD_ID=$(uuidgen)
+            dest="$BENCH_DIR/$mode"
+            mkdir "$dest"
+            start=$(date +%s)
+            DIM_RELEASE_BUILD=1 cargo build --release --locked --target "$DIM_BUILD_TARGET" -p dimcode
+            cli=$(date +%s)
+            cargo build --release --locked --target "$DIM_BUILD_TARGET" -p dim-terminal-transport
+            transport=$(date +%s)
+            bin="$CARGO_TARGET_DIR/$DIM_BUILD_TARGET/release"
+            node scripts/build-sharing.mjs "$bin"
+            sharing=$(date +%s)
+            files=(dimcode dim-terminal-transport dim-sharing GO-THIRD-PARTY-NOTICES.txt)
+            (cd "$bin" && shasum -a 256 "${files[@]}" > "$dest/SHA256SUMS")
+            tar -cf "$dest/binaries.tar" -C "$bin" "${files[@]}"
+            end=$(date +%s)
+            echo "$DIM_BUILD_ID" > "$dest/build-id"
+            echo "$SOURCE_SHA" > "$dest/source"
+            jq -n --arg mode "$mode" --argjson cli "$((cli-start))" --argjson transport "$((transport-cli))" --argjson sharing "$((sharing-transport))" --argjson bundle "$((end-sharing))" '{mode:$mode,cli:$cli,transport:$transport,sharing:$sharing,bundle:$bundle}' | tee "$dest/timing.json"
+            cat "$dest/timing.json" >> "$GITHUB_STEP_SUMMARY"
+          done
+      - name: Upload cold binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: cross-cold
+          path: ${{ env.BENCH_DIR }}/cold
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 1
+      - name: Upload warm binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: cross-warm
+          path: ${{ env.BENCH_DIR }}/warm
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 1
+      - name: Remove isolated benchmark files
+        if: always()
+        shell: bash
+        run: |
+          set -eu
+          if [[ "${BENCH_DIR:-}" == "$RUNNER_TEMP"/dim-bench.* && -d "$BENCH_DIR" ]]; then
+            chmod -R u+w "$BENCH_DIR"
+            rm -rf -- "$BENCH_DIR"
+          fi
+          rm -rf -- "$GITHUB_WORKSPACE/bench-source-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+  accept:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [cold, warm]
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: cross-${{ matrix.mode }}
+          path: received
+          digest-mismatch: error
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: rust-notices
+          path: notices
+          run-id: 46861490131
+          github-token: ${{ github.token }}
+          digest-mismatch: error
+      - name: Execute, stage, pack and verify the Intel payload
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(cat received/source)" = "$SOURCE_SHA"
+          export DIMCODE_HOME=$(mktemp -d "$RUNNER_TEMP/dim-home.XXXXXXXX")
+          version=$(node -p "require('./npm/package.json').version")
+          mkdir binary
+          tar -xf received/binaries.tar -C binary
+          (cd binary && shasum -a 256 -c ../received/SHA256SUMS)
+          for name in dimcode dim-terminal-transport dim-sharing; do
+            test "$(lipo -archs "binary/$name")" = x86_64
+            xcrun vtool -show-build "binary/$name"
+          done
+          test "$(binary/dimcode --version)" = "dimcode $version"
+          binary/dimcode app-server --help > /dev/null
+          binary/dim-sharing --home "$DIMCODE_HOME" status | jq -e 'type=="object"' > /dev/null
+          rc=0
+          binary/dim-terminal-transport 2>transport.stderr || rc=$?
+          test "$rc" -eq 1
+          grep -Fx 'missing terminal transport role' transport.stderr
+          node scripts/stage-plugins.mjs staging/plugins
+          node scripts/stage-release.mjs binary staging/darwin-x64 "$version" "$SOURCE_SHA" --account --plugins staging/plugins --rust-notices notices/rust-notices.txt --sharing binary
+          node scripts/pack-release.mjs staging/darwin-x64 packed
+          mkdir extracted
+          tar -xzf "packed/dimcode-darwin-x64-$version.tgz" -C extracted
+          jq -e --arg sha "$SOURCE_SHA" --arg v "$version" '.sourceCommit==$sha and .version==$v and .platform=="darwin-x64" and .account==true' extracted/package/release-manifest.json
+          test "$(extracted/package/bin/dimcode --version)" = "dimcode $version"
+          (cd extracted/package/bin && for name in dimcode dim-sharing dim-terminal-transport; do shasum -a 256 "$name"; done) > packaged-digests
+          for name in dimcode dim-sharing dim-terminal-transport; do
+            grep -Fxf packaged-digests received/SHA256SUMS | grep -F "  $name" > /dev/null
+          done
+          cat received/timing.json received/build-id received/SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+          cat received/timing.json received/build-id received/SHA256SUMS
