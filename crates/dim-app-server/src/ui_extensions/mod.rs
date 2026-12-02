@@ -1,7 +1,9 @@
 pub mod manifest;
 mod resources;
 pub(crate) use resources::Read;
-pub use resources::{PublishFile, ResourceRef, UiResources};
+pub use resources::{
+    Page, PublishFile, ResourcePageRequest, ResourceRef, ResourceRequest, ResourceStat, UiResources,
+};
 
 use crate::methods::ManagementMethods;
 use dim_agent_capabilities::{

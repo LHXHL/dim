@@ -67,7 +67,10 @@ pub(super) fn register(
             let owner = owner.clone();
             Box::pin(async move {
                 let caller = call.origin.caller.take().ok_or_else(|| {
-                    RpcError::invalid("Report methods require a client connection")
+                    RpcError::service(
+                        "caller_required",
+                        "Report methods require a client connection",
+                    )
                 })?;
                 let interrupted = async {
                     tokio::select! {
