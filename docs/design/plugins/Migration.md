@@ -133,16 +133,16 @@ Elapsed 02:14     Ctrl+C: stop after accepted writes settle
 
 原生产品宿主用已有 `AgentBuilder::optional_plugin` 在构造 daemon 时装入 Migration。行的 `apply` 注册 `managementMethods` 的 `migration` 命名空间及清理，`processActivity.activated()` 后才接单。无原生库的 profile 不提供此功能。Migration 使用 `fileStorage` 的 `fsHost` 数据面读取受限来源与私有账本，通过 `store`、`sessionFiles` 与下述配置所有者提交。可选业务所有者缺席时该类对象暂缓，其他对象继续；聊天和 Session 装配不依赖 Migration。产品装配持有 crate 依赖，App Server 不反向依赖 `dim-migration`。
 
-宿主在**所连接的目标 home** 内解析配对。`pairId` 是稳定、不含路径的标识，由目标和来源的规范根及数据库名确定；库内容更新沿用此配对。只探测已知文件是否存在，不打开 SQLite、不扫描正文，首页可先显示。总数由确认后的快照后台统计。已有账本即使来源移走也可查看。解析显式路径时先做现有根、布局、重叠与符号链接检查，默认目标包含 `v2` 子目录是受支持的布局。所有路径由宿主提供显示值。
+宿主按构建渠道和**所连接的目标 home** 解析配对，CLI 和本机 Web 首页都使用该配对。`pairId` 是稳定、不含路径的标识，由目标和来源的规范根及数据库名确定；库内容更新沿用此配对。只探测已知文件是否存在，不打开 SQLite、不扫描正文，首页可先显示。总数由确认后的快照后台统计。已有账本即使来源移走也可查看。解析显式路径时先做现有根、布局、重叠与符号链接检查，默认目标包含 `v2` 子目录是受支持的布局。所有路径由宿主提供显示值。
 
 | 入口与目标 | 首页发现和可操作范围 |
 | --- | --- |
-| 正式版 CN / `~/.dimcode` | 当前用户的 `~/.dimcode/v2/dimcode.sqlite` |
-| Alpha `dima` / `~/.dimcode-alpha` | 同一 CN 来源，独立目标、提醒和任务 |
-| 显式隔离 home `T`（含开发环境指定的产品 home） | 只检查 `T/v2` 中宿主识别的来源，不枚举其他发行目录。CLI/Web 连接同一实例时使用同一配对 |
-| Global、nightly 及任意来源 | 本提案首屏针对 CN 升级。非 Alpha 的 `~/.dim/v2/dimglobal.sqlite` → `~/.dim` 保持现有手动入口，nightly 继续要求显式 `--home`。本机 socket 的现有 `--source` 可选择经校验的自定义来源。Web 不得注册路径或选择另一宿主/目标 |
+| 非 Alpha / CN 目标 `~/.dimcode` | `~/.dimcode/v2/dimcode.sqlite` |
+| 非 Alpha / Global 目标 `~/.dim` | `~/.dim/v2/dimglobal.sqlite` |
+| Alpha `dima` / `~/.dimcode-alpha` | `~/.dimcode/v2/dimcode.sqlite`；与非 Alpha 的 CN 配对分别保存提醒和任务 |
+| 显式隔离 home `T`（含开发环境指定的产品 home） | 只检查 `T/v2`，其中须恰有一个 `dimcode.sqlite` 或 `dimglobal.sqlite`。不扫描其他 home |
 
-Global 不自动弹窗，以免在 CN 升级时展示另一发行版的数据；连接 Global 目标的本机 Web 可在设置中手动查看或选择宿主匹配的 `~/.dim/v2/dimglobal.sqlite`。nightly 进入迁移需宿主显式指定隔离 home。显式目标只检查本目录 `v2` 中的受支持库名，其中须恰有一个 `dimcode.sqlite` 或 `dimglobal.sqlite`；不得探测同级 home。显式 `--home T` 的命令继续使用 `T/v2`，包含标准目录名也不推断另一来源。本机 Web 的发行版配对取自宿主启动方式；隔离宿主不得回退到用户默认目录。
+即使 CN 和 Global 旧库都存在，连接某一目标的首页和迁移页也只可选择表中与该目标匹配的来源。nightly 的迁移命令继续要求显式 `--home T`。显式 `--home T` 的命令默认读取 `T/v2`，即使目录名与发行版相同也不推断另一来源。本机 socket 的命令可用 `--source` 指定经校验的自定义来源；Web 只使用宿主已经识别的配对。
 
 `later` 在目标 `migration/` 私有目录按 `pairId` 原子保存。`defer/start` 同用受理临界区。先显示活动任务，其次显示已受理任务的状态和操作，再应用 `later` 选择，最后才提示首次导入。两端都可从迁移页主动开始已延后的配对。
 
@@ -154,7 +154,7 @@ Global 不自动弹窗，以免在 CN 升级时展示另一发行版的数据；
 
 | 方法 | 请求 → 返回及语义 |
 | --- | --- |
-| `migration.notice` | `{}` → `{pairs:[{pairId,sourceLabel,targetLabel,sourcePresent,disposition,latestTaskId?}]}`；`disposition` 为 `offer/later/manual/task`，`manual` 供 Global 设置页进入，首页不弹窗。无来源且无记录返回空列表。首页和重连接口只取摘要 |
+| `migration.notice` | `{}` → `{pairs:[{pairId,sourceLabel,targetLabel,sourcePresent,disposition,latestTaskId?}]}`；`disposition` 为 `offer/later/task`，分别表示首次提醒、已选稍后或已有任务。无来源且无记录返回空列表。首页和重连接口只取摘要 |
 | `migration.defer` | `{pairId}` → 更新后的同一配对摘要；重复调用幂等，有任务时保留任务优先级 |
 | `migration.start` | `{source,sourceStopped:true,requestId}` → `{taskId}`；受理持久化后立即返回 |
 | `migration.retry` | `{taskId,sourceStopped:true,requestId,source?}` → `{taskId}`；从终态新建并记录 `retryOf`。默认用旧来源；本机命令保留显式来源覆盖，重作配对、快照和对象核对 |
@@ -206,7 +206,7 @@ Global 不自动弹窗，以免在 CN 升级时展示另一发行版的数据；
 
 用一次性 v2 来源和隔离目标验证。以下是后续实现的通过条件，数值是待评审预算：
 
-- 全新、正式 CN、Alpha、显式 home 和已有格式 1 手工账本各测首次/再次进入。在一端选稍后另一端不再打断；切渠道独立；脚本字节结构和退出码与现行命令对照。
+- 在隔离 fixture 同时放置 CN 和 Global 旧库，分别从 CLI 和本机 Web 首次打开非 Alpha CN、非 Alpha Global、Alpha 目标，核对提醒中的来源和目标与上表一致。在一端选稍后，另一端可从迁移页重开，同一来源的另一目标仍可首次提醒。显式隔离 home 只显示自身来源；只有其他 home 有旧库时直接进入工作区。另测全新安装、已有格式 1 手工账本和再次进入，脚本字节结构和退出码与现行命令对照。
 - 从 Web 开始时在 CLI 持续流式回复、编辑草稿和新建聊天，反向也测；每次首次可见的旧 Session 可立即读完整历史、打开附件并续聊。双击、丢失受理回复、关闭两端再打开，均得到同一任务或结果；不同来源不能抢占目标。
 - 成对用例覆盖用户取消后重试、显式 `daemon.shutdown` 及更新重启正常结算、硬杀后重试。注入失败点覆盖快照复制、附件暂存、最后发布前、发布成功而进度未落盘、文件替换前后。中断前不可见的 Session 始终不可见，已发布只出现一份，普通删除后重试仍显示已删除，活动暂存不被 sweep 回收。
 - 扫描与提交之间更改 Provider 默认模型、清除设置、删除 job、切换账号或退出。核对实际业务读回、覆盖字段及通知顺序；损坏或模糊意图必须保留目标并给出逐项原因。源数据库、WAL、JSON、附件内容和目录项在前后相同，不产生源 SHM。
