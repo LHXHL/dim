@@ -1,8 +1,7 @@
 //! Goal as a native plugin ([Goal](../../../docs/design/plugins/Goal.md),
 //! [Pursuit](../../../docs/design/plugins/Pursuit.md)): one row that registers
-//! its Settings source, the Session part that writes change inputs by branch
-//! id, and the branch part that folds the branch's events and decides
-//! continuation.
+//! its Settings source, the Session part that writes command inputs by line id,
+//! and the branch part that owns the line's goal and publishes it as `goalLine`.
 
 mod branch;
 mod fold;
@@ -13,9 +12,12 @@ mod text;
 #[cfg(feature = "testing")]
 pub mod testing;
 
+pub use branch::GoalLine;
 pub use text::GoalTexts;
 
-use dim_agent_runtime::{AgentBuilder, Names, PartRegistry, PartScope};
+use dim_agent_runtime::{
+    AgentBuilder, BRANCH_GROUP, Names, PartRegistry, PartScope, PublicService,
+};
 use dim_app_server::settings::{Settings, SourceDeclaration};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
@@ -39,6 +41,10 @@ pub fn install(builder: &mut AgentBuilder) {
 /// candidate replaces them at the factory, so the code keeps no copy of
 /// either sentence (model-prompts §8.1).
 pub fn install_with(builder: &mut AgentBuilder, texts: GoalTexts) {
+    dim_agent_runtime::names::register::<GoalLine>(builder.catalog_mut(), Some(BRANCH_GROUP));
+    builder
+        .catalog_mut()
+        .register_shared_instance("goalLine", BRANCH_GROUP);
     builder.plugin(move |names| Ok(Box::new(GoalPlugin::new(names, texts.clone())?)));
 }
 
@@ -87,27 +93,21 @@ impl DynPlugin for GoalPlugin {
                 },
             )?;
             let parts = ctx.require_at(&self.parts)?;
-            // One table for this plugin's parts: a change call reaches the
-            // loaded branch's Owner, which composes the record (R5), without
-            // a service (ADR 002 D3).
-            let changes = branch::Changes::default();
-            let session_changes = changes.clone();
             parts.register(ctx, PartScope::Session, SESSION_PART, move |mount| {
-                Ok(Some(Box::new(session::GoalSession::new(
-                    mount.names,
-                    session_changes.clone(),
-                )?) as Box<dyn DynPlugin>))
+                Ok(Some(
+                    Box::new(session::GoalSession::new(mount.names)?) as Box<dyn DynPlugin>
+                ))
             })?;
-            let branch_changes = changes.clone();
             let branch = self.texts.clone();
             parts.register(ctx, PartScope::Branch, BRANCH_PART, move |mount| {
-                Ok(Some(Box::new(branch::GoalBranch::new(
-                    mount.names,
-                    branch.clone(),
-                    branch_changes.clone(),
-                )?) as Box<dyn DynPlugin>))
+                Ok(Some(
+                    Box::new(branch::GoalBranch::new(mount.names, branch.clone())?)
+                        as Box<dyn DynPlugin>,
+                ))
             })?;
             Ok(Effect::Done)
         })
     }
 }
+
+impl PublicService for GoalLine {}

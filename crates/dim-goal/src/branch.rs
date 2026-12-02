@@ -5,12 +5,13 @@
 
 use crate::fold::{self, Conclusion, ConclusionAction, Decision, Fold, TurnEnd};
 use crate::text::{self, GoalTexts, Live};
+use dim_agent_capabilities::input_queue::InputQueue;
 use dim_agent_capabilities::timeline_tree::TimelineTree;
 use dim_agent_runtime::{
     AgentError, BoxFuture, BranchLifecycle, BranchOptions, Dispatcher, Names, QueryComparison,
     QueryFilter, QueryOperand, QueryOrder, QueryOrderKey, QueryOutput, QueryPage, QueryPick,
-    QuerySelect, QuerySpec, QueryValue, SessionLifecycle, Timeline, TimelineKey, TimelineQuery,
-    TimelineQueryDirection, TimelineQueryScope,
+    QuerySelect, QuerySpec, QueryValue, RouteError, SessionLifecycle, Timeline, TimelineQuery,
+    TimelineQueryDirection, TimelineQueryScope, line_owner,
 };
 use dim_agent_types::{
     AgentEvent, BranchSource, EventDraft, EventKind, ExecStatus, GoalRead, InputBlock,
@@ -18,12 +19,13 @@ use dim_agent_types::{
 };
 use dim_app_server::settings::{Settings, SettingsScope};
 use rutis::Ctx;
-use rutis::host::{CtxHost, DynPlugin, Effect, Key, TypeKey};
+use rutis::host::{CtxHost, DynPlugin, Effect, InstanceId, Key, TypeKey};
+use rutis_bridge::session::{HostDispatch, host_key_in};
 use serde::{Deserialize, Deserializer};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     num::NonZeroU64,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::sync::watch;
@@ -39,96 +41,17 @@ const SOURCE: &str = "goal";
 /// stopped folding writes none, so the close never waits on one.
 const CLOSING_GRACE: Duration = Duration::from_millis(250);
 
-/// One change Goal's callers ask for (D3). The branch part writes its trigger
-/// and the record that states it as one atomic batch, so the first model
-/// request a change drives already carries its record (R5).
-#[derive(Clone)]
-pub(crate) enum Change {
-    Set {
-        objective: String,
-        judge: text::Judge,
-    },
-    Edit {
-        objective: String,
-    },
-    Pause,
-    Resume,
-    Clear,
-    Report {
-        completed: bool,
-        summary: String,
-    },
+/// The goal of one line, published to callers that name the line
+/// (`goalLine`, Goal.md "Own contract").
+pub struct GoalLine {
+    owner: Arc<Owner>,
 }
 
-impl Change {
-    /// The trigger input for `branch`; each keeps the mode it had when the
-    /// Session part wrote it alone (A.5).
-    fn trigger(&self, branch: &str) -> InputMessageData {
-        match self {
-            Self::Set { objective, judge } => text::set(branch, objective, *judge),
-            Self::Edit { objective } => text::edit(branch, objective),
-            Self::Pause => text::pause(branch),
-            Self::Resume => text::resume(branch),
-            Self::Clear => text::clear(branch),
-            Self::Report { completed, summary } => text::report(
-                branch,
-                if *completed { "completed" } else { "blocked" },
-                summary,
-            ),
-        }
-    }
-}
-
-/// The loaded branch Owners, by Session and branch identity. The process plugin hands the same
-/// table to its Session part and its branch parts, so a `session.goal.*` call
-/// or the `goal_update` tool reaches the branch's Owner, which composes the
-/// record, without a service (ADR 002 D3).
-#[derive(Clone, Default)]
-pub(crate) struct Changes {
-    owners: Arc<Mutex<BTreeMap<TimelineKey, Weak<Owner>>>>,
-}
-
-impl Changes {
-    pub(crate) async fn current(&self, key: &TimelineKey) -> Result<GoalRead, AgentError> {
-        let owner = self
-            .owners
-            .lock()
-            .unwrap()
-            .get(key)
-            .and_then(Weak::upgrade)
-            .ok_or_else(|| AgentError::Reloading("Goal".into()))?;
-        owner.current().await
-    }
-    /// Writes `change` on `branch` through its Owner and returns the
-    /// trigger's sequence.
-    pub(crate) async fn change(
-        &self,
-        key: &TimelineKey,
-        change: Change,
-    ) -> Result<u64, AgentError> {
-        let owner = self
-            .owners
-            .lock()
-            .unwrap()
-            .get(key)
-            .and_then(Weak::upgrade)
-            .ok_or_else(|| AgentError::Reloading("Goal".into()))?;
-        owner.change(change).await
-    }
-    /// Registers `owner` for its branch; the returned handle withdraws it.
-    fn register(&self, key: TimelineKey, owner: &Arc<Owner>) -> Weak<Owner> {
-        let weak = Arc::downgrade(owner);
-        self.owners.lock().unwrap().insert(key, weak.clone());
-        weak
-    }
-    fn withdraw(&self, key: &TimelineKey, owner: &Weak<Owner>) {
-        let mut owners = self.owners.lock().unwrap();
-        if owners
-            .get(key)
-            .is_some_and(|entry| Weak::ptr_eq(entry, owner))
-        {
-            owners.remove(key);
-        }
+#[rutis::service]
+impl GoalLine {
+    /// The goal of this line now, once the fold has reached the head it read.
+    pub async fn read(&self) -> std::result::Result<GoalRead, AgentError> {
+        self.owner.current().await
     }
 }
 
@@ -179,12 +102,14 @@ pub struct GoalBranch {
     lifecycle: Key<BranchLifecycle>,
     phase: Key<BranchLifecycle>,
     session: Key<SessionLifecycle>,
+    queue: Key<InputQueue>,
+    goal: Key<GoalLine>,
+    instance: InstanceId,
     texts: Arc<GoalTexts>,
-    changes: Changes,
 }
 
 impl GoalBranch {
-    pub fn new(names: &Names<'_>, texts: Arc<GoalTexts>, changes: Changes) -> rutis::Result<Self> {
+    pub fn new(names: &Names<'_>, texts: Arc<GoalTexts>) -> rutis::Result<Self> {
         Ok(Self {
             dispatcher: names.key()?,
             timeline: names.key()?,
@@ -194,8 +119,10 @@ impl GoalBranch {
             lifecycle: names.key()?,
             phase: names.key()?,
             session: names.key()?,
+            queue: names.key()?,
+            goal: names.key()?,
+            instance: names.instance(dim_agent_runtime::BRANCH_GROUP)?,
             texts,
-            changes,
         })
     }
 }
@@ -214,6 +141,7 @@ impl DynPlugin for GoalBranch {
             self.phase.erase(),
             self.session.erase(),
             self.scope.erase(),
+            self.queue.erase(),
         ]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
@@ -226,6 +154,7 @@ impl DynPlugin for GoalBranch {
             let lifecycle = ctx.require_at(&self.lifecycle)?;
             let phase = ctx.require_at(&self.phase)?;
             let session = ctx.require_at(&self.session)?;
+            let queue = ctx.require_at(&self.queue)?;
             let stop = CancellationToken::new();
             let (resolved, _) = watch::channel(false);
             let (stepped, _) = watch::channel(0);
@@ -240,6 +169,7 @@ impl DynPlugin for GoalBranch {
                 dispatcher: dispatcher.clone(),
                 tree,
                 settings,
+                queue,
                 texts: self.texts.clone(),
                 phase: phase.clone(),
                 session: session.clone(),
@@ -253,13 +183,12 @@ impl DynPlugin for GoalBranch {
                 state: Mutex::new(State::default()),
                 write: tokio::sync::Mutex::new(()),
             });
-            let key = TimelineKey {
-                session_id: lifecycle.session_id().clone(),
-                branch_id: lifecycle.branch_id().clone(),
-            };
-            let registered = self.changes.register(key.clone(), &owner);
+            let goal = Arc::new(GoalLine {
+                owner: owner.clone(),
+            });
+            ctx.provide_at(self.goal.clone(), goal.clone())?;
+            ctx.provide_at::<dyn HostDispatch>(host_key_in("goalLine", self.instance), goal)?;
             let cleanup = owner.clone();
-            let changes = self.changes.clone();
             ctx.effect(move || async move {
                 cleanup.stop.cancel();
                 cleanup.work.close();
@@ -267,7 +196,6 @@ impl DynPlugin for GoalBranch {
                 cleanup.tasks.close();
                 cleanup.tasks.wait().await;
                 cleanup.pause_closing().await?;
-                changes.withdraw(&key, &registered);
                 Ok(())
             })?;
             let closing = owner.clone();
@@ -488,6 +416,7 @@ struct Owner {
     tree: Arc<TimelineTree>,
     scope: Arc<dim_agent_runtime::SessionScope>,
     settings: Arc<Settings>,
+    queue: Arc<InputQueue>,
     texts: Arc<GoalTexts>,
     phase: Arc<BranchLifecycle>,
     session: Arc<SessionLifecycle>,
@@ -524,39 +453,35 @@ impl Owner {
         }
     }
 
-    /// Commits `input` on `line` through that line's own entrance, by name
-    /// (ADR 027 D1, D2): `method` is `input` or `inputIfHead`.
-    async fn write_input(
-        &self,
-        line: &str,
-        method: &'static str,
-        input: &InputMessageData,
-    ) -> Result<serde_json::Value, AgentError> {
-        let arg = serde_json::to_value(input)
-            .map_err(|error| AgentError::fault("Goal", error.to_string()))?;
-        self.scope
-            .line_call(dim_agent_runtime::LineCall::new(
-                line,
-                "timelineContext",
-                method,
-                vec![arg],
-            ))
-            .await
-            .map_err(AgentError::from)
-            .map(|reply| reply.unwrap_or(serde_json::Value::Null))
+    /// Commits `input` on `line` through that line's own input owner, by line
+    /// id (ADR 027 D1, D2). Goal never holds the owner: `line_owner` resolves
+    /// the line's instance for this call and hands out only its data face.
+    async fn submit_to(&self, line: &str, input: InputMessageData) -> Result<u64, AgentError> {
+        let queue =
+            line_owner::<InputQueue>(&self.scope, line).map_err(|error| self.route(error))?;
+        let receipt = queue.submit(input).await?;
+        Ok(receipt.sequence)
+    }
+
+    /// What a routed call's refusal means to a Goal writer: a line that is not
+    /// live any more is final for that line and the writer drops the write.
+    fn route(&self, error: RouteError) -> AgentError {
+        match error {
+            RouteError::NoLine { .. } | RouteError::LineEnded { .. } => {
+                AgentError::BranchEnded(self.branch_id.clone())
+            }
+            other => other.into(),
+        }
     }
 
     /// Commits one Goal input on this branch and remembers it as the branch's
     /// newest Goal write (R5).
-    async fn write(&self, input: InputMessageData) -> Result<Arc<AgentEvent>, AgentError> {
-        let write = self.write_input(&self.branch_id, "input", &input).await?;
-        let write: dim_agent_runtime::InputWrite = serde_json::from_value(write)
-            .map_err(|error| AgentError::fault("Goal", error.to_string()))?;
-        let event = write.event;
+    async fn write(&self, input: InputMessageData) -> Result<u64, AgentError> {
+        let sequence = self.submit_to(&self.branch_id, input).await?;
         let mut state = self.state.lock().unwrap();
-        state.last_write = state.last_write.max(event.sequence);
+        state.last_write = state.last_write.max(sequence);
         drop(state);
-        Ok(event)
+        Ok(sequence)
     }
 
     /// [`Self::write`] only while the branch's last assigned sequence is still
@@ -566,26 +491,11 @@ impl Owner {
         &self,
         input: InputMessageData,
         head: u64,
-    ) -> Result<Option<Arc<AgentEvent>>, AgentError> {
-        let arg = serde_json::to_value(&input)
-            .map_err(|error| AgentError::fault("Goal", error.to_string()))?;
-        let reply = self
-            .scope
-            .line_call(dim_agent_runtime::LineCall::new(
-                self.branch_id.clone(),
-                "timelineContext",
-                "inputIfHead",
-                vec![arg, serde_json::json!(head)],
-            ))
-            .await
-            .map_err(AgentError::from)?;
-        let event: Option<Arc<AgentEvent>> = serde_json::from_value(reply.unwrap_or_default())
-            .map_err(|error| AgentError::fault("Goal", error.to_string()))?;
-        if let Some(event) = &event {
-            let mut state = self.state.lock().unwrap();
-            state.last_write = state.last_write.max(event.sequence);
+    ) -> Result<Option<u64>, AgentError> {
+        if self.timeline.committed() != head {
+            return Ok(None);
         }
-        Ok(event)
+        self.write(input).await.map(Some)
     }
 
     /// Waits until this generation's rebuild has returned and folded the facts
@@ -654,151 +564,6 @@ impl Owner {
                 }
             }
         }
-    }
-
-    /// Writes `change` for the Session part and the `goal_update` tool: the
-    /// state record and the trigger as one atomic batch, the record first, so
-    /// the trigger's turn starts with the record already ahead of it (R5).
-    async fn change(self: &Arc<Self>, change: Change) -> Result<u64, AgentError> {
-        let (reply, result) = tokio::sync::oneshot::channel();
-        let owner = self.clone();
-        self.tasks.spawn(async move {
-            let _ = reply.send(owner.change_inner(change).await);
-        });
-        result
-            .await
-            .map_err(|_| AgentError::Closed("Goal".into()))?
-    }
-
-    async fn change_inner(self: &Arc<Self>, change: Change) -> Result<u64, AgentError> {
-        self.await_ready().await?;
-        let _write = self.write_guard().await?;
-        let result = async {
-            self.settle_decisions().await?;
-            #[cfg(feature = "testing")]
-            crate::testing::stage_held(
-                &self.session_id,
-                &self.branch_id,
-                crate::testing::Stage::Change,
-                self.timeline.committed(),
-            )
-            .await;
-            // A Set or Resume loads the branch's current work before it
-            // writes: that wait holds task admission while it waits for
-            // publication and queries the Timeline, so a decision that folds
-            // there is refused admission after the settlement's own drain. The
-            // record below answers a trigger newer than their facts, so the
-            // change states them first, and it writes only while the head its
-            // last drain reached still stands (#2158).
-            let events = loop {
-                if matches!(change, Change::Set { .. } | Change::Resume) {
-                    self.load_current_work().await?;
-                }
-                let head = self.write_deferred().await?;
-                let trigger = change.trigger(&self.branch_id);
-                let (objective, state, judge, live, decisions) = {
-                    let lock = self.state.lock().unwrap();
-                    if self.timeline.committed() != head {
-                        continue;
-                    }
-                    let (attrs, op) = fold::change_of(&trigger.blocks)
-                        .expect("a change carries its own trigger marker");
-                    let (objective, mut state, mut judge) = lock.fold.after_change(op, &attrs);
-                    if objective.is_none() {
-                        state = text::State::None;
-                        judge = text::Judge::Model;
-                    }
-                    (
-                        objective,
-                        state,
-                        judge,
-                        lock.fold.live,
-                        lock.decisions.clone(),
-                    )
-                };
-                let trigger_id = trigger
-                    .submission_id
-                    .clone()
-                    .expect("Goal inputs carry a submission id");
-                let operation = match &change {
-                    Change::Set { .. } => "set",
-                    Change::Edit { .. } => "edit",
-                    Change::Pause => "pause",
-                    Change::Resume => "resume",
-                    Change::Clear => "clear",
-                    Change::Report {
-                        completed: true, ..
-                    } => "completed",
-                    Change::Report {
-                        completed: false, ..
-                    } => "blocked",
-                };
-                let record = text::state(
-                    &self.branch_id,
-                    objective.as_deref(),
-                    state.clone(),
-                    judge,
-                    text::Answered::Trigger(&trigger_id),
-                    live,
-                    &self.texts,
-                );
-                if decisions.is_cancelled() {
-                    return Err(AgentError::Cancelled("Goal command superseded".into()));
-                }
-                #[cfg(feature = "testing")]
-                crate::testing::stage_held(
-                    &self.session_id,
-                    &self.branch_id,
-                    crate::testing::Stage::Batch,
-                    head,
-                )
-                .await;
-                // The evaluation request states no change of its own (A16):
-                // its record keeps the running goal, so the batch carries no
-                // business event.
-                let business = if matches!(
-                    &change,
-                    Change::Report {
-                        completed: true,
-                        ..
-                    }
-                ) && judge == text::Judge::Evaluator
-                {
-                    None
-                } else {
-                    Some(recovery::BusinessState::new(
-                        operation, objective, state, judge, None,
-                    ))
-                };
-                let Some(events) =
-                    self.append_business_if_head(vec![record, trigger], business, Some(1), head)?
-                else {
-                    continue;
-                };
-                break events;
-            };
-            let sequence = events[1].sequence;
-            let mut lock = self.state.lock().unwrap();
-            lock.recorded = lock.recorded.max(sequence);
-            lock.written.insert(sequence);
-            lock.last_write = lock.last_write.max(sequence);
-            drop(lock);
-            Ok(sequence)
-        }
-        .await;
-        match &result {
-            Ok(_) => self.resume_settlement(),
-            // A change that failed states no state of its own, so the
-            // interrupt the settlement deferred waits for a later settlement
-            // that succeeds instead of reaching an append of its own; the
-            // decisions that settlement cancelled decide nothing after this
-            // release, because the settlement waited for every one of them
-            // before it wrote (Pursuit §4.1, §13 E2, #2119).
-            Err(_) => {
-                self.release_settlement();
-            }
-        }
-        result
     }
 
     /// Runs `work` once under `key` while the branch is active, and records a
@@ -1013,136 +778,34 @@ impl Owner {
         }
     }
 
-    /// Writes the batch only while the branch's last assigned sequence is
-    /// still `head` when it commits: a fact that committed behind it leaves
-    /// nothing written, and the caller decides again (D3, C4, C5). A batch
-    /// that carries a change's trigger answers a request from outside the
-    /// branch, so it also passes the branch's input admission: a line that has
-    /// ended, or is closing, takes no new input. A record without a trigger is
-    /// the branch's own fact, which its close may still write. A record is a
-    /// batch — the model's state input, the recovery event when `business`
-    /// states a change (the evaluation request states none, A16), and the
-    /// trigger — and `input_if_head` takes one input, so both conditions ride
-    /// the batch's own registration under the commit lock instead.
-    fn append_business_if_head(
+    /// States `business` and then the record that restates it to the model.
+    /// The fact commits first because it is what recovery reads; the record is
+    /// an input-message draft written after it, never a second submission
+    /// (Goal.md "Own contract"). A crash between the two leaves the goal
+    /// correct in recovery and one state block missing from history; the next
+    /// change restates the whole state.
+    fn append_state(
         &self,
-        inputs: Vec<InputMessageData>,
-        mut business: Option<recovery::BusinessState>,
-        trigger: Option<usize>,
-        head: u64,
-    ) -> Result<Option<Vec<Arc<AgentEvent>>>, AgentError> {
-        let admitted = if trigger.is_some() {
-            Some(self.tree.line(self.branch_id.clone())?)
-        } else {
-            None
-        };
-        let mut drafts = Vec::with_capacity(inputs.len() + 1);
-        for input in inputs {
-            input
-                .validate()
-                .map_err(|error| AgentError::InvalidInput(error.into()))?;
-            drafts.push(
-                EventDraft::new(EventKind::InputMessage(input))
-                    .with_id(uuid::Uuid::new_v4().to_string()),
-            );
-        }
-        if let Some(business) = business.as_mut() {
-            if let Some(index) = trigger {
-                business.input_id = drafts[index].id.clone();
-            }
-            drafts.push(business.draft()?);
-        }
-        // The sentinel error only cancels the batch; `moved` answers the
-        // caller, which decides again from the fold that moved.
-        let moved = std::cell::Cell::new(false);
-        let events = self.timeline.append_batch_registered(drafts, |events| {
-            if admitted.as_ref().is_some_and(|admitted| {
-                admitted.state != dim_agent_runtime::BranchDirectoryState::Open
-            }) {
-                return Err(AgentError::BranchEnded(self.branch_id.clone()));
-            }
-            if self.timeline.committed() != head {
-                moved.set(true);
-                return Err(AgentError::Cancelled("Goal record superseded".into()));
-            }
-            let inputs_end = events.len() - usize::from(business.is_some());
-            for event in &events[..inputs_end] {
-                let EventKind::InputMessage(data) = &event.kind else {
-                    unreachable!("before preserves input kind")
-                };
-                data.validate()
-                    .map_err(|error| AgentError::InvalidInput(error.into()))?;
-            }
-            if let Some(business) = &business {
-                let EventKind::Extension(actual) = &events[inputs_end].kind else {
-                    unreachable!("before preserves extension kind")
-                };
-                if actual.key() != recovery::KEY
-                    || recovery::BusinessState::decode(actual.data().clone())? != *business
-                {
-                    return Err(AgentError::InvalidInput(
-                        "before changed Goal business state".into(),
-                    ));
-                }
-                if let EventKind::InputMessage(input) = &events[0].kind {
-                    let expected = Statement {
-                        objective: business.objective.clone(),
-                        state: business.state.clone(),
-                        judge: business.judge,
-                        retired: business.objective.is_none(),
-                    };
-                    let actual = input.blocks.iter().find_map(|block| {
-                        let InputBlock::Raw { text, key, retire } = block;
-                        (key.as_deref() == Some(text::STATE_KEY))
-                            .then(|| published_statement(text, *retire))
-                            .flatten()
-                    });
-                    if actual.as_ref() != Some(&expected) {
-                        return Err(AgentError::InvalidInput(
-                            "before changed Goal model state without its business state".into(),
-                        ));
-                    }
-                }
-                if let Some(index) = trigger {
-                    let EventKind::InputMessage(data) = &events[index].kind else {
-                        unreachable!("trigger kind")
-                    };
-                    let (attrs, operation) = fold::change_of(&data.blocks).ok_or_else(|| {
-                        AgentError::InvalidInput("before removed Goal command".into())
-                    })?;
-                    let state = self.state.lock().unwrap();
-                    let (objective, mut status, mut judge) =
-                        state.fold.after_change(operation, &attrs);
-                    if objective.is_none() {
-                        status = text::State::None;
-                        judge = text::Judge::Model;
-                    }
-                    if (objective, status, judge)
-                        != (
-                            business.objective.clone(),
-                            business.state.clone(),
-                            business.judge,
-                        )
-                    {
-                        return Err(AgentError::InvalidInput(
-                            "before changed Goal command without its state".into(),
-                        ));
-                    }
-                    if business.input_id.as_deref() != Some(events[index].id.as_str()) {
-                        return Err(AgentError::InvalidInput(
-                            "before changed Goal trigger identity".into(),
-                        ));
-                    }
-                }
-            }
-            self.state.lock().unwrap().last_write = events.last().expect("batch").sequence;
-            Ok(())
-        });
-        match events {
-            Ok(events) => Ok(Some(events)),
-            Err(_) if moved.get() => Ok(None),
-            Err(error) => Err(error),
-        }
+        mut business: recovery::BusinessState,
+        mut record: InputMessageData,
+    ) -> Result<Arc<AgentEvent>, AgentError> {
+        record
+            .validate()
+            .map_err(|error| AgentError::InvalidInput(error.into()))?;
+        let record_id = record
+            .submission_id
+            .clone()
+            .expect("Goal records carry a submission id");
+        business.input_id = Some(record_id);
+        self.timeline.append(business.draft()?)?;
+        let event = self.timeline.append(
+            EventDraft::new(EventKind::InputMessage(record))
+                .with_id(uuid::Uuid::new_v4().to_string()),
+        )?;
+        let mut state = self.state.lock().unwrap();
+        state.last_write = state.last_write.max(event.sequence);
+        drop(state);
+        Ok(event)
     }
 
     async fn pause_closing(&self) -> Result<(), AgentError> {
@@ -1187,21 +850,10 @@ impl Owner {
             live,
             &self.texts,
         );
-        let Some(events) = self.append_business_if_head(
-            vec![input],
-            Some(recovery::BusinessState::new(
-                "pause",
-                objective,
-                status.clone(),
-                judge,
-                None,
-            )),
-            None,
-            head,
-        )?
-        else {
-            return Ok(());
-        };
+        let event = self.append_state(
+            recovery::BusinessState::new("pause", objective, status.clone(), judge, None),
+            input,
+        )?;
         // The pause is the fact that makes the evaluations unwanted, so their
         // lines end only once it committed (Pursuit §13 E2).
         for branch in evaluations {
@@ -1223,8 +875,7 @@ impl Owner {
                 Err(error) => return Err(error),
             }
         }
-        self.publication(events.last().expect("paused state").sequence)
-            .await?;
+        self.publication(event.sequence).await?;
         self.state.lock().unwrap().fold.state = status;
         Ok(())
     }
@@ -1746,12 +1397,7 @@ impl Owner {
                 after,
             )
             .await;
-            if self
-                .append_business_if_head(vec![input], Some(business), None, through)?
-                .is_none()
-            {
-                continue;
-            }
+            self.append_state(business, input)?;
             let mut state = self.state.lock().unwrap();
             state.written.insert(after);
             state.recorded = state.recorded.max(after);
@@ -1845,12 +1491,17 @@ impl Owner {
 
     /// States the newest change trigger, once (D3): the record names the
     /// trigger in `after`, so the fold and every client read the same state.
+    /// A settlement's deferred records are stated first, because each names a
+    /// fact older than this trigger (#2158).
     fn answer_change(self: &Arc<Self>) {
         let Some(last) = self.state.lock().unwrap().fold.pending_change() else {
             return;
         };
         self.task(format!("state:{last}"), None, move |owner| {
-            Box::pin(async move { owner.record(last, None, Answers::Change).await.map(|_| ()) })
+            Box::pin(async move {
+                owner.write_deferred().await?;
+                owner.record(last, None, Answers::Change).await.map(|_| ())
+            })
         });
     }
 
@@ -2289,7 +1940,7 @@ impl Owner {
     /// Writes `data` to another line: that line's own entrance takes the write
     /// and decides its result (ADR 027 D1, D2).
     async fn write_line(&self, line: &str, data: InputMessageData) -> Result<(), AgentError> {
-        self.write_input(line, "input", &data).await.map(|_| ())
+        self.submit_to(line, data).await.map(|_| ())
     }
 
     /// Writes one conclusion about this evaluator's evaluation to the branch
@@ -2714,57 +2365,6 @@ impl Owner {
         }
         Ok(live)
     }
-}
-
-/// What a `goal:state` block states, in the fields the record writer composes
-/// from the fold (R6.1).
-#[derive(Clone, Debug, PartialEq)]
-struct Statement {
-    objective: Option<String>,
-    state: text::State,
-    judge: text::Judge,
-    retired: bool,
-}
-
-/// What the published block `raw` states, by the readers the record writer's
-/// counterpart uses. A block this version cannot read — an older format with
-/// no `<objective>` element — is no statement at all, which never matches the
-/// fold.
-fn published_statement(raw: &str, retire: bool) -> Option<Statement> {
-    let attrs = text::marker(raw)?;
-    if attrs.get("kind").map(String::as_str) != Some("state") {
-        return None;
-    }
-    if retire {
-        return Some(Statement {
-            objective: None,
-            state: text::State::None,
-            judge: text::Judge::Model,
-            retired: true,
-        });
-    }
-    let (objective, summary) = text::state_parts(raw);
-    let objective = objective.filter(|objective| !objective.is_empty())?;
-    let state = match attrs.get("status").map(String::as_str)? {
-        "active" => text::State::Active,
-        "paused" => text::State::Paused(
-            attrs
-                .get("reason")
-                .filter(|reason| !reason.is_empty())
-                .cloned()
-                .unwrap_or_else(|| "user".to_owned()),
-        ),
-        "completed" => text::State::Completed(summary.unwrap_or_default()),
-        "blocked" => text::State::Blocked(summary.unwrap_or_default()),
-        "none" => text::State::None,
-        _ => return None,
-    };
-    Some(Statement {
-        objective: Some(objective),
-        state,
-        judge: text::Judge::of(&attrs),
-        retired: false,
-    })
 }
 
 fn result_name(result: fold::ConclusionKind) -> &'static str {

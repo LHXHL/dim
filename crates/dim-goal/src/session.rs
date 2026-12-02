@@ -1,20 +1,23 @@
-//! Goal's Session part (design §1, A.1, A.2): the `goal_update` tool, the
-//! `session.goal.*` methods and the guide entry. It writes changes by branch
-//! id through the branch part's Owner, which composes their records, and never
-//! reads Goal's state to admit a change. `get` queries the committed Goal fields
-//! independently of the transcript window.
+//! Goal's Session part (Goal.md "Own contract"): the commands' entry points.
+//! `session.goal.*` and the `goal_update` tool write one command input to the
+//! named line through that line's input owner, and `session.goal.get` reads the
+//! value the line's goal owner publishes. The entry composes no record, holds
+//! no branch state and answers no history: an ended line has no live owner.
 
-use crate::branch::{Change, Changes};
+use crate::branch::GoalLine;
 use crate::text::{self, OBJECTIVE_LIMIT, SUMMARY_LIMIT};
 use dim_agent_capabilities::{
     host::{HostFuture, ToolExecutionContext},
+    input_queue::InputQueue,
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, reply},
     prompt_guide::{GuideEntries, GuideEntry, GuideScope},
     timeline_tree::TimelineTree,
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry},
 };
-use dim_agent_runtime::{Names, SessionScope, TimelineKey};
-use dim_agent_types::{ToolCall, ToolDefinition, ToolResult, ToolSource};
+use dim_agent_runtime::{Names, RouteError, SessionScope, line_owner};
+use dim_agent_types::{
+    BranchDirectoryState, InputMessageData, ToolCall, ToolDefinition, ToolResult, ToolSource,
+};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde_json::{Value, json};
@@ -27,19 +30,46 @@ pub struct GoalSession {
     methods: Key<SessionMethods>,
     guide: Key<GuideEntries>,
     identity: Key<SessionScope>,
-    changes: Changes,
 }
 
 impl GoalSession {
-    pub fn new(names: &Names<'_>, changes: Changes) -> rutis::Result<Self> {
+    pub fn new(names: &Names<'_>) -> rutis::Result<Self> {
         Ok(Self {
             tree: names.key()?,
             tools: names.key()?,
             methods: names.key()?,
             guide: names.key()?,
             identity: names.key()?,
-            changes,
         })
+    }
+}
+
+/// The `branch_ended` refusal: the line the call names no longer takes input.
+fn branch_ended(line: &str) -> RpcError {
+    RpcError::app(
+        -32000,
+        "branch_ended",
+        format!("Line {line} has ended. Read it to see what it did."),
+    )
+}
+
+/// What a routed write's refusal means to the entry (Goal.md "Errors"): a line
+/// that is gone has ended, and a closing Session closes the call.
+fn write_error(line: &str, error: RouteError) -> RpcError {
+    match error {
+        RouteError::NoLine { .. } | RouteError::LineEnded { .. } => branch_ended(line),
+        RouteError::SessionClosing(_) => RpcError::closed(),
+        other => RpcError::from(other),
+    }
+}
+
+/// What a routed read's refusal means to the entry: the line has no live goal
+/// owner, which the client shows as no goal and reads from history instead.
+fn read_error(error: RouteError) -> RpcError {
+    match error {
+        RouteError::NoLine { .. } | RouteError::LineEnded { .. } => RpcError::reloading(),
+        RouteError::SessionClosing(_) => RpcError::closed(),
+        other => RpcError::from(other),
     }
 }
 
@@ -86,16 +116,11 @@ impl DynPlugin for GoalSession {
                         file_changes: None,
                     },
                     handler: Arc::new(GoalUpdate {
-                        changes: self.changes.clone(),
                         identity: identity.clone(),
                     }),
                 },
             )?;
-            let owner = Arc::new(Owner {
-                tree,
-                identity,
-                changes: self.changes.clone(),
-            });
+            let owner = Arc::new(Owner { tree, identity });
             methods.register(
                 ctx,
                 "session.goal",
@@ -109,41 +134,10 @@ impl DynPlugin for GoalSession {
                         )
                     })
                     .collect(),
-                Arc::new(move |call, cancel, _progress| {
+                Arc::new(move |call, _cancel, _progress| {
                     let MethodCall { method, params, .. } = call;
                     let owner = owner.clone();
-                    Box::pin(async move {
-                        if method == "session.goal.get" {
-                            let id = owner.branch_of(&params)?;
-                            return tokio::select! {
-                                result = async {
-                                    match owner.tree.line(id.clone()) {
-                                        // A line that ended keeps no live owner: its
-                                        // committed Goal is read from history.
-                                        Ok(entry)
-                                            if entry.state
-                                                != dim_agent_runtime::BranchDirectoryState::Open =>
-                                        {
-                                            crate::read::current(&owner.tree, &id, &cancel).await
-                                        }
-                                        Ok(_) => {
-                                            let key = TimelineKey {
-                                                session_id: owner.identity.session_id().clone(),
-                                                branch_id: id,
-                                            };
-                                            owner.changes.current(&key).await
-                                        }
-                                        Err(dim_agent_runtime::AgentError::UnknownBranch(_)) => {
-                                            crate::read::current(&owner.tree, &id, &cancel).await
-                                        }
-                                        Err(error) => Err(error),
-                                    }
-                                } => reply(result?),
-                                _ = cancel.cancelled() => Err(RpcError::interrupted()),
-                            };
-                        }
-                        owner.call(&method, params).await
-                    })
+                    Box::pin(async move { owner.call(&method, params).await })
                 }),
             )?;
             Ok(Effect::Done)
@@ -154,12 +148,11 @@ impl DynPlugin for GoalSession {
 struct Owner {
     tree: Arc<TimelineTree>,
     identity: Arc<SessionScope>,
-    changes: Changes,
 }
 
 impl Owner {
     /// The line a call names: its own `branchId`, else the line the Session's
-    /// conversation is on (design §9, §15).
+    /// conversation is on (Goal.md "Caller example").
     fn branch_of(&self, params: &Value) -> Result<String, RpcError> {
         match named_branch(params)? {
             Some(branch) => Ok(branch),
@@ -167,78 +160,67 @@ impl Owner {
         }
     }
 
-    /// A change method asks the branch part for the batch (record, trigger)
-    /// and replies with the trigger's sequence; it validates only its own
-    /// parameters and never reads the fold.
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
-        let branch = self.branch_of(&params)?;
-        // A change goes to a line that still takes one.
-        if self
-            .tree
-            .line(branch.clone())
-            .is_ok_and(|entry| entry.state != dim_agent_runtime::BranchDirectoryState::Open)
-        {
-            return Err(RpcError::app(
-                -32000,
-                "branch_ended",
-                format!("Line {branch} has ended. Read it to see what it did."),
-            ));
+        let line = self.branch_of(&params)?;
+        if method == "session.goal.get" {
+            let goal = line_owner::<GoalLine>(&self.identity, &line).map_err(read_error)?;
+            return reply(goal.read().await.map_err(RpcError::from)?);
         }
-        let op = method
-            .strip_prefix("session.goal.")
-            .ok_or_else(|| RpcError::invalid(format!("unknown method {method}")))?;
-        let change = match op {
-            "set" | "edit" => {
-                let objective =
-                    text_value(params.get("objective"), OBJECTIVE_LIMIT).ok_or_else(|| {
-                        RpcError::invalid(format!(
-                            "objective must be 1 to {OBJECTIVE_LIMIT} characters"
-                        ))
-                    })?;
-                if op == "edit" {
-                    Change::Edit { objective }
-                } else {
-                    let judge = match params.get("judge") {
-                        None | Some(Value::Null) => text::Judge::Model,
-                        Some(Value::String(judge)) => match judge.as_str() {
-                            "model" => text::Judge::Model,
-                            "evaluator" => text::Judge::Evaluator,
-                            _ => {
-                                return Err(RpcError::invalid(
-                                    "judge must be \"model\" or \"evaluator\"",
-                                ));
-                            }
-                        },
-                        Some(_) => {
+        // A write goes to a line that still takes one.
+        let entry = self.tree.line(line.clone()).map_err(RpcError::from)?;
+        if entry.state != BranchDirectoryState::Open {
+            return Err(branch_ended(&line));
+        }
+        let input = command(method, &line, &params)?;
+        let queue = line_owner::<InputQueue>(&self.identity, &line)
+            .map_err(|error| write_error(&line, error))?;
+        queue.submit(input).await.map_err(RpcError::from)?;
+        reply(json!({}))
+    }
+}
+
+/// The command input one method asks for. The input carries Goal's `dim-goal`
+/// marker, so the line's owner states the change from the input it consumes.
+fn command(method: &str, line: &str, params: &Value) -> Result<InputMessageData, RpcError> {
+    let op = method
+        .strip_prefix("session.goal.")
+        .ok_or_else(|| RpcError::invalid(format!("unknown method {method}")))?;
+    Ok(match op {
+        "set" | "edit" => {
+            let objective =
+                text_value(params.get("objective"), OBJECTIVE_LIMIT).ok_or_else(|| {
+                    RpcError::invalid(format!(
+                        "objective must be 1 to {OBJECTIVE_LIMIT} characters"
+                    ))
+                })?;
+            if op == "edit" {
+                text::edit(line, &objective)
+            } else {
+                let judge = match params.get("judge") {
+                    None | Some(Value::Null) => text::Judge::Model,
+                    Some(Value::String(judge)) => match judge.as_str() {
+                        "model" => text::Judge::Model,
+                        "evaluator" => text::Judge::Evaluator,
+                        _ => {
                             return Err(RpcError::invalid(
                                 "judge must be \"model\" or \"evaluator\"",
                             ));
                         }
-                    };
-                    Change::Set { objective, judge }
-                }
+                    },
+                    Some(_) => {
+                        return Err(RpcError::invalid(
+                            "judge must be \"model\" or \"evaluator\"",
+                        ));
+                    }
+                };
+                text::set(line, &objective, judge)
             }
-            "pause" => Change::Pause,
-            "resume" => Change::Resume,
-            "clear" => Change::Clear,
-            _ => return Err(RpcError::invalid(format!("unknown method {method}"))),
-        };
-        // The branch is checked through the tree first, so a missing or ended
-        // branch answers as it does to every other write.
-        self.tree.line(branch.clone()).map_err(RpcError::from)?;
-        let sequence = self
-            .changes
-            .change(
-                &TimelineKey {
-                    session_id: self.identity.session_id().clone(),
-                    branch_id: branch,
-                },
-                change,
-            )
-            .await
-            .map_err(RpcError::from)?;
-        reply(json!({ "sequence": sequence }))
-    }
+        }
+        "pause" => text::pause(line),
+        "resume" => text::resume(line),
+        "clear" => text::clear(line),
+        _ => return Err(RpcError::invalid(format!("unknown method {method}"))),
+    })
 }
 
 /// The branch a change names: what the call's `branchId` holds, or none when
@@ -258,11 +240,9 @@ fn text_value(value: Option<&Value>, limit: usize) -> Option<String> {
     (length > 0 && value.trim() != "" && length <= limit).then(|| value.to_owned())
 }
 
-/// The `goal_update` tool (A.1): validate the parameters, ask the branch part
-/// for the (record, trigger) batch on the calling branch, and confirm the
-/// write.
+/// The `goal_update` tool: validate the parameters and write one report input
+/// to the line the call runs on.
 struct GoalUpdate {
-    changes: Changes,
     identity: Arc<SessionScope>,
 }
 
@@ -282,23 +262,15 @@ impl ToolHandler for GoalUpdate {
             if status != "completed" && status != "blocked" {
                 return Ok(ToolResult::error(text::TOOL_INVALID));
             }
-            let change = Change::Report {
-                completed: status == "completed",
-                summary,
+            let line = context.branch_id;
+            let input = text::report(&line, status, &summary);
+            let written = match line_owner::<InputQueue>(&self.identity, &line) {
+                Ok(queue) => queue.submit(input).await.map_err(|error| error.to_string()),
+                Err(error) => Err(error.to_string()),
             };
-            match self
-                .changes
-                .change(
-                    &TimelineKey {
-                        session_id: self.identity.session_id().clone(),
-                        branch_id: context.branch_id,
-                    },
-                    change,
-                )
-                .await
-            {
+            match written {
                 Ok(_) => Ok(ToolResult::text(format!("goal_update recorded: {status}."))),
-                Err(error) => Ok(ToolResult::error(error.to_string())),
+                Err(error) => Ok(ToolResult::error(error)),
             }
         })
     }

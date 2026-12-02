@@ -21,6 +21,7 @@ dim-agent-runtime.workspace = true
 dim-agent-types.workspace = true
 dim-app-server.workspace = true
 rutis.workspace = true
+rutis-bridge.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
