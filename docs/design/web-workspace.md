@@ -1155,6 +1155,12 @@ while to answer.
 
 ### 4.6 New Session model
 
+The new-Session page starts with a message composer. Its toolbar holds the
+workspace, model and Send controls. Send creates a Session in the selected
+workspace, submits the first message to its root branch, then opens it. A send
+failure keeps the draft; retrying the same message after creation reuses both
+the Session and the submission ID.
+
 The new-Session page shows the model the Session would adopt, read from
 `session.model.preview` for the chosen directory (§2.5). It replaces the earlier
 saved-scope `provider.selection` read: that read returns only the saved default
@@ -1179,7 +1185,10 @@ configuration is authoritative: a preview is not a reservation against
 concurrent configuration changes.
 
 ```text
-Composer:                 [Model name v] [Send]
++---------------------------------------------+
+| Send a message...                           |
+| [Workspace v] [Model name v]          [Send] |
++---------------------------------------------+
 Model menu:
   (*) Follow defaults - Model name
   ( ) Another model

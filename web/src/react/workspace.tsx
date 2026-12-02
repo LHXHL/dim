@@ -1,5 +1,5 @@
 import { Button, Drawer, Modal, Popover } from "@heroui/react"
-import { ArrowLeft, ChevronRight, GitBranch, Menu, PanelLeftClose, SquarePen, X } from "lucide-react"
+import { ArrowLeft, ArrowUp, ChevronDown, ChevronRight, Folder, GitBranch, Menu, PanelLeftClose, SquarePen, X } from "lucide-react"
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from "react"
 import { createPortal } from "react-dom"
 import { appLocale, translate } from "./i18n"
@@ -8,7 +8,7 @@ import { ROOT_BRANCH_ID, type SessionSummary } from "../rpc/protocol"
 import { useArchiveStore } from "../stores/archive"
 import type { SessionView } from "../stores/chat"
 import { useModels } from "../stores/models"
-import { groupWorkspaces } from "../stores/sessions"
+import { groupWorkspaces, workspaceName } from "../stores/sessions"
 import { useUiStore } from "../stores/ui"
 import { AccountSettings } from "./account-settings"
 import { AgentSettings } from "./agent-settings"
@@ -772,14 +772,20 @@ function NewSession({ workspaces, preferredWorkspace, enabled, onCreated }: {
   onCreated: (id: string) => void
 }) {
   const [cwd, setCwd] = useState(preferredWorkspace ?? workspaces[0])
+  const [draft, setDraft] = useState("")
+  const [created, setCreated] = useState<{ id: string; text: string; submissionId: string }>()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
+  const imeEnter = useRef(false)
   const [modelChoice] = useState(() => useNewSessionModel(useModels().preview))
   const model = useStoreValue(useCallback(() => modelChoice.model, [modelChoice]))
   const resolution = useStoreValue(useCallback(() => modelChoice.resolution, [modelChoice]))
   const directory = cwd?.trim() ?? ""
   const absolute = /^(?:\/|[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)/.test(directory)
   const invalid = directory !== "" && !absolute
+  const text = draft.trim()
+  const canSend = enabled && absolute && text !== ""
+  const setupLocked = busy || created !== undefined
   const firstWorkspace = workspaces[0]
   useEffect(() => {
     if (firstWorkspace !== undefined) setCwd((current) => current ?? firstWorkspace)
@@ -792,14 +798,17 @@ function NewSession({ workspaces, preferredWorkspace, enabled, onCreated }: {
     return () => clearTimeout(timer)
   }, [directory, absolute, enabled, modelChoice])
 
-  async function create(event: FormEvent<HTMLFormElement>) {
+  async function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (busy || !enabled || !absolute) return
+    if (busy || !canSend) return
     const form = event.currentTarget
     setBusy(true)
     setError("")
     try {
-      const id = await sessions.create(directory, modelChoice.override)
+      const id = created?.id ?? await sessions.create(directory, modelChoice.override)
+      const submissionId = created?.text === text ? created.submissionId : crypto.randomUUID()
+      setCreated({ id, text, submissionId })
+      await chat.submit(id, ROOT_BRANCH_ID, text, undefined, "queue", submissionId)
       if (form.isConnected) onCreated(id)
     }
     catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
@@ -808,17 +817,44 @@ function NewSession({ workspaces, preferredWorkspace, enabled, onCreated }: {
 
   return <section className="rw-new">
     <h1>{translate("sidebar.newSession")}</h1>
-    <form onSubmit={(event) => { void create(event) }}>
-      <label htmlFor="rw-workspace">{translate("new.workspace")}</label>
-      <input id="rw-workspace" required disabled={busy} autoComplete="off" list="rw-workspaces" value={cwd ?? ""} placeholder={translate("new.path")} onChange={(event) => setCwd(event.target.value)}
-        aria-invalid={invalid || undefined} aria-describedby={invalid ? "rw-workspace-error" : undefined} />
-      {invalid && <p id="rw-workspace-error" className="rw-error">{translate("newThread.workspaceRequired")}</p>}
-      <datalist id="rw-workspaces">{workspaces.map((path) => <option key={path} value={path} />)}</datalist>
-      {connection.supports("provider.models.query") && <ModelPicker model={model} disabled={!enabled || busy}
-        choose={modelChoice.choose} follow={modelChoice.follow} />}
+    <form className="rw-composer rw-new-composer" onSubmit={(event) => { void send(event) }}>
+      <textarea aria-label={translate("chat.composer")} placeholder={translate("composer.sendMessage")}
+        value={draft} rows={4} readOnly={busy} onChange={(event) => setDraft(event.target.value)}
+        onCompositionEnd={() => { imeEnter.current = true }} onKeyDown={(event) => {
+          if (event.nativeEvent.isComposing || event.keyCode === 229) return
+          const justComposed = imeEnter.current
+          imeEnter.current = false
+          if (event.key !== "Enter" || event.shiftKey || event.altKey) return
+          event.preventDefault()
+          if (!justComposed) event.currentTarget.form?.requestSubmit()
+        }} />
+      {!absolute && <p className={invalid ? "rw-error" : "rw-muted"}>{translate("newThread.workspaceRequired")}</p>}
       {resolution.state === "failed" && <p className="rw-muted">{resolution.message}</p>}
       {error && <p className="rw-error" role="alert">{error}</p>}
-      <Button type="submit" variant="primary" isDisabled={!enabled || !absolute} isPending={busy}>{translate("new.create")}</Button>
+      <div className="rw-composer-bar rw-new-toolbar">
+        <Popover>
+          <Button type="button" size="sm" variant="tertiary" className="rw-new-workspace" isDisabled={setupLocked}
+            aria-label={directory ? `${translate("new.workspace")}: ${directory}` : translate("newThread.selectWorkspace")}>
+            <Folder size={15} aria-hidden="true" /><span>{directory ? workspaceName(directory) : translate("newThread.selectWorkspace")}</span>
+            <ChevronDown size={13} aria-hidden="true" />
+          </Button>
+          <Popover.Content placement="top start" className="rw-controls-menu">
+            <Popover.Dialog aria-label={translate("new.workspace")}>
+              <label htmlFor="rw-workspace">{translate("new.path")}</label>
+              <input id="rw-workspace" className="rw-new-path" autoComplete="off" spellCheck={false} list="rw-workspaces"
+                value={cwd ?? ""} placeholder={translate("newThread.pathPlaceholder")} onChange={(event) => setCwd(event.target.value)}
+                aria-invalid={invalid || undefined} />
+              <datalist id="rw-workspaces">{workspaces.map((path) => <option key={path} value={path} />)}</datalist>
+            </Popover.Dialog>
+          </Popover.Content>
+        </Popover>
+        {connection.supports("provider.models.query") && <ModelPicker model={model} disabled={!enabled || setupLocked}
+          choose={modelChoice.choose} follow={modelChoice.follow} />}
+        <div className="rw-send-actions">
+          <Button type="submit" size="sm" variant="primary" isIconOnly aria-label={translate("composer.send")}
+            isDisabled={!canSend} isPending={busy}><ArrowUp size={19} aria-hidden="true" /></Button>
+        </div>
+      </div>
     </form>
   </section>
 }

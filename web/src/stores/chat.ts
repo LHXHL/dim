@@ -1102,7 +1102,7 @@ function uploadReason(body: string): string {
     })
   }
 
-  async function submit(sessionId: string, branchId: string, text: string, attachments: DraftAttachments = { images: [], pastes: [] }, mode: SubmitMode = "queue"): Promise<string> {
+  async function submit(sessionId: string, branchId: string, text: string, attachments: DraftAttachments = { images: [], pastes: [] }, mode: SubmitMode = "queue", submissionId: string = crypto.randomUUID()): Promise<string> {
     let body = text
     const total = attachments.pastes.length + attachments.images.length
     let completed = 0
@@ -1147,7 +1147,7 @@ function uploadReason(body: string): string {
       completed++
       content.push({ type: "image", source })
     }
-    const params: Record<string, unknown> = { sessionId, branchId, submissionId: crypto.randomUUID(), mode }
+    const params: Record<string, unknown> = { sessionId, branchId, submissionId, mode }
     if (content.every((block) => block.type === "text")) params.text = content.map((block) => block.text).join("\n")
     else params.user = { content }
     const { event } = await client().call("session.submit", params, readSubmit)

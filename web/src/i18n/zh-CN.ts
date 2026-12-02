@@ -21,7 +21,6 @@ const zhCN: Messages = {
   "chat.copyPath": "复制路径",
   "new.workspace": "工作区",
   "new.path": "工作区绝对路径",
-  "new.create": "创建会话",
   "sidebar.archived": "已归档的会话",
   "sidebar.untitledSession": "未命名会话",
   "sidebar.sortFilters": "会话排序和筛选",

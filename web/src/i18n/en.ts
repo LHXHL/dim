@@ -17,7 +17,6 @@ const en = {
   "chat.copyPath": "Copy path",
   "new.workspace": "Workspace",
   "new.path": "Absolute workspace path",
-  "new.create": "Create session",
   "sidebar.archived": "Archived sessions",
   "sidebar.untitledSession": "Untitled session",
   "sidebar.sortFilters": "Session sort and filters",

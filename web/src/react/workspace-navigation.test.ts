@@ -291,16 +291,50 @@ function readySession(sessionId: string): SessionView {
   }
 }
 
+test("a new session is created on send and a lost first message reply can be retried", async () => {
+  const create = vi.spyOn(sessions, "create").mockResolvedValue("created")
+  vi.spyOn(chat, "open").mockImplementation(() => {})
+  const submit = vi.spyOn(chat, "submit").mockRejectedValueOnce(new Error("Reply lost")).mockResolvedValue("input")
+  await withSettings("/chat/new?cwd=%2Fwork%2Fproject", async (host) => {
+    const draft = host.querySelector("textarea")!
+    const send = host.querySelector<HTMLButtonElement>('button[aria-label="Send"]')!
+    expect(send.disabled).toBe(true)
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(draft, "Investigate the build failure")
+      draft.dispatchEvent(new Event("input", { bubbles: true }))
+    })
+    expect(create).not.toHaveBeenCalled()
+    await act(async () => send.click())
+    expect(location.pathname).toBe("/chat/new")
+    expect(host.querySelector('[role="alert"]')?.textContent).toBe("Reply lost")
+    expect(draft.value).toBe("Investigate the build failure")
+    await act(async () => send.click())
+    expect(location.pathname).toBe("/chat/created")
+    expect(create.mock.calls).toEqual([["/work/project", undefined]])
+    expect(submit.mock.calls).toHaveLength(2)
+    expect(submit.mock.calls[0]).toEqual(["created", "main", "Investigate the build failure", undefined, "queue", expect.any(String)])
+    expect(submit.mock.calls[1]).toEqual(submit.mock.calls[0])
+  })
+})
+
 test("only the original create form may open the session when its reply arrives", async () => {
   const path = "/chat/new?cwd=%2Fwork"
   history.replaceState(null, "", path)
   connection.phase = "connected"
   vi.spyOn(chat, "open").mockImplementation(() => {})
+  vi.spyOn(chat, "submit").mockResolvedValue("input")
   let created!: (id: string) => void
   const create = vi.spyOn(sessions, "create").mockImplementation(() => new Promise(resolve => { created = resolve }))
   const host = document.body.appendChild(document.createElement("div"))
   const root = createRoot(host)
-  const submit = () => act(async () => host.querySelector("form")!.requestSubmit())
+  const submit = async () => {
+    await act(async () => {
+      const draft = host.querySelector("textarea")!
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(draft, "Hello")
+      draft.dispatchEvent(new Event("input", { bubbles: true }))
+    })
+    await act(async () => host.querySelector("form")!.requestSubmit())
+  }
   const navigate = (path: string) => act(async () => {
     history.pushState(null, "", path)
     window.dispatchEvent(new PopStateEvent("popstate"))
