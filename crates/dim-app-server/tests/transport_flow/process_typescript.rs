@@ -2860,7 +2860,13 @@ async fn node_reads_prompt_overrides_from_the_same_owner_as_native_consumers() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_hooks_registration_uses_the_native_content_owner() {
-    use dim_app_server::hooks_settings::HooksService;
+    use dim_app_server::hooks_settings::{HooksService, PluginRequest as HooksPlugin};
+
+    fn hooks_plugin(name: &str) -> HooksPlugin {
+        HooksPlugin {
+            plugin: name.into(),
+        }
+    }
     let home = home();
     let mut parts = session_typescript::fixture();
     parts.rows = vec![json!({
@@ -2885,7 +2891,7 @@ async fn node_hooks_registration_uses_the_native_content_owner() {
     assert_ok(&registered);
     assert_eq!(
         registered["result"]["plugins"],
-        json!(hooks.plugins(&CancellationToken::new()).await.unwrap())
+        json!(hooks.plugins().await.unwrap())
     );
     let catalog = client.rpc("hooks.catalog", json!({})).await;
     assert_ok(&catalog);
@@ -2908,16 +2914,15 @@ async fn node_hooks_registration_uses_the_native_content_owner() {
     let read = files_available(&mut client, "hooksprobe.read", json!({})).await;
     assert_eq!(
         read,
-        json!({"plugins":[], "refusal":hooks.plugin_refusal("foreign-kit")})
+        json!({"plugins":[], "refusal":hooks.refusal(hooks_plugin("foreign-kit"))})
     );
-    assert!(hooks.plugin_refusal("foreign-kit").is_some());
+    assert!(hooks.refusal(hooks_plugin("foreign-kit")).is_some());
     hooks
-        .register_plugin(
-            "foreign-kit".into(),
-            home.clone(),
+        .register(dim_app_server::hooks_settings::RegisterPlugin {
+            plugin: "foreign-kit".into(),
+            dir: home.to_string_lossy().into_owned(),
             document,
-            &CancellationToken::new(),
-        )
+        })
         .await
         .unwrap();
     assert_eq!(
@@ -2925,13 +2930,7 @@ async fn node_hooks_registration_uses_the_native_content_owner() {
         json!({"plugins":["foreign-kit"], "refusal":null})
     );
     assert_ok(&client.rpc("hooksprobe.withdraw", json!({})).await);
-    assert!(
-        hooks
-            .plugins(&CancellationToken::new())
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(hooks.plugins().await.unwrap().is_empty());
     drop(client);
     server.shutdown();
     server.join().await.unwrap();

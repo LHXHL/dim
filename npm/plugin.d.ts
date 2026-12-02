@@ -834,12 +834,22 @@ export interface SummaryPromptSettingsHost {
   systemPrompt(request: Record<string, never>): Promise<string | null>;
 }
 
-/** Hooks-owned plugin content registration; see Hooks A.2. */
+/** Hooks-owned plugin content registration and source reads; see Hooks A.2. */
 export interface HooksService {
   register(request: { plugin: string; dir: string; document: JsonValue }): Promise<null>;
   withdraw(request: { plugin: string }): Promise<null>;
   plugins(request: Record<string, never>): Promise<string[]>;
-  refusal(request: { plugin: string }): [error: string, reason: string | null] | null;
+  refusal(request: { plugin: string }): Promise<{ detail: string; reason: string | null } | null>;
+  /** The effective hook documents of a working directory, in catalog order. */
+  sources(request: { cwd: string }): Promise<{
+    sources: Array<{
+      id: string;
+      path: string | null;
+      enabled: boolean;
+      state: 'ok' | 'missing' | { invalid: string };
+      document: JsonValue | null;
+    }>;
+  }>;
 }
 
 /** The ToolRegistry owner's read-only source status view. */

@@ -319,6 +319,7 @@ PluginManager adds no text of its own to model context beyond the `plugin` tool.
   The tool's description carries only the one-line command list; `help` gives the details, and a malformed command's error result carries that command's usage. The tool is a tool call: Permission decides each one ([requirement 5](../plugin-management.md), [ADR 003](../../adr/003-approval-scope.md)). Its declared risk is `persistent_configuration`; `list` and `help` are admitted as `read_filesystem` (R3); `config`, whose documents may hold secrets and user content, is admitted at the declared risk, as the sources' own tools are.
 - Plugin authoring: the default plugin `plugin-authoring` carries one Skill, `plugin-authoring`, which teaches the agent to write a TypeScript plugin and install it with this tool. It is content only (§2.1) and can be turned off like any default plugin.
 - Owner operations PluginManager calls: `register` / `withdraw` on SkillsCatalog, Mcp and Hooks (§9 R2).
+- `PluginTools` holds no process owner object: the row gives its Session part the two operations it needs — the `plugin.*` dispatch and the `config` command's Settings read and write — and withdraws them when it unloads, so a Session part that outlives the row answers `plugin_unavailable` instead of reaching a generation that is gone.
 
 ## 7. Security
 

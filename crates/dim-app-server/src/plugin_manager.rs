@@ -11,7 +11,9 @@ mod tools;
 use crate::hooks_settings::HooksService;
 use crate::mcp::{McpError, McpServiceBinding};
 use crate::methods::ManagementMethods;
-use crate::settings::{Settings, SettingsError, SourceDeclaration};
+use crate::settings::{
+    Settings, SettingsError, SettingsScope, SourceDeclaration, holds_write_only, without_write_only,
+};
 use crate::ui_extensions::UiExtensions;
 use acquire::PluginsDir;
 use dim_agent_capabilities::methods::{Interruption, MethodCall, MethodDecl, Progress, RpcError};
@@ -713,6 +715,143 @@ pub(crate) struct Manager {
     settings: Key<Settings>,
 }
 
+/// The operations PluginManager's Session part may call (§6): the `plugin.*`
+/// method dispatch and the `config` command's Settings read and write. The
+/// process row keeps them and withdraws them when it unloads, so the Session
+/// part holds operations rather than the owner's state, loader and context.
+#[derive(Clone, Default)]
+pub(crate) struct PluginOperations {
+    manager: Arc<Mutex<Option<Manager>>>,
+}
+
+impl PluginOperations {
+    /// Installs the operations of the row that just applied.
+    fn provide(&self, manager: Manager) {
+        *self.manager.lock().unwrap() = Some(manager);
+    }
+
+    /// Withdraws them: a Session part that outlives this row reads nothing.
+    fn withdraw(&self) {
+        *self.manager.lock().unwrap() = None;
+    }
+
+    fn manager(&self) -> Result<Manager, PluginError> {
+        self.manager
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| PluginError::new("plugin_unavailable", "PluginManager is reloading"))
+    }
+
+    /// Runs one `plugin.*` method.
+    pub async fn call(
+        &self,
+        method: &str,
+        params: Value,
+        cancel: &CancellationToken,
+    ) -> Result<Value, PluginError> {
+        self.manager()?.call(method, params, None, cancel).await
+    }
+
+    /// The `config` command: the business configuration of `name` with each
+    /// source it registered while running, or the replacement of one top-level
+    /// member when `set` names one. A secret is never shown.
+    pub async fn config(
+        &self,
+        name: &str,
+        set: Option<(String, Value)>,
+        cancel: &CancellationToken,
+    ) -> Result<Value, String> {
+        let manager = self.manager().map_err(|error| error.to_string())?;
+        let (settings, sources) = manager
+            .sources(name)
+            .map_err(|error: PluginError| error.to_string())?;
+        let Some(settings) = settings.filter(|_| !sources.is_empty()) else {
+            return match set {
+                None => Ok(json!({"name": name, "sources": []})),
+                Some(_) => Err(format!(
+                    "plugin {name:?} has no Settings source now; a plugin registers its sources while it runs"
+                )),
+            };
+        };
+        let Some((key, value)) = set else {
+            let mut shown = Vec::new();
+            for source in &sources {
+                shown.push(
+                    match settings
+                        .read(&source.source, SettingsScope::User, cancel)
+                        .await
+                    {
+                        Ok(snapshot) => {
+                            let (document, set) =
+                                without_write_only(&source.schema, snapshot.document);
+                            json!({
+                                "source": source.source,
+                                "revision": snapshot.revision,
+                                "document": document,
+                                "writeOnlySet": set,
+                                "schema": source.schema,
+                                "userOnly": source.user_only,
+                            })
+                        }
+                        Err(error) => json!({"source": source.source, "error": error.to_string()}),
+                    },
+                );
+            }
+            return Ok(json!({"name": name, "sources": shown}));
+        };
+        let (source, member) = match sources.as_slice() {
+            [only] => (only, key.as_str()),
+            _ => key
+                .split_once('.')
+                .and_then(|(source, member)| {
+                    sources
+                        .iter()
+                        .find(|declared| declared.source == source)
+                        .map(|declared| (declared, member))
+                })
+                .ok_or_else(|| {
+                    let names: Vec<_> = sources.iter().map(|s| s.source.as_str()).collect();
+                    format!(
+                        "plugin {name:?} has several sources ({}); write the key as <source>.<key>",
+                        names.join(", ")
+                    )
+                })?,
+        };
+        if source.schema["properties"]
+            .get(member)
+            .is_some_and(holds_write_only)
+        {
+            return Err(format!(
+                "settings member {member} holds a write-only value; only the user sets it"
+            ));
+        }
+        let current = settings
+            .read(&source.source, SettingsScope::User, cancel)
+            .await
+            .map_err(|error| error.to_string())?;
+        let mut document = current.document;
+        document[member] = value;
+        let updated = settings
+            .update(
+                &source.source,
+                SettingsScope::User,
+                &current.revision,
+                document,
+                cancel,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        let (document, set) = without_write_only(&source.schema, updated.document);
+        Ok(json!({
+            "source": source.source,
+            "revision": updated.revision,
+            "document": document,
+            "writeOnlySet": set,
+        }))
+    }
+}
+
 /// The content owners, read only if present (§1): an absent owner skips
 /// only its kind of content.
 #[derive(Clone)]
@@ -857,7 +996,7 @@ impl Owners {
         if kinds.contains(&Kind::Hooks)
             && let Some(hooks) = self.ctx.get_at(&self.hooks)
         {
-            match hooks.plugins(&self.ctx.cancellation_token()).await {
+            match hooks.plugins().await {
                 Ok(plugins) => held.extend(plugins),
                 Err(error) => tracing::warn!(%error, "Hooks plugin documents unreadable"),
             }
@@ -937,7 +1076,11 @@ impl Owners {
                 (Some(mcp), Some(path)) => match read_content(path) {
                     Ok(document) => {
                         if let Err(error) = mcp
-                            .register_plugin(plugin.into(), dir.into(), document, &cancel)
+                            .register(crate::hooks_settings::RegisterPlugin {
+                                plugin: plugin.into(),
+                                dir: dir.to_string_lossy().into_owned(),
+                                document,
+                            })
                             .await
                         {
                             outcome.refused.push(match &error {
@@ -972,20 +1115,33 @@ impl Owners {
                 (Some(hooks), Some(path)) => match read_content(path) {
                     Ok(document) => {
                         if let Err(error) = hooks
-                            .register_plugin(plugin.into(), dir.into(), document, &cancel)
+                            .register(crate::hooks_settings::RegisterPlugin {
+                                plugin: plugin.into(),
+                                dir: dir.to_string_lossy().into_owned(),
+                                document,
+                            })
                             .await
                         {
                             outcome.refused.push(refused_settings(Kind::Hooks, &error));
                         }
                     }
                     Err(error) => {
-                        let _ = hooks.withdraw_plugin(plugin.into(), &cancel).await;
+                        let _ = hooks
+                            .withdraw(crate::hooks_settings::PluginRequest {
+                                plugin: plugin.into(),
+                            })
+                            .await;
                         self.keep_refusal(plugin, Kind::Hooks, &error);
                         outcome.refused.push(refused_content(Kind::Hooks, &error));
                     }
                 },
                 (Some(hooks), None) => {
-                    if let Err(error) = hooks.withdraw_plugin(plugin.into(), &cancel).await {
+                    if let Err(error) = hooks
+                        .withdraw(crate::hooks_settings::PluginRequest {
+                            plugin: plugin.into(),
+                        })
+                        .await
+                    {
                         tracing::warn!(%plugin, %error, "Hooks withdrawal refused");
                     }
                 }
@@ -1023,7 +1179,11 @@ impl Owners {
         }
         if kinds.contains(&Kind::Hooks)
             && let Some(hooks) = self.ctx.get_at(&self.hooks)
-            && let Err(error) = hooks.withdraw_plugin(plugin.into(), &cancel).await
+            && let Err(error) = hooks
+                .withdraw(crate::hooks_settings::PluginRequest {
+                    plugin: plugin.into(),
+                })
+                .await
         {
             tracing::warn!(%plugin, %error, "Hooks withdrawal refused");
         }
@@ -1101,8 +1261,10 @@ impl Owners {
             match own {
                 Some((detail, reason)) => found.push((Kind::Hooks, detail, Some(reason))),
                 None => {
-                    if let Some((error, reason)) = hooks.plugin_refusal(plugin) {
-                        found.push((Kind::Hooks, error, reason));
+                    if let Some(refusal) = hooks.refusal(crate::hooks_settings::PluginRequest {
+                        plugin: plugin.into(),
+                    }) {
+                        found.push((Kind::Hooks, refusal.detail, refusal.reason));
                     }
                 }
             }
@@ -2458,10 +2620,17 @@ impl DynPlugin for PluginManagerPlugin {
             let background = manager.clone();
             if self.plugin_tools {
                 let parts = ctx.require_at(&self.parts)?;
+                let operations = PluginOperations::default();
+                operations.provide(manager.clone());
+                let withdrawn = operations.clone();
+                ctx.effect(move || async move {
+                    withdrawn.withdraw();
+                    Ok(())
+                })?;
                 parts.register(ctx, PartScope::Session, "PluginTools", move |mount| {
                     Ok(Some(Box::new(tools::PluginTools::new(
                         mount.names,
-                        manager.clone(),
+                        operations.clone(),
                     )?)))
                 })?;
             }

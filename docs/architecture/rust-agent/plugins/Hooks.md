@@ -12,7 +12,8 @@ points. The configuration owner,
 HooksSettings, is an App Server plugin: it registers the `hooks`,
 `hooks-projects` and `hooks-plugins` Settings sources, the `hooks.*` management
 methods, the `P:HooksService` that PluginManager's owner operations call, and
-the `HookSources` Session part that binds `S:HookSourcesHost`.
+the `HookSources` Session part that binds `S:HookSourcesHost` to that same
+owner.
 
 A plugin's document is registered through `P:HooksService`, kept as the
 `{dir, hooks}` entry of `hooks-plugins` and read after the user's and the
@@ -20,6 +21,37 @@ project's sources as `plugin:<id>`; its commands read the entry's `dir` as
 `DIM_PLUGIN_ROOT`. The user's and the project's commands never set it, and
 `CLAUDE_PLUGIN_ROOT` and `GROK_PLUGIN_ROOT` stay out of every command's
 environment.
+
+## HooksSettings
+
+Owner: [hooks_settings.rs](../../../../crates/dim-app-server/src/hooks_settings.rs).
+The process part of the App Server that registers the `hooks`, `hooks-projects`
+and `hooks-plugins` Settings sources, answers the `hooks.*` management methods
+and owns `hooksService`.
+
+### Data face
+
+`HooksService` carries the `#[rutis::service]` block; there is no forwarding
+binding type and no hand-written dispatch. Each method accepts one object:
+`register({plugin, dir, document})` and `withdraw({plugin})` answer `null`,
+`plugins({})` answers the registered plugin ids, `refusal({plugin})` answers
+`{detail, reason}` or `null`, and `sources({cwd})` answers the effective hook
+documents of that working directory in catalog order. Rust callers reach the
+same methods.
+
+`sources` is the owner's one read of the hook documents: `HooksSettings` builds
+a single reader over Settings and `fsHost`, `hooksService.sources` reads it, and
+the `HookSources` Session part binds `S:HookSourcesHost` to the same
+`HooksService`, which implements `ReadHookSources` by delegating to that reader.
+No management method, Session part or profile constructs a second reader; a
+profile that binds no owner (`xtask`, the scripted model assembly) supplies
+`NoHookSources` itself and reads nothing.
+
+A refused document answers an error whose message carries the refusal, and its
+credential-safe reason is data: a client reads `refusal({plugin})` for the
+`detail` and `reason` pair after a refused `register`. `register` and
+`withdraw` take no caller cancellation argument; a dropped call cancels its
+Settings write through the token the owner holds for it.
 
 ## HooksSession
 
@@ -43,8 +75,8 @@ written.
 The runtime reads sources when a hook point is evaluated, never at Session
 start: a change to the user's `hooks.json` or to a project document applies to
 the next hook point, and the catalog is recomputed rather than cached. Reading
-is a `S:HookSourcesHost` call, which the App Server binds to Settings and
-`fsHost.readBytes`; a Session whose host binds no sources (the scripted model
+is a `S:HookSourcesHost` call, which the App Server binds to Hooks' owner
+(`hooksService`); a Session whose host binds no sources (the scripted model
 assembly) sees an empty catalog. `DIMCODE_HOME` comes from the same port, so a
 Session started by a product daemon passes the daemon's product home into every
 hook command and a Session without one sets nothing.
@@ -58,7 +90,7 @@ cancellation token terminates its process tree on close.
 
 | Service | Purpose |
 | --- | --- |
-| `S:HookSourcesHost` | Read the effective documents of the user, the workspace and the plugins. |
+| `S:HookSourcesHost` | Read the effective documents of the user, the workspace and the plugins; the App Server binds it to the owner above, and no part builds its own reader. |
 | `P:HostPlatform` | Build each command's process spec, environment and process tree. |
 | `S:SessionScope` | The Session's own scope: `describe()` gives its id, restoration, configuration and owning Agent.
 | `S:SessionScope` | The Session's own scope: `describe()` gives its id, restoration, configuration and owning Agent.

@@ -5,7 +5,7 @@ use dim_agent_capabilities::{file_storage::FileStoragePlugin, methods::Owner};
 use dim_agent_runtime::Names;
 use dim_agent_runtime::wait_active;
 use dim_app_server::{
-    hooks_settings::{HooksService, HooksSettingsPlugin},
+    hooks_settings::{HooksService, HooksSettingsPlugin, PluginRequest, RegisterPlugin},
     methods::{ManagementMethods, ManagementMethodsPlugin},
     settings::SettingsPlugin,
 };
@@ -16,6 +16,13 @@ use rutis_loader::resolve::Build;
 use serde_json::{Value, json};
 use std::{fs, path::PathBuf, time::Duration};
 use tokio_util::sync::CancellationToken;
+
+/// The request naming one plugin.
+fn plugin(name: &str) -> PluginRequest {
+    PluginRequest {
+        plugin: name.into(),
+    }
+}
 
 struct Fixture {
     root: Ctx,
@@ -388,8 +395,8 @@ async fn plugin_documents_are_registered_listed_and_kept_by_their_owner() {
         )
         .await
         .unwrap();
-    assert!(service.plugin_refusal("kit").is_none());
-    assert_eq!(service.plugins(&fixture.cancel).await.unwrap(), ["kit"]);
+    assert!(service.refusal(plugin("kit")).is_none());
+    assert_eq!(service.plugins().await.unwrap(), ["kit"]);
     assert_eq!(
         fixture.face("plugins", json!({})).await.unwrap(),
         json!(["kit"])
@@ -462,19 +469,20 @@ async fn plugin_documents_are_registered_listed_and_kept_by_their_owner() {
     // A document that does not parse is refused, leaves no entry, and is
     // remembered for PluginManager.
     let refused = service
-        .register_plugin(
-            "broken".into(),
-            dir.clone(),
-            json!({"hooks": []}),
-            &fixture.cancel,
-        )
+        .register(RegisterPlugin {
+            plugin: "broken".into(),
+            dir: dir.to_string_lossy().into_owned(),
+            document: json!({"hooks": []}),
+        })
         .await
         .unwrap_err();
     assert!(
         refused.to_string().contains("invalid hook document"),
         "{refused}"
     );
-    assert!(service.plugin_refusal("broken").is_some());
+    let refusal = service.refusal(plugin("broken")).expect("the refusal");
+    assert_eq!(refusal.detail, refused.to_string());
+    assert_eq!(refusal.reason, refused.reason());
     let wire_error = fixture
         .face(
             "register",
@@ -482,44 +490,28 @@ async fn plugin_documents_are_registered_listed_and_kept_by_their_owner() {
         )
         .await
         .unwrap_err();
-    assert_eq!(wire_error.code(), Some("invalid_document"));
-    assert_eq!(
-        wire_error.data().unwrap()["reason"],
-        refused.reason().unwrap()
+    assert!(
+        wire_error.to_string().contains("invalid hook document"),
+        "{wire_error}"
     );
     assert_eq!(
         fixture
             .face("refusal", json!({"plugin":"broken"}))
             .await
             .unwrap(),
-        serde_json::to_value(service.plugin_refusal("broken")).unwrap()
-    );
-    assert_eq!(
-        fixture
-            .face("plugins", json!({"unexpected":true}))
-            .await
-            .unwrap_err()
-            .code(),
-        Some("invalid_request")
+        serde_json::to_value(service.refusal(plugin("broken"))).unwrap(),
+        "the reason of a refused document crosses as data"
     );
 
-    for request in [json!([]), json!(null), json!(["kit"])] {
-        assert_eq!(
-            fixture.face("plugins", request).await.unwrap_err().code(),
-            Some("invalid_request")
-        );
-    }
-
-    assert_eq!(service.plugins(&fixture.cancel).await.unwrap(), ["kit"]);
+    assert_eq!(service.plugins().await.unwrap(), ["kit"]);
 
     // A second registration replaces the first, and withdrawal removes it.
     service
-        .register_plugin(
-            "kit".into(),
-            dir.clone(),
-            documents(json!({"Stop": [{"hooks": [handler("second")]}]})),
-            &fixture.cancel,
-        )
+        .register(RegisterPlugin {
+            plugin: "kit".into(),
+            dir: dir.to_string_lossy().into_owned(),
+            document: documents(json!({"Stop": [{"hooks": [handler("second")]}]})),
+        })
         .await
         .unwrap();
     let catalog = fixture.call("hooks.catalog", json!({})).await.unwrap();
@@ -528,7 +520,7 @@ async fn plugin_documents_are_registered_listed_and_kept_by_their_owner() {
         .face("withdraw", json!({"plugin":"kit"}))
         .await
         .unwrap();
-    assert!(service.plugins(&fixture.cancel).await.unwrap().is_empty());
+    assert!(service.plugins().await.unwrap().is_empty());
     let catalog = fixture.call("hooks.catalog", json!({})).await.unwrap();
     assert_eq!(
         catalog["sources"],

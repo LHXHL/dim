@@ -3091,7 +3091,7 @@ async fn plugin_content_follows_the_record_over_restarts() {
 /// installed: a Session mounts the Hooks parts and reads its hook sources.
 fn hooks_builder(home: &Path) -> AgentBuilder {
     let mut builder = product_builder();
-    dim_app_server::hooks_settings::install(&mut builder, Some(home.to_owned()));
+    dim_app_server::hooks_settings::install(&mut builder);
     dim_agent_capabilities::hooks::install(&mut builder);
     builder
 }

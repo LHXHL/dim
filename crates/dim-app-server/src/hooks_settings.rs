@@ -271,32 +271,25 @@ fn host_error_message(message: String) -> dim_agent_capabilities::host::HostErro
 }
 
 /// Registers the Session part that binds the hook sources; the host registers
-/// `HooksSettingsPlugin` with its Settings.
-pub fn install(builder: &mut AgentBuilder, product_home: Option<PathBuf>) {
+/// `HooksSettingsPlugin` with its Settings and the same reader.
+pub fn install(builder: &mut AgentBuilder) {
     crate::register_names(builder.catalog_mut());
-    builder.require_feature(
-        Feature::new("HookSources").session("HookSources", move |names| {
-            Ok(Box::new(HookSourcesPlugin::new(
-                names,
-                product_home.clone(),
-            )?))
-        }),
-    );
+    builder.require_feature(Feature::new("HookSources").session("HookSources", |names| {
+        Ok(Box::new(HookSourcesPlugin::new(names)?))
+    }));
 }
 
+/// Binds `HookSourcesHost` to Hooks' owner: the port and `hooksService.sources`
+/// read the one reader the owner holds, and neither builds its own.
 struct HookSourcesPlugin {
     host: Key<HookSourcesHost>,
-    settings: Key<SettingsService>,
-    files: Key<FsHost>,
-    home: Option<PathBuf>,
+    service: Key<HooksService>,
 }
 impl HookSourcesPlugin {
-    fn new(names: &Names<'_>, home: Option<PathBuf>) -> rutis::Result<Self> {
+    fn new(names: &Names<'_>) -> rutis::Result<Self> {
         Ok(Self {
             host: names.key()?,
-            settings: names.key()?,
-            files: names.key()?,
-            home,
+            service: names.key()?,
         })
     }
 }
@@ -305,20 +298,12 @@ impl DynPlugin for HookSourcesPlugin {
         "HookSources"
     }
     fn injects(&self) -> Vec<TypeKey> {
-        vec![self.settings.erase(), self.files.erase()]
+        vec![self.service.erase()]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
-            let settings = ctx.require_at(&self.settings)?;
-            let files = ctx.require_at(&self.files)?;
-            ctx.provide_at(
-                self.host.clone(),
-                Arc::new(HookSourcesHost(Arc::new(SettingsHookSources {
-                    settings,
-                    files,
-                    home: self.home.clone(),
-                }))),
-            )?;
+            let service = ctx.require_at(&self.service)?;
+            ctx.provide_at(self.host.clone(), Arc::new(HookSourcesHost(service)))?;
             Ok(Effect::Done)
         })
     }
@@ -396,25 +381,19 @@ fn error(error: SettingsError) -> RpcError {
     RpcError::app(-32000, kind, error.to_string())
 }
 
-/// The port over this host's Settings and files.
-fn reader(
-    settings: &Arc<SettingsService>,
-    files: &Arc<FsHost>,
-    home: Option<PathBuf>,
-) -> Arc<SettingsHookSources> {
-    Arc::new(SettingsHookSources {
-        settings: settings.clone(),
-        files: files.clone(),
-        home,
-    })
+/// Why Hooks refused a plugin document: the raw error, and its
+/// credential-safe reason when the cause has one (PluginManager A.2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HookRefusal {
+    pub detail: String,
+    pub reason: Option<&'static str>,
 }
 
-/// A refused plugin document's error and optional credential-safe reason.
-pub type HookRefusal = (String, Option<&'static str>);
-
-/// Hooks' owner operations (PluginManager §3.7): PluginManager registers and
-/// withdraws a plugin's hook document here, and Hooks keeps it in
-/// `hooks-plugins`.
+/// Hooks' owner operations (PluginManager §3.7, Hooks A.2.1): PluginManager
+/// registers and withdraws a plugin's hook document here, every language calls
+/// the same operations as `hooksService`, and the `HookSources` Session port
+/// binds this same owner instead of building a second reader.
 #[derive(Clone)]
 pub struct HooksService {
     settings: Arc<SettingsService>,
@@ -422,114 +401,100 @@ pub struct HooksService {
     /// raw error, and its static reason when the cause has one
     /// (PluginManager A.2).
     refused: Arc<Mutex<BTreeMap<String, HookRefusal>>>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RegisterPlugin {
-    plugin: String,
-    dir: String,
-    document: serde_json::Value,
+    /// The one reader of this owner's hook documents; `hooksService.sources`
+    /// and the `HookSources` Session port both read through it.
+    reader: Arc<SettingsHookSources>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PluginRequest {
-    plugin: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NoArguments {}
-
-fn face_request<T: serde::de::DeserializeOwned>(
-    args: rutis_bridge::session::Value,
-) -> Result<T, rutis_bridge::session::Error> {
-    let invalid = || {
-        rutis_bridge::exports::failure(
-            "hooksService",
-            "invalid_request",
-            "expected one hooksService request object".into(),
-            None,
-        )
-    };
-    let args = args.list().map_err(|_| invalid())?;
-    let [value] = args.as_slice() else {
-        return Err(invalid());
-    };
-    let value = value.clone().json().map_err(|_| invalid())?;
-    if !value.is_object() {
-        return Err(invalid());
-    }
-    serde_json::from_value(value).map_err(|_| invalid())
-}
-
-fn face_reply<T: Serialize>(result: crate::settings::Result<T>) -> rutis_bridge::session::Reply {
-    match result {
-        Ok(value) => rutis_bridge::session::arg(&value),
-        Err(error) => Err(rutis_bridge::exports::failure(
-            "hooksService",
-            error.code(),
-            error.to_string(),
-            error
-                .reason()
-                .map(|reason| serde_json::json!({"reason": reason})),
-        )),
-    }
-}
-
-impl rutis_bridge::session::HostDispatch for HooksService {
-    fn methods(&self) -> Option<serde_json::Value> {
-        Some(
-            serde_json::json!({"register":"async", "withdraw":"async", "plugins":"async", "refusal":"sync"}),
-        )
-    }
-
-    fn invoke(
+impl ReadHookSources for HooksService {
+    fn sources(
         &self,
-        method: &str,
-        args: rutis_bridge::session::Value,
-    ) -> rutis_bridge::session::Reply {
-        use rutis_bridge::session::Value;
-        let owner = self.clone();
+        cwd: &Path,
+        cancel: CancellationToken,
+    ) -> dim_agent_capabilities::host::HostFuture<'_, HookSourcesSnapshot> {
+        self.reader.sources(cwd, cancel)
+    }
+
+    fn home(&self) -> Option<PathBuf> {
+        self.reader.home()
+    }
+}
+
+/// The document a plugin registers: its id, the directory its commands read as
+/// `DIM_PLUGIN_ROOT`, and the document itself.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegisterPlugin {
+    pub plugin: String,
+    pub dir: String,
+    pub document: serde_json::Value,
+}
+
+/// The request naming one plugin.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginRequest {
+    pub plugin: String,
+}
+
+/// The request of `hooksService.sources`: the working directory whose effective
+/// sources are read.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourcesRequest {
+    pub cwd: String,
+}
+
+#[rutis::service]
+impl HooksService {
+    /// Adds or replaces the hook document of `plugin` (a plugin id, §3.7).
+    /// The registration is kept in `hooks-plugins.json` and survives Hooks'
+    /// reload. A document that does not parse is refused: the plugin then has
+    /// none, and [`Self::refusal`] reports why.
+    pub async fn register(&self, request: RegisterPlugin) -> crate::settings::Result<()> {
         let cancel = CancellationToken::new();
-        match method {
-            "register" => {
-                let RegisterPlugin {
-                    plugin,
-                    dir,
-                    document,
-                } = face_request(args)?;
-                Ok(Value::future(async move {
-                    let _cancel = cancel.clone().drop_guard();
-                    face_reply(
-                        owner
-                            .register_plugin(plugin, dir.into(), document, &cancel)
-                            .await,
-                    )
-                }))
-            }
-            "withdraw" => {
-                let PluginRequest { plugin } = face_request(args)?;
-                Ok(Value::future(async move {
-                    let _cancel = cancel.clone().drop_guard();
-                    face_reply(owner.withdraw_plugin(plugin, &cancel).await)
-                }))
-            }
-            "plugins" => {
-                let NoArguments {} = face_request(args)?;
-                Ok(Value::future(async move {
-                    let _cancel = cancel.clone().drop_guard();
-                    face_reply(owner.plugins(&cancel).await)
-                }))
-            }
-            "refusal" => {
-                let PluginRequest { plugin } = face_request(args)?;
-                rutis_bridge::session::arg(&self.plugin_refusal(&plugin))
-            }
-            _ => Err(rutis_bridge::session::Error::value(format!(
-                "unknown hooksService method {method}"
-            ))),
-        }
+        let _cancelled = cancel.clone().drop_guard();
+        self.register_plugin(
+            request.plugin,
+            request.dir.into(),
+            request.document,
+            &cancel,
+        )
+        .await
+    }
+
+    /// Withdraws the hook document of `plugin`; nothing when it registered
+    /// none.
+    pub async fn withdraw(&self, request: PluginRequest) -> crate::settings::Result<()> {
+        let cancel = CancellationToken::new();
+        let _cancelled = cancel.clone().drop_guard();
+        self.withdraw_plugin(request.plugin, &cancel).await
+    }
+
+    /// The plugin ids whose hook documents Hooks holds.
+    pub async fn plugins(&self) -> crate::settings::Result<Vec<String>> {
+        let cancel = CancellationToken::new();
+        let _cancelled = cancel.clone().drop_guard();
+        self.plugin_ids(&cancel).await
+    }
+
+    /// Why Hooks refused the last document `plugin` registered: the raw error
+    /// and its static reason when the cause has one (PluginManager A.2). Both
+    /// under one lock, so a registration between two reads cannot pair one
+    /// cause's error with another's reason.
+    pub fn refusal(&self, request: PluginRequest) -> Option<HookRefusal> {
+        self.refused.lock().unwrap().get(&request.plugin).cloned()
+    }
+
+    /// The effective hook documents of `cwd`, read through the owner's one
+    /// reader. A dropped call cancels the read.
+    pub async fn sources(
+        &self,
+        request: SourcesRequest,
+    ) -> std::result::Result<HookSourcesSnapshot, dim_agent_capabilities::host::HostError> {
+        let cancel = CancellationToken::new();
+        let _cancelled = cancel.clone().drop_guard();
+        self.reader.sources(Path::new(&request.cwd), cancel).await
     }
 }
 
@@ -538,8 +503,8 @@ impl HooksService {
     /// whose commands read `dir` as `DIM_PLUGIN_ROOT` (Hooks A.2, A.3). The
     /// registration is kept in `hooks-plugins.json` and survives Hooks'
     /// reload. A document that does not parse is refused: the plugin then has
-    /// none, and [`Self::plugin_refusal`] reports why.
-    pub async fn register_plugin(
+    /// none, and [`HooksService::refusal`] reports why.
+    async fn register_plugin(
         &self,
         plugin: String,
         dir: PathBuf,
@@ -572,7 +537,13 @@ impl HooksService {
         };
         let mut refused = self.refused.lock().unwrap();
         match &result {
-            Err(error) => refused.insert(plugin, (error.to_string(), error.reason())),
+            Err(error) => refused.insert(
+                plugin,
+                HookRefusal {
+                    detail: error.to_string(),
+                    reason: error.reason(),
+                },
+            ),
             Ok(()) => refused.remove(&plugin),
         };
         result
@@ -580,7 +551,7 @@ impl HooksService {
 
     /// Withdraws the hook document of `plugin`; nothing when it registered
     /// none.
-    pub async fn withdraw_plugin(
+    async fn withdraw_plugin(
         &self,
         plugin: String,
         cancel: &CancellationToken,
@@ -589,19 +560,8 @@ impl HooksService {
         self.set_plugin(plugin, None, cancel).await
     }
 
-    /// Why Hooks refused the last document `plugin` registered: the raw
-    /// error, and its static reason when the cause has one (PluginManager
-    /// A.2). Both under one lock, so a registration between two reads cannot
-    /// pair one cause's error with another's reason.
-    pub fn plugin_refusal(&self, plugin: &str) -> Option<HookRefusal> {
-        self.refused.lock().unwrap().get(plugin).cloned()
-    }
-
     /// The plugin ids whose hook documents Hooks holds.
-    pub async fn plugins(
-        &self,
-        cancel: &CancellationToken,
-    ) -> crate::settings::Result<Vec<String>> {
+    async fn plugin_ids(&self, cancel: &CancellationToken) -> crate::settings::Result<Vec<String>> {
         Ok(self
             .settings
             .read::<HooksPlugins>(SettingsScope::User, cancel)
@@ -689,16 +649,16 @@ impl DynPlugin for HooksSettingsPlugin {
             settings.register::<HooksDocument>(ctx)?;
             settings.register::<HooksProjects>(ctx)?;
             settings.register::<HooksPlugins>(ctx)?;
-            let service = Arc::new(HooksService {
+            let reader = Arc::new(SettingsHookSources {
+                settings: settings.clone(),
+                files: files.clone(),
+                home: self.product_home.clone(),
+            });
+            ctx.provide_as::<HooksService>(HooksService {
                 settings: settings.clone(),
                 refused: Arc::default(),
-            });
-            ctx.provide_as::<HooksService>(service.clone())?;
-            ctx.provide_at::<dyn rutis_bridge::session::HostDispatch>(
-                rutis_bridge::session::host_key("hooksService"),
-                service,
-            )?;
-            let reader = reader(&settings, &files, self.product_home.clone());
+                reader: reader.clone(),
+            })?;
             methods.register(
                 ctx,
                 "hooks",

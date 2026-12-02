@@ -35,7 +35,8 @@ impl serde::Serialize for HookSourceId {
 }
 
 /// Whether a source's document was read, absent or refused.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum HookSourceState {
     Ok,
     Missing,
@@ -43,12 +44,14 @@ pub enum HookSourceState {
 }
 
 /// One source as the port returns it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct HookSourceSnapshot {
     pub id: HookSourceId,
     /// Where the document lives: the user file, the project file, or a
     /// plugin's directory, which its commands read as `DIM_PLUGIN_ROOT` (A.2,
     /// A.3).
+    #[serde(with = "option_path")]
     pub path: Option<PathBuf>,
     pub enabled: bool,
     pub state: HookSourceState,
@@ -57,9 +60,24 @@ pub struct HookSourceSnapshot {
 }
 
 /// Every effective source of one working directory, in catalog order.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct HookSourcesSnapshot {
     pub sources: Vec<HookSourceSnapshot>,
+}
+
+mod option_path {
+    use std::path::PathBuf;
+
+    pub fn serialize<S: serde::Serializer>(
+        path: &Option<PathBuf>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match path {
+            Some(path) => crate::os_string::serialize(path, serializer),
+            None => serializer.serialize_none(),
+        }
+    }
 }
 
 /// The hook documents for a working directory. `cwd` resolves the project

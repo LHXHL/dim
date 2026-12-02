@@ -402,11 +402,6 @@
     },
     {
       "kind": "host-dispatch",
-      "file": "crates/dim-app-server/src/hooks_settings.rs",
-      "item": "HooksService"
-    },
-    {
-      "kind": "host-dispatch",
       "file": "crates/dim-app-server/src/lib.rs",
       "item": "LocalIdDispatch"
     },

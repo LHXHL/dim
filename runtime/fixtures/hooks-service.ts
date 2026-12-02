@@ -22,7 +22,15 @@ export default definePlugin({
           const reply = await hooks.withdraw({ plugin: 'foreign-kit' })
           if (reply !== null) throw new Error('withdraw must return null')
         }
-        return { kind: 'value', value: { plugins: await hooks.plugins({}), refusal: hooks.refusal({ plugin: 'foreign-kit' }) } }
+        const cwd = call.params && typeof call.params === 'object' && !Array.isArray(call.params) && typeof call.params.cwd === 'string' ? call.params.cwd : undefined
+        return {
+          kind: 'value',
+          value: {
+            plugins: await hooks.plugins({}),
+            refusal: await hooks.refusal({ plugin: 'foreign-kit' }),
+            sources: cwd === undefined ? undefined : await hooks.sources({ cwd }),
+          },
+        }
       },
     )
   },

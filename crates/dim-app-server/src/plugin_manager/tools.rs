@@ -1,8 +1,9 @@
 //! `PluginTools` (PluginManager §6): the Session part that gives the agent
-//! the `plugin` tool. A command goes to PluginManager's methods, or to
-//! Settings for `config`; Permission decides each call like any tool call.
-use super::{Manager, PluginError};
-use crate::settings::{SettingsScope, holds_write_only, without_write_only};
+//! the `plugin` tool. A command goes to the process row's operations — the
+//! `plugin.*` dispatch, or the `config` command's Settings read and write —
+//! which the row withdraws when it unloads; Permission decides each call like
+//! any tool call.
+use super::PluginOperations;
 use dim_agent_capabilities::{
     host::{HostFuture, ToolExecutionContext},
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry, definition},
@@ -19,15 +20,15 @@ use tokio_util::sync::CancellationToken;
 pub(crate) struct PluginTools {
     tools: Key<ToolRegistry>,
     config: Key<SessionScope>,
-    manager: Manager,
+    operations: PluginOperations,
 }
 
 impl PluginTools {
-    pub fn new(names: &Names<'_>, manager: Manager) -> rutis::Result<Self> {
+    pub fn new(names: &Names<'_>, operations: PluginOperations) -> rutis::Result<Self> {
         Ok(Self {
             tools: names.key()?,
             config: names.key()?,
-            manager,
+            operations,
         })
     }
 }
@@ -230,7 +231,7 @@ struct Input {
 }
 
 struct Plugin {
-    manager: Manager,
+    operations: PluginOperations,
     cwd: String,
 }
 
@@ -239,101 +240,6 @@ impl Plugin {
         let Input { command } = serde_json::from_value(Value::Object(call.input.clone()))
             .map_err(|_| Malformed::Unknown)?;
         Command::parse(&command, &self.cwd)
-    }
-
-    async fn config(
-        &self,
-        name: &str,
-        set: Option<(String, Value)>,
-        cancel: &CancellationToken,
-    ) -> Result<Value, String> {
-        let (settings, sources) = self
-            .manager
-            .sources(name)
-            .map_err(|error: PluginError| error.to_string())?;
-        let Some(settings) = settings.filter(|_| !sources.is_empty()) else {
-            return match set {
-                None => Ok(json!({"name": name, "sources": []})),
-                Some(_) => Err(format!(
-                    "plugin {name:?} has no Settings source now; a plugin registers its sources while it runs"
-                )),
-            };
-        };
-        let Some((key, value)) = set else {
-            let mut shown = Vec::new();
-            for source in &sources {
-                shown.push(
-                    match settings
-                        .read(&source.source, SettingsScope::User, cancel)
-                        .await
-                    {
-                        Ok(snapshot) => {
-                            let (document, set) =
-                                without_write_only(&source.schema, snapshot.document);
-                            json!({
-                                "source": source.source,
-                                "revision": snapshot.revision,
-                                "document": document,
-                                "writeOnlySet": set,
-                                "schema": source.schema,
-                                "userOnly": source.user_only,
-                            })
-                        }
-                        Err(error) => json!({"source": source.source, "error": error.to_string()}),
-                    },
-                );
-            }
-            return Ok(json!({"name": name, "sources": shown}));
-        };
-        let (source, member) = match sources.as_slice() {
-            [only] => (only, key.as_str()),
-            _ => key
-                .split_once('.')
-                .and_then(|(source, member)| {
-                    sources
-                        .iter()
-                        .find(|declared| declared.source == source)
-                        .map(|declared| (declared, member))
-                })
-                .ok_or_else(|| {
-                    let names: Vec<_> = sources.iter().map(|s| s.source.as_str()).collect();
-                    format!(
-                        "plugin {name:?} has several sources ({}); write the key as <source>.<key>",
-                        names.join(", ")
-                    )
-                })?,
-        };
-        if source.schema["properties"]
-            .get(member)
-            .is_some_and(holds_write_only)
-        {
-            return Err(format!(
-                "settings member {member} holds a write-only value; only the user sets it"
-            ));
-        }
-        let current = settings
-            .read(&source.source, SettingsScope::User, cancel)
-            .await
-            .map_err(|error| error.to_string())?;
-        let mut document = current.document;
-        document[member] = value;
-        let updated = settings
-            .update(
-                &source.source,
-                SettingsScope::User,
-                &current.revision,
-                document,
-                cancel,
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-        let (document, set) = without_write_only(&source.schema, updated.document);
-        Ok(json!({
-            "source": source.source,
-            "revision": updated.revision,
-            "document": document,
-            "writeOnlySet": set,
-        }))
     }
 }
 
@@ -361,11 +267,11 @@ impl ToolHandler for Plugin {
             };
             let reply = match command {
                 Command::Method(method, params) => self
-                    .manager
-                    .call(method, params, None, &cancel)
+                    .operations
+                    .call(method, params, &cancel)
                     .await
                     .map_err(|error| error.to_string()),
-                Command::Config { name, set } => self.config(&name, set, &cancel).await,
+                Command::Config { name, set } => self.operations.config(&name, set, &cancel).await,
                 Command::Help(None) => return Ok(ToolResult::text(commands())),
                 Command::Help(Some(name)) => {
                     return Ok(match usage(&name) {
@@ -416,7 +322,7 @@ impl DynPlugin for PluginTools {
                 ToolContribution {
                     definition,
                     handler: Arc::new(Plugin {
-                        manager: self.manager.clone(),
+                        operations: self.operations.clone(),
                         cwd: config.cwd.clone(),
                     }),
                 },
