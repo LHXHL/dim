@@ -346,39 +346,64 @@ export type EventHubErrorThrown = import('./branch-services.js').RustError<'Even
   'no_caller_row' | 'unknown_source' | 'unknown_type' | 'too_large' | 'storage' |
   'transport' | 'failed' | 'session_closed' | 'branch_missing' | 'branch_ended' |
   'reloading' | 'rejected' | 'ambiguous' | 'publication_unknown', undefined>;
-/** Process service `eventHub`, provided by EventHub to producer rows. A
- * `definePlugin` row injects `eventHub` and reads it with
- * `ctx.use<EventHub>('eventHub')`: the row loads only while EventHub runs,
- * and declares at `apply`. */
-export interface EventHub {
-  declare(declaration: EventHubDeclaration): Promise<void>;
-  publish(request: EventHubPublishRequest): Promise<EventHubPublishReply>;
+/** `eventHub.sources` (design A.3): the declared sources and their types. */
+export interface EventHubSource {
+  source: string;
+  guide: string;
+  types: Array<{ type: string; description: string; mode: 'queue' | 'steer' | 'append' }>;
 }
-
-/** `eventSubscriptions.subscribe`: the subscription the calling row creates
- * for one Session (design A.3, §3.3). */
-export interface EventSubscriptionCall {
-  sessionId: string;
+export interface EventHubSourcesReply {
+  sources: EventHubSource[];
+}
+/** Where a subscription was created (design §2.2). */
+export type EventHubOrigin = 'tool' | 'client';
+/** `eventHub.subscribe` (design A.3): the origin travels with the request. */
+export interface EventHubSubscribeRequest {
+  origin: EventHubOrigin;
   types: string[];
   match?: Record<string, string>;
+  target: { sessionId: string; /** Defaults to the Session's current default branch. */ branchId?: string };
   mode?: 'queue' | 'steer' | 'append';
-  /** Defaults to the Session's current default branch. */
-  branchId?: string;
 }
-/** `eventSubscriptions.unsubscribe` (design A.3). */
-export interface EventUnsubscribeCall {
+/** `eventHub.subscribe`'s reply (design A.3). */
+export interface EventHubSubscribeReply {
+  subscriptionId: string;
+}
+/** `eventHub.unsubscribe` (design A.3). */
+export interface EventHubUnsubscribeRequest {
   sessionId: string;
   subscriptionId: string;
 }
-/** Process service `eventSubscriptions`, EventHub's subscription core: a row
- * of any language manages the subscriptions of the Session it names, as
- * `eventhub.subscribe`, `eventhub.unsubscribe` and `eventhub.subscriptions`
- * do (design Appendix F). */
-export interface EventSubscriptions {
-  sources(): Promise<unknown>;
-  subscribe(call: EventSubscriptionCall): Promise<unknown>;
-  unsubscribe(call: EventUnsubscribeCall): Promise<unknown>;
-  list(call: { sessionId: string }): Promise<unknown>;
+/** `eventHub.list`: the Session whose subscriptions to answer; absent: all. */
+export interface EventHubListRequest {
+  sessionId?: string;
+}
+/** One stored subscription as `eventHub.list` answers it (design A.3). */
+export interface EventHubSubscription {
+  id: string;
+  types: string[];
+  match?: Record<string, string>;
+  target: { sessionId: string; branchId: string };
+  mode?: 'queue' | 'steer' | 'append';
+  origin: EventHubOrigin;
+  createdAt: string;
+  lastFailure?: { code: string; at: string };
+}
+export interface EventHubSubscriptionsReply {
+  subscriptions: EventHubSubscription[];
+}
+/** Process service `eventHub`, provided by EventHub: one owner for the
+ * producer operations (`declare`, `publish`) and the subscription operations
+ * the `events` tool drives (design Appendix F). A `definePlugin` row injects
+ * `eventHub` and reads it with `ctx.use<EventHub>('eventHub')`: the row loads
+ * only while EventHub runs, and declares at `apply`. */
+export interface EventHub {
+  declare(declaration: EventHubDeclaration): Promise<void>;
+  publish(request: EventHubPublishRequest): Promise<EventHubPublishReply>;
+  sources(): EventHubSourcesReply;
+  subscribe(request: EventHubSubscribeRequest): Promise<EventHubSubscribeReply>;
+  unsubscribe(request: EventHubUnsubscribeRequest): Promise<void>;
+  list(request: EventHubListRequest): EventHubSubscriptionsReply;
 }
 
 /** The host's creation-time snapshot (`sessionConfig.get()`, `ToolCall.config`);

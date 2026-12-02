@@ -1,17 +1,17 @@
 //! The process owner's shared state and the parts of the interface that read
-//! it: `declare`, `eventhub.sources`, `eventhub.subscriptions`, and the
+//! it: `declare`, `sources`, `list`, `subscribe`, `unsubscribe` and the
 //! deletion notice (design §2.1, §3.4, A.1, A.3).
 use crate::{
     error::EventHubError,
     model::{
-        DeclareRequest, ListRequest, SubscribeRequest, UnsubscribeRequest, validate_declaration,
+        DeclareRequest, ListRequest, SourcesReply, SubscribeReply, SubscribeRequest,
+        SubscriptionsReply, UnsubscribeRequest, validate_declaration,
     },
     state::InstanceState,
     store::{Store, Subscription},
 };
 use rutis::Ctx;
 use rutis_bridge::session::HostDispatch;
-use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
@@ -39,11 +39,13 @@ impl Shared {
         self.state.catalog().declare(ctx, &request)
     }
 
-    pub(crate) fn sources(&self) -> Value {
-        json!({ "sources": self.state.catalog().report() })
+    pub(crate) fn sources(&self) -> SourcesReply {
+        SourcesReply {
+            sources: self.state.catalog().report(),
+        }
     }
 
-    pub(crate) fn subscriptions(&self, request: ListRequest) -> Value {
+    pub(crate) fn subscriptions(&self, request: ListRequest) -> SubscriptionsReply {
         let subscriptions: Vec<Subscription> = self
             .store
             .read()
@@ -55,7 +57,7 @@ impl Shared {
                     .is_none_or(|session_id| subscription.target.session_id == session_id)
             })
             .collect();
-        json!({ "subscriptions": subscriptions })
+        SubscriptionsReply { subscriptions }
     }
 
     /// The line the Session's conversation is on, read through the `sessions`
@@ -64,7 +66,7 @@ impl Shared {
         match crate::publish::sessions(
             self.sessions.as_ref(),
             "defaultBranchId",
-            json!({ "sessionId": session_id }),
+            serde_json::json!({ "sessionId": session_id }),
         )
         .await
         {
@@ -115,22 +117,49 @@ impl Shared {
 
     pub(crate) async fn subscribe(
         &self,
-        origin: crate::model::Origin,
         request: SubscribeRequest,
-    ) -> Result<Value, EventHubError> {
-        let _activity = self.activity.take_hold().ok_or_else(|| {
-            EventHubError::new("service_reloading", "Process admission is paused")
-        })?;
-        crate::subscribe::subscribe(self, origin, request).await
+    ) -> Result<SubscribeReply, EventHubError> {
+        let Some(_admission) = self.admit() else {
+            return Err(EventHubError::new(
+                "service_reloading",
+                "Process admission is paused",
+            ));
+        };
+        crate::subscribe::subscribe(self, request).await
     }
 
     pub(crate) async fn unsubscribe(
         &self,
         request: UnsubscribeRequest,
-    ) -> Result<Value, EventHubError> {
-        let _activity = self.activity.take_hold().ok_or_else(|| {
-            EventHubError::new("service_reloading", "Process admission is paused")
-        })?;
-        crate::subscribe::unsubscribe(self, &request.subscription_id).await
+    ) -> Result<(), EventHubError> {
+        let Some(_admission) = self.admit() else {
+            return Err(EventHubError::new(
+                "service_reloading",
+                "Process admission is paused",
+            ));
+        };
+        crate::subscribe::unsubscribe(self, &request.session_id, &request.subscription_id).await
+    }
+
+    /// Admits one operation against the host's admission: the hold id it
+    /// answers is released when the returned value drops (design §2.3).
+    pub(crate) fn admit(&self) -> Option<Admission> {
+        let id = self.activity.hold()?;
+        Some(Admission {
+            activity: self.activity.clone(),
+            id,
+        })
+    }
+}
+
+/// One admitted operation, released when it ends.
+pub(crate) struct Admission {
+    activity: Arc<dim_app_server::ProcessActivity>,
+    id: u64,
+}
+
+impl Drop for Admission {
+    fn drop(&mut self) {
+        self.activity.release(self.id);
     }
 }

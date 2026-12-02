@@ -487,16 +487,6 @@
     },
     {
       "kind": "host-dispatch",
-      "file": "crates/dim-event-hub/src/bridge.rs",
-      "item": "ForeignEventHub"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-event-hub/src/bridge.rs",
-      "item": "ForeignEventSubscriptions"
-    },
-    {
-      "kind": "host-dispatch",
       "file": "crates/dim-modality/src/targets.rs",
       "item": "ModalityTargets"
     },

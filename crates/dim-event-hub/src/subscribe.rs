@@ -1,17 +1,16 @@
-//! Subscribe and unsubscribe (design §3.3, A.3), one core for the methods and
+//! Subscribe and unsubscribe (design §3.3, A.3), one core for the face and
 //! the `events` tool: check, write the source's guide input, then store; and
 //! on removal, remove the record first and then retire the guide of a source
 //! no subscription on that branch names any more.
 use crate::{
     error::{EventHubError, TRANSPORT, sessions_code},
     hub::Shared,
-    model::{Origin, SubscribeRequest, Target, source_of, validate_subscribe},
+    model::{SubscribeReply, SubscribeRequest, Target, source_of, validate_subscribe},
     store::Subscription,
     text::{digest, stamp},
 };
 use dim_agent_types::markup::escaped;
 use jiff::Timestamp;
-use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// At most this many subscriptions per Session (design §2.2).
@@ -22,9 +21,8 @@ const TOTAL_LIMIT: usize = 1024;
 /// Creates one subscription for the target branch, in the order 3.3 states.
 pub(crate) async fn subscribe(
     shared: &Shared,
-    origin: Origin,
     request: SubscribeRequest,
-) -> Result<Value, EventHubError> {
+) -> Result<SubscribeReply, EventHubError> {
     let crate::model::CheckedSubscribe { types, matches } = validate_subscribe(&request)?;
     // The declared types answer first: a subscribe refused for its types never
     // resolves an omitted branch, so it cannot restore a cold Session or have
@@ -82,7 +80,7 @@ pub(crate) async fn subscribe(
         matches,
         target: target.clone(),
         mode: request.mode,
-        origin,
+        origin: request.origin,
         created_at: stamp(Timestamp::now()),
         last_failure: None,
     };
@@ -141,7 +139,9 @@ pub(crate) async fn subscribe(
         })
         .await;
     match outcome {
-        Ok(()) => Ok(json!({ "subscriptionId": subscription.id })),
+        Ok(()) => Ok(SubscribeReply {
+            subscription_id: subscription.id,
+        }),
         Err(error) => {
             // Any refusal after the guide inputs were written retires them,
             // for each source no stored subscription on that branch names
@@ -153,19 +153,24 @@ pub(crate) async fn subscribe(
     }
 }
 
-/// Removes a subscription and retires the guide of each source no remaining
-/// subscription on that branch names (design §3.3).
+/// Removes one of `session_id`'s subscriptions and retires the guide of each
+/// source no remaining subscription on that branch names (design §3.3). A
+/// subscription of another Session is `subscription_unknown`, in the same
+/// words as an unknown id, so the caller learns nothing about it.
 pub(crate) async fn unsubscribe(
     shared: &Shared,
+    session_id: &str,
     subscription_id: &str,
-) -> Result<Value, EventHubError> {
+) -> Result<(), EventHubError> {
     // The target is read first, so the Session's lock covers the whole change
     // (design §3.3).
     let Some(target) = shared
         .store
         .read()
         .into_iter()
-        .find(|subscription| subscription.id == subscription_id)
+        .find(|subscription| {
+            subscription.id == subscription_id && subscription.target.session_id == session_id
+        })
         .map(|subscription| subscription.target)
     else {
         return Err(subscription_unknown(subscription_id));
@@ -190,7 +195,7 @@ pub(crate) async fn unsubscribe(
             retire_guide(shared, &removed.target, &removed.id, &source).await;
         }
     }
-    Ok(json!({}))
+    Ok(())
 }
 
 pub(crate) fn subscription_unknown(id: &str) -> EventHubError {

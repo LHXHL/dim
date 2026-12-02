@@ -8,8 +8,9 @@ use dim_app_server::plugin_files::PluginFileError;
 pub const TRANSPORT: &str = "transport";
 
 /// A refused EventHub call: the code of Appendix C and the message its caller
-/// reads.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+/// reads. Its serialized shape is the error data a binding carries; the code
+/// is its first field, so the binding reads the code there.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, thiserror::Error)]
 #[error("{message}")]
 pub struct EventHubError {
     pub code: &'static str,
