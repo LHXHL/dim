@@ -9,7 +9,6 @@ use crate::{
     connection::{ConnectionHub, Entry},
     outbound::MAX_FRAME_BYTES,
     protocol::{SERVER_VERSION, WebOpened, WebStatus, WebToggled},
-    transport::run_ws,
 };
 use axum::{
     Router,
@@ -624,11 +623,13 @@ async fn upgrade(
     ws.max_message_size(MAX_FRAME_BYTES)
         .max_frame_size(MAX_FRAME_BYTES)
         .on_upgrade(move |socket| async move {
-            let tracker = hub.tasks.clone();
-            let task = tracker.spawn(async move {
-                run_ws(hub, socket, Entry::Web, closing).await;
-            });
-            let _ = task.await;
+            let (sink, stream) = futures_util::StreamExt::split(socket);
+            hub.accept(
+                crate::connection::Reader::Ws(stream),
+                crate::connection::Writer::Ws(sink),
+                Entry::Web,
+                closing,
+            );
         })
 }
 

@@ -6,7 +6,7 @@
 //! its `Tui` has attached, and whether that closed what it replaces.
 
 use crate::{
-    connection::{Connection, ConnectionHub, Entry},
+    connection::{ConnectionHub, Entry},
     protocol::{
         Notification, Outbound, UiAttach, UiAttached, UiInstance, UiOpen, UiOpened, UiReplace,
         UiShutdownNotice, UiStatusResult,
@@ -67,12 +67,11 @@ impl Instance {
 
 /// Process-wide registry, provided by `UiHostPlugin`.
 pub(crate) struct UiHost {
+    /// The connection owner, set by its part once it exists; UiHost is built
+    /// first and never depends on it at composition.
+    hub: std::sync::OnceLock<Weak<ConnectionHub>>,
     leaves: UiLeaves,
     instances: Mutex<HashMap<String, Instance>>,
-    /// Leaf connections whose registration is gone but whose RPC connection
-    /// is still attached; presence must not report them under their declared
-    /// channel during that window.
-    disposing: Mutex<HashSet<String>>,
     generations: AtomicU64,
     /// Leaf disposals started outside a caller that awaits them (a session
     /// that ended, a leaf that did not attach); `close_all` waits for them.
@@ -83,51 +82,37 @@ pub(crate) struct UiHost {
 impl UiHost {
     pub fn new(leaves: UiLeaves) -> Arc<Self> {
         Arc::new_cyclic(|this| Self {
+            hub: std::sync::OnceLock::new(),
             leaves,
             instances: Mutex::new(HashMap::new()),
-            disposing: Mutex::new(HashSet::new()),
             generations: AtomicU64::new(0),
             closing: TaskTracker::new(),
             this: this.clone(),
         })
     }
 
-    fn next_generation(&self) -> u64 {
-        self.generations.fetch_add(1, Ordering::SeqCst) + 1
+    /// The connection owner this registry writes through, once its part has
+    /// built it.
+    pub(crate) fn connect(&self, hub: &Arc<ConnectionHub>) {
+        let _ = self.hub.set(Arc::downgrade(hub));
     }
 
-    /// Whether `connection_id` is the connection a registered UI leaf uses.
-    /// Presence uses it to count that connection as `tui` rather than its
-    /// declared `cli` kind.
-    pub(crate) fn is_leaf_connection(&self, connection_id: &str) -> bool {
-        self.instances
-            .lock()
-            .expect("ui registry")
-            .values()
-            .any(|instance| instance.connection.as_deref() == Some(connection_id))
+    fn hub(&self) -> Result<Arc<ConnectionHub>, RpcError> {
+        self.hub
+            .get()
+            .and_then(Weak::upgrade)
+            .ok_or_else(ui_unknown)
     }
-    pub(crate) fn is_disposing(&self, connection_id: &str) -> bool {
-        self.disposing
-            .lock()
-            .expect("disposing ui connections")
-            .contains(connection_id)
-    }
-    pub(crate) fn finished(&self, connection_id: &str) {
-        self.disposing
-            .lock()
-            .expect("disposing ui connections")
-            .remove(connection_id);
+
+    fn next_generation(&self) -> u64 {
+        self.generations.fetch_add(1, Ordering::SeqCst) + 1
     }
 
     /// Opens a session with the leaf at `address` and returns the token its
     /// `Tui` attaches with. With `replace`, the old interface is claimed
     /// first and closed once the new leaf attaches; a failed start, or a
     /// leaf that ends or does not attach within `START`, leaves it running.
-    pub async fn open(
-        &self,
-        connection: &Connection,
-        params: UiOpen,
-    ) -> Result<UiOpened, RpcError> {
+    pub async fn open(&self, connection_id: &str, params: UiOpen) -> Result<UiOpened, RpcError> {
         let UiOpen {
             session_id,
             kind,
@@ -136,7 +121,7 @@ impl UiHost {
             replace,
             expected_generation,
         } = params;
-        if !connection.is_attached(&session_id) {
+        if !self.hub()?.attached(connection_id, &session_id) {
             return Err(not_attached());
         }
         if kind != LEAF_KIND {
@@ -305,8 +290,7 @@ impl UiHost {
     /// closes the interface it replaces.
     pub async fn attach(
         &self,
-        hub: &ConnectionHub,
-        connection: &Connection,
+        connection_id: &str,
         params: &UiAttach,
     ) -> Result<UiAttached, RpcError> {
         let UiAttach {
@@ -315,13 +299,13 @@ impl UiHost {
             ui_id,
             token,
         } = params;
-        if !connection.is_attached(session_id) {
+        if !self.hub()?.attached(connection_id, session_id) {
             return Err(not_attached());
         }
         validate_kind(kind)?;
-        let (attached, replaced) = self.register(connection, session_id, kind, ui_id, token)?;
+        let (attached, replaced) = self.register(connection_id, session_id, kind, ui_id, token)?;
         if let Some(old) = replaced {
-            let _ = self.close(hub, &old, Some("replaced".to_owned())).await;
+            let _ = self.close(&old, Some("replaced".to_owned())).await;
             if let Some(leaf) = self
                 .instances
                 .lock()
@@ -332,7 +316,7 @@ impl UiHost {
                 leaf.replaces = None;
             }
         }
-        hub.notify_clients(session_id);
+        self.hub()?.notify_clients(session_id);
         Ok(attached)
     }
 
@@ -340,7 +324,7 @@ impl UiHost {
     /// attaching for the first time now closes.
     fn register(
         &self,
-        connection: &Connection,
+        connection_id: &str,
         session_id: &String,
         kind: &String,
         ui_id: &Option<String>,
@@ -364,7 +348,7 @@ impl UiHost {
                 if instance
                     .connection
                     .as_deref()
-                    .is_some_and(|owner| owner != connection.id)
+                    .is_some_and(|owner| owner != connection_id)
                 {
                     return Err(RpcError::app(
                         -32000,
@@ -375,7 +359,8 @@ impl UiHost {
                 let replaced = (!leaf.attached).then(|| leaf.replaces.clone()).flatten();
                 leaf.attached = true;
                 instance.session_id = session_id.clone();
-                instance.connection = Some(connection.id.clone());
+                instance.connection = Some(connection_id.to_owned());
+                self.hub()?.set_leaf_connection(connection_id, true);
                 Ok((
                     UiAttached {
                         ui_id: ui_id.clone(),
@@ -387,7 +372,7 @@ impl UiHost {
             (None, None) => {
                 if let Some((id, instance)) = instances.iter_mut().find(|(_, i)| {
                     i.leaf.is_none()
-                        && i.connection.as_deref() == Some(connection.id.as_str())
+                        && i.connection.as_deref() == Some(connection_id)
                         && &i.session_id == session_id
                 }) {
                     instance.kind = kind.clone();
@@ -408,7 +393,7 @@ impl UiHost {
                         kind: kind.clone(),
                         since: Instant::now(),
                         generation,
-                        connection: Some(connection.id.clone()),
+                        connection: Some(connection_id.to_owned()),
                         leaf: None,
                         replace_claim: None,
                     },
@@ -425,11 +410,10 @@ impl UiHost {
     /// interface is closed afterwards, under the same claim as `ui.open`.
     pub async fn replace(
         &self,
-        hub: &ConnectionHub,
-        connection: &Connection,
+        connection_id: &str,
         params: &UiReplace,
     ) -> Result<UiAttached, RpcError> {
-        if !connection.is_attached(&params.session_id) {
+        if !self.hub()?.attached(connection_id, &params.session_id) {
             return Err(not_attached());
         }
         validate_kind(&params.kind)?;
@@ -446,21 +430,19 @@ impl UiHost {
                     kind: params.kind.clone(),
                     since: Instant::now(),
                     generation,
-                    connection: Some(connection.id.clone()),
+                    connection: Some(connection_id.to_owned()),
                     leaf: None,
                     replace_claim: None,
                 },
             );
             UiAttached { ui_id, generation }
         };
-        let _ = self
-            .close(hub, &params.ui_id, Some("replaced".to_owned()))
-            .await;
-        hub.notify_clients(&params.session_id);
+        let _ = self.close(&params.ui_id, Some("replaced".to_owned())).await;
+        self.hub()?.notify_clients(&params.session_id);
         Ok(attached)
     }
 
-    pub fn status(&self, hub: &ConnectionHub) -> UiStatusResult {
+    pub fn status(&self) -> UiStatusResult {
         let instances = self.instances.lock().expect("ui registry");
         let mut listed: Vec<UiInstance> = instances
             .iter()
@@ -476,17 +458,12 @@ impl UiHost {
         listed.sort_by(|a, b| b.since_ms.cmp(&a.since_ms).then(a.ui_id.cmp(&b.ui_id)));
         UiStatusResult {
             instances: listed,
-            web_connections: hub.entry_count(Entry::Web),
+            web_connections: self.hub().map(|hub| hub.counts(Entry::Web)).unwrap_or(0),
         }
     }
 
     /// The advisory notification on the interface's connection.
-    pub fn shutdown(
-        &self,
-        hub: &ConnectionHub,
-        ui_id: &str,
-        reason: Option<String>,
-    ) -> Result<(), RpcError> {
+    pub fn shutdown(&self, ui_id: &str, reason: Option<String>) -> Result<(), RpcError> {
         let connection = {
             let instances = self.instances.lock().expect("ui registry");
             let instance = instances.get(ui_id).ok_or_else(ui_unknown)?;
@@ -498,38 +475,28 @@ impl UiHost {
                 )
             })?
         };
-        let connection = hub.connection(&connection).ok_or_else(ui_unknown)?;
-        notify_shutdown(&connection, ui_id, reason)
+        notify_shutdown(&self.hub, &connection, ui_id, reason)
     }
 
     /// Removes a registration. Its connection gets the advisory notice; a
     /// leaf's `UiLeaf` is disposed, which closes its session.
-    pub async fn close(
-        &self,
-        hub: &ConnectionHub,
-        ui_id: &str,
-        reason: Option<String>,
-    ) -> Result<(), RpcError> {
+    pub async fn close(&self, ui_id: &str, reason: Option<String>) -> Result<(), RpcError> {
         let instance = self.forget(ui_id).ok_or_else(ui_unknown)?;
         if instance.leaf.is_some()
             && let Some(connection) = instance.connection.as_deref()
         {
-            self.disposing
-                .lock()
-                .expect("disposing ui connections")
-                .insert(connection.to_owned());
+            self.hub()?.set_disposing(connection, true);
         }
-        if let Some(connection) = instance
-            .connection
-            .as_deref()
-            .and_then(|id| hub.connection(id))
-        {
-            let _ = notify_shutdown(&connection, ui_id, reason);
+        if let Some(connection) = instance.connection.as_deref() {
+            let _ = notify_shutdown(&self.hub()?, connection, ui_id, reason);
         }
         if let Some(view) = instance.leaf.and_then(|leaf| leaf.view) {
             let _ = view.dispose().await;
         }
-        hub.notify_clients(&instance.session_id);
+        if let Some(connection) = instance.connection.as_deref() {
+            self.hub()?.set_leaf_connection(connection, false);
+        }
+        self.hub()?.notify_clients(&instance.session_id);
         Ok(())
     }
 
@@ -555,6 +522,9 @@ impl UiHost {
     /// `connection` stops viewing `session_id`: its connection registration
     /// leaves; a leaf it is stays registered and reattaches.
     pub fn detach(&self, connection: &str, session_id: &str) {
+        if let Ok(hub) = self.hub() {
+            hub.set_leaf_connection(connection, false);
+        }
         self.instances
             .lock()
             .expect("ui registry")
@@ -572,6 +542,9 @@ impl UiHost {
     /// `connection` ended: as `detach` for every Session. A leaf lives as
     /// long as its session, not as any connection.
     pub fn release(&self, connection: &str) {
+        if let Ok(hub) = self.hub() {
+            hub.set_leaf_connection(connection, false);
+        }
         self.instances
             .lock()
             .expect("ui registry")
@@ -612,19 +585,18 @@ fn claim(
 }
 
 fn notify_shutdown(
-    connection: &Connection,
+    hub: &ConnectionHub,
+    connection: &str,
     ui_id: &str,
     reason: Option<String>,
 ) -> Result<(), RpcError> {
-    let notice = Notification::UiShutdown(UiShutdownNotice {
-        ui_id: ui_id.to_owned(),
-        reason: reason.unwrap_or_else(|| "closed by the App Server".to_owned()),
-    });
-    connection
-        .sender
-        .send(Outbound::notice(notice), false)
-        .map(|_| ())
-        .map_err(|()| ui_unknown())
+    hub.write(
+        connection,
+        Notification::UiShutdown(UiShutdownNotice {
+            ui_id: ui_id.to_owned(),
+            reason: reason.unwrap_or_else(|| "closed by the App Server".to_owned()),
+        }),
+    )
 }
 
 fn validate_kind(kind: &str) -> Result<(), RpcError> {
