@@ -141,7 +141,7 @@ impl Capture {
     ) -> rutis::Result<Self> {
         Ok(Self {
             captured,
-            provider: names.key()?,
+            provider: names.named("providerOwner")?,
             resolver: names.key()?,
         })
     }
