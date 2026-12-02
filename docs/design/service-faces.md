@@ -96,7 +96,6 @@ Preserve the owner's cancellation, ordering and lifecycle semantics when moving 
 | `sessionScope` | `sessionScope.describe()` | 形状见 §4.8。 |
 | `sessionLanguage` | `sessionLanguage.get()` | 形状见 §4.8。 |
 | `skillsConfig` | `skillsConfig.get()` | 形状见 §4.8。 |
-| `collaborationConfig` | `collaborationConfig.get()` | 形状见 §4.8。 |
 | `worktreeAssociations` | `store.associateWorktree` | 形状见 §4.8。 |
 | `toolSourcesView` | `toolSourcesView.get/observe` | 同一 ToolRegistry owner 的独立只读观察面；贡献注册仍由 `toolRegistry` 负责，见 [工具贡献 §7.5](../architecture/rust-agent/tool-contributions.md#75-服务接口)。 |
 
@@ -296,18 +295,18 @@ sessionLanguage.get() -> {language?}
   -- 只读：更新还要写 Session 记录并让 Prompt 采用来源，仍走 session.language.update
 skillsConfig.get() -> {instructions?}
   -- Skills 的 factory 文本；null 表示内置
-collaborationConfig.get() -> {leaderDescription?, memberDescription?}
-  -- Collaboration 的 factory 文本；null 表示内置
+collaborationSession.agentDescriptions() -> {leader?, member?}
+  -- Collaboration 的 factory 文本；缺省表示内置（[#2020](https://github.com/arcships/dim/issues/2020)）
 store.associateWorktree {sessionId, repository, root, subtree} -> {}
   -> error {code: failed, message}
   -- 路径按 §1 是 UTF-8 字符串；一次写入仍由 SessionStore 的原子事务保证
 ```
 
 - `sessionScope` 在 runtime 的 catalog 注册 shared instance；`SessionScope` 已经提供值，`describe()` 返回 `{sessionId, restored, config, agent}` 快照。 配置快照直接使用所有者的数据定义，接收端允许未知字段；公开类型名称的迁移见[插件配置类型兼容性说明](../release/README.md#plugin-configuration-type-compatibility)。
-- `skillsConfig`、`collaborationConfig` 的注册从 typed 改成 shared instance；值仍由 `install_with_config` 的 `session_value` 提供。
+- `skillsConfig` 的注册从 typed 改成 shared instance；值仍由 `install_with_config` 的 `session_value` 提供。`collaborationConfig` 不再是数据面：它仍是 `install_with_config` 提供的 Session 值，`collaborationSession.agentDescriptions()` 读同一份值。
 - `sessionLanguage` 只把读做成面；值由 PromptSources 的 Session part 提供，branch 通过 `PromptSourcesBranch::language()` 读同一个 cell。写入不暴露，避免绕过 Session 记录和 Prompt 的采用。
 - FileAccess 通过 `store.associateWorktree` 调用 SessionStore；Rust 与跨语言调用共享同一写入操作。迁移调用方时移除 `worktreeAssociations`。路径校验和原子关联由 SessionStore 负责。
-- 测试：`crates/dim-agent-capabilities/tests/legacy_session_faces.rs` 与 `crates/dim-app-server/tests/legacy_session_faces.rs` 比较 typed binding 与 wire 的同一操作。
+- 测试：`crates/dim-agent-capabilities/tests/legacy_session_faces.rs` 比较 typed binding 与 wire 的同一操作。
 
 ### 4.9 旧主机端口：`credentialVariablesHost` 等六个
 
@@ -324,8 +323,6 @@ listenAddresses.read() -> {unixPath?, pipeName?, websocketAddress?}
 reservedMethods.check {namespace, declarations: [{name, mutating, notifications}]}
   -> {} | error {code: reserved, message}
   -- interruption/progress 只属于真实注册，不属于这个问题
-collaborationDirectory.relations() -> {relations: [{memberSessionId, leaderSessionId, memberAgentId}]}
-  -- 只读：Team 关系的写入仍由 Collaboration 的准入决定，数据面不提供第二个写入者
 eventSubscriptions.sources() -> sources
 eventSubscriptions.subscribe {sessionId, branchId?, types, match?, mode?} -> reply
 eventSubscriptions.unsubscribe {sessionId, subscriptionId} -> reply

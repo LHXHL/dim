@@ -797,9 +797,16 @@ export type ApprovalDestination = {
   interactive: boolean;
   approvalTools: boolean;
 };
+export type AgentDescriptionsReply = {
+  leader?: string;
+  member?: string;
+};
 /** Session service owned by Collaboration; reads an active delegation without changing it. */
 export interface CollaborationSession {
   approvalDestination(request: { memberSessionId: string }): ApprovalDestination | null;
+  /** The two `agent` descriptions the assembly configured, each in place of its
+   * built-in text; absent means the built-in one. */
+  agentDescriptions(): AgentDescriptionsReply;
 }
 
 /** Process MCP owner operations for PluginManager content; credentials and connections stay private. */

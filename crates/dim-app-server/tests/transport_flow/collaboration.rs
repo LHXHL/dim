@@ -8485,11 +8485,19 @@ async fn configured_agent_descriptions_replace_the_builtin_text() {
         say(&mut client, &lead, "hello".into(), "queue").await;
         idle(&mut client, &lead).await;
         let description = agent_description(&lead_session).await;
+        let face = lead_session
+            .session_service::<dim_app_server::collaboration::CollaborationSession>()
+            .unwrap()
+            .agent_descriptions();
         if configured {
             assert_eq!(description, LEADER);
             assert!(!description.contains("Work with other agents as a team you lead."));
+            assert_eq!(face.leader.as_deref(), Some(LEADER));
+            assert_eq!(face.member.as_deref(), Some(MEMBER));
         } else {
             assert!(description.contains("Work with other agents as a team you lead."));
+            assert_eq!(face.leader, None, "unset keeps the built-in text");
+            assert_eq!(face.member, None);
         }
 
         let default_agent = client.rpc("agent.list", json!({})).await["result"][0]["agentId"]
@@ -9343,27 +9351,16 @@ async fn node_approval_destination_matches_the_native_owner_during_a_delegation(
     )
     .await;
     assert_ok(&missing);
+    let destination_of = |member: &str| {
+        native.approval_destination(dim_app_server::collaboration::DestinationRequest {
+            member_session_id: member.into(),
+        })
+    };
     assert_eq!(
         missing["result"],
-        serde_json::to_value(native.approval_destination("missing")).unwrap()
+        serde_json::to_value(destination_of("missing")).unwrap()
     );
     assert!(missing["result"].is_null());
-    for args in [
-        rutis_bridge::session::Value::List(vec![
-            json!({"memberSessionId":"missing","extra":true}).into(),
-        ]),
-        rutis_bridge::session::Value::List(vec![rutis_bridge::session::Value::callback(|_| {
-            panic!("invalid approval destination arguments must not invoke callbacks")
-        })]),
-    ] {
-        let invalid = rutis_bridge::session::HostDispatch::invoke(
-            native.as_ref(),
-            "approvalDestination",
-            args,
-        )
-        .unwrap_err();
-        assert_eq!(invalid.code(), Some("invalid_request"));
-    }
     say(&mut client, lead, tool(json!({
         "action":"request",
         "profile":{"name":"wire-worker","description":"fixture","systemPrompt":"work","tools":["agent","danger"]},
@@ -9382,7 +9379,7 @@ async fn node_approval_destination_matches_the_native_owner_during_a_delegation(
     assert_ok(&detail);
     let descriptor = &detail["result"]["descriptor"];
     let member = descriptor["member"]["sessionId"].as_str().unwrap();
-    let destination = native.approval_destination(member).unwrap();
+    let destination = destination_of(member).unwrap();
     assert_eq!(destination.branch_id, "main");
     assert_eq!(destination.delegation_id, descriptor["delegationId"]);
     assert_eq!(destination.agent_id, descriptor["member"]["agentId"]);
@@ -9409,7 +9406,7 @@ async fn node_approval_destination_matches_the_native_owner_during_a_delegation(
     );
     returned(&mut client, lead, &leader, 1).await;
     idle(&mut client, lead).await;
-    assert!(native.approval_destination(member).is_none());
+    assert!(destination_of(member).is_none());
     let ended = client
         .rpc(
             "session.collaborationface.destination",

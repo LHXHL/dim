@@ -2211,40 +2211,14 @@ export interface SessionPermissions {
 }
 
 /**
- * The `get` reply: each description text the assembly configured, or `null`
- * for the built-in one.
+ * The `agentDescriptions` reply: each description text the assembly
+ * configured, absent for the built-in one.
  */
-export type CollaborationConfigReply = {
-  leaderDescription?: string | null
-  memberDescription?: string | null
+export type AgentDescriptionsReply = {
+  leader?: string
+  member?: string
 }
 
-/**
- * Collaboration's factory configuration: the two `agent` descriptions, each
- * a whole text in place of its built-in one (Collaboration §3).
- */
-export interface CollaborationConfig {
-  /** The two `agent` descriptions the assembly configured, as data. */
-  get(): Promise<CollaborationConfigReply>
-}
-
-/** One member relation as `collaborationDirectory.relations` answers it. */
-export type CollaborationRelation = {
-  memberSessionId: string
-  leaderSessionId: string
-  memberAgentId: string
-}
-
-/** The `relations` reply: every member relation this process holds. */
-export type CollaborationRelationsReply = {
-  relations: CollaborationRelation[]
-}
-
-/** Process-lifetime records, independent of reloadable AgentIndex logic. */
-export interface CollaborationDirectory {
-  /** Every member relation this process holds, by member Session id. */
-  relations(): Promise<CollaborationRelationsReply>
-}
 
 /**
  * Admission for process-owned work, including work accepted before a Session
@@ -2565,8 +2539,6 @@ export interface Services {
   sessionLoader: SessionLoader
   timelineContext: TimelineContext
   sessionPermissions: SessionPermissions
-  collaborationConfig: CollaborationConfig
-  collaborationDirectory: CollaborationDirectory
   processActivity: ProcessActivity
   mcpSession: McpSession
   workflowFiles: WorkflowFiles
@@ -2593,7 +2565,6 @@ export type LineFaces = {
 
 /** The data faces a Session reaches. */
 export type SessionFaces = {
-  collaborationConfig: CollaborationConfig
   initialPromptConfiguration: InitialPromptConfiguration
   mcpSession: McpSession
   questions: Questions

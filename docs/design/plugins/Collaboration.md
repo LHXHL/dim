@@ -58,9 +58,9 @@ A Session that loads Collaboration always loads the registrar, so a request carr
 
 The `agent` tool's coordination text is policy in the sentences §1 marks: the guidance in the two descriptions. Each description is one factory member of the plugin's configuration, `leader_description` and `member_description`, and the product sets neither, so the built-in texts are in force. A member holds one whole description, and the flow tests pin the protocol sentences inside it: a candidate that changes one changes protocol, and lands with the behaviour and its test ([model-facing prompts §9.2](../model-prompts.md#92-every-capability-that-writes-model-facing-text)).
 
-**How the configuration reaches the part.** `install_with_config` registers the configuration's Session name as a shared instance and provides the value; the part declares and reads that key only then, as [rutis usage A.2](../rutis-usage.md#a2-the-binding) has a configuration-enabled dependency. The name is also the `collaborationConfig` data face: `get` answers `{leaderDescription?, memberDescription?}` for a part of another language, and `null` means the built-in text. `serve` registers the parts for every assembly, so a profile that requires them without an install has no name to declare and keeps the built-in descriptions, rather than waiting for a configuration nobody provides; the flow tests cover both paths.
+**How the configuration reaches the part.** `install_with_config` provides the configuration as a Session value; the part declares and reads that key only then, as [rutis usage A.2](../rutis-usage.md#a2-the-binding) has a configuration-enabled dependency, and answers `collaborationSession.agentDescriptions() -> {leader?, member?}` for a reader of another language (absent: the built-in text). `serve` registers the parts for every assembly, so a profile that requires them without an install has no name to declare and keeps the built-in descriptions, rather than waiting for a configuration nobody provides; the flow tests cover both paths ([#2020](https://github.com/arcships/dim/issues/2020)).
 
-`collaborationSession.approvalDestination` exposes the existing approval-destination read to foreign-language Session parts, as defined by [the owner contract](../subagent-tool-approval.md#31-data-face). The process Collaboration coordinator remains private typed wiring; operation settlement still follows dispatch order.
+`collaborationSession.approvalDestination` exposes the existing approval-destination read to foreign-language Session parts, as defined by [the owner contract](../subagent-tool-approval.md#31-data-face). It is a `#[rutis::service]` operation taking `{memberSessionId}`; the process Collaboration coordinator remains private typed wiring, and operation settlement still follows dispatch order.
 
 ## 4. Rule check
 
@@ -106,7 +106,7 @@ Issue: [#593](https://github.com/arcships/dim/issues/593). This section owns whi
 
 A temporary Agent is an Agent that has an owner. There is no separate flag: one field decides both whether the Agent is public and which Team may address it. The default Agent and the Agents `agent.create` creates have no owner and are public.
 
-Team relations are also process memory: `CollaborationDirectory` holds the members this process knows, and its read-only face `collaborationDirectory.relations() -> {relations: [{memberSessionId, leaderSessionId, memberAgentId}]}` lets a row of another language read them ([service faces §4.9](../service-faces.md#49-旧主机端口credentialvariableshost-等六个)). The face exposes no write: admission is Collaboration's business, and a second writer could record a relation that no Session and Agent check admitted.
+Team relations are also process memory: `CollaborationDirectory` holds the members this process knows, and only Collaboration reads them. The process exposes no relations face: admission is Collaboration's business, no product caller reads the set, and a second writer could record a relation that no Session and Agent check admitted ([#2020](https://github.com/arcships/dim/issues/2020)).
 
 The producer keeps these invariants:
 
