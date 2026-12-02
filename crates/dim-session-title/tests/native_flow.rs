@@ -14,15 +14,18 @@ use std::{sync::Arc, time::Duration};
 use support::*;
 use tokio::sync::{mpsc, oneshot};
 
-type Generation = (
-    dim_session_title::GenerateTitleRequest,
-    oneshot::Sender<Value>,
-);
+type Generation = (TitleRequest, oneshot::Sender<Value>);
 
-struct Generator(mpsc::UnboundedSender<Generation>);
-impl rutis_bridge::session::HostDispatch for Generator {
+#[derive(serde::Deserialize)]
+struct TitleRequest {
+    provider: String,
+    text: String,
+}
+
+struct Account(mpsc::UnboundedSender<Generation>);
+impl rutis_bridge::session::HostDispatch for Account {
     fn methods(&self) -> Option<Value> {
-        Some(json!({"generate":"async"}))
+        Some(json!({"title":"async"}))
     }
     fn invoke(
         &self,
@@ -30,7 +33,7 @@ impl rutis_bridge::session::HostDispatch for Generator {
         args: rutis_bridge::session::Value,
     ) -> rutis_bridge::session::Reply {
         use rutis_bridge::session::{Value as V, settle};
-        assert_eq!(method, "generate");
+        assert_eq!(method, "title");
         let mut args = args.list()?.into_iter();
         let request = serde_json::from_value(args.next().unwrap().json()?).unwrap();
         let cancellation = args.next().unwrap().reference()?;
@@ -47,15 +50,15 @@ impl rutis_bridge::session::HostDispatch for Generator {
         }))
     }
 }
-struct GeneratorPlugin(Arc<Generator>);
-impl rutis::Plugin for GeneratorPlugin {
+struct AccountPlugin(Arc<Account>);
+impl rutis::Plugin for AccountPlugin {
     type Deps = ();
     fn name(&self) -> &str {
-        "TitleGeneratorFixture"
+        "DimAccountFixture"
     }
     async fn apply(&self, ctx: &rutis::Ctx, (): ()) -> rutis::Result {
         ctx.provide_at(
-            rutis_bridge::session::host_key(dim_session_title::GENERATOR),
+            rutis_bridge::session::host_key("dimAccount"),
             self.0.clone() as Arc<dyn rutis_bridge::session::HostDispatch>,
         )?;
         Ok(())
@@ -595,10 +598,10 @@ async fn optional_title_generation_routes_falls_back_and_cancels_without_gating_
         .unwrap();
     });
     let (sent, mut generations) = mpsc::unbounded_channel::<Generation>();
-    let generator = Arc::new(Generator(sent));
+    let generator = Arc::new(Account(sent));
     let provider = "018ec73f-0000-7000-8000-000000000009";
     let mut builder = title_builder(provider);
-    builder.plugin(move |_| Ok(Box::new(GeneratorPlugin(generator.clone()))));
+    builder.plugin(move |_| Ok(Box::new(AccountPlugin(generator.clone()))));
     let server = serve(
         builder,
         ServerConfig {
@@ -632,7 +635,7 @@ async fn optional_title_generation_routes_falls_back_and_cancels_without_gating_
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(request.provider_id, provider);
+    assert_eq!(request.provider, provider);
     assert_eq!(request.text, "a dedicated title request");
     release
         .send(json!({"kind":"generated","title":"Dedicated title"}))
@@ -818,7 +821,7 @@ async fn optional_title_generation_routes_falls_back_and_cancels_without_gating_
     );
 
     client
-        .rpc("plugin.disable", json!({"name":"TitleGeneratorFixture"}))
+        .rpc("plugin.disable", json!({"name":"DimAccountFixture"}))
         .await
         .unwrap();
     let withdrawn = create(&mut client, &store.0, true).await;
