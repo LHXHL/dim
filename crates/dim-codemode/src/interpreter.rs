@@ -1,7 +1,8 @@
-use crate::{config::CodeModeConfig, host::NestedToolHost};
+use crate::config::CodeModeConfig;
 use dim_agent_capabilities::{
     host::{HostError, ToolExecutionContext},
-    tool_executor::NestedGate,
+    tool_binding::ToolBinding,
+    tool_executor::{CloseGate, GateCall, OpenGate, ToolExecutor},
 };
 use dim_agent_types::{JsonObject, ToolCall, ToolEffect, ToolResult};
 use rquickjs::{AsyncContext, AsyncRuntime, Function, Object, Promise, prelude::*};
@@ -61,7 +62,8 @@ const TOOLS_FACTORY: &str = r#"
 /// `tools` object; every child call goes through the branch's `ToolExecutor`
 /// with its pinned binding and Approval.
 pub(crate) async fn run_program(
-    executor: Arc<dyn NestedToolHost>,
+    executor: Arc<ToolExecutor>,
+    binding: Arc<ToolBinding>,
     config: Arc<CodeModeConfig>,
     outer_call_id: String,
     code: String,
@@ -78,12 +80,13 @@ pub(crate) async fn run_program(
     let max_calls = config.max_calls;
     let deadline = Instant::now() + timeout;
 
-    let definitions = match executor.definitions(&context.request_id) {
-        Ok(definitions) => definitions
+    let definitions = match binding.adopted(context.request_id.clone()) {
+        Ok(adopted) => adopted
+            .tools
             .into_iter()
             .filter(|tool| tool.name != CODEMODE_TOOL)
             .collect::<Vec<_>>(),
-        Err(message) => return Ok(ToolResult::error(message)),
+        Err(error) => return Ok(ToolResult::error(error.message)),
     };
     let allowed = Arc::new(
         definitions
@@ -95,9 +98,18 @@ pub(crate) async fn run_program(
     let calls = Arc::new(AtomicU64::new(0));
     let parallel = Arc::new(Semaphore::new(config.max_parallel_calls.max(1)));
     let child_cancel = cancel.child_token();
-    let gate = match executor.open(outer_call_id, context.clone(), child_cancel.clone()) {
-        Ok(gate) => gate,
-        Err(error) => return Ok(ToolResult::error(error.to_string())),
+    let gate_id = match executor
+        .open(
+            OpenGate {
+                parent_call_id: outer_call_id,
+                context: context.clone(),
+            },
+            child_cancel.clone(),
+        )
+        .await
+    {
+        Ok(opened) => opened.gate_id,
+        Err(error) => return Ok(ToolResult::error(error.message)),
     };
 
     let runtime =
@@ -116,7 +128,8 @@ pub(crate) async fn run_program(
     let output_limit = config.max_output_bytes;
     let cancel_after = cancel.clone();
     let calls_after = calls.clone();
-    let gate_after = gate.clone();
+    let executor_after = executor.clone();
+    let gate_after = gate_id.clone();
     let child_cancel_after = child_cancel.clone();
     let run = context_handle.async_with(async move |ctx| {
         let host_tools = Object::new(ctx.clone()).map_err(js_error)?;
@@ -146,7 +159,8 @@ pub(crate) async fn run_program(
         host_tools.set("describe", describe).map_err(js_error)?;
 
         let call_scope = CallScope {
-            gate: gate.clone(),
+            executor: executor.clone(),
+            gate_id: gate_id.clone(),
             cancel: child_cancel.clone(),
             count: calls.clone(),
             parallel: parallel.clone(),
@@ -192,8 +206,13 @@ pub(crate) async fn run_program(
         result = timeout_at(deadline, run) => result.ok(),
     };
     child_cancel_after.cancel();
-    gate_after.close().await;
-    let effects = gate_after.effects();
+    let effects = executor_after
+        .close(CloseGate {
+            gate_id: gate_after,
+        })
+        .await
+        .map(|closed| closed.effects)
+        .unwrap_or_default();
 
     match result {
         Some(Ok(output)) => Ok(if output.len() > output_limit {
@@ -233,7 +252,8 @@ pub(crate) async fn run_program(
 
 #[derive(Clone)]
 struct CallScope {
-    gate: Arc<dyn NestedGate>,
+    executor: Arc<ToolExecutor>,
+    gate_id: String,
     cancel: CancellationToken,
     count: Arc<AtomicU64>,
     parallel: Arc<Semaphore>,
@@ -288,7 +308,16 @@ async fn call_nested_tool(
         name,
         input,
     };
-    let result = scope.gate.invoke(call).await;
+    let result = scope
+        .executor
+        .invoke(
+            GateCall {
+                gate_id: scope.gate_id.clone(),
+                call,
+            },
+            scope.cancel.clone(),
+        )
+        .await;
     drop(permit);
     match result {
         Ok(result) => {

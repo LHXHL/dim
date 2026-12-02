@@ -11,6 +11,7 @@ dim-agent-capabilities.workspace = true
 dim-agent-runtime.workspace = true
 dim-agent-types.workspace = true
 rutis.workspace = true
+rutis-bridge.workspace = true
 rquickjs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
