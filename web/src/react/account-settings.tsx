@@ -1,6 +1,6 @@
 import { appLocale } from "./i18n"
 import { Button } from "@heroui/react"
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { copyText } from "../clipboard"
 import {
   readManagementPage, readReferral, readResetBatches, readUsage,
@@ -37,6 +37,7 @@ export function AccountSettings({ text, onDirty }: { text: Text; onDirty: (dirty
   const [notice, setNotice] = useState("")
   const [recovery, setRecovery] = useState<string>()
   const [pendingReset, setPendingReset] = useState<Reset>()
+  const [authDirty, setAuthDirty] = useState(false)
   const [inviteCopied, setInviteCopied] = useState(false)
   const request = useRef(0)
   const previousAccount = useRef("")
@@ -44,6 +45,11 @@ export function AccountSettings({ text, onDirty }: { text: Text; onDirty: (dirty
   const identity = provider?.account?.state.identity
   const signedIn = provider?.account?.state.authenticated === true
   const permitted = (method: string) => online && !busy && !loading && connection.supports(method)
+
+  useLayoutEffect(() => {
+    onDirty(authDirty || pendingReset !== undefined)
+    return () => onDirty(false)
+  }, [authDirty, pendingReset, onDirty])
 
   async function load() {
     if (!online || !connection.supports("provider.management.list")) return false
@@ -56,7 +62,7 @@ export function AccountSettings({ text, onDirty }: { text: Text; onDirty: (dirty
     try {
       const view = await connection.client.call("provider.management.list", { accountsOnly: true, limit: 128 }, readManagementPage)
       if (id !== request.current) return false
-      const account = view.providers.find((row) => row.credentialAuthority === "account")
+      const account = view.providers.find((row) => row.account?.namespace === "account")
       const state = account?.account?.state
       const fingerprint = JSON.stringify([account?.providerId, state?.authenticated, state?.identity?.issuer, state?.identity?.subject, state?.preview])
       if (fingerprint !== previousAccount.current) {
@@ -200,7 +206,7 @@ export function AccountSettings({ text, onDirty }: { text: Text; onDirty: (dirty
           <Button size="sm" variant="secondary" isDisabled={!permitted("account.logout")}
             onPress={() => void accountAction("account.logout", provider.providerId)}>{text("Sign out", "退出登录")}</Button>
         </div>
-      </> : <ProviderAuth key={provider.providerId} provider={{ ...provider, account: provider.account }} text={text} onDirty={onDirty}
+      </> : <ProviderAuth key={provider.providerId} provider={{ ...provider, account: provider.account }} text={text} onDirty={setAuthDirty}
         onFinished={async (refreshError) => { await load(); setRefreshError(refreshError ?? "") }} />}
     </section>}
     {signedIn && <section className="rw-settings-card">

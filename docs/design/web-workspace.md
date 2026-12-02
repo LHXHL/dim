@@ -629,6 +629,10 @@ minute. Advanced options distinguish enable-anchored intervals from wall-clock
 Cron; they are not duplicate frequency choices. A nonexistent browser-local
 minute is rejected; a repeated minute requires an explicit UTC offset. That
 disambiguation field belongs only to Once, never Repeat or an advanced plan.
+Run now confirms the task and its destination without changing enablement. For
+a launch task requesting full access, the same confirmation names that request;
+the [Scheduler launch contract](plugins/Scheduler.md#33-permission-of-a-run) still governs
+the effective policy.
 An unknown write outcome blocks resubmission; the operator checks the task list
 and run history before leaving or discarding the draft. Reloading a new-task
 form is not evidence that an interrupted create failed.

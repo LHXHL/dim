@@ -42,6 +42,7 @@ export function McpSettings({ text, detail, onDirty }: {
   const [authorization, setAuthorization] = useState<AuthAttempt>()
   const [clientSecret, setClientSecret] = useState("")
   const [callback, setCallback] = useState("")
+  const [importDirty, setImportDirty] = useState(false)
   const authRef = useRef<AuthAttempt | undefined>(undefined)
   const mounted = useRef(false)
   const cwd = loaded?.cwd ?? ""
@@ -57,9 +58,9 @@ export function McpSettings({ text, detail, onDirty }: {
   const target = ({ id, source }: Entry) => ({ ...scope, id, source })
 
   useLayoutEffect(() => {
-    onDirty(dirty || authDirty)
+    onDirty(dirty || authDirty || importDirty)
     return () => onDirty(false)
-  }, [dirty, authDirty, onDirty])
+  }, [dirty, authDirty, importDirty, onDirty])
 
   useEffect(() => {
     mounted.current = true
@@ -105,7 +106,10 @@ export function McpSettings({ text, detail, onDirty }: {
   }
 
   async function load(path = cwd) {
-    if ((dirty || authDirty) && !window.confirm(text("Discard unsaved MCP configuration and authentication?", "放弃未保存的 MCP 配置和认证？"))) return
+    const discardsImport = path !== cwd && importDirty
+    if ((dirty || authDirty || discardsImport) && !window.confirm(discardsImport
+      ? text("Discard the MCP import preview and any unsaved MCP changes?", "放弃 MCP 导入预览及所有未保存的 MCP 更改？")
+      : text("Discard unsaved MCP configuration and authentication?", "放弃未保存的 MCP 配置和认证？"))) return
     await operate(async () => {
       if (authorization) await connection.client.call("mcp.auth.cancel", { attemptId: authorization.attemptId }, readAck)
       authRef.current = undefined
@@ -316,7 +320,7 @@ export function McpSettings({ text, detail, onDirty }: {
     {conflict && <p>{text("The source changed. Refresh before saving again. Your draft is still here.", "来源已更改，请刷新后再保存。当前草稿已保留。")}</p>}
     {status && <p role="status">{status}</p>}
     {catalog && <McpImport key={cwd} cwd={cwd} text={text} disabled={!!editor || authDirty || busy}
-      permitted={permitted} operate={operate} refresh={loadCatalog} />}
+      permitted={permitted} operate={operate} refresh={loadCatalog} onDirty={setImportDirty} />}
     {catalog?.errors.map((error, index) => <p className="rw-error" key={index}>{error}</p>)}
     {editor && <div ref={editorForm}><McpEditor draft={editor.draft} dirty={dirty} editing={editing} workspace={cwd}
       enabled={online && !busy} canTest={permitted("mcp.test")} canSave={!conflict && permitted(editing ? "mcp.update" : "mcp.save")} text={text}

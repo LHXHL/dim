@@ -23,7 +23,8 @@ export function ProviderSettings({ detail, onDirty, open, text }: {
   text: Text
 }) {
   const online = useStoreValue(readOnline)
-  const [query, setQuery] = useState("")
+  const [listQuery, setListQuery] = useState("")
+  const [pickerQuery, setPickerQuery] = useState("")
   const [page, setPage] = useState<ManagementPage>()
   const [provider, setProvider] = useState<ManagementInfo>()
   const [loading, setLoading] = useState(false)
@@ -38,6 +39,7 @@ export function ProviderSettings({ detail, onDirty, open, text }: {
   const dirty = formDirty || authDirty
   const request = useRef(0)
   const add = detail === "new"
+  const query = add ? pickerQuery : listQuery
   const providerId = add ? undefined : detail
   const supported = online && connection.supports("provider.management.list")
 
@@ -147,7 +149,7 @@ export function ProviderSettings({ detail, onDirty, open, text }: {
     {!providerId && <>
       {!custom && <div className="rw-field-row">
         <label className="rw-setting-language">{text("Search providers", "搜索供应商")}
-          <input type="search" value={query} onChange={(event) => setQuery(event.target.value)} />
+          <input type="search" value={query} onChange={(event) => (add ? setPickerQuery : setListQuery)(event.target.value)} />
         </label>
         {!add && <Button size="sm" isDisabled={!supported} onPress={() => open(`${base}/new`)}>{text("Add provider", "添加供应商")}</Button>}
         {add && <Button size="sm" isDisabled={!supported || !page?.drivers.length || !connection.supports("provider.create")}
@@ -155,7 +157,9 @@ export function ProviderSettings({ detail, onDirty, open, text }: {
       </div>}
       {!custom && page?.errors.map(({ providerId, message }, index) => <p className="rw-error" key={`${providerId}/${index}`}>{providerId} · {message}</p>)}
       {custom && page ? <ProviderConnection key={formKey} drivers={page.drivers} online={online} text={text} onDirty={markDirty}
-        onSaved={saved} onReload={reload} onCancel={() => open(base)} /> : <>
+        onSaved={saved} onReload={reload} onCancel={() => {
+          if (!dirty || window.confirm(text("Discard unsaved provider changes?", "放弃未保存的供应商更改？"))) setCustom(false)
+        }} /> : <>
         {list?.map((row) => <section className="rw-settings-card" key={row.providerId} aria-label={row.displayName}>
           <Button size="sm" variant="tertiary" onPress={() => open(`${base}/${encodeURIComponent(row.providerId)}`)}>{row.displayName}</Button>
           {row.connection?.baseUrl && <p>{row.connection.baseUrl}</p>}

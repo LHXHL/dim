@@ -4,6 +4,7 @@ import { expect, test, vi } from "vitest"
 import { blankMcpDraft } from "../features/settings/mcp-form"
 import { McpEditor } from "./mcp-editor"
 import { PermissionsSettings } from "./permissions-settings"
+import { ScheduledSettings } from "./scheduled-settings"
 import { connection } from "./stores"
 
 vi.hoisted(() => vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} })))
@@ -76,6 +77,47 @@ test("cancelling a stored field's change keeps the field instead of dropping it"
   try {
     await act(async () => button(page.host, "Cancel field change").click())
     expect(update).toHaveBeenCalledWith({ secrets: [expect.objectContaining({ name: "TOKEN", action: "keep", value: "" })] })
+  } finally {
+    await page.unmount()
+  }
+})
+
+test("Run now warns about requested full access before dispatching a scheduled task", async () => {
+  connection.phase = "connected"
+  vi.spyOn(connection, "supports").mockImplementation((method) => ["schedule.list", "schedule.run_now"].includes(method))
+  const jobs = [
+    { id: "backup", name: "Backup", cwd: "/archives", policy: "full-access" },
+    { id: "report", name: "Report", cwd: "/reports", policy: "workspace-write" },
+  ].map(({ id, name, cwd, policy }) => ({
+    id, name, prompt: name, schedule: { every_minutes: 5 }, enabled: false, revision: 1, created_by: "user",
+    target: { kind: "launch", cwd, policy, max_run_minutes: 60 },
+  }))
+  const call = vi.spyOn(connection.client, "call").mockImplementation(async (method, _params, read) => {
+    if (method === "schedule.list") return read({ jobs })
+    expect(method).toBe("schedule.run_now")
+    return read({ run_id: "run-1", job_id: "backup", state: "accepted", created_at: "2026-12-02T12:00:00Z" })
+  })
+  const confirm = vi.spyOn(window, "confirm").mockReturnValue(false)
+  const page = await mount(createElement(ScheduledSettings, {
+    page: { kind: "list" }, text, open: vi.fn(), openSession: vi.fn(), onDirty: vi.fn(),
+  }))
+  try {
+    const run = (name: string) => act(async () => {
+      const card = button(page.host, name).closest("section")!
+      button(card, "Run now").click()
+    })
+    await run("Backup")
+    await run("Report")
+    expect(confirm.mock.calls.flat()).toEqual([
+      expect.stringMatching(/Backup.*\/archives.*current enablement\.\s+This task requests full access on the host\./),
+      expect.stringMatching(/^Run “Report” now\?.*\/reports.*current enablement\.$/),
+    ])
+    expect(call.mock.calls.map(([method]) => method)).toEqual(["schedule.list"])
+
+    confirm.mockReturnValueOnce(true)
+    await run("Backup")
+    expect(call.mock.calls.filter(([method]) => method === "schedule.run_now").map(([, params]) => params))
+      .toEqual([{ job_id: "backup" }])
   } finally {
     await page.unmount()
   }

@@ -164,12 +164,17 @@ export function ScheduledSettings({ page, text, open, openSession, onDirty }: {
   async function act(job: ScheduledJob, action: "set_enabled" | "run_now" | "delete") {
     const method = `schedule.${action}`
     if (!permitted(method)) return
-    if (action === "run_now" && !window.confirm(text(
-      `Run “${job.name}” now? ${targetLabel(job.target, text)}. The task keeps its current enablement.`,
-      `立即运行「${job.name}」？${targetLabel(job.target, text)}。任务保留当前启用状态。`,
-    ))) return
+    const fullAccess = job.target.kind === "launch" && job.target.policy === "full-access"
+    if (action === "run_now") {
+      const summary = text(
+        `Run “${job.name}” now? ${targetLabel(job.target, text)}. The task keeps its current enablement.`,
+        `立即运行「${job.name}」？${targetLabel(job.target, text)}。任务保留当前启用状态。`,
+      )
+      const warning = fullAccess ? text("\n\nThis task requests full access on the host.", "\n\n此任务会请求主机完全访问权限。") : ""
+      if (!window.confirm(summary + warning)) return
+    }
     if (action === "delete" && !window.confirm(text(`Delete “${job.name}”? Accepted runs continue.`, `删除「${job.name}」？已接收的运行将继续。`))) return
-    if (action === "set_enabled" && !job.enabled && job.target.kind === "launch" && job.target.policy === "full-access"
+    if (action === "set_enabled" && !job.enabled && fullAccess
       && !window.confirm(text("Resume this task with its full-access request?", "恢复此任务并保留完全访问权限请求？"))) return
     setBusy(true)
     setError("")

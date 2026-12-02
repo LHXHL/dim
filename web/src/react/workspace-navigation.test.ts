@@ -1,6 +1,7 @@
 import React, { act, createElement } from "react"
 import { createRoot } from "react-dom/client"
 import { afterAll, beforeAll, expect, test, vi } from "vitest"
+import { RpcError } from "../rpc/client"
 import type { SessionSummary } from "../rpc/protocol"
 import { useArchiveStore } from "../stores/archive"
 import type { SessionView } from "../stores/chat"
@@ -24,6 +25,251 @@ function deferred() {
   const promise = new Promise<unknown>((yes, no) => { resolve = yes; reject = no })
   return { promise, resolve, reject }
 }
+
+async function withSettings(path: string, check: (host: HTMLElement) => Promise<void>) {
+  history.replaceState(null, "", path)
+  connection.phase = "connected"
+  const host = document.body.appendChild(document.createElement("div"))
+  const root = createRoot(host)
+  try {
+    await act(async () => root.render(createElement(WorkspaceApp)))
+    await check(host)
+  } finally {
+    await act(async () => root.unmount())
+    host.remove()
+    vi.restoreAllMocks()
+  }
+}
+
+const press = (host: HTMLElement, label: string) => act(async () => {
+  const button = [...host.querySelectorAll("button")].find((node) => node.textContent?.trim() === label)
+  expect(button, label).toBeDefined()
+  button!.click()
+})
+const openAppearance = (host: HTMLElement) => act(async () => host.querySelector<HTMLAnchorElement>('a[href="/settings/appearance"]')!.click())
+async function choose(host: HTMLElement, current: string, next: string) {
+  await press(host, current)
+  await act(async () => {
+    const option = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find((node) => node.textContent?.includes(next))
+    expect(option, next).toBeDefined()
+    option!.click()
+  })
+}
+
+test("an unresolved Dim account reset guards navigation and can be retried with the original key", async () => {
+  const provider = (providerId: string, namespace: string, displayName: string) => ({
+    providerId, displayName, source: "builtin", credentialAuthority: "account", version: null, enabled: null, actions: [], connection: null,
+    account: { namespace, loginMethods: [], state: { authenticated: true, recoveryRequired: false } },
+  })
+  const firstReset = deferred()
+  const methods = ["provider.management.list", "account.usage", "account.apply_reset"]
+  vi.spyOn(connection, "supports").mockImplementation((method) => methods.includes(method))
+  const call = vi.spyOn(connection.client, "call").mockImplementation(async (method, params, read) => {
+    switch (method) {
+      case "provider.management.list": return read({ providers: [
+        provider("chatgpt", "openai-chatgpt", "ChatGPT"), provider("dimcode-api-oauth", "account", "Dim Account"),
+      ], drivers: [], next: null, errors: [] })
+      case "account.usage":
+        expect(params).toEqual({ providerId: "dimcode-api-oauth" })
+        return read({ subscriptionId: 7, windows: [], features: [], resets: { window: { availableCount: 1 }, monthlyFull: { availableCount: 1 } } })
+      case "account.apply_reset": return read(call.mock.calls.filter(([method]) => method === "account.apply_reset").length === 1 ? await firstReset.promise : {})
+      default: throw new Error(`Unexpected request: ${method}`)
+    }
+  })
+  const confirm = vi.spyOn(window, "confirm").mockReturnValue(false)
+  await withSettings("/settings/account", async (host) => {
+    expect(host.querySelector("h2")?.textContent).toBe("Dim Account")
+    confirm.mockReturnValueOnce(true)
+    await press(host, "Window reset")
+    await openAppearance(host)
+    expect(confirm).toHaveBeenLastCalledWith("Discard unsaved settings?")
+    expect(location.pathname).toBe("/settings/account")
+    await act(async () => firstReset.reject(new Error("Reply lost")))
+    await openAppearance(host)
+    expect(location.pathname).toBe("/settings/account")
+    confirm.mockReturnValueOnce(true)
+    await press(host, "Retry reset")
+    const resets = call.mock.calls.filter(([method]) => method === "account.apply_reset").map(([, params]) => params)
+    expect(resets).toHaveLength(2)
+    expect(resets[0]).toMatchObject({ providerId: "dimcode-api-oauth", subscriptionId: 7, resetType: "window", idempotencyKey: expect.any(String) })
+    expect(resets[1]).toEqual(resets[0])
+
+    confirm.mockClear()
+    await openAppearance(host)
+    expect(location.pathname).toBe("/settings/appearance")
+    expect(confirm).not.toHaveBeenCalled()
+  })
+})
+
+test("an MCP import preview survives cancelled navigation and scope changes", async () => {
+  const workspace = "/work/mcp"
+  vi.spyOn(sessions, "workspaces", "get").mockReturnValue([{ cwd: workspace, name: "Project", sessions: [], updatedAt: 0 }])
+  const methods = ["mcp.catalog", "mcp.import.sources", "mcp.import.preview", "mcp.import.apply"]
+  vi.spyOn(connection, "supports").mockImplementation((method) => methods.includes(method))
+  const call = vi.spyOn(connection.client, "call").mockImplementation(async (method, _params, read) => {
+    switch (method) {
+      case "mcp.catalog": return read({ userRevision: "1", servers: [], userApplication: null, pluginApplication: null, projectApplication: null })
+      case "mcp.import.sources": return read({ sources: [{ id: "fixture-store", client: "Fixture", scope: "user", path: "/fixture.json", state: "ready", entries: 1 }] })
+      case "mcp.import.preview": return read({ revision: "1", sourceRevision: "fixture", entries: [
+        { id: "fixture", status: "changed", changes: [], unsupported: [], omitted: 0 },
+      ], unknownTopLevel: [] })
+      default: throw new Error(`Unexpected request: ${method}`)
+    }
+  })
+  const confirm = vi.spyOn(window, "confirm").mockReturnValue(false)
+  await withSettings("/settings/mcp", async (host) => {
+    await press(host, "Discover…")
+    await press(host, "Preview")
+    await choose(host, "Import", "Import under a new ID")
+    const newId = () => [...host.querySelectorAll("label")].find((label) => label.textContent === "New ID")?.querySelector("input")
+    await act(async () => {
+      const field = newId()!
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field, "renamed-fixture")
+      field.dispatchEvent(new Event("input", { bubbles: true }))
+    })
+    await openAppearance(host)
+    expect(confirm).toHaveBeenLastCalledWith("Discard unsaved settings?")
+    expect(location.pathname).toBe("/settings/mcp")
+
+    await choose(host, "User configuration", workspace)
+    expect(confirm).toHaveBeenLastCalledWith(expect.stringContaining("Discard the MCP import preview"))
+    expect(call.mock.calls.filter(([method]) => method === "mcp.catalog").map(([, params]) => params)).toEqual([{}])
+    expect(newId()?.value).toBe("renamed-fixture")
+
+    confirm.mockReturnValueOnce(true)
+    await choose(host, "User configuration", workspace)
+    expect(call).toHaveBeenLastCalledWith("mcp.catalog", { cwd: workspace }, expect.any(Function))
+    expect(host.textContent).not.toContain("Import preview")
+    confirm.mockClear()
+    await openAppearance(host)
+    expect(location.pathname).toBe("/settings/appearance")
+    expect(confirm).not.toHaveBeenCalled()
+  })
+})
+
+test("MCP import corrects a no-write conflict in place but requires a fresh, explicit repair after a partial write", async () => {
+  const cwd = "/work/mcp"
+  vi.spyOn(sessions, "workspaces", "get").mockReturnValue([{ cwd, name: "Project", sessions: [], updatedAt: 0 }])
+  vi.spyOn(connection, "supports").mockImplementation((method) => ["mcp.catalog", "mcp.import.sources", "mcp.import.preview", "mcp.import.apply"].includes(method))
+  const entry = (id: string, status: string) => ({ id, status, changes: [], unsupported: [], omitted: 0 })
+  const writes: unknown[] = []
+  const call = vi.spyOn(connection.client, "call").mockImplementation(async (method, params, read) => {
+    switch (method) {
+      case "mcp.catalog": return read({ userRevision: "1", projectRevision: writes.length < 2 ? "p1" : "p2", servers: [], userApplication: null, pluginApplication: null, projectApplication: null })
+      case "mcp.import.sources": return read({ sources: [{ id: "fixture-store", client: "Fixture", scope: "user", path: "/fixture.json", state: "ready", entries: 2 }] })
+      case "mcp.import.preview": return read(writes.length < 2
+        ? { revision: "p1", sourceRevision: "s1", unknownTopLevel: [], entries: [entry("alpha", "changed"), entry("beta", "conflict")] }
+        : { revision: "p2", sourceRevision: "s2", unknownTopLevel: [], entries: [entry("alpha", "conflict"), entry("beta", "conflict"), entry("extra", "changed")] })
+      case "mcp.import.apply":
+        writes.push(params)
+        if (writes.length === 1) throw new RpcError(-32000, "Destination is taken", "mcp_import_conflict")
+        if (writes.length === 2) throw new RpcError(-32000, "Withheld write failed", "mcp_import_partial")
+        return read({ revision: "p3" })
+      default: throw new Error(`Unexpected request: ${method}`)
+    }
+  })
+  await withSettings("/settings/mcp", async (host) => {
+    await choose(host, "User configuration", cwd)
+    await press(host, "Discover…")
+    await press(host, "Preview")
+    const row = (id: string) => [...host.querySelectorAll<HTMLElement>(".rw-mcp-import-entry")].find((node) => node.querySelector("h3")?.textContent?.startsWith(`${id} ·`))!
+    const newId = (id: string) => act(async () => {
+      const field = row("beta").querySelector("input")!
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field, id)
+      field.dispatchEvent(new Event("input", { bubbles: true }))
+    })
+    const requests = (method: string) => call.mock.calls.filter(([name]) => name === method).map(([, params]) => params)
+    const applyButton = () => [...host.querySelectorAll("button")].find((node) => node.textContent?.trim() === "Apply import")!
+    await choose(row("beta"), "Skip", "Import under a new ID")
+    await newId("occupied")
+    await press(host, "Apply import")
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("Destination is taken Nothing was written")
+    expect(row("beta").querySelector("input")?.value).toBe("occupied")
+    await newId("renamed-beta")
+    await press(host, "Apply import")
+    const target = { cwd, source: "project", from: "fixture-store" }
+    expect(writes).toEqual(["occupied", "renamed-beta"].map((newId) => ({
+      ...target, expectedVersion: "p1", expectedSourceRevision: "s1",
+      resolutions: [{ id: "alpha", action: "import" }, { id: "beta", action: "rename", newId }],
+    })))
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("Project entries were written and are disabled")
+    expect(applyButton().disabled).toBe(true)
+    expect(requests("mcp.catalog")).toEqual([{}, { cwd }, { cwd }])
+    expect(requests("mcp.import.preview")).toEqual([target])
+
+    await press(host, "Preview again")
+    expect(requests("mcp.import.preview")).toEqual([target, target])
+    expect(host.textContent).toContain("destination IDs instead: renamed-beta")
+    expect(applyButton().disabled).toBe(true)
+    await choose(row("alpha"), "Skip", "Replace existing entry")
+    await press(host, "Apply import")
+    expect(writes[2]).toEqual({ ...target, expectedVersion: "p2", expectedSourceRevision: "s2", resolutions: [
+      { id: "alpha", action: "replace" }, { id: "beta", action: "skip" }, { id: "extra", action: "skip" },
+    ] })
+    expect(host.textContent).toContain("Import applied to 1 selected entry")
+    expect(host.textContent).not.toContain("Import preview")
+  })
+})
+
+test("provider search stays separate across the main list, add selector and custom form", async () => {
+  const base = "/settings/providers"
+  vi.spyOn(connection, "supports").mockImplementation((method) => ["provider.management.list", "provider.create"].includes(method))
+  const call = vi.spyOn(connection.client, "call").mockImplementation(async (method, _params, read) => {
+    expect(method).toBe("provider.management.list")
+    return read({ providers: [], errors: [], next: null, drivers: [
+      { driverKind: "openai-compatible", authTypes: ["anonymous"], remoteModelList: false },
+    ] })
+  })
+  const confirm = vi.spyOn(window, "confirm").mockReturnValue(false)
+  await withSettings(base, async (host) => {
+    const search = () => host.querySelector<HTMLInputElement>('.rw-settings-content input[type="search"]')!
+    const name = () => host.querySelector<HTMLInputElement>(".rw-settings-content form input[required]")
+    const type = (input: HTMLInputElement, value: string) => act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value)
+      input.dispatchEvent(new Event("input", { bubbles: true }))
+    })
+    const waitForQuery = (query: string) => act(async () => vi.waitFor(() => expect(call).toHaveBeenLastCalledWith(
+      "provider.management.list", { query }, expect.any(Function),
+    )))
+    await type(search(), "configured provider")
+    await waitForQuery("configured provider")
+    await press(host, "Add provider")
+    expect(search().value).toBe("")
+    await waitForQuery("")
+    await type(search(), "available provider")
+    await waitForQuery("available provider")
+
+    const depth = history.length
+    const state = history.state
+    await press(host, "Add custom provider")
+    await type(name()!, "Unfinished provider")
+    await press(host, "Cancel")
+    expect(confirm).toHaveBeenCalledTimes(1)
+    expect(name()?.value).toBe("Unfinished provider")
+
+    confirm.mockReturnValueOnce(true)
+    await press(host, "Cancel")
+    expect(location.pathname).toBe(`${base}/new`)
+    expect(history.length).toBe(depth)
+    expect(history.state).toEqual(state)
+    expect(name()).toBeNull()
+    expect(search().value).toBe("available provider")
+
+    await press(host, "Add custom provider")
+    expect(name()?.value).toBe("")
+    confirm.mockClear()
+    await press(host, "Cancel")
+    expect(confirm).not.toHaveBeenCalled()
+    expect(location.pathname).toBe(`${base}/new`)
+
+    await press(host, "Back to providers")
+    expect(search().value).toBe("configured provider")
+    await waitForQuery("configured provider")
+    await press(host, "Add provider")
+    expect(search().value).toBe("available provider")
+    await waitForQuery("available provider")
+  })
+})
 
 function summary(sessionId: string, origin: SessionSummary["origin"] = "client"): SessionSummary {
   return { sessionId, origin, cwd: "/work", model: { providerId: "fixture", modelId: "model" },
