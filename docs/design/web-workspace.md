@@ -110,6 +110,8 @@ For development against the repository checkout, and for a build that must carry
 | UI directory | UiExtensions contributes `ui.extensions.list`, which is explicitly allowlisted and advertised in `hello.features` while available. Connection forwards `ui.extensions.changed` over the reliable control channel; clients refetch the directory on this notice |
 | Error-only reports | Report contributes `report.prepare`, `report.plan`, `report.generate` and `report.cancel`. The authenticated local Web entry explicitly admits these four methods and advertises them in `hello.features` while available. They take no Session or branch ID and use no Session data. [Report contract](plugins/Report.md#4-report-methods) |
 
+**Proposed local migration methods ([#2454](https://github.com/arcships/dim/issues/2454)).** On the bootstrap-authenticated loopback entry only, admit `migration.notice`, `migration.defer`, `migration.start`, `migration.status`, `migration.list`, `migration.cancel`, `migration.retry` and `migration.report` individually. Advertise each admitted and currently registered method in `hello.features`. A missing owner leaves normal chat available. Protected bare `/ws` and paired/remote entries receive none of these methods. The browser takes `pairId` from the host directory. Reject a path, target override, custom-source task ID or cursor for another task before any filesystem access. Enforce the same scope for status, cancellation, retry and report. A CN host can offer its CN source, Alpha the CN source to the Alpha target, a Global host its own source in Settings only, and an explicitly isolated host only its own `v2` source. See the [source matrix and method table](plugins/Migration.md#装配与来源).
+
 Compatibility: the bare `/ws` keeps today's rules (`hello` and `daemon.ping` only in protected profiles). Execution Session methods become reachable from the web entry; this is the same widening RemoteGateway records as E3, limited here to loopback connections authenticated by the local user's token.
 
 ### 2.6 Differences from RemoteGateway
@@ -365,6 +367,10 @@ The reference is the TypeScript repository's `packages/cli-web`, especially its
 Reuse its layout, labels and interaction patterns with the current Web tokens;
 replace its `web.*` management bridge with the existing protocol v4 owners, not
 a second settings store or a compatibility implementation of the old protocol.
+
+#### Data migration (proposed)
+
+The local home view offers the detected source and target, what can be imported and that the originals are kept. **Later** records the host choice and opens the workspace. **Start in background…** confirms that the old CLI and Desktop will stay closed until completion. In either case restore focus and preserve the active Session and draft. A deep link opens its destination with a light notice. The migration page occupies the main column with **New Session** reachable. Stack the buttons in the same keyboard order on narrow screens. The sidebar displays only stage and counts. Opening details or **Settings → Data migration** fetches results on demand and exposes the separate stop action. Newly published Sessions enter through normal catalog updates without changing selection or scroll position. Reconnect via the same pair or task ID. A graceful daemon restart displays `interrupted` after settlement and a forced exit displays it after recovery. Retrying requires fresh confirmation. [Interaction and acceptance](plugins/Migration.md#两端交互与验收)
 
 #### Navigation and layout
 

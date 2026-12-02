@@ -1655,6 +1655,8 @@ separate decision covering Settings too, not a prerequisite here.
 
 ## 6. Persistence, existing Sessions and migration
 
+The proposed `providerService.importCandidate` accepts a native provider or selection derived through Provider's frozen mapping. Provider rechecks record/selection versions, explicit clears and configured fields at commit and persists eligible fields and their coverage in the same `importLegacy` item transaction. User removal preserves the receipt. Readers observe the normal change only after commit. See the [conditional write and conflict contract](../contracts/resource-owner-operations.md#conditional-configuration-import-proposed).
+
 The logical record fields introduced by the [v19 decision](native-storage-format.md#329-格式决定)
 carry user configuration; missing maps/lists mean no corresponding user data.
 Their native representation now follows [v52](native-storage-format.md#v52-sparse-provider-state):

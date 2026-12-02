@@ -121,7 +121,7 @@ Session. Only the owner of a declared method rejects its other params (`-32602`)
 The proposed `ConnectionEntry {name, deviceId}` and paired-device routing remain
 RemoteGateway work; its connections must never be served management methods.
 `hello.features` lists the methods of the namespaces registered at that `hello`.
-A namespace registered later appears in the next `hello`. The withdrawn
+A namespace registered later appears in the next `hello`. The proposed process-owned `migration` namespace uses this registration and the entry-specific [`hello.features` and method allowlist](../web-workspace.md#25-protocol-on-the-entry). The target daemon is fixed by the connection. Dropping the request or connection only releases observation once the owner has durably accepted a task. [Migration method and lifecycle contract](../plugins/Migration.md#客户端协议). The withdrawn
 `management.methods` endpoint is not provided. Existing Session and daemon
 methods keep their built-in contracts.
 

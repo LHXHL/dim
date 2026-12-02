@@ -1,5 +1,9 @@
 # Rust 会话存储格式
 
+## 在线导入的写入与可见性（#2454 提案）
+
+原生 daemon 的 `sqliteStorage` 持有目标 `.sqlite.lock`，SessionStore 在其上提交对象。未发布会话按 fork 的方式分块写不可达记录，释放并让出写连接，最终 `FULL` 事务同时发布会话身份、历史、上下文、文件归属及回执。存储所有者需核对直接按 ID 读取、回收、重试和普通删除的可见性。实施时若需新表/索引，须声明独立格式步并验证从当前版本升级。下面各已发布版本的 schema 不包含本提案。见[准备、发布和回收合同](../contracts/resource-owner-operations.md#unpublished-session-import-proposed)。
+
 ## #2417 v57：sessions.launch 幂等键
 
 v57 是格式决定 `(56, &["session_launch_keys"])`：新增 `session_launch_keys` 表，保存 `launchId`、请求指纹、Session id、生效 policy、worktree 回复、`published` 标记与 reservation 时间。创建 Session 的事务同时写入该行；用户删除 Session 会先把映射标为已发布再删除 Session 行，因此键回答 `session_closed`；回滚的创建删除未发布行。旧 v56 库原样升级，不扫描或重写业务行。

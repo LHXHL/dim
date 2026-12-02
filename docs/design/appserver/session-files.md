@@ -445,6 +445,8 @@ Offsets at or beyond EOF return an empty chunk. Dropping a wire call cancels it.
   release happen only inside S5c's fork and delete transactions, which are SessionStore's own
   Rust steps, not service methods.
 
+For [proposed unpublished Session import](../contracts/resource-owner-operations.md#unpublished-session-import-proposed), `sessionFiles.stage` requires a store-issued preparation identity and pins its own authorized source while copying and checking bounded chunks. Its file is invisible to readers and protected from sweep until that preparation publishes or is abandoned. `reserveFile` for a published Session continues to check the Session's existence. The final visibility transaction and recovery belong to SessionStore.
+
 ### 9.2 How Attachments uses it
 
 Attachments ([A.2](../plugins/Attachments.md#a2-attachmentput)) declares `S:SessionIdentity` and

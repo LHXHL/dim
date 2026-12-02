@@ -403,6 +403,8 @@ Scheduler writes no `dim-scheduler kind="report"` input, so no entry describes t
 | CLI entry | `dimcode scheduled <verb>` and the `/scheduled` panel ([management surfaces](../cli-commands.md#management-surfaces)) | Operators manage jobs from the terminal over these methods: one job per panel entry, with toggle, edit, add, remove, run and history; the subcommands are the same adapter with no Session |
 | `sessions` | Depended on (process) | Input to an existing branch; for a launch target, a non-interactive Session with a starter-free `policy`, and its stop and delete |
 
+Under the [proposed conditional configuration import](../contracts/resource-owner-operations.md#conditional-configuration-import-proposed), `scheduleJobs.importCandidate` validates each native job, resolves its published target and applies the job revision rules. Scheduler persists the `schedule` document and object receipt at the expected document revision through its Settings owner path. Keep a deleted job deleted, preserve edits to other jobs, and activate newly committed schedules through the ordinary change notification. An unavailable bound Session defers the job. Importing configuration does not replay a missed window.
+
 ## 7. Security
 
 `schedule` declares the risk `persistent_configuration`, which Permission treats as unclassified: FullAccess allows it (E1), WorkspaceWrite asks and ReadOnly denies. No Permission change is needed (#45). A delivery only writes an input; the target branch's tools are admitted under its own policy, and approvals are not pre-granted. A job launched by management runs under the preset the job stores, capped live by S2 at the launch, and its approvals are its own.

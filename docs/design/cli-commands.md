@@ -2667,7 +2667,7 @@ remaining imports. Overall exit is 1 for any failed distribution, otherwise 2
 for any partial result, 0 for success, or 130 when cancelled. Explicitly scoped
 commands retain their single-home JSON result.
 
-Inspect, run and retry require stopped legacy writers. Run and retry also require
+**Current offline binding.** Inspect, run and retry require stopped legacy writers. Run and retry also require
 closed native clients and use normal verified shutdown to settle an existing target
 daemon. Without `--source-stopped`, a terminal shows the resolved homes and asks
 once for all selected sources. Declining exits 130; scripts must supply the flag.
@@ -2677,6 +2677,10 @@ The CLI binds `TARGET/rust/dimcode.sqlite`, matching its normal profile. Queries
 and inspection do not open that database. Disposal drains accepted work before
 exit. There is no persistent Migration selection or automatic trigger. Imported
 business configuration takes effect through normal feature loading.
+
+**Proposed online binding ([Migration](plugins/Migration.md#在线任务合同提案)).** Keep the channel routing, flags, foreground wait, per-home report or distribution envelope, and exits above. The explicit command connects to or starts the target's normal native daemon and calls `migration.start`/`retry`, then reads status and the paged report for that ID. Ctrl+C explicitly requests `migration.cancel` and waits for settlement. A transport disconnect only loses the observation. Reconnect and query the accepted task before deciding the exit code. `interrupted`/`failed` return 1. `list/show/cancel` retain their existing JSON shapes (`cancel` returns a task report). `--source-stopped` still supplies the operator's confirmation for scripts. The confirmation asks only about legacy writers. A missing online method is reported without opening the target database independently. The terminal example below shows the current offline prompt.
+
+The proposed interactive home screen reads the shared notice after opening a workspace. Both inline and full-screen modes offer **Start in background…** and **Later** (`Esc`), and request explicit confirmation that the old CLI and Desktop will remain closed. On acceptance restore focus to the previous composer and show the shared stage/count on the bottom line. `/migration` reopens details or a deferred pair. `Esc` there returns to chat, and **Stop task…** is independent. Resume by ID keeps its requested Session. Plain commands, pipes and JSON skip the home screen. See the [terminal example and acceptance flow](plugins/Migration.md#两端交互与验收).
 
 Open imported Global data with `dim --home ~/.dim`; the ordinary default home
 does not switch to Global. `dima` opens its imported CN data in its ordinary

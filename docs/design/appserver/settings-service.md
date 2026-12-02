@@ -234,6 +234,8 @@ Process scope, no instance key, provided by Settings.
 - Errors of `read`, `update` and `projects` (§6): `unknown_source`, `invalid_scope`,
   `invalid_document`, `user_only_field`, `conflict`, `unsynced`, `failed`, `closed`, `cancelled`.
 
+The [proposed conditional configuration import](../contracts/resource-owner-operations.md#conditional-configuration-import-proposed) adds `settings.fillUser` on the owner path. The owner checks stored presence/clear evidence, uses a storage revision precondition and commits eligible fields with their coverage before publishing the normal source change. The candidate cannot write through `settings.*` client RPC. For an owner-specific source such as `schedule`, the business owner validates its candidate first and submits the conditional document and receipt together.
+
 Only `register` uses the caller's identity, to withdraw the registration with the calling row.
 Ownership comes from the registering row: each source has one owner, and only that package is
 written against it. This is the trust model of in-process plugins
