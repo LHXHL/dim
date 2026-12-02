@@ -18,7 +18,7 @@ use dim_agent_runtime::{
     Registrations, ReplyLanguage, SessionConfig, SessionScope, StateCell,
 };
 use dim_agent_types::*;
-use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
+use rutis::host::{BoxFuture, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
 use sha2::{Digest, Sha256};
 use std::{
