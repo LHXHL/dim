@@ -520,7 +520,11 @@ impl LoadPrompt for CallbackPrompt {
     ) -> HostFuture<'_, Option<PromptEntry>> {
         let cancelled = cancelled_fn(cancel);
         let callback = self.0.clone();
-        Box::pin(async move { callback(target, cancelled).await })
+        Box::pin(async move {
+            callback(target, cancelled)
+                .await
+                .map_err(|error| HostError::failed(error.to_string()))
+        })
     }
 }
 
@@ -536,7 +540,9 @@ pub fn source_callback(
         Box::pin(async move {
             let cancel = CancellationToken::new();
             let _finish = cancel.clone().drop_guard();
-            call_until_cancelled(cancelled, cancel.clone(), source.load(target, cancel)).await
+            call_until_cancelled(cancelled, cancel.clone(), source.load(target, cancel))
+                .await
+                .map_err(|error| Error::msg(error.to_string()))
         })
     }
 }
