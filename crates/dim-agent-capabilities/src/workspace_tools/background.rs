@@ -1239,7 +1239,7 @@ pub mod testing {
 
     /// Counts active completion watches for an existing task.
     pub fn completion_watches(background: &super::BackgroundExec, task_id: &str) -> usize {
-        background.state.lock().unwrap().tasks[task_id]
+        background.inner.state.lock().unwrap().tasks[task_id]
             .ended
             .receiver_count()
     }
