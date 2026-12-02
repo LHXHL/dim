@@ -527,13 +527,23 @@ export type GuideScope = 'session' | { branch: string };
  * carries, `closed` when the effect cannot outlive its caller, and
  * `no_caller_row` for a call made outside a row. */
 export interface GuideEntryError extends Error {
-  code: 'invalid_entry' | 'duplicate_marker' | 'too_large' | 'closed' | 'no_caller_row';
+  code: 'invalid_entry' | 'duplicate_marker' | 'too_large';
+}
+/** What a branch's System is composed for: the branch, and the text the guide
+ * follows. */
+export interface GuideComposeRequest {
+  branch: string;
+  base?: import('./branch-services.js').SystemPrompt | null;
 }
 /** Session service `guideEntries`: a Session row registers the entry for a
  * marker it writes, which stays registered until the row unloads. The call
- * resolves with no value; a refusal throws a `GuideEntryError`. */
+ * resolves with no value; a refusal throws a `GuideEntryError`. `compose`
+ * answers the System for one branch, and `observe` delivers it now and after
+ * every change until the callback fails or the call is dropped. */
 export interface GuideEntries {
   register(scope: GuideScope, entry: GuideEntry): Promise<void>;
+  compose(request: GuideComposeRequest): Promise<import('./branch-services.js').SystemPrompt>;
+  observe(request: GuideComposeRequest, callback: (system: import('./branch-services.js').SystemPrompt) => Promise<void>): Promise<void>;
 }
 
 export interface MethodDeclaration {

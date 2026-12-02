@@ -6,7 +6,7 @@ use crate::{
     context_block,
     context_preparation::{ConfigurationPublisher, ToolSetAdoption},
     host::{HostError, PromptHost},
-    prompt_guide::GuideEntries,
+    prompt_guide::{GuideComposeRequest, GuideEntries},
     prompt_state::PromptSnapshot,
 };
 use dim_agent_runtime::*;
@@ -22,6 +22,22 @@ use std::{
 use tokio::sync::{oneshot, watch};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
+
+/// The guide's text in a composition taken with no base: the only shape the
+/// guide listener compares.
+fn composition_text(system: SystemPrompt) -> String {
+    match system {
+        SystemPrompt::Text(text) => text,
+        SystemPrompt::Parts(parts) => parts
+            .into_iter()
+            .filter_map(|part| match part {
+                SystemPromptPart::Text { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+    }
+}
 
 type Key = (String, PromptScope);
 type LoadedPrompts = Vec<(PromptSourceTarget, Option<PromptEntry>)>;
@@ -441,52 +457,65 @@ impl Prompt {
         }
     }
 
-    /// The registrations watch and the composition it starts from, both
-    /// taken before the branch's `Open` adoption composes the System. A
-    /// registration made while that adoption runs therefore moves the
-    /// composition the listener compares against, rather than entering a
-    /// baseline taken afterwards and marked as already seen.
-    fn guide_watch(&self) -> (watch::Receiver<u64>, String) {
-        (
-            self.guide.changes(),
-            self.guide.compose(&self.branch_phase.branch_id()),
-        )
+    /// The composition the branch starts from, taken before the branch's
+    /// `Open` adoption composes the System. A registration made while that
+    /// adoption runs therefore moves the composition the listener compares
+    /// against, rather than entering a baseline taken afterwards and marked as
+    /// already seen.
+    fn guide_baseline(&self) -> String {
+        composition_text(self.guide.compose(GuideComposeRequest {
+            branch: self.branch_phase.branch_id(),
+            base: None,
+        }))
     }
 
-    /// Listens for guide registrations over the watch and composition the
-    /// `Open` handler took before its adoption composed, and starts before
-    /// that adoption runs: a change during the adoption moves the
-    /// composition the listener compares against and is queued behind the
-    /// open's own arm, instead of finding a baseline taken afterwards. A
-    /// change that composes the same guide for this branch, such as another
-    /// branch's entry, costs one composition and no read of the branch's
-    /// context. The listener ends when the branch starts closing: an entry
-    /// that withdraws only because the branch is shutting down must not
-    /// move its System.
-    fn listen_guide(self: &Arc<Self>, mut changes: watch::Receiver<u64>, mut composed: String) {
+    /// Listens for guide changes over the composition the `Open` handler took
+    /// before its adoption composed, and starts before that adoption runs: a
+    /// change during the adoption moves the composition the listener compares
+    /// against and is queued behind the open's own arm, instead of finding a
+    /// baseline taken afterwards. A change that composes the same guide for
+    /// this branch, such as another branch's entry, costs one comparison and
+    /// no read of the branch's context. The listener ends when the branch
+    /// starts closing: an entry that withdraws only because the branch is
+    /// shutting down must not move its System.
+    fn listen_guide(self: &Arc<Self>, composed: String) {
         let branch_id = self.branch_phase.branch_id().clone();
         let branch_phase = self.branch_phase.clone();
         let owner = self.clone();
         self.tasks.spawn(async move {
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = branch_phase.closing() => return,
-                    _ = owner.lifecycle.cancelled() => return,
-                    changed = changes.changed() => if changed.is_err() {
-                        return;
-                    },
-                }
-                if owner.branch_phase.phase() >= BranchPhase::Closing {
-                    return;
-                }
-                let guide = owner.guide.compose(&branch_id);
-                if guide == composed {
-                    continue;
-                }
-                composed = guide;
-                if owner.adoption.send(Adoption::Guide).is_err() {
-                    return;
+            let seen = Arc::new(Mutex::new(composed));
+            let moving = owner.clone();
+            let delivery = move |system: SystemPrompt| {
+                let owner = moving.clone();
+                let seen = seen.clone();
+                Box::pin(async move {
+                    let text = composition_text(system);
+                    {
+                        let mut seen = seen.lock().unwrap();
+                        if *seen == text {
+                            return Ok(());
+                        }
+                        *seen = text;
+                    }
+                    let _ = owner.adoption.send(Adoption::Guide);
+                    Ok(())
+                })
+            };
+            let listening = owner.guide.observe(
+                GuideComposeRequest {
+                    branch: branch_id,
+                    base: None,
+                },
+                delivery,
+            );
+            tokio::select! {
+                biased;
+                _ = branch_phase.closing() => {}
+                _ = owner.lifecycle.cancelled() => {}
+                result = listening => {
+                    if let Err(error) = result {
+                        tracing::debug!(%error, "the guide listener ended");
+                    }
                 }
             }
         });
@@ -1019,7 +1048,7 @@ impl DynPlugin for PromptPlugin {
                             snapshot,
                             reply,
                         }) => {
-                            let (changes, composed) = owner.guide_watch();
+                            let composed = owner.guide_baseline();
                             let mut result =
                                 AssertUnwindSafe(async { owner.open(&event, *snapshot).await })
                                     .catch_unwind()
@@ -1028,7 +1057,7 @@ impl DynPlugin for PromptPlugin {
                                         Err(AgentError::fault("Prompt", panic_message(panic)))
                                     });
                             if result.is_ok() {
-                                owner.listen_guide(changes, composed);
+                                owner.listen_guide(composed);
                                 result = owner.adopt_guide().await;
                             }
                             owner.opened.send_replace(Some(result.clone()));

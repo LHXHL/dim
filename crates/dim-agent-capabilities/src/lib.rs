@@ -85,6 +85,7 @@ fn register_names_in(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     register::<history::HistoryRenderer>(catalog, session);
     catalog.register_shared_instance("initialPromptConfiguration", SESSION_GROUP);
     register::<prompt_guide::GuideEntries>(catalog, session);
+    catalog.register_shared_instance("guideEntries", SESSION_GROUP);
     catalog.register_shared_instance("promptRegistry", SESSION_GROUP);
     catalog.register_shared_instance(
         dim_agent_runtime::names::name_of::<prompt_sources::SessionLanguage>(),

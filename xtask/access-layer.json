@@ -107,11 +107,6 @@
     },
     {
       "kind": "host-dispatch",
-      "file": "crates/dim-agent-capabilities/src/prompt_guide.rs",
-      "item": "ForeignGuideEntries"
-    },
-    {
-      "kind": "host-dispatch",
       "file": "crates/dim-agent-capabilities/src/prompt_registry.rs",
       "item": "PromptRegistry"
     },

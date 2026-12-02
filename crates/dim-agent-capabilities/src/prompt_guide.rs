@@ -5,13 +5,11 @@
 //! An entry registers from its contributor's own `apply` and is withdrawn
 //! with it
 //! ([rutis usage R6](../../../docs/design/rutis-usage.md#r6-contributions-register-with-their-owner)).
-use dim_agent_runtime::{Names, Registrations, SESSION_GROUP, names::name_of};
+use crate::host::HostError;
+use dim_agent_runtime::{Names, Registrations};
 use dim_agent_types::{SystemPrompt, SystemPromptPart};
-use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, InstanceId, Key, TypeKey};
+use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, Key, TypeKey};
 use rutis::{Ctx, Error};
-use rutis_bridge::exports::failure;
-use rutis_bridge::session::{Error as BridgeError, HostDispatch, Reply, Value, host_key_in};
-use serde_json::{Value as Json, json};
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
@@ -68,46 +66,38 @@ pub enum GuideScope {
 }
 
 /// The code of a refused registration ([Prompt §2](../../../docs/design/plugins/Prompt.md)).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GuideEntryErrorCode {
-    /// `invalid_entry`: no marker, a marker outside the grammar, or an empty
-    /// branch id.
-    InvalidEntry,
-    /// `duplicate_marker`: a marker this entry names already has an entry
-    /// whose scope meets this one.
-    DuplicateMarker,
-    /// `too_large`: the entry's text is longer than the limit.
-    TooLarge,
+
+/// A refused registration: its §2 code and the message for the log.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum GuideEntryError {
+    /// No marker, a marker outside the grammar, or an empty branch id.
+    #[error("{message}")]
+    InvalidEntry { message: String },
+    /// A marker this entry names already has an entry whose scope meets this
+    /// one.
+    #[error("{message}")]
+    DuplicateMarker { message: String },
+    /// The entry's text is longer than the limit.
+    #[error("{message}")]
+    TooLarge { message: String },
 }
 
-impl GuideEntryErrorCode {
-    /// The code as Prompt §2 spells it.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::InvalidEntry => "invalid_entry",
-            Self::DuplicateMarker => "duplicate_marker",
-            Self::TooLarge => "too_large",
-        }
+impl From<GuideEntryError> for Error {
+    fn from(error: GuideEntryError) -> Self {
+        Error::from(ErrorKind::PluginFailed(Box::new(error)))
     }
 }
 
-/// A refused registration: its §2 code and the message for the log. It is the
-/// source of the `PluginFailed` the caller's `rutis::Error` carries, so a
-/// bridge reads the code from the downcast, never from the message.
-#[derive(Debug, Clone, thiserror::Error)]
-#[error("{message}")]
-pub struct GuideEntryError {
-    pub code: GuideEntryErrorCode,
-    pub message: String,
-}
-
-impl GuideEntryError {
-    fn new(code: GuideEntryErrorCode, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: message.into(),
-        }
-    }
+/// What a branch's System is composed for: the branch, and the text the guide
+/// follows.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GuideComposeRequest {
+    pub branch: String,
+    /// A missing or empty base is the guide alone.
+    #[serde(default)]
+    pub base: Option<SystemPrompt>,
 }
 
 struct GuideRegistration {
@@ -124,6 +114,7 @@ pub struct GuideEntries {
     admit: Mutex<()>,
 }
 
+#[rutis::service]
 impl GuideEntries {
     /// Registers `entry` for `scope` on behalf of the part that owns `ctx`,
     /// until that part unloads. Refuses the registration when it would leave a
@@ -131,34 +122,35 @@ impl GuideEntries {
     /// this one already explains a marker it names. A session scope meets
     /// every scope; two branch scopes meet when they name the same branch.
     /// A refusal carries its §2 code in [`GuideEntryError`].
-    pub fn register(&self, ctx: &Ctx, scope: GuideScope, entry: GuideEntry) -> Result<(), Error> {
+    pub fn register(
+        &self,
+        ctx: &Ctx,
+        scope: GuideScope,
+        entry: GuideEntry,
+    ) -> Result<(), GuideEntryError> {
         if let GuideScope::Branch(branch) = &scope
             && branch.is_empty()
         {
-            return Err(refused(
-                GuideEntryErrorCode::InvalidEntry,
-                "a branch scope needs a branch id",
-            ));
+            return Err(GuideEntryError::InvalidEntry {
+                message: "a branch scope needs a branch id".into(),
+            });
         }
         let Some(first) = entry.markers.first() else {
-            return Err(refused(
-                GuideEntryErrorCode::InvalidEntry,
-                "a guide entry needs a marker",
-            ));
+            return Err(GuideEntryError::InvalidEntry {
+                message: "a guide entry needs a marker".into(),
+            });
         };
         for marker in &entry.markers {
             if !marker_ok(marker) {
-                return Err(refused(
-                    GuideEntryErrorCode::InvalidEntry,
-                    format!("invalid marker name: {marker}"),
-                ));
+                return Err(GuideEntryError::InvalidEntry {
+                    message: format!("invalid marker name: {marker}"),
+                });
             }
         }
         if entry.text.len() > ENTRY_LIMIT {
-            return Err(refused(
-                GuideEntryErrorCode::TooLarge,
-                format!("the guide entry for {first} is longer than {ENTRY_LIMIT} bytes"),
-            ));
+            return Err(GuideEntryError::TooLarge {
+                message: format!("the guide entry for {first} is longer than {ENTRY_LIMIT} bytes"),
+            });
         }
         let _admit = self.admit.lock().unwrap();
         for existing in self.entries.all() {
@@ -168,23 +160,33 @@ impl GuideEntries {
                     .iter()
                     .any(|marker| existing.value.entry.markers.contains(marker))
             {
-                return Err(refused(
-                    GuideEntryErrorCode::DuplicateMarker,
-                    format!("a marker of the guide entry for {first} is registered already"),
-                ));
+                return Err(GuideEntryError::DuplicateMarker {
+                    message: format!(
+                        "a marker of the guide entry for {first} is registered already"
+                    ),
+                });
             }
         }
         let name = format!("{}|{first}", scope_name(&scope));
         self.entries
             .register(ctx, name, GuideRegistration { scope, entry })
             .map(|_| ())
+            .map_err(|error| GuideEntryError::InvalidEntry {
+                message: error.to_string(),
+            })
+    }
+
+    /// The System for the branch `request` names, over the entries in force
+    /// at this moment.
+    pub fn compose(&self, request: GuideComposeRequest) -> SystemPrompt {
+        self.compose_over(&request.branch, request.base)
     }
 
     /// The guide for `branch`: the frame's head, the entries in force for
     /// that branch, and the frame's tail, paragraphs joined by one blank
     /// line. Entries are ordered by their `order` and then by their first
     /// marker, so load order and registration order never enter.
-    pub fn compose(&self, branch: &str) -> String {
+    fn compose_text(&self, branch: &str) -> String {
         let mut in_force = self.entries.all();
         in_force.retain(|registration| match &registration.value.scope {
             GuideScope::Session => true,
@@ -209,15 +211,15 @@ impl GuideEntries {
 
     /// Changes with every registration and withdrawal, for the parts that
     /// adopt a composition over the entries in force.
-    pub fn changes(&self) -> watch::Receiver<u64> {
+    fn watch(&self) -> watch::Receiver<u64> {
         self.entries.changes()
     }
 
     /// The System for `branch`: `base` text followed by the guide composed
     /// for the entries in force. A missing or empty base is the guide alone,
     /// and a `Parts` base gains the guide as one more text part.
-    pub fn compose_system(&self, branch: &str, base: Option<SystemPrompt>) -> SystemPrompt {
-        let guide = self.compose(branch);
+    fn compose_over(&self, branch: &str, base: Option<SystemPrompt>) -> SystemPrompt {
+        let guide = self.compose_text(branch);
         match base {
             None => SystemPrompt::Text(guide),
             Some(SystemPrompt::Text(text)) if text.is_empty() => SystemPrompt::Text(guide),
@@ -231,124 +233,53 @@ impl GuideEntries {
             }
         }
     }
-}
 
-fn meets(a: &GuideScope, b: &GuideScope) -> bool {
-    match (a, b) {
-        (GuideScope::Session, _) | (_, GuideScope::Session) => true,
-        (GuideScope::Branch(a), GuideScope::Branch(b)) => a == b,
-    }
-}
-
-fn scope_name(scope: &GuideScope) -> String {
-    match scope {
-        GuideScope::Session => "session".into(),
-        GuideScope::Branch(branch) => format!("branch:{branch}"),
-    }
-}
-
-/// `[a-z][a-z0-9_-]{0,63}`: the element names the composition may carry.
-fn marker_ok(marker: &str) -> bool {
-    let mut chars = marker.chars();
-    matches!(chars.next(), Some(first) if first.is_ascii_lowercase())
-        && marker.len() <= 64
-        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
-}
-
-fn refused(code: GuideEntryErrorCode, message: impl Into<String>) -> Error {
-    GuideEntryError::new(code, message).into()
-}
-
-/// `guideEntries` for other languages: `register(scope, entry)` registers an
-/// entry for as long as the calling row is loaded, the way a Rust part
-/// registers from its own `apply`
-/// ([Prompt §2 and §6.1](../../../docs/design/plugins/Prompt.md#61-the-plugin-bridge)).
-struct ForeignGuideEntries(Arc<GuideEntries>);
-
-impl HostDispatch for ForeignGuideEntries {
-    fn methods(&self) -> Option<Json> {
-        Some(json!({ "register": "async" }))
-    }
-    fn invoke(&self, method: &str, args: Value) -> Reply {
-        if method != "register" {
-            return Err(BridgeError::value(format!(
-                "guideEntries has no method {method}"
-            )));
+    /// Delivers the composition for the branch `request` names to `callback`,
+    /// now and after every registration or withdrawal that may change it,
+    /// until the callback fails or the call is dropped.
+    ///
+    /// The caller's drop ends the observation, so a part that unloads leaves
+    /// no listener behind. The registrations are watched before the first
+    /// composition, so a registration made while it composes is delivered
+    /// next rather than lost.
+    pub async fn observe(
+        &self,
+        request: GuideComposeRequest,
+        callback: impl Fn(SystemPrompt) -> BoxFuture<'static, std::result::Result<(), HostError>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> std::result::Result<(), HostError> {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let _finish = cancel.clone().drop_guard();
+        let mut changes = self.watch();
+        loop {
+            let system = self.compose_over(&request.branch, request.base.clone());
+            callback(system).await?;
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    return Err(HostError::Cancelled("guide observation ended".into()));
+                }
+                changed = changes.changed() => {
+                    if changed.is_err() {
+                        return Ok(());
+                    }
+                }
+            }
         }
-        // Read the caller inside `invoke`: a future returned here runs later
-        // and no longer sees it.
-        let caller = rutis_bridge::session::caller_row()
-            .map(|row| row.ctx().clone())
-            .ok_or_else(|| {
-                failure(
-                    "GuideEntryError",
-                    "no_caller_row",
-                    "register needs the calling row's context: only a row of a language runtime can call it"
-                        .into(),
-                    None,
-                )
-            })?;
-        let (scope, entry) = request(args)?;
-        let registered = self
-            .0
-            .register(&caller, scope, entry)
-            .map(|()| Value::Undefined)
-            .map_err(refused_bridge_error);
-        Ok(Value::future(async move { registered }))
     }
-}
-
-/// `register(scope, entry)`: the two arguments of the §2 request.
-fn request(args: Value) -> Result<(GuideScope, GuideEntry), BridgeError> {
-    let mut args = match args {
-        Value::Undefined => Vec::new(),
-        args => args.list()?,
-    };
-    if args.len() > 2 {
-        return Err(BridgeError::value(format!(
-            "expected at most 2 arguments, received {}",
-            args.len()
-        )));
-    }
-    args.resize(2, Value::Undefined);
-    let mut args = args.into_iter();
-    let scope = args.next().expect("two arguments").json()?;
-    let entry = args.next().expect("two arguments").json()?;
-    let invalid =
-        |error| BridgeError::value(format!("register takes a scope and an entry: {error}"));
-    Ok((
-        serde_json::from_value(scope).map_err(invalid)?,
-        serde_json::from_value(entry).map_err(invalid)?,
-    ))
-}
-
-/// A refused registration as its caller reads it: the §2 code the table's
-/// [`GuideEntryError`] carries, taken from the downcasted source. Any other
-/// failure is the effect unable to outlive its caller — the row is unloading
-/// or the Session closing — which §2 names `closed`.
-fn refused_bridge_error(error: Error) -> BridgeError {
-    let kind = error.into_kind();
-    let (code, message) = match &kind {
-        ErrorKind::PluginFailed(source) => match source.downcast_ref::<GuideEntryError>() {
-            Some(refusal) => (refusal.code.as_str(), refusal.message.clone()),
-            None => ("closed", kind.to_string()),
-        },
-        _ => ("closed", kind.to_string()),
-    };
-    failure("GuideEntryError", code, message, None)
 }
 
 /// The Session part of the Prompt plugin: provides the table and registers
 /// the two entries of the markers Prompt itself writes.
 pub struct PromptGuidePlugin {
     table: Key<GuideEntries>,
-    session: InstanceId,
 }
 impl PromptGuidePlugin {
     pub fn new(names: &Names<'_>) -> rutis::Result<Self> {
         Ok(Self {
             table: names.key()?,
-            session: names.instance(SESSION_GROUP)?,
         })
     }
 }
@@ -373,11 +304,12 @@ impl DynPlugin for PromptGuidePlugin {
                     },
                 )?;
             }
-            // The name other languages reach the table by, served in this
-            // Session's subtree ([Prompt §6.1]).
-            ctx.provide_at::<dyn HostDispatch>(
-                host_key_in(&name_of::<GuideEntries>(), self.session),
-                Arc::new(ForeignGuideEntries(table.clone())),
+            // The same face in the instance this part runs in: the exposer
+            // serves it as `guideEntries`, which a Session call reaches.
+            ctx.provide_at(
+                rutis::host::Key::<GuideEntries>::of()
+                    .instance(rutis::host::CtxHost::instance(ctx)),
+                table.clone(),
             )?;
             ctx.provide_at(self.table.clone(), table)?;
             Ok(Effect::Done)
@@ -388,22 +320,9 @@ impl DynPlugin for PromptGuidePlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rutis::host::ErrorKind;
 
     fn root() -> Ctx {
         Ctx::root_with(tokio::runtime::Handle::current())
-    }
-
-    /// The §2 code a refusal carries, read the way the bridge reads it: from
-    /// the downcasted source, not from the message.
-    fn code_of(error: Error) -> GuideEntryErrorCode {
-        let ErrorKind::PluginFailed(source) = error.into_kind() else {
-            panic!("the table refuses with its own error");
-        };
-        source
-            .downcast_ref::<GuideEntryError>()
-            .expect("a guide entry error")
-            .code
     }
 
     fn entry(marker: &str, text: &str) -> GuideEntry {
@@ -417,33 +336,33 @@ mod tests {
     #[tokio::test]
     async fn an_invalid_entry_names_invalid_entry() {
         let (table, root) = (GuideEntries::default(), root());
-        let code = code_of(
-            table
-                .register(
-                    &root,
-                    GuideScope::Session,
-                    GuideEntry {
-                        markers: Vec::new(),
-                        ..entry("dim-x", "text")
-                    },
-                )
-                .unwrap_err(),
+        let refusal = table
+            .register(
+                &root,
+                GuideScope::Session,
+                GuideEntry {
+                    markers: Vec::new(),
+                    ..entry("dim-x", "text")
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(refusal, GuideEntryError::InvalidEntry { .. }),
+            "{refusal:?}"
         );
-        assert_eq!(code, GuideEntryErrorCode::InvalidEntry);
-        assert_eq!(code.as_str(), "invalid_entry");
     }
 
     #[tokio::test]
     async fn an_oversized_entry_names_too_large() {
         let (table, root) = (GuideEntries::default(), root());
         let text = "x".repeat(ENTRY_LIMIT + 1);
-        let code = code_of(
-            table
-                .register(&root, GuideScope::Session, entry("dim-x", &text))
-                .unwrap_err(),
+        let refusal = table
+            .register(&root, GuideScope::Session, entry("dim-x", &text))
+            .unwrap_err();
+        assert!(
+            matches!(refusal, GuideEntryError::TooLarge { .. }),
+            "{refusal:?}"
         );
-        assert_eq!(code, GuideEntryErrorCode::TooLarge);
-        assert_eq!(code.as_str(), "too_large");
     }
 
     #[tokio::test]
@@ -452,12 +371,178 @@ mod tests {
         table
             .register(&root, GuideScope::Session, entry("dim-x", "first"))
             .unwrap();
-        let code = code_of(
-            table
-                .register(&root, GuideScope::Session, entry("dim-x", "second"))
-                .unwrap_err(),
+        let refusal = table
+            .register(&root, GuideScope::Session, entry("dim-x", "second"))
+            .unwrap_err();
+        assert!(
+            matches!(refusal, GuideEntryError::DuplicateMarker { .. }),
+            "{refusal:?}"
         );
-        assert_eq!(code, GuideEntryErrorCode::DuplicateMarker);
-        assert_eq!(code.as_str(), "duplicate_marker");
+    }
+
+    /// A branch's System is the guide for the entries in force for it: the
+    /// frame's head, the entries in `order`, and the frame's tail.
+    #[tokio::test]
+    async fn a_composition_carries_the_entries_in_order_for_its_branch() {
+        let (table, root) = (GuideEntries::default(), root());
+        table
+            .register(
+                &root,
+                GuideScope::Session,
+                GuideEntry {
+                    markers: vec!["dim-state".into()],
+                    order: 20,
+                    text: "second".into(),
+                },
+            )
+            .unwrap();
+        table
+            .register(
+                &root,
+                GuideScope::Branch("main".into()),
+                GuideEntry {
+                    markers: vec!["dim-rule".into()],
+                    order: 10,
+                    text: "first".into(),
+                },
+            )
+            .unwrap();
+        table
+            .register(
+                &root,
+                GuideScope::Branch("other".into()),
+                GuideEntry {
+                    markers: vec!["dim-other".into()],
+                    order: 30,
+                    text: "elsewhere".into(),
+                },
+            )
+            .unwrap();
+        let system = table.compose(GuideComposeRequest {
+            branch: "main".into(),
+            base: None,
+        });
+        let SystemPrompt::Text(text) = system else {
+            panic!("a composition without a base is one text");
+        };
+        let first = text.find("first").expect("the branch's entry");
+        let second = text.find("second").expect("the Session's entry");
+        assert!(first < second, "{text}");
+        assert!(!text.contains("elsewhere"), "{text}");
+        assert!(text.starts_with(FRAME_HEAD[0]), "{text}");
+        assert!(text.ends_with(FRAME_TAIL[FRAME_TAIL.len() - 1]), "{text}");
+    }
+
+    /// Dropping the observation ends it, and one registration after the first
+    /// delivery is delivered as a new composition.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_observation_delivers_the_current_composition_and_each_change() {
+        let (table, root) = (GuideEntries::default(), root());
+        table
+            .register(&root, GuideScope::Session, entry("dim-state", "one"))
+            .unwrap();
+        let table = Arc::new(table);
+        let deliveries = Arc::new(Mutex::new(Vec::new()));
+        let part = root.plugin(ObservingPart {
+            table: table.clone(),
+            deliveries: deliveries.clone(),
+        });
+        (&part).await.unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while deliveries.lock().unwrap().is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no composition arrived"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let registered = Arc::new(Mutex::new(None));
+        let inside = root.plugin(RegisteringPart {
+            table: table.clone(),
+            registered: registered.clone(),
+        });
+        (&inside).await.unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while deliveries.lock().unwrap().len() < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the change was not delivered"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let deliveries = deliveries.lock().unwrap();
+        assert!(!deliveries[0].contains("two"), "{deliveries:?}");
+        assert!(deliveries[1].contains("two"), "{deliveries:?}");
+        drop(deliveries);
+        inside.shutdown().await.unwrap();
+        part.shutdown().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        root.shutdown().await.unwrap();
+    }
+
+    /// A part that observes the guide for `main` and keeps each composition it
+    /// receives.
+    struct ObservingPart {
+        table: Arc<GuideEntries>,
+        deliveries: Arc<Mutex<Vec<String>>>,
+    }
+    impl rutis::Plugin for ObservingPart {
+        type Deps = ();
+        fn name(&self) -> &str {
+            "TestGuideObserver"
+        }
+        async fn apply(&self, ctx: &Ctx, (): Self::Deps) -> rutis::Result {
+            let deliveries = self.deliveries.clone();
+            let cancel = ctx.cancellation_token();
+            let table = self.table.clone();
+            let observing = tokio::spawn(async move {
+                let callback = move |system: SystemPrompt| {
+                    let deliveries = deliveries.clone();
+                    Box::pin(async move {
+                        deliveries.lock().unwrap().push(match system {
+                            SystemPrompt::Text(text) => text,
+                            SystemPrompt::Parts(parts) => format!("{parts:?}"),
+                        });
+                        Ok(())
+                    })
+                };
+                let observing = table.observe(
+                    GuideComposeRequest {
+                        branch: "main".into(),
+                        base: None,
+                    },
+                    callback,
+                );
+                tokio::select! {
+                    _ = cancel.cancelled() => {}
+                    _ = observing => {}
+                }
+            });
+            ctx.effect(move || async move {
+                observing.abort();
+                let _ = observing.await;
+                Ok(())
+            })?;
+            Ok(())
+        }
+    }
+
+    /// A part that registers one more Session entry.
+    struct RegisteringPart {
+        table: Arc<GuideEntries>,
+        registered: Arc<Mutex<Option<()>>>,
+    }
+    impl rutis::Plugin for RegisteringPart {
+        type Deps = ();
+        fn name(&self) -> &str {
+            "TestGuideRegistrar"
+        }
+        async fn apply(&self, ctx: &Ctx, (): Self::Deps) -> rutis::Result {
+            self.table
+                .register(ctx, GuideScope::Session, entry("dim-two", "two"))
+                .map_err(|error| rutis::Error::msg(error.to_string()))?;
+            *self.registered.lock().unwrap() = Some(());
+            Ok(())
+        }
     }
 }
