@@ -12,56 +12,6 @@ pub struct InputSnapshot {
     /// yet. An input addressed to a handover is never counted.
     pub queued: usize,
 }
-/// Output of the running model request not yet written to the Timeline.
-/// It is display state of one invocation, never rebuilt from events (agent-029).
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ModelProgress {
-    pub turn_id: Option<String>,
-    pub request_id: Option<String>,
-    /// Stable identity of the open text block, when one is being produced.
-    pub text_part_id: Option<String>,
-    /// Stable identity of the open thinking block, when one is being produced.
-    pub thinking_part_id: Option<String>,
-    /// Unix milliseconds at which the open thinking block started; present
-    /// while `thinking_part_id` names it.
-    pub thinking_started_at: Option<u64>,
-    /// Text of this request not yet published as `step/text`: committed
-    /// and unpublished, then received and not yet committed.
-    pub text: String,
-    /// Unicode scalar values of this request's `step/text` deltas, in
-    /// sequence order, that precede `text`.
-    pub text_offset: u64,
-    /// Thinking of this request not yet published as `step/thinking`:
-    /// committed blocks, then the block in progress.
-    pub thinking: String,
-    /// Unicode scalar values of this request's `step/thinking` deltas, in
-    /// sequence order, that precede `thinking`.
-    pub thinking_offset: u64,
-    /// Started calls whose arguments are not complete, in start order.
-    pub tools: Vec<ToolProgress>,
-    /// The retry this request is waiting to make, while it sleeps.
-    pub retry: Option<RetryProgress>,
-}
-/// A retry a request is waiting for, shown while it sleeps.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RetryProgress {
-    /// The attempt about to run, at least 2.
-    pub attempt: u8,
-    /// The total cap on attempts.
-    pub max_attempts: u8,
-    /// Unix milliseconds at which the attempt starts.
-    pub retry_at_ms: u64,
-    pub kind: ModelFailureKind,
-    /// The failure's bounded reason.
-    pub reason: Option<String>,
-}
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ToolProgress {
-    pub call_id: String,
-    pub name: String,
-    /// Raw argument text received so far.
-    pub arguments: String,
-}
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum LoopPhase {

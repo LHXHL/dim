@@ -121,6 +121,8 @@ fn register_names_in(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
         BRANCH_GROUP,
     );
     register::<context_usage::ContextUsage>(catalog, branch);
+    register::<model_provider::ModelProvider>(catalog, branch);
+    catalog.register_shared_instance("modelProvider", BRANCH_GROUP);
     register::<context_preparation::ConfigurationPublisher>(catalog, branch);
     register::<tool_executor::ToolExecutor>(catalog, branch);
     register::<tool_binding::ToolBinding>(catalog, branch);
@@ -172,5 +174,6 @@ impl PublicService for tool_registry::ToolSourcesView {}
 impl PublicService for methods::SessionMethods {}
 impl PublicService for agent_loop::AgentLoop {}
 impl PublicService for context_preparation::ContextPreparation {}
+impl PublicService for model_provider::ModelProvider {}
 
 pub mod session_files;

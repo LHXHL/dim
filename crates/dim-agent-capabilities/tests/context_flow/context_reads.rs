@@ -1,4 +1,5 @@
 use super::*;
+use dim_agent_capabilities::model_provider::{ModelProgress, ModelProvider};
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_runtime::TimelineQueryScope;
 use dim_agent_runtime::testing::{chain_events, timeline_events};
@@ -2659,7 +2660,10 @@ async fn progress_keeps_committed_output_until_it_is_published() {
             .create_session(SessionConfig::default(), Default::default())
             .await
             .unwrap();
-        let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+        let mut progress = session
+            .service::<dim_agent_capabilities::model_provider::ModelProvider>("main")
+            .unwrap()
+            .observe();
         session
             .submit("go".into(), InputMode::Queue, "main")
             .await

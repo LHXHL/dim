@@ -5,11 +5,12 @@ use super::*;
 use crate::session_tree::ended_head;
 use crate::session_tree::lines;
 use crate::tree_protocol as wire;
+use dim_agent_capabilities::model_provider::{ModelProgress, ModelProvider};
 use dim_agent_capabilities::prompt_state::PromptSnapshot;
 use dim_agent_capabilities::session_broadcast::{
     SessionBroadcast, SessionBroadcastEvent, session_channel,
 };
-use dim_agent_runtime::{BranchStatus, ModelProgress};
+use dim_agent_runtime::BranchStatus;
 use dim_agent_types::{AgentEvent, EventKind, ROOT_BRANCH_ID};
 use futures_util::{StreamExt, future::BoxFuture as Pending, stream::FuturesUnordered};
 use rutis::Disposer;
@@ -103,7 +104,10 @@ impl Progress {
         generation: u64,
         branch: String,
     ) -> bool {
-        let current = session.on::<ModelProgress>(&branch).ok().flatten();
+        let current = session
+            .service::<ModelProvider>(&branch)
+            .ok()
+            .map(|provider| provider.observe());
         let followed = self.cells.entry(branch.clone()).or_default();
         let Some(mut receiver) = current else {
             *followed = None;

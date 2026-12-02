@@ -1,7 +1,9 @@
-use crate::{host::*, steer::REPLACED_BY_STEER};
-use dim_agent_runtime::{
-    ModelProgress, RetryProgress, StateCell, Timeline, ToolProgress, core::unix_millis,
+use crate::{
+    host::*,
+    model_provider::{ModelProgress, RetryProgress, ToolProgress},
+    steer::REPLACED_BY_STEER,
 };
+use dim_agent_runtime::{StateCell, Timeline, core::unix_millis};
 use dim_agent_types::*;
 use futures_util::StreamExt;
 use std::{

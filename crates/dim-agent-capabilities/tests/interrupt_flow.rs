@@ -1,3 +1,4 @@
+use dim_agent_capabilities::model_provider::{ModelProgress, ModelProvider};
 use dim_agent_capabilities::{
     adapters::{DefaultPrepareModelPlugin, EchoModel, MockTools},
     context_preparation::ContextPreparation,
@@ -165,7 +166,6 @@ struct Extension {
     barrier: Arc<ExtensionBarrier>,
     dispatcher: Key<Dispatcher>,
     context_preparation: Key<ContextPreparation>,
-    model_progress: Key<StateCell<ModelProgress>>,
     tool_executor: Key<ToolExecutor>,
 }
 impl Extension {
@@ -175,7 +175,6 @@ impl Extension {
             dispatcher: names.key()?,
             context_preparation: rutis::host::Key::of()
                 .instance(names.instance(dim_agent_runtime::BRANCH_GROUP).unwrap()),
-            model_progress: names.state_cell()?,
             tool_executor: names.key()?,
         })
     }
@@ -188,7 +187,6 @@ impl DynPlugin for Extension {
         vec![
             self.dispatcher.erase(),
             self.context_preparation.erase(),
-            self.model_progress.erase(),
             self.tool_executor.erase(),
         ]
     }
@@ -933,11 +931,17 @@ async fn a_stop_during_output_keeps_its_text_and_closes_every_started_call() {
     ] {
         chunks.send(chunk).unwrap();
     }
-    let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+    let mut progress = session
+        .service::<dim_agent_capabilities::model_provider::ModelProvider>("main")
+        .unwrap()
+        .observe();
     soon(progress.wait_for(|progress| progress.text == "tail"))
         .await
         .unwrap();
-    let shown = session.get::<ModelProgress>("main").unwrap().unwrap();
+    let shown = session
+        .service::<dim_agent_capabilities::model_provider::ModelProvider>("main")
+        .unwrap()
+        .progress();
     assert_eq!(shown.thinking, "half a thought");
     assert_eq!(
         shown.tools,
@@ -953,7 +957,10 @@ async fn a_stop_during_output_keeps_its_text_and_closes_every_started_call() {
     drop(chunks);
     soon(stop).await.unwrap().unwrap();
     assert_eq!(
-        session.get::<ModelProgress>("main").unwrap().unwrap(),
+        session
+            .service::<dim_agent_capabilities::model_provider::ModelProvider>("main")
+            .unwrap()
+            .progress(),
         ModelProgress::default()
     );
     let events = chain_events(&session, "main", ..).await.unwrap();
@@ -1174,7 +1181,10 @@ async fn a_replaced_request_commits_no_output_its_host_still_streams() {
         1
     );
     assert_eq!(
-        session.get::<ModelProgress>("main").unwrap().unwrap(),
+        session
+            .service::<dim_agent_capabilities::model_provider::ModelProvider>("main")
+            .unwrap()
+            .progress(),
         ModelProgress::default()
     );
     soon(agent.close()).await.unwrap();

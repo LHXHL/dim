@@ -71,9 +71,12 @@ Waiting is cancellable and owner shutdown releases the waiters.
 
 ## Events and lifetime
 
-ModelProvider is the private owner of its execution state, tasks and subscriptions;
-it publishes `StateCell<ModelProgress>` for observation, not its implementation object.
-Calls and interruption enter through the Timeline facts below.
+ModelProvider is the private owner of its execution state, tasks and subscriptions.
+Its face is `modelProvider` with two operations: `progress` answers the value
+`ModelProgress` and `observe` hands a same-process caller its subscription; the
+owner's cell stays inside the owner, and a routed call refuses `observe` because
+it would carry a subscription. Calls and interruption enter through the Timeline
+facts below.
 
 Consumes `model/call`, `stop/interrupt`, `step/model-start`, `input/applied`,
 `turn/start`, `turn/end`. Produces `step/text`, `step/thinking`,

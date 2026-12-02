@@ -1,3 +1,4 @@
+use dim_agent_capabilities::model_provider::{ModelProgress, ModelProvider};
 use dim_agent_capabilities::{
     adapters::{DefaultPrepareModelPlugin, EchoModel, MockTools},
     agent_loop::AgentLoop,
@@ -2829,15 +2830,18 @@ async fn a_running_retry_is_progress_and_clears_when_the_attempt_starts() {
         .submit("retry progress".into(), InputMode::Queue, "main")
         .await
         .unwrap();
-    let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+    let mut progress = session
+        .service::<dim_agent_capabilities::model_provider::ModelProvider>("main")
+        .unwrap()
+        .observe();
     progress
         .wait_for(|progress| progress.retry.is_some())
         .await
         .unwrap();
     let retry = session
-        .get::<ModelProgress>("main")
+        .service::<dim_agent_capabilities::model_provider::ModelProvider>("main")
         .unwrap()
-        .unwrap()
+        .progress()
         .retry
         .expect("a retry while sleeping");
     assert_eq!((retry.attempt, retry.max_attempts), (2, 8));
@@ -2859,9 +2863,9 @@ async fn a_running_retry_is_progress_and_clears_when_the_attempt_starts() {
     session.idle("main").await.unwrap();
     assert!(
         session
-            .get::<ModelProgress>("main")
+            .service::<dim_agent_capabilities::model_provider::ModelProvider>("main")
             .unwrap()
-            .unwrap()
+            .progress()
             .retry
             .is_none()
     );
@@ -2873,7 +2877,10 @@ async fn a_running_retry_is_progress_and_clears_when_the_attempt_starts() {
         .submit("cancelled retry".into(), InputMode::Queue, "main")
         .await
         .unwrap();
-    let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+    let mut progress = session
+        .service::<dim_agent_capabilities::model_provider::ModelProvider>("main")
+        .unwrap()
+        .observe();
     progress
         .wait_for(|progress| progress.retry.is_some())
         .await
@@ -2882,9 +2889,9 @@ async fn a_running_retry_is_progress_and_clears_when_the_attempt_starts() {
     session.idle("main").await.unwrap();
     assert!(
         session
-            .get::<ModelProgress>("main")
+            .service::<dim_agent_capabilities::model_provider::ModelProvider>("main")
             .unwrap()
-            .unwrap()
+            .progress()
             .retry
             .is_none()
     );
@@ -3112,7 +3119,10 @@ async fn model_output_is_committed_per_block_and_shown_as_progress_until_then() 
             .submit("go".into(), InputMode::Queue, "main")
             .await
             .unwrap();
-        let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+        let mut progress = session
+            .service::<dim_agent_capabilities::model_provider::ModelProvider>("main")
+            .unwrap()
+            .observe();
         let outputs = |events: &[Arc<AgentEvent>]| -> Vec<String> {
             events
                 .iter()
@@ -3141,7 +3151,10 @@ async fn model_output_is_committed_per_block_and_shown_as_progress_until_then() 
             .wait_for(|progress| progress.thinking == "deep thought")
             .await
             .unwrap();
-        let open = session.get::<ModelProgress>("main").unwrap().unwrap();
+        let open = session
+            .service::<dim_agent_capabilities::model_provider::ModelProvider>("main")
+            .unwrap()
+            .progress();
         let thinking_part = open
             .thinking_part_id
             .clone()
@@ -3159,7 +3172,10 @@ async fn model_output_is_committed_per_block_and_shown_as_progress_until_then() 
             .wait_for(|progress| progress.text == "Hello" && progress.thinking.is_empty())
             .await
             .unwrap();
-        let shown = session.get::<ModelProgress>("main").unwrap().unwrap();
+        let shown = session
+            .service::<dim_agent_capabilities::model_provider::ModelProvider>("main")
+            .unwrap()
+            .progress();
         assert_eq!((shown.text_offset, shown.thinking_offset), (0, 12));
         let first_text_part = shown.text_part_id.clone().expect("first text part id");
         assert!(shown.thinking_part_id.is_none());
@@ -3207,7 +3223,10 @@ async fn model_output_is_committed_per_block_and_shown_as_progress_until_then() 
                 "start:call"
             ]
         );
-        let shown = session.get::<ModelProgress>("main").unwrap().unwrap();
+        let shown = session
+            .service::<dim_agent_capabilities::model_provider::ModelProvider>("main")
+            .unwrap()
+            .progress();
         assert_eq!((shown.text_offset, shown.thinking_offset), (9005, 12));
         assert!(shown.thinking_started_at.is_none());
         send(vec![
@@ -3261,7 +3280,10 @@ async fn model_output_is_committed_per_block_and_shown_as_progress_until_then() 
             "only the first event carries the block id"
         );
         assert_eq!(
-            session.get::<ModelProgress>("main").unwrap().unwrap(),
+            session
+                .service::<dim_agent_capabilities::model_provider::ModelProvider>("main")
+                .unwrap()
+                .progress(),
             ModelProgress::default()
         );
         agent.close().await.unwrap();
@@ -3292,7 +3314,10 @@ async fn a_thinking_block_keeps_its_start_in_progress_and_history() {
             .submit("go".into(), InputMode::Queue, "main")
             .await
             .unwrap();
-        let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+        let mut progress = session
+            .service::<dim_agent_capabilities::model_provider::ModelProvider>("main")
+            .unwrap()
+            .observe();
         let send = |list: Vec<ModelChunk>| {
             for chunk in list {
                 chunks.send(chunk).unwrap();
@@ -3308,7 +3333,10 @@ async fn a_thinking_block_keeps_its_start_in_progress_and_history() {
             .wait_for(|progress| progress.thinking == "first")
             .await
             .unwrap();
-        let open = session.get::<ModelProgress>("main").unwrap().unwrap();
+        let open = session
+            .service::<dim_agent_capabilities::model_provider::ModelProvider>("main")
+            .unwrap()
+            .progress();
         let part_id = open
             .thinking_part_id
             .clone()
@@ -3321,7 +3349,10 @@ async fn a_thinking_block_keeps_its_start_in_progress_and_history() {
             .wait_for(|progress| progress.thinking == "first second")
             .await
             .unwrap();
-        let open = session.get::<ModelProgress>("main").unwrap().unwrap();
+        let open = session
+            .service::<dim_agent_capabilities::model_provider::ModelProvider>("main")
+            .unwrap()
+            .progress();
         assert_eq!(open.thinking_part_id.as_deref(), Some(part_id.as_str()));
         assert_eq!(open.thinking_started_at, Some(started_at));
 
@@ -3333,7 +3364,10 @@ async fn a_thinking_block_keeps_its_start_in_progress_and_history() {
             .wait_for(|progress| progress.thinking_offset == 12 && progress.thinking.is_empty())
             .await
             .unwrap();
-        let open = session.get::<ModelProgress>("main").unwrap().unwrap();
+        let open = session
+            .service::<dim_agent_capabilities::model_provider::ModelProvider>("main")
+            .unwrap()
+            .progress();
         assert_eq!(
             open.thinking_part_id.as_deref(),
             Some(part_id.as_str()),
@@ -3346,7 +3380,10 @@ async fn a_thinking_block_keeps_its_start_in_progress_and_history() {
             .wait_for(|progress| progress.text == "answer")
             .await
             .unwrap();
-        let open = session.get::<ModelProgress>("main").unwrap().unwrap();
+        let open = session
+            .service::<dim_agent_capabilities::model_provider::ModelProvider>("main")
+            .unwrap()
+            .progress();
         assert_eq!(open.thinking_started_at, None);
 
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -3355,7 +3392,10 @@ async fn a_thinking_block_keeps_its_start_in_progress_and_history() {
             .wait_for(|progress| progress.thinking == "again")
             .await
             .unwrap();
-        let next = session.get::<ModelProgress>("main").unwrap().unwrap();
+        let next = session
+            .service::<dim_agent_capabilities::model_provider::ModelProvider>("main")
+            .unwrap()
+            .progress();
         let next_part_id = next.thinking_part_id.clone().expect("next part id");
         let next_started_at = next.thinking_started_at.expect("next start");
         assert_ne!(next_part_id, part_id);
@@ -3377,7 +3417,10 @@ async fn a_thinking_block_keeps_its_start_in_progress_and_history() {
             .wait_for(|progress| progress.tools.iter().any(|tool| tool.call_id == "call"))
             .await
             .unwrap();
-        let shown = session.get::<ModelProgress>("main").unwrap().unwrap();
+        let shown = session
+            .service::<dim_agent_capabilities::model_provider::ModelProvider>("main")
+            .unwrap()
+            .progress();
         assert!(
             shown.thinking_part_id.is_none(),
             "a tool start ends the thought"
@@ -3452,7 +3495,10 @@ async fn end_markers_do_not_split_adjacent_blocks() {
             .submit("go".into(), InputMode::Queue, "main")
             .await
             .unwrap();
-        let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+        let mut progress = session
+            .service::<dim_agent_capabilities::model_provider::ModelProvider>("main")
+            .unwrap()
+            .observe();
         let send = |list: Vec<ModelChunk>| {
             for chunk in list {
                 chunks.send(chunk).unwrap();
@@ -3469,9 +3515,9 @@ async fn end_markers_do_not_split_adjacent_blocks() {
             .await
             .unwrap();
         let thinking_id = session
-            .get::<ModelProgress>("main")
+            .service::<dim_agent_capabilities::model_provider::ModelProvider>("main")
             .unwrap()
-            .unwrap()
+            .progress()
             .thinking_part_id
             .expect("open thinking part id");
         send(vec![
@@ -3498,9 +3544,9 @@ async fn end_markers_do_not_split_adjacent_blocks() {
             .await
             .unwrap();
         let text_id = session
-            .get::<ModelProgress>("main")
+            .service::<dim_agent_capabilities::model_provider::ModelProvider>("main")
             .unwrap()
-            .unwrap()
+            .progress()
             .text_part_id
             .expect("open text part id");
         send(vec![ModelChunk::TextEnd, ModelChunk::Text("b".into())]);
@@ -3574,7 +3620,10 @@ async fn buffered_text_is_committed_once_a_second_old() {
             .submit("go".into(), InputMode::Queue, "main")
             .await
             .unwrap();
-        let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+        let mut progress = session
+            .service::<dim_agent_capabilities::model_provider::ModelProvider>("main")
+            .unwrap()
+            .observe();
         let texts = async || -> Vec<String> {
             chain_events(&session, "main", ..)
                 .await

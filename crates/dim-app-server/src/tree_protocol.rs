@@ -1,8 +1,7 @@
 //! Product events and display items; positions are branch sequences.
+use dim_agent_capabilities::model_provider::ModelProgress;
 use dim_agent_capabilities::session_broadcast::SessionNotice;
-use dim_agent_runtime::{
-    BranchDirectoryEntry, BranchDirectoryState, BranchStatus, ModelProgress, TimelineInfo,
-};
+use dim_agent_runtime::{BranchDirectoryEntry, BranchDirectoryState, BranchStatus, TimelineInfo};
 use dim_agent_types::{
     AgentEvent, ApprovalCallData, ApprovalDecision, BranchSource, EventKind, ModelFailureKind,
 };

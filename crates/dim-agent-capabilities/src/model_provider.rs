@@ -12,9 +12,9 @@ use crate::{
     steer::{REPLACED_BY_STEER, SteerMark},
 };
 use dim_agent_runtime::{
-    AgentError, BranchLifecycle, CAPABILITY_RELOADING, Dispatcher, ModelProgress, Names,
-    QueryComparison, QueryFilter, QueryOperand, QueryOutput, QueryPage, QueryPick, QuerySelect,
-    QuerySpec, QueryValue, StateCell, Timeline, TimelineQuery, TimelineQueryScope,
+    AgentError, BranchLifecycle, CAPABILITY_RELOADING, Dispatcher, Names, QueryComparison,
+    QueryFilter, QueryOperand, QueryOutput, QueryPage, QueryPick, QuerySelect, QuerySpec,
+    QueryValue, StateCell, Timeline, TimelineQuery, TimelineQueryScope,
 };
 use dim_agent_types::*;
 use futures_util::FutureExt;
@@ -26,6 +26,7 @@ use std::{
     panic::AssertUnwindSafe,
     sync::{Arc, Mutex},
 };
+use tokio::sync::watch;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 /// The running request.
@@ -86,6 +87,59 @@ struct Terminal<'a> {
     shown_thinking_part_id: Option<String>,
 }
 
+/// Output of the running model request not yet written to the Timeline.
+/// It is display state of one invocation, never rebuilt from events (agent-029).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModelProgress {
+    pub turn_id: Option<String>,
+    pub request_id: Option<String>,
+    /// Stable identity of the open text block, when one is being produced.
+    pub text_part_id: Option<String>,
+    /// Stable identity of the open thinking block, when one is being produced.
+    pub thinking_part_id: Option<String>,
+    /// Unix milliseconds at which the open thinking block started; present
+    /// while `thinking_part_id` names it.
+    pub thinking_started_at: Option<u64>,
+    /// Text of this request not yet published as `step/text`: committed
+    /// and unpublished, then received and not yet committed.
+    pub text: String,
+    /// Unicode scalar values of this request's `step/text` deltas, in
+    /// sequence order, that precede `text`.
+    pub text_offset: u64,
+    /// Thinking of this request not yet published as `step/thinking`:
+    /// committed blocks, then the block in progress.
+    pub thinking: String,
+    /// Unicode scalar values of this request's `step/thinking` deltas, in
+    /// sequence order, that precede `thinking`.
+    pub thinking_offset: u64,
+    /// Started calls whose arguments are not complete, in start order.
+    pub tools: Vec<ToolProgress>,
+    /// The retry this request is waiting to make, while it sleeps.
+    pub retry: Option<RetryProgress>,
+}
+/// A retry a request is waiting for, shown while it sleeps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetryProgress {
+    /// The attempt about to run, at least 2.
+    pub attempt: u8,
+    /// The total cap on attempts.
+    pub max_attempts: u8,
+    /// Unix milliseconds at which the attempt starts.
+    pub retry_at_ms: u64,
+    pub kind: ModelFailureKind,
+    /// The failure's bounded reason.
+    pub reason: Option<String>,
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolProgress {
+    pub call_id: String,
+    pub name: String,
+    /// Raw argument text received so far.
+    pub arguments: String,
+}
+/// The branch's model output not yet written to the Timeline, as the owner's
+/// data: display state of one invocation, never rebuilt from events
+/// (agent-029). `modelProvider.progress` answers it and `observe` follows it.
 struct ModelProvider {
     state: Mutex<ModelState>,
     tasks: TaskTracker,
@@ -611,8 +665,29 @@ impl ModelProvider {
     }
 }
 
+#[rutis::service]
+impl ModelProvider {
+    /// Writes the progress a test's own model call would, without publishing
+    /// the owner's cell.
+    #[cfg(feature = "testing")]
+    #[service(skip)]
+    pub fn set_progress(&self, progress: ModelProgress) {
+        self.progress.set(progress);
+    }
+    /// The request's output not yet written to the Timeline, as data.
+    pub fn progress(&self) -> ModelProgress {
+        self.progress.get()
+    }
+    /// Reports the current progress and every later one to a same-process
+    /// caller, until its receiver is dropped. A routed call refuses it: the
+    /// caller would have to hand back a subscription.
+    pub fn observe(&self) -> watch::Receiver<ModelProgress> {
+        self.progress.subscribe()
+    }
+}
+
 pub struct ModelProviderPlugin {
-    progress: Key<StateCell<ModelProgress>>,
+    service: Key<ModelProvider>,
     timeline: Key<Timeline>,
     dispatcher: Key<Dispatcher>,
     context: Key<ContextPreparation>,
@@ -636,7 +711,7 @@ impl ModelProviderPlugin {
     }
     fn with(names: &Names<'_>, resolves: bool) -> rutis::Result<Self> {
         Ok(Self {
-            progress: names.state_cell()?,
+            service: names.key()?,
             timeline: names.key()?,
             dispatcher: names.key()?,
             context: rutis::host::Key::of()
@@ -825,7 +900,7 @@ impl DynPlugin for ModelProviderPlugin {
                     }),
                 )
                 .await?;
-            ctx.provide_at(self.progress.clone(), service.progress.clone())?;
+            ctx.provide_at(self.service.clone(), service.clone())?;
             Ok(Effect::Done)
         })
     }
