@@ -122,7 +122,7 @@ export function SessionDirectory({ workspaces, members, openMember, active, phas
       {error && <p className="rw-error" role="alert">{error}</p>}
       {loaded && visible.length === 0 && <p className="rw-directory-empty">{translate(search || runningOnly ? "sidebar.noMatches" : "sidebar.noWorkspaces")}</p>}
       {visible.map(({ workspace, rows }) => <SessionGroup key={workspace.cwd} workspace={workspace} rows={rows} active={active}
-        searching={search !== ""} phase={phase} {...branchProps} openMember={openMember}
+        filtered={search !== "" || runningOnly} phase={phase} {...branchProps} openMember={openMember}
         select={select} newSession={newSession} archiveSession={archiveSession} />)}
     </nav>
     <footer className="rw-directory-footer">
@@ -139,11 +139,11 @@ export function SessionDirectory({ workspaces, members, openMember, active, phas
 const initialRows = 5
 const additionalRows = 20
 
-function SessionGroup({ workspace, rows, active, searching, phase, expandedSessions, toggleSession, retryBranches, activeBranch, openBranch, createBranch, branchErrors, openMember, select, newSession, archiveSession }: DirectoryBranches & {
+function SessionGroup({ workspace, rows, active, filtered, phase, expandedSessions, toggleSession, retryBranches, activeBranch, openBranch, createBranch, branchErrors, openMember, select, newSession, archiveSession }: DirectoryBranches & {
   workspace: Workspace
   rows: DirectoryRow[]
   active: string | undefined
-  searching: boolean
+  filtered: boolean
   phase: ConnectionPhase
   openMember: SessionDirectoryProps["openMember"]
   select: (id: string) => void
@@ -153,14 +153,14 @@ function SessionGroup({ workspace, rows, active, searching, phase, expandedSessi
   const expanded = useStoreValue(useCallback(() => ui.isWorkspaceExpanded(workspace.cwd), [workspace.cwd]))
   const [limit, setLimit] = useState(initialRows)
   const listId = useId()
-  const open = searching || expanded
-  const visible = searching ? rows : rows.slice(0, limit)
+  const open = filtered || expanded
+  const visible = filtered ? rows : rows.slice(0, limit)
   const hasMore = visible.length < rows.length
   const activeWork = !open && rows.some(({ session, members, branches }) => session.running || members.some((member) => member.running) || branches.some((line) => line.state.kind === "working"))
   return <section className="rw-directory-group" aria-label={workspace.name}>
     <div className="rw-group-heading">
-      <button className="rw-group-toggle" type="button" aria-expanded={open} aria-controls={listId} aria-disabled={searching || undefined} title={workspace.cwd}
-        onClick={() => { if (!searching) ui.toggleWorkspace(workspace.cwd) }}>
+      <button className="rw-group-toggle" type="button" aria-expanded={open} aria-controls={listId} aria-disabled={filtered || undefined} title={workspace.cwd}
+        onClick={() => { if (!filtered) ui.toggleWorkspace(workspace.cwd) }}>
         <ChevronRight className="rw-group-chevron" size={14} aria-hidden="true" />
         <Folder size={14} aria-hidden="true" />
         <span>{workspace.name}</span>
@@ -178,13 +178,10 @@ function SessionGroup({ workspace, rows, active, searching, phase, expandedSessi
           const title = titleFor(session)
           const preview = session.preview === title ? undefined : session.preview
           const sessionId = session.sessionId
-          const childrenOpen = searching || expandedSessions.has(sessionId)
-          const canExpand = branches.length > 0 || members.length > 0 || (!searching && directory === undefined)
+          const childrenOpen = filtered || expandedSessions.has(sessionId)
+          const canExpand = branches.length > 0 || members.length > 0 || (!filtered && directory === undefined)
           const discoveryError = directory === undefined ? branchErrors.get(sessionId) : undefined
-          const root = directory?.lines.find(({ id }) => id === ROOT_BRANCH_ID)
-          const rootMenu = root && directory && <BranchActions sessionId={sessionId} line={root} lines={directory.lines}
-            defaultBranchId={directory.defaultBranchId} connected={phase === "connected"} useDefault={() => select(sessionId)}
-            refresh={() => retryBranches(sessionId)} create={createBranch(sessionId, directory.defaultBranchId)} />
+          const defaultLine = directory?.lines.find(({ id }) => id === directory.defaultBranchId)
           return <li key={session.sessionId}>
             <div className="rw-directory-row-main">
               <button className="rw-directory-session" type="button" aria-label={title} aria-description={session.running ? "Running" : undefined}
@@ -193,21 +190,23 @@ function SessionGroup({ workspace, rows, active, searching, phase, expandedSessi
                 <span className="rw-session-copy"><span>{title}</span>{preview && <small>{preview}</small>}</span>
                 {session.running && <span className="rw-live" aria-hidden="true" />}
               </button>
-              {(canExpand || !session.running || rootMenu) && <div className="rw-directory-row-actions">
-                {rootMenu}
+              <div className="rw-directory-row-actions">
+                {defaultLine && directory && <BranchActions sessionId={sessionId} line={defaultLine} lines={directory.lines}
+                  defaultBranchId={directory.defaultBranchId} connected={phase === "connected"} useDefault={() => select(sessionId)}
+                  refresh={() => retryBranches(sessionId)} create={createBranch(sessionId, defaultLine.id)} />}
                 {!session.running && <button type="button" className="rw-sidebar-icon rw-directory-row-action"
                   aria-label={translate("sidebar.archiveSession", { name: title })} onClick={() => archiveSession(session.sessionId)}><Archive size={14} aria-hidden="true" /></button>}
                 {canExpand && <button type="button" className="rw-sidebar-icon rw-member-toggle"
-                  aria-label={`Branches and members for ${title}`} aria-expanded={childrenOpen} disabled={searching || (phase !== "connected" && !directory && !members.length)}
+                  aria-label={`Branches and members for ${title}`} aria-expanded={childrenOpen} disabled={filtered || (phase !== "connected" && !directory && !members.length)}
                   aria-controls={`${listId}-children-${sessionId}`} onClick={() => toggleSession(sessionId)}>
                   <ChevronRight size={14} aria-hidden="true" />
                 </button>}
-              </div>}
+              </div>
             </div>
             {canExpand && <ul className="rw-member-list" id={`${listId}-children-${sessionId}`} hidden={!childrenOpen}>
               {directory && branches.map((line) => {
                 const isRoot = line.id === ROOT_BRANCH_ID
-                const name = isRoot ? branchStates.main : line.purpose || line.id
+                const name = isRoot ? translate("lines.rootBranch") : line.purpose || line.id
                 return <li key={line.id} className="rw-branch-row" style={{ marginInlineStart: `${Math.max(0, Math.min(line.depth - 1, 3)) * .65}rem` }}>
                   <button type="button" className="rw-directory-session rw-directory-member" aria-label={name}
                     aria-current={active === sessionId && activeBranch === line.id ? "page" : undefined}
@@ -216,11 +215,11 @@ function SessionGroup({ workspace, rows, active, searching, phase, expandedSessi
                     <span className="rw-session-copy"><span>{name}</span>{!isRoot && <small>{line.id === directory.defaultBranchId ? "Current conversation" : branchStates[line.state.kind]}</small>}</span>
                     {line.state.kind === "working" && <span className="rw-live" aria-hidden="true" />}
                   </button>
-                  {!isRoot && <BranchActions sessionId={sessionId} line={line} lines={directory.lines} defaultBranchId={directory.defaultBranchId}
+                  {line.id !== directory.defaultBranchId && <BranchActions sessionId={sessionId} line={line} lines={directory.lines} defaultBranchId={directory.defaultBranchId}
                     connected={phase === "connected"} useDefault={() => select(sessionId)} refresh={() => retryBranches(sessionId)} create={createBranch(sessionId, line.id)} />}
                 </li>
               })}
-              {!searching && directory === undefined && <li className="rw-branch-discovery">
+              {!filtered && directory === undefined && <li className="rw-branch-discovery">
                 {discoveryError ? <><small role="alert">{discoveryError}</small><button type="button" onClick={() => retryBranches(sessionId)}>Retry</button></>
                   : <small role="status">{phase === "connected" ? "Loading branches…" : "Waiting for connection…"}</small>}
               </li>}
@@ -238,7 +237,7 @@ function SessionGroup({ workspace, rows, active, searching, phase, expandedSessi
             </ul>}
           </li>
         })}
-        {!searching && rows.length > initialRows && <li>
+        {!filtered && rows.length > initialRows && <li>
           <button type="button" className="rw-sidebar-action rw-directory-more"
             onClick={() => setLimit(hasMore ? limit + additionalRows : initialRows)}>{translate(hasMore ? "sidebar.showMore" : "sidebar.showLess")}</button>
         </li>}

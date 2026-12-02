@@ -557,7 +557,9 @@ function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDire
   const panel = extension?.panels.find(({ id }) => id === selected?.panelId)
   const center = branch ?? view?.defaultBranchId ?? ROOT_BRANCH_ID
   const centerExists = center === ROOT_BRANCH_ID || center === view?.defaultBranchId || view?.lines.some(({ id }) => id === center)
-  const centerName = center === ROOT_BRANCH_ID ? undefined : view?.lines.find(({ id }) => id === center)?.purpose || center
+  const centerName = center === ROOT_BRANCH_ID
+    ? view && view.defaultBranchId !== ROOT_BRANCH_ID ? translate("lines.rootBranch") : undefined
+    : view?.lines.find(({ id }) => id === center)?.purpose || center
   const conversations = new Set([ROOT_BRANCH_ID, ...visited])
   if (centerExists) conversations.add(center)
   useEffect(() => {
@@ -574,7 +576,7 @@ function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDire
       ? <>
           <div className="rw-conversation">
             <header className="rw-session-heading">
-              {centerName && <p className="rw-centered-line" title={centerName}><GitBranch size={15} /> <span>{centerName}</span></p>}
+              {centerName && <p className="rw-centered-line" title={centerName}><GitBranch size={15} aria-hidden="true" /> <span>{centerName}</span></p>}
               {(parent || readOnly || hasExtensions || hasDelegations) && <div className="rw-conversation-header rw-conversation-tools">
                 {parent && <ParentSessionLink {...parent} open={openSession} />}
                 {readOnly && <span className="rw-muted rw-member-readonly">{text("Read-only", "只读")}</span>}
@@ -595,9 +597,11 @@ function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDire
             </header>
             <div className="rw-conversation-slot" ref={setCenterSlot}>
               {!centerExists && <p className="rw-branch-unavailable">
-                {view.status === "failed" ? <>
-                  <span className="rw-error" role="alert">{view.error}</span>
-                  <button type="button" disabled={!connected} onClick={() => chat.retryCentre(id)}>{text("Retry loading line", "重试加载分支")}</button>
+                {view.retryingCentre || view.status === "failed" ? <>
+                  {view.error && <span className="rw-error" role="alert">{view.error}</span>}
+                  <button type="button" disabled={!connected || view.retryingCentre} onClick={() => chat.retryCentre(id)}>
+                    {translate(view.retryingCentre ? "lines.retrying" : "lines.retryLoading")}
+                  </button>
                 </> : view.status === "ready" ? <>
                   <span role="status">{text("This branch is unavailable.", "此分支不可用。")}</span>
                   <button type="button" onClick={() => openSession(id)}>{text("Return to conversation", "返回会话")}</button>
@@ -662,6 +666,8 @@ function BranchConversation({ session, branchId, active, sessionReadOnly, slot, 
   const loading = branch === undefined || branch.status === "loading"
   const centreFailed = loading && session.status === "failed"
   const failed = centreFailed || branch?.status === "failed"
+  const retryCentre = isDefault || centreFailed
+  const retrying = (isDefault || loading) && session.retryingCentre
   const state = session.lines.find((line) => line.id === branchId)?.state.kind
   const readOnly = state === "creation-failed" || state === "ending" || state?.startsWith("ended") === true
   const ready = connected && branch?.status === "ready"
@@ -670,13 +676,13 @@ function BranchConversation({ session, branchId, active, sessionReadOnly, slot, 
   const canBranch = canCompose && (branchId === ROOT_BRANCH_ID || branchId === session.defaultBranchId) && connection.supports("session.branch_create")
   const forkCut = branch?.lastTurnEnd
 
-  async function perform(selected: ConversationAction, prompt: string) {
+  async function perform(selected: ConversationAction, prompt: string, form: HTMLFormElement) {
     if (selected.kind === "branch") {
       openLine(await chat.createLine(session.sessionId, branchId, selected.cut, prompt))
     } else {
       const forked = await chat.fork(session.sessionId, selected.cut)
       void sessions.refresh()
-      openSession(forked)
+      if (form.isConnected) openSession(forked)
     }
     setAction(undefined)
   }
@@ -690,12 +696,12 @@ function BranchConversation({ session, branchId, active, sessionReadOnly, slot, 
       fork: ready && !sessionReadOnly && branchId === ROOT_BRANCH_ID && connection.supports("session.fork") ? (row) => setAction({ kind: "fork", cut: row.cut, text: row.text }) : undefined,
     }}
     loadEarlier={() => chat.loadEarlier(session.sessionId, branchId)}>
-    {loading && !failed && <p role="status">Loading conversation…</p>}
-    {failed && <>
-      <p className="rw-error" role="alert">{centreFailed ? session.error : branch?.error}</p>
-      <Button size="sm" variant="tertiary" isDisabled={!connected}
-        onPress={() => isDefault || centreFailed ? chat.retryCentre(session.sessionId) : chat.retryLine(session.sessionId, branchId)}>
-        Retry loading line
+    {loading && !failed && !retrying && <p role="status">Loading conversation…</p>}
+    {(failed || retrying) && <>
+      {failed && <p className="rw-error" role="alert">{centreFailed ? session.error : branch?.error}</p>}
+      <Button size="sm" variant="tertiary" isDisabled={!connected || retrying}
+        onPress={() => retryCentre ? chat.retryCentre(session.sessionId) : chat.retryLine(session.sessionId, branchId)}>
+        {translate(retrying ? "lines.retrying" : "lines.retryLoading")}
       </Button>
     </>}
     {!sessionReadOnly && <Composer ref={composer} session={session} branchId={branchId} connected={connected} readOnly={readOnly} actions={{
@@ -717,20 +723,20 @@ function BranchConversation({ session, branchId, active, sessionReadOnly, slot, 
 function ConversationActionDialog({ action, close, run }: {
   action: ConversationAction
   close: () => void
-  run: (action: ConversationAction, prompt: string) => Promise<void>
+  run: (action: ConversationAction, prompt: string, form: HTMLFormElement) => Promise<void>
 }) {
   const [prompt, setPrompt] = useState(action.kind === "branch" ? action.text : "")
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
   const branch = action.kind === "branch"
 
-  async function submit(event: FormEvent) {
+  async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (busy || (branch && !prompt.trim())) return
     setBusy(true)
     setError("")
     try {
-      await run(action, prompt.trim())
+      await run(action, prompt.trim(), event.currentTarget)
       action.onApply?.()
     } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
     finally { setBusy(false) }

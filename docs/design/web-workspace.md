@@ -986,8 +986,8 @@ becomes this subset. It reads one `session.summaries {includeClosed: true}` repl
 or page by it. The consequences are deliberate:
 
 - No paging: the archived set is bounded by what this browser hid, not by the store's size.
-- Search and the workspace filter run on the client over the resolved rows, as the sidebar's search does. Search folds
-  the workspace name, its path and the preview; the filter lists the archived workspaces, so a workspace whose
+- Search and the workspace filter run on the client over the resolved rows. Search matches the Session ID, title,
+  preview and workspace path; the filter lists the archived workspaces, so a workspace whose
   Sessions are all archived still appears here.
 - [`session.summaries`](appserver/session-catalog.md#33-sessionsummaries) applies no classification filter —
   `withInternal`, `withAcpSessions` and `withAutomationSessions` belong to `session.catalog` — so the page lists the

@@ -37,7 +37,7 @@ export function ArchiveSettings({ openSession }: { openSession: (id: string) => 
   if (cwd) workspaces.add(cwd)
   const search = query.trim().toLocaleLowerCase()
   const visible = archived.filter((row) => (cwd === "" || row.cwd === cwd)
-    && [row.title, row.preview, row.cwd].some((text) => text?.toLocaleLowerCase().includes(search)))
+    && [row.sessionId, row.title, row.preview, row.cwd].some((text) => text?.toLocaleLowerCase().includes(search)))
   const deletable = visible.filter((row) => !row.running)
   const missing = listingValid ? hidden.filter((id) => !rows.some((row) => row.sessionId === id)) : []
   const canDelete = listingValid && connected && connection.supports("session.delete")

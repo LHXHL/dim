@@ -59,6 +59,8 @@ test("filtered archive deletion confirms and deletes only visible, inactive cand
       select.dispatchEvent(new Event("change", { bubbles: true }))
     })
     expect(titles()).toEqual(["Match A", "Match B", "Match C", "Match running"])
+    await search("fIRst")
+    expect(titles()).toEqual(["Match A"])
     await search("no matches")
     expect(titles()).toEqual([])
     expect(bulk()).toBeUndefined()

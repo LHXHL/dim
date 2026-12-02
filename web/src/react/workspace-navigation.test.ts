@@ -12,12 +12,17 @@ vi.hoisted(() => vi.stubGlobal("matchMedia", () => ({ matches: false, addEventLi
 vi.mock("#workspace-store", () => import("./define-store"))
 vi.mock("#workspace-i18n", () => import("./i18n"))
 
+const scrollIntoView = HTMLElement.prototype.scrollIntoView
 beforeAll(() => {
   vi.stubGlobal("React", React)
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true)
   vi.stubGlobal("CSS", { escape: (value: string) => value })
+  HTMLElement.prototype.scrollIntoView = () => {}
 })
-afterAll(() => vi.unstubAllGlobals())
+afterAll(() => {
+  HTMLElement.prototype.scrollIntoView = scrollIntoView
+  vi.unstubAllGlobals()
+})
 
 function deferred() {
   let resolve!: (value: unknown) => void
@@ -407,7 +412,8 @@ test("a direct branch link shows initial loading and retries a failed branch dir
     expect(slot().querySelector('[role="alert"]')?.textContent).toBe("Branch directory unavailable")
     await act(async () => slot().querySelector("button")!.click())
     expect(branchReads).toBe(2)
-    expect(slot().textContent).toContain("Loading conversation…")
+    expect(slot().querySelector("button")?.textContent?.trim()).toBe("Retrying line…")
+    expect(slot().querySelector("button")?.disabled).toBe(true)
     await act(async () => retry.resolve({ defaultBranchId: "main", branches: [worker] }))
     await act(async () => new Promise(requestAnimationFrame))
     expect(slot().textContent).not.toContain("Loading conversation…")
@@ -418,6 +424,55 @@ test("a direct branch link shows initial loading and retries a failed branch dir
     await act(async () => root.unmount())
     host.remove()
     delete chat.views[id]
+    sessions.summaries = []
+    vi.restoreAllMocks()
+  }
+})
+
+test("only the original Fork confirmation may open the new session when its reply arrives", async () => {
+  const view = readySession("fork-origin")
+  const origin = `/chat/${view.sessionId}`
+  history.replaceState(null, "", origin)
+  connection.phase = "connected"
+  sessions.summaries = [summary(view.sessionId)]
+  chat.views[view.sessionId] = view
+  vi.spyOn(connection, "supports").mockImplementation(method => method === "session.fork")
+  vi.spyOn(chat, "open").mockImplementation(() => {})
+  vi.spyOn(chat, "ensureLine").mockImplementation(() => {})
+  const refresh = vi.spyOn(sessions, "refresh").mockResolvedValue()
+  let finish!: (id: string) => void
+  vi.spyOn(chat, "fork").mockImplementation(() => new Promise(resolve => { finish = resolve }))
+  const host = document.body.appendChild(document.createElement("div"))
+  const root = createRoot(host)
+  const navigate = (path: string) => act(async () => {
+    history.pushState(null, "", path)
+    window.dispatchEvent(new PopStateEvent("popstate"))
+  })
+  const fork = async () => {
+    const field = host.querySelector("textarea")!
+    await act(async () => {
+      field.focus()
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(field, "/fork")
+      field.dispatchEvent(new Event("input", { bubbles: true }))
+    })
+    await act(async () => field.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key: "Enter" })))
+    await act(async () => document.querySelector<HTMLFormElement>("[role=dialog] form")!.requestSubmit())
+  }
+  try {
+    await act(async () => root.render(createElement(WorkspaceApp)))
+    await fork()
+    await navigate("/chat/other")
+    await navigate(origin)
+    await act(async () => finish("background-fork"))
+    expect(location.pathname).toBe(origin)
+    expect(refresh).toHaveBeenCalledTimes(1)
+    await fork()
+    await act(async () => finish("foreground-fork"))
+    expect(location.pathname).toBe("/chat/foreground-fork")
+  } finally {
+    await act(async () => root.unmount())
+    host.remove()
+    delete chat.views[view.sessionId]
     sessions.summaries = []
     vi.restoreAllMocks()
   }
@@ -438,8 +493,6 @@ test("Escape returns one level through slash commands and their panels", async (
   const view = readySession("escape-menu")
   sessions.summaries = [summary(view.sessionId)]
   chat.views[view.sessionId] = view
-  const scrollIntoView = HTMLElement.prototype.scrollIntoView
-  HTMLElement.prototype.scrollIntoView = () => {}
   const host = document.body.appendChild(document.createElement("div"))
   const root = createRoot(host)
   const type = (field: HTMLInputElement | HTMLTextAreaElement, value: string) => act(async () => {
@@ -519,7 +572,6 @@ test("Escape returns one level through slash commands and their panels", async (
     await act(async () => root.unmount())
     delete chat.views[view.sessionId]
     sessions.summaries = []
-    HTMLElement.prototype.scrollIntoView = scrollIntoView
     host.remove()
     vi.restoreAllMocks()
   }

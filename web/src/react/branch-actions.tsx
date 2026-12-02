@@ -4,6 +4,7 @@ import { useState } from "react"
 import type { LineView } from "../lines"
 import { ROOT_BRANCH_ID } from "../rpc/protocol"
 import { chat, connection } from "./stores"
+import { translate } from "./i18n"
 
 export const branchStates: Record<LineView["state"]["kind"], string> = {
   main: "Root branch",
@@ -42,7 +43,7 @@ export function BranchActions({ sessionId, line, lines, defaultBranchId, connect
   const canEnd = open && !protectedLines.has(line.id) && connection.supports("session.branch_end")
   const canContinue = line.id !== defaultBranchId && (open || line.id === ROOT_BRANCH_ID) && connection.supports("session.branch_set_default")
   if (!canEnd && !canContinue && !create) return null
-  const name = line.purpose || line.id
+  const name = line.id === ROOT_BRANCH_ID ? translate("lines.rootBranch") : line.purpose || line.id
 
   async function run(action: "continue" | "end") {
     if (!connected || pending) return

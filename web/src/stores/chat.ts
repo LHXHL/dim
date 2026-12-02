@@ -43,6 +43,8 @@ export type SessionView = {
   defaultBranchId: string
   /** `loading` until the first centre-history load finishes; `closed` once the session is gone. */
   status: "loading" | "ready" | "closed" | "failed"
+  /** A retry of the failed centre is in flight. */
+  retryingCentre?: true
   error: string
   /** The centre's transcript: the default branch's. */
   rows: readonly TimelineRow[]
@@ -432,7 +434,11 @@ export const useChatStore = defineStore("chat", () => {
   function retryCentre(sessionId: string): void {
     const channel = channels.get(sessionId)
     if (channel === undefined || channel.view.status !== "failed" || channel.retrying !== undefined) return
-    channel.retrying = readCentre(channel).catch(() => undefined).finally(() => { channel.retrying = undefined })
+    channel.view.retryingCentre = true
+    channel.retrying = readCentre(channel).catch(() => undefined).finally(() => {
+      channel.retrying = undefined
+      delete channel.view.retryingCentre
+    })
   }
 
   function receive(notification: Notification): void {
@@ -968,7 +974,7 @@ export const useChatStore = defineStore("chat", () => {
     const channel = channels.get(sessionId)
     if (channel === undefined) return
     const branch = channel.branches.get(branchId)
-    if (branch === undefined) return
+    if (branch === undefined || branch.error === "") return
     branch.error = ""
     branch.done = false
     branch.syncing = true
