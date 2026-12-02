@@ -126,16 +126,6 @@
       "item": "BasePromptSettingsHost"
     },
     {
-      "kind": "rust-only-method",
-      "file": "crates/dim-agent-capabilities/src/prompt_sources.rs",
-      "item": "SessionLanguage::gate"
-    },
-    {
-      "kind": "rust-only-method",
-      "file": "crates/dim-agent-capabilities/src/prompt_sources.rs",
-      "item": "SessionLanguage::replace"
-    },
-    {
       "kind": "host-dispatch",
       "file": "crates/dim-agent-capabilities/src/prompt_suggestion.rs",
       "item": "PromptSuggestionSettingsHost"
