@@ -21,9 +21,9 @@ use dim_agent_runtime::LoopPhase;
 use dim_agent_runtime::testing::MinimalHost;
 use dim_agent_runtime::{
     AgentBuilder, AgentConfig, AgentError, BoxFuture, BranchLifecycle, BranchOptions, Dispatcher,
-    Feature, LoopSnapshot, LoopState, MemoryTimelineStore, Names, PublishCallback, Session,
-    SessionConfig, StoredBranch, StoredEvent, Timeline, TimelineKey, TimelineQueryDirection,
-    TimelineStore, TimelineTrace,
+    Feature, LoopSnapshot, MemoryTimelineStore, Names, PublishCallback, Session, SessionConfig,
+    StoredBranch, StoredEvent, Timeline, TimelineKey, TimelineQueryDirection, TimelineStore,
+    TimelineTrace,
 };
 use dim_agent_types::{
     AgentEvent, BranchSource, DeltaData, EventKind, InputBlock, InputMessageData, InputMode,
@@ -251,27 +251,35 @@ impl DynPlugin for ProbeBranch {
     }
 }
 
-/// Every branch must provide the Loop's state, which Goal never reads. The
-/// harness supplies an idle state instead of the AgentLoop, so no turn is
-/// driven and the test owns every fact.
+/// The branch's `agentLoop` face, which Goal never reads: the harness answers
+/// the idle state instead of mounting the AgentLoop, so no turn is driven and
+/// the test owns every fact.
 struct IdleLoop(tokio::sync::watch::Sender<LoopSnapshot>);
-impl LoopState for IdleLoop {
-    fn state(&self) -> LoopSnapshot {
-        LoopSnapshot::default()
+
+impl rutis_bridge::session::HostDispatch for IdleLoop {
+    fn methods(&self) -> Option<Value> {
+        Some(serde_json::json!({"state": "sync"}))
     }
-    fn watch(&self) -> tokio::sync::watch::Receiver<LoopSnapshot> {
-        self.0.subscribe()
+    fn invoke(
+        &self,
+        method: &str,
+        _args: rutis_bridge::session::Value,
+    ) -> rutis_bridge::session::Reply {
+        match method {
+            "state" => rutis_bridge::session::arg(&*self.0.borrow()),
+            other => Err(rutis_bridge::session::Error::value(format!(
+                "agentLoop has no {other}"
+            ))),
+        }
     }
 }
 
 struct LoopStub {
-    key: Key<dyn LoopState>,
     watch: tokio::sync::watch::Sender<LoopSnapshot>,
 }
 impl LoopStub {
-    fn new(names: &Names<'_>) -> rutis::Result<Self> {
+    fn new(_names: &Names<'_>) -> rutis::Result<Self> {
         Ok(Self {
-            key: names.key()?,
             watch: tokio::sync::watch::channel(LoopSnapshot::default()).0,
         })
     }
@@ -285,9 +293,9 @@ impl DynPlugin for LoopStub {
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
-            ctx.provide_at(
-                self.key.clone(),
-                Arc::new(IdleLoop(self.watch.clone())) as Arc<dyn LoopState>,
+            ctx.provide_at::<dyn rutis_bridge::session::HostDispatch>(
+                rutis_bridge::session::host_key_in("agentLoop", CtxHost::instance(ctx)),
+                Arc::new(IdleLoop(self.watch.clone())),
             )?;
             Ok(Effect::Done)
         })
@@ -297,12 +305,22 @@ impl DynPlugin for LoopStub {
 /// The Loop state a case sets through [`Probe::set_running`], so it can end a
 /// running line: a Tool end of a running line is parked until its turn ends.
 struct ControllableLoop(tokio::sync::watch::Sender<LoopSnapshot>);
-impl LoopState for ControllableLoop {
-    fn state(&self) -> LoopSnapshot {
-        self.0.borrow().clone()
+
+impl rutis_bridge::session::HostDispatch for ControllableLoop {
+    fn methods(&self) -> Option<Value> {
+        Some(serde_json::json!({"state": "sync"}))
     }
-    fn watch(&self) -> tokio::sync::watch::Receiver<LoopSnapshot> {
-        self.0.subscribe()
+    fn invoke(
+        &self,
+        method: &str,
+        _args: rutis_bridge::session::Value,
+    ) -> rutis_bridge::session::Reply {
+        match method {
+            "state" => rutis_bridge::session::arg(&*self.0.borrow()),
+            other => Err(rutis_bridge::session::Error::value(format!(
+                "agentLoop has no {other}"
+            ))),
+        }
     }
 }
 
@@ -310,7 +328,6 @@ impl LoopState for ControllableLoop {
 /// sender with [`Probe::set_running`]; only [`Env::start_controllable`] mounts
 /// it, so a case that never sets a line's state keeps the idle stub.
 struct ControllableLoopStub {
-    key: Key<dyn LoopState>,
     identity: Key<BranchLifecycle>,
     watch: tokio::sync::watch::Sender<LoopSnapshot>,
     probe: Arc<Probe>,
@@ -318,7 +335,6 @@ struct ControllableLoopStub {
 impl ControllableLoopStub {
     fn new(names: &Names<'_>, probe: Arc<Probe>) -> rutis::Result<Self> {
         Ok(Self {
-            key: names.key()?,
             identity: names.key()?,
             watch: tokio::sync::watch::channel(LoopSnapshot::default()).0,
             probe,
@@ -340,9 +356,9 @@ impl DynPlugin for ControllableLoopStub {
                 .lock()
                 .unwrap()
                 .insert(identity.branch_id().clone(), self.watch.clone());
-            ctx.provide_at(
-                self.key.clone(),
-                Arc::new(ControllableLoop(self.watch.clone())) as Arc<dyn LoopState>,
+            ctx.provide_at::<dyn rutis_bridge::session::HostDispatch>(
+                rutis_bridge::session::host_key_in("agentLoop", CtxHost::instance(ctx)),
+                Arc::new(ControllableLoop(self.watch.clone())),
             )?;
             Ok(Effect::Done)
         })

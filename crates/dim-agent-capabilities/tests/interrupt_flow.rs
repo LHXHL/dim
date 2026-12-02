@@ -377,7 +377,7 @@ struct InputGate {
     timeline: Key<Timeline>,
     dispatcher: Key<Dispatcher>,
     input_queue: Option<Key<InputQueue>>,
-    loop_state: Option<Key<dyn LoopState>>,
+    loop_face: Option<Key<rutis_bridge::session::Value>>,
 }
 impl InputGate {
     /// The gate as a branch part loading after `after`.
@@ -395,7 +395,9 @@ impl InputGate {
             input_queue: (after != After::Dispatcher)
                 .then(|| names.key())
                 .transpose()?,
-            loop_state: (after == After::Loop).then(|| names.key()).transpose()?,
+            loop_face: (after == After::Loop)
+                .then(|| names.named::<dyn rutis_bridge::session::HostDispatch>("agentLoop"))
+                .transpose()?,
         }))
     }
 }
@@ -406,7 +408,7 @@ impl DynPlugin for InputGate {
     fn injects(&self) -> Vec<TypeKey> {
         let mut keys = vec![self.timeline.erase(), self.dispatcher.erase()];
         keys.extend(self.input_queue.as_ref().map(Key::erase));
-        keys.extend(self.loop_state.as_ref().map(Key::erase));
+        keys.extend(self.loop_face.as_ref().map(Key::erase));
         keys
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
@@ -1644,12 +1646,9 @@ async fn stop_turn_stops_only_the_open_turn_it_names() {
 
     // Another id names no open turn: nothing is written.
     assert_eq!(
-        dim_agent_capabilities::agent_loop::stop_turn(
-            &control,
-            "not-the-open-turn",
-            "operator stop".into(),
-        )
-        .unwrap(),
+        control
+            .stop_turn("not-the-open-turn".to_owned(), "operator stop".into())
+            .unwrap(),
         None
     );
     let events = chain_events(&session, "main", ..).await.unwrap();
@@ -1660,10 +1659,10 @@ async fn stop_turn_stops_only_the_open_turn_it_names() {
     );
 
     // The open turn is stopped, and its model call is cancelled.
-    let sequence =
-        dim_agent_capabilities::agent_loop::stop_turn(&control, &turn, "operator stop".into())
-            .unwrap()
-            .expect("the open turn is stopped");
+    let sequence = control
+        .stop_turn(turn.to_owned(), "operator stop".into())
+        .unwrap()
+        .expect("the open turn is stopped");
     soon(cancel.cancelled()).await;
     drop(chunks);
     let events = until_events(&session, |events| {
@@ -1696,12 +1695,9 @@ async fn stop_turn_stops_only_the_open_turn_it_names() {
         .filter(|event| matches!(&event.kind, EventKind::StopInterrupt(_)))
         .count();
     assert_eq!(
-        dim_agent_capabilities::agent_loop::stop_turn(
-            &control,
-            &turn,
-            "operator stop again".into(),
-        )
-        .unwrap(),
+        control
+            .stop_turn(turn.to_owned(), "operator stop again".into())
+            .unwrap(),
         None
     );
     let events = chain_events(&session, "main", ..).await.unwrap();

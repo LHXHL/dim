@@ -15,10 +15,9 @@ use dim_agent_capabilities::{defaults, timeline_tree::TimelineTree};
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::{MinimalHost, branch_events};
 use dim_agent_runtime::{
-    AgentBuilder, AgentConfig, AgentError, BoxFuture, Feature, LoopSnapshot, LoopState,
-    MemoryTimelineStore, PublishCallback, QueryPage, QueryResult, QuerySpec, Result, Session,
-    SessionConfig, StoredBranch, StoredEvent, TimelineKey, TimelineReadScope, TimelineStore,
-    TimelineTrace,
+    AgentBuilder, AgentConfig, AgentError, BoxFuture, Feature, LoopSnapshot, MemoryTimelineStore,
+    PublishCallback, QueryPage, QueryResult, QuerySpec, Result, Session, SessionConfig,
+    StoredBranch, StoredEvent, TimelineKey, TimelineReadScope, TimelineStore, TimelineTrace,
 };
 use dim_agent_types::{AgentEvent, ContentBlock, EventKind, InputMessageData, InputMode};
 use support::Events;
@@ -82,16 +81,26 @@ async fn quiet() -> Fixture {
         timeline_tree::{TimelineTreePlugin, TreeTimelinePlugin},
     };
     use rutis::host::{CtxHost, DynPlugin, Effect, Key, TypeKey};
-    struct QuietLoopState(tokio::sync::watch::Sender<LoopSnapshot>);
-    impl LoopState for QuietLoopState {
-        fn state(&self) -> LoopSnapshot {
-            LoopSnapshot::default()
+    /// The branch's `agentLoop` face: the idle state, without a turn.
+    struct QuietLoopFace(tokio::sync::watch::Sender<LoopSnapshot>);
+    impl rutis_bridge::session::HostDispatch for QuietLoopFace {
+        fn methods(&self) -> Option<serde_json::Value> {
+            Some(serde_json::json!({"state": "sync"}))
         }
-        fn watch(&self) -> tokio::sync::watch::Receiver<LoopSnapshot> {
-            self.0.subscribe()
+        fn invoke(
+            &self,
+            method: &str,
+            _args: rutis_bridge::session::Value,
+        ) -> rutis_bridge::session::Reply {
+            match method {
+                "state" => rutis_bridge::session::arg(&*self.0.borrow()),
+                other => Err(rutis_bridge::session::Error::value(format!(
+                    "agentLoop has no {other}"
+                ))),
+            }
         }
     }
-    struct QuietLoop(Key<dyn LoopState>);
+    struct QuietLoop(Key<dyn rutis_bridge::session::HostDispatch>);
     impl DynPlugin for QuietLoop {
         fn name(&self) -> &str {
             "QuietLoop"
@@ -106,9 +115,9 @@ async fn quiet() -> Fixture {
             Box::pin(async move {
                 ctx.provide_at(
                     self.0.clone(),
-                    Arc::new(QuietLoopState(
+                    Arc::new(QuietLoopFace(
                         tokio::sync::watch::channel(LoopSnapshot::default()).0,
-                    )) as Arc<dyn LoopState>,
+                    )),
                 )?;
                 Ok(Effect::Done)
             })
@@ -128,10 +137,11 @@ async fn quiet() -> Fixture {
     builder.require_feature(Feature::new("Prompt").session("PromptGuide", |names| {
         Ok(Box::new(PromptGuidePlugin::new(names)?))
     }));
-    builder.require_feature(
-        Feature::new("QuietLoop")
-            .branch("QuietLoop", |names| Ok(Box::new(QuietLoop(names.key()?)))),
-    );
+    builder.require_feature(Feature::new("QuietLoop").branch("QuietLoop", |names| {
+        Ok(Box::new(QuietLoop(
+            names.named::<dyn rutis_bridge::session::HostDispatch>("agentLoop")?,
+        )))
+    }));
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(memory()));
     let host = MinimalHost::start(&builder).await.unwrap();
     let session = host

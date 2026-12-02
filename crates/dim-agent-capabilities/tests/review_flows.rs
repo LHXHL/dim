@@ -7,7 +7,7 @@ use dim_agent_runtime::testing::MinimalHost;
 use dim_agent_runtime::testing::chain_events;
 use dim_agent_runtime::*;
 use dim_agent_types::*;
-use rutis::host::CtxHost;
+use rutis::host::{CtxHost, Key};
 use rutis::{Ctx, Plugin};
 use std::{
     sync::{
@@ -178,16 +178,30 @@ async fn one_tool_panic_does_not_abandon_other_native_cleanup_or_reorder_actual_
     let _ = agent.close().await;
 }
 
+/// The branch's `agentLoop` face: the idle state, without a turn.
 struct EmptyLoop(tokio::sync::watch::Sender<LoopSnapshot>);
-impl LoopState for EmptyLoop {
-    fn state(&self) -> LoopSnapshot {
-        LoopSnapshot::default()
+
+impl rutis_bridge::session::HostDispatch for EmptyLoop {
+    fn methods(&self) -> Option<serde_json::Value> {
+        Some(serde_json::json!({"state": "sync"}))
     }
-    fn watch(&self) -> tokio::sync::watch::Receiver<LoopSnapshot> {
-        self.0.subscribe()
+    fn invoke(
+        &self,
+        method: &str,
+        _args: rutis_bridge::session::Value,
+    ) -> rutis_bridge::session::Reply {
+        match method {
+            "state" => rutis_bridge::session::arg(&*self.0.borrow()),
+            other => Err(rutis_bridge::session::Error::value(format!(
+                "agentLoop has no {other}"
+            ))),
+        }
     }
 }
-struct ExtensionControls(Arc<AtomicUsize>, rutis::host::Key<dyn LoopState>);
+struct ExtensionControls(
+    Arc<AtomicUsize>,
+    Key<dyn rutis_bridge::session::HostDispatch>,
+);
 impl Plugin for ExtensionControls {
     type Deps = ();
     fn name(&self) -> &str {
@@ -204,7 +218,7 @@ impl Plugin for ExtensionControls {
             self.1.clone(),
             Arc::new(EmptyLoop(
                 tokio::sync::watch::channel(LoopSnapshot::default()).0,
-            )) as Arc<dyn LoopState>,
+            )),
         )?;
         Ok(())
     }
@@ -235,12 +249,15 @@ async fn a_branch_failing_after_its_root_is_built_rolls_it_back_before_releasing
                 dim_agent_capabilities::prompt_guide::PromptGuidePlugin::new(names)?,
             ))
         }))
-        .require_feature(
-            Feature::new("review.extension-controls")
-                .branch("review.extension-controls", move |names| {
-                    Ok(Box::new(ExtensionControls(resources.clone(), names.key()?)))
-                }),
-        );
+        .require_feature(Feature::new("review.extension-controls").branch(
+            "review.extension-controls",
+            move |names| {
+                Ok(Box::new(ExtensionControls(
+                    resources.clone(),
+                    names.named::<dyn rutis_bridge::session::HostDispatch>("agentLoop")?,
+                )))
+            },
+        ));
     let agent = MinimalHost::start(&builder).await.unwrap();
     let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await

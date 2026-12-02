@@ -924,9 +924,9 @@ async fn a_compaction_step_before_the_continuation_keeps_its_chain() {
         .await
         .unwrap();
     entered.notified().await;
-    let command =
-        dim_agent_capabilities::agent_loop::compact(&session.service::<AgentLoop>("main").unwrap())
-            .unwrap();
+    let command = (session.service::<AgentLoop>("main").unwrap())
+        .compact()
+        .unwrap();
     release.notify_one();
     session.idle("main").await.unwrap();
     let events = chain_events(&session, "main", ..).await.unwrap();

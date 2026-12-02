@@ -26,20 +26,31 @@ enum Action {
     TakeB,
 }
 
+/// The branch's `agentLoop` face: the idle state, without a turn.
 struct IdleLoop(tokio::sync::watch::Sender<LoopSnapshot>);
-impl LoopState for IdleLoop {
-    fn state(&self) -> LoopSnapshot {
-        LoopSnapshot::default()
+
+impl rutis_bridge::session::HostDispatch for IdleLoop {
+    fn methods(&self) -> Option<serde_json::Value> {
+        Some(serde_json::json!({"state": "sync"}))
     }
-    fn watch(&self) -> tokio::sync::watch::Receiver<LoopSnapshot> {
-        self.0.subscribe()
+    fn invoke(
+        &self,
+        method: &str,
+        _args: rutis_bridge::session::Value,
+    ) -> rutis_bridge::session::Reply {
+        match method {
+            "state" => rutis_bridge::session::arg(&*self.0.borrow()),
+            other => Err(rutis_bridge::session::Error::value(format!(
+                "agentLoop has no {other}"
+            ))),
+        }
     }
 }
 
 type ProbedBranch = Arc<Mutex<Option<(Arc<Timeline>, Ctx)>>>;
 
 struct Probe {
-    idle: Key<dyn LoopState>,
+    idle: Key<dyn rutis_bridge::session::HostDispatch>,
     timeline: Key<Timeline>,
     seen: ProbedBranch,
 }
@@ -57,7 +68,7 @@ impl DynPlugin for Probe {
                 self.idle.clone(),
                 Arc::new(IdleLoop(
                     tokio::sync::watch::channel(LoopSnapshot::default()).0,
-                )) as Arc<dyn LoopState>,
+                )),
             )?;
             *self.seen.lock().unwrap() = Some((ctx.require_at(&self.timeline)?, ctx.clone()));
             Ok(Effect::Done)
@@ -289,7 +300,7 @@ async fn wait_timeline_traces_match_the_notification_contract() {
             "test.wait-protocol",
             move |names| {
                 Ok(Box::new(Probe {
-                    idle: names.key()?,
+                    idle: names.named::<dyn rutis_bridge::session::HostDispatch>("agentLoop")?,
                     timeline: names.key()?,
                     seen: capture.clone(),
                 }))

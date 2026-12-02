@@ -493,11 +493,10 @@ async fn a_compaction_with_no_running_turn_pins_nothing() {
             .unwrap();
         session.idle("main").await.unwrap();
     }
-    let command = dim_agent_capabilities::agent_loop::compact(
-        &session
-            .service::<dim_agent_capabilities::agent_loop::AgentLoop>("main")
-            .unwrap(),
-    )
+    let command = (session
+        .service::<dim_agent_capabilities::agent_loop::AgentLoop>("main")
+        .unwrap())
+    .compact()
     .unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {

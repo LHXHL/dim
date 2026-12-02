@@ -1,5 +1,6 @@
 use dim_agent_capabilities::{
     adapters::{DefaultPrepareModelPlugin, EchoModel, MockTools},
+    agent_loop::AgentLoop,
     defaults,
     history::{
         HistoryEntry, HistoryRenderer, project_context_history, project_history, summary_message,

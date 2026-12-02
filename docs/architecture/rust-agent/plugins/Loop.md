@@ -2,7 +2,11 @@
 
 Owner: [agent_loop.rs](../../../../crates/dim-agent-capabilities/src/agent_loop.rs).
 Coordinates turns, request preparation and model/tool steps from adopted inputs;
-exposes loop state without itself executing model or tool effects.
+exposes loop state without itself executing model or tool effects. Its public
+face is `agentLoop` with four operations: `compact`, `stopTurn`, `state` and
+`observe`. `state` answers the value `{phase, turnId?}`; `observe` delivers that
+value and every later one to a listener until the observation is dropped, so a
+caller in another language reads `state` and a same-process caller observes.
 
 ## Dependencies
 
@@ -26,7 +30,7 @@ Consumes `input/applied`, `input/consumed`, the `input/message` and
 `step/model-start`, tool-use start/use, model-output-end,
 tool-start/completed/result, `context/compact` and `context/compaction`.
 Produces turn start/end, input consumption, model-start, `context/prepare`,
-tool-call and recovery terminal facts. `AgentLoop::compact` writes
+tool-call and recovery terminal facts. `agentLoop.compact` writes
 `context/compact`; the Loop serves it as a compaction step at its next step
 boundary, or at once with no turn, and starts no request or turn while the step
 runs (ContextCompaction §5.4). An interrupt cancels a running step and settles a
@@ -43,7 +47,7 @@ are settled without repeating external effects. Reload-settled tool results
 fail the turn. An idle append alone starts no turn. Domain-specific history must
 not become a second input-adoption path.
 
-`AgentLoop::stop_turn` is the branch-local way to stop one turn: under the lock
+`agentLoop.stopTurn` is the branch-local way to stop one turn: under the lock
 that opens and closes turns it checks that the named turn is the open one and
 not already ending, commits the `stop/interrupt` only then, and writes nothing
 for any other id.

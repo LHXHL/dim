@@ -190,8 +190,6 @@ impl BranchRuntime {
         let stop = this.stop.clone();
         let mut dispatcher = this.dispatcher.watch();
         let monitor = tokio::spawn(async move {
-            let mut phase: Option<watch::Receiver<LoopSnapshot>> = None;
-            let mut signal = true;
             let mut sequence = dispatcher.borrow().sequence;
             loop {
                 let Some(inner) = weak.upgrade() else {
@@ -205,34 +203,13 @@ impl BranchRuntime {
                     {
                         inner.dispatcher.fail(error.into());
                     }
-                }
-                let had = phase.is_some();
-                if phase.as_ref().is_none_or(|rx| rx.has_changed().is_err()) {
-                    phase = inner
-                        .ctx
-                        .get_at::<dyn LoopState>(&inner.scope.key::<dyn LoopState>())
-                        .map(|state| state.watch());
-                }
-                if signal || had != phase.is_some() {
                     inner.changed.send_replace(());
                 }
                 drop(inner);
-                signal = match phase.as_mut() {
-                    Some(rx) => {
-                        tokio::select! {
-                            _ = stop.cancelled() => return,
-                            _ = rx.changed() => true,
-                            _ = dispatcher.changed() => true,
-                        }
-                    }
-                    None => {
-                        tokio::select! {
-                            _ = stop.cancelled() => return,
-                            _ = dispatcher.changed() => true,
-                            _ = tokio::time::sleep(LOOP_RETURN_POLL) => false,
-                        }
-                    }
-                };
+                tokio::select! {
+                    _ = stop.cancelled() => return,
+                    _ = dispatcher.changed() => {},
+                }
             }
         });
         *this.tasks.lock().unwrap() = Some((driver, monitor));
@@ -308,8 +285,8 @@ impl BranchRuntime {
                 ..BranchStatus::default()
             });
         }
-        let phase = match self.loop_state() {
-            Ok(state) => state.state().phase,
+        let phase = match self.loop_snapshot() {
+            Ok(snapshot) => snapshot.phase,
             Err(_) if lifecycle == BranchPhase::Closing => LoopPhase::Idle,
             Err(error) => return Err(error),
         };
@@ -327,8 +304,20 @@ impl BranchRuntime {
     pub(crate) fn dispatch_watch(&self) -> watch::Receiver<crate::core::DispatchState> {
         self.dispatcher.watch()
     }
-    fn loop_state(&self) -> Result<Arc<dyn LoopState>> {
-        self.port::<dyn LoopState>("Loop")
+    /// Loop's state, from its data face: the same operation a routed caller
+    /// reads as `agentLoop.state`. A reloading Loop is absent from the
+    /// instance, which answers [`AgentError::Reloading`].
+    fn loop_snapshot(&self) -> Result<LoopSnapshot> {
+        let value = crate::route::read_face(
+            &self.ctx,
+            self.scope.instance,
+            "agentLoop",
+            "state",
+            Vec::new(),
+        )?
+        .ok_or_else(|| AgentError::Reloading("agentLoop".into()))?;
+        serde_json::from_value(value)
+            .map_err(|error| AgentError::fault("agentLoop.state", error.to_string()))
     }
     /// Capability ports are looked up per call: a reloading capability is absent.
     /// A branch service a facade reads: a name of the branch group.
@@ -692,13 +681,13 @@ impl BranchRuntime {
     pub(crate) async fn idle(&self) -> Result<u64> {
         let mut dispatch = self.dispatcher.watch();
         let mut log = self.timeline.watch();
-        let mut phase = self.loop_watch().await?;
+        let mut phase = self.loop_snapshot_settled().await?;
         loop {
             if let Some(error) = self.dispatcher.failure() {
                 return Err(error);
             }
             let dispatched = self.dispatcher.sequence();
-            if phase.borrow().phase == LoopPhase::Idle
+            if phase.phase == LoopPhase::Idle
                 && !self.timeline.has_pending()
                 && dispatched >= self.timeline.sequence()
             {
@@ -707,10 +696,9 @@ impl BranchRuntime {
             tokio::select! {
                 _ = dispatch.changed() => {},
                 _ = log.changed() => {},
-                changed = phase.changed() => if changed.is_err() {
-                    phase = self.loop_watch().await?;
-                },
+                _ = tokio::time::sleep(LOOP_RETURN_POLL) => {},
             }
+            phase = self.loop_snapshot_settled().await?;
         }
     }
     pub(crate) fn stop(self: &Arc<Self>, reason: String) -> BoxFuture<'static, Result<u64>> {
@@ -726,8 +714,8 @@ impl BranchRuntime {
                     interrupt == 0
                         || self.dispatcher.sequence() < interrupt
                         || self
-                            .loop_state()
-                            .is_ok_and(|state| state.state().phase != LoopPhase::Running)
+                            .loop_snapshot()
+                            .is_ok_and(|snapshot| snapshot.phase != LoopPhase::Running)
                 } =>
             {
                 (operation.clone(), written.clone())
@@ -798,7 +786,7 @@ impl BranchRuntime {
     /// (and can write its own terminal result) while this waits ([#2027]).
     async fn await_settled(&self, interrupt: u64) -> Result<u64> {
         let mut dispatch = self.dispatcher.watch();
-        let mut phase = self.loop_watch().await?;
+        self.loop_snapshot_settled().await?;
         let mut settled_through = None;
         loop {
             if let Some(error) = self.dispatcher.failure() {
@@ -807,7 +795,7 @@ impl BranchRuntime {
             let dispatched = self.dispatcher.sequence();
             if settled_through.is_none()
                 && dispatched >= interrupt
-                && phase.borrow().phase != LoopPhase::Stopping
+                && self.loop_snapshot_settled().await?.phase != LoopPhase::Stopping
             {
                 settled_through = Some(self.timeline.committed());
             }
@@ -816,20 +804,18 @@ impl BranchRuntime {
             }
             tokio::select! {
                 _ = dispatch.changed() => {},
-                changed = phase.changed() => if changed.is_err() {
-                    phase = self.loop_watch().await?;
-                },
+                _ = tokio::time::sleep(LOOP_RETURN_POLL) => {},
             }
         }
     }
-    /// Loop's state channel. A reloading Loop is a restart of Loop: its
-    /// successor takes over from the committed history, the interrupt
-    /// included, so this waits for it. When the branch is closing and Loop
-    /// is gone, returns the recorded Dispatcher fault, or Closed if none exists.
-    async fn loop_watch(&self) -> Result<watch::Receiver<LoopSnapshot>> {
+    /// Loop's state, waiting out a reload: its successor takes over from the
+    /// committed history, the interrupt included. When the branch is closing
+    /// and Loop is gone, answers the recorded Dispatcher fault, or Closed if
+    /// none exists.
+    async fn loop_snapshot_settled(&self) -> Result<LoopSnapshot> {
         loop {
-            match self.loop_state() {
-                Ok(state) => return Ok(state.watch()),
+            match self.loop_snapshot() {
+                Ok(snapshot) => return Ok(snapshot),
                 Err(_) if self.close.started() => {
                     return Err(self
                         .dispatcher
@@ -869,8 +855,8 @@ impl BranchRuntime {
     /// Loop is between turns; `false` while it runs one, and while Loop is
     /// being replaced.
     fn turn_idle(&self) -> bool {
-        self.loop_state()
-            .is_ok_and(|state| state.state().phase == LoopPhase::Idle)
+        self.loop_snapshot()
+            .is_ok_and(|snapshot| snapshot.phase == LoopPhase::Idle)
     }
     /// Dispatch has reached `tail`.
     fn dispatched(&self, tail: u64) -> bool {
@@ -916,7 +902,7 @@ impl BranchRuntime {
                 .await
             };
             let stopped = match stopped {
-                Err(AgentError::Closed(_)) if this.loop_state().is_err() => Ok(0),
+                Err(AgentError::Closed(_)) if this.loop_snapshot().is_err() => Ok(0),
                 stopped => stopped,
             };
             errors.extend(stopped.err());

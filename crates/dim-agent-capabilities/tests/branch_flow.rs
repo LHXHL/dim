@@ -8772,11 +8772,10 @@ async fn a_manual_compaction_replays_a_lines_identity() {
         )
         .await
         .unwrap();
-    let command = dim_agent_capabilities::agent_loop::compact(
-        &session
-            .service::<dim_agent_capabilities::agent_loop::AgentLoop>(&line)
-            .unwrap(),
-    )
+    let command = (session
+        .service::<dim_agent_capabilities::agent_loop::AgentLoop>(&line)
+        .unwrap())
+    .compact()
     .unwrap();
     // A compaction is not a turn: `session.idle` returns before its step has
     // written its result.

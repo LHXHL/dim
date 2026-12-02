@@ -400,7 +400,8 @@ impl Collaboration {
         .await?
         {
             InputFate::Consumed(Some(turn)) => {
-                stop_member_turn(session, line, &turn, &record.reason)?;
+                stop_member_turn(self.sessions.as_ref(), session, line, &turn, &record.reason)
+                    .await?;
                 return Ok(StopEnd::Done);
             }
             InputFate::Consumed(None) | InputFate::Deleted => return Ok(StopEnd::Done),
@@ -437,7 +438,8 @@ impl Collaboration {
             .await?
             {
                 InputFate::Consumed(Some(turn)) => {
-                    stop_member_turn(session, line, &turn, &record.reason)?;
+                    stop_member_turn(self.sessions.as_ref(), session, line, &turn, &record.reason)
+                        .await?;
                     return Ok(StopEnd::Done);
                 }
                 InputFate::Consumed(None) | InputFate::Deleted => return Ok(StopEnd::Done),
@@ -2783,7 +2785,14 @@ impl CollaborationSession {
         .await?
         {
             InputFate::Consumed(Some(turn)) => {
-                stop_member_turn(session, &line, &turn, reason)?;
+                stop_member_turn(
+                    self.collaboration.sessions.as_ref(),
+                    session,
+                    &line,
+                    &turn,
+                    reason,
+                )
+                .await?;
                 return Ok(());
             }
             // A consumed input whose turn already ended, and a deleted one
@@ -3254,14 +3263,23 @@ fn close_request(open: &mut BTreeMap<String, BTreeSet<String>>, request: &str) {
 
 /// Stops the member's turn that consumed the request's input, through Loop's
 /// turn-scoped stop: a turn that already ended writes nothing.
-fn stop_member_turn(
+async fn stop_member_turn(
+    sessions: &dyn HostDispatch,
     session: &Session,
     branch: &str,
     turn: &str,
     reason: &str,
 ) -> dim_agent_runtime::Result<()> {
-    let agent = session.service::<dim_agent_capabilities::agent_loop::AgentLoop>(branch)?;
-    dim_agent_capabilities::agent_loop::stop_turn(&agent, turn, reason.into())?;
+    let stopped: Option<u64> = line_read(
+        sessions,
+        session,
+        branch,
+        "agentLoop",
+        "stopTurn",
+        vec![serde_json::json!(turn), serde_json::json!(reason)],
+    )
+    .await?;
+    let _ = stopped;
     Ok(())
 }
 

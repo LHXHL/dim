@@ -169,8 +169,7 @@ Proposed target operations: [Session and branch operations](contracts/runtime-ow
 
 | 名字 | scope | provider | reason | 动作 |
 | --- | --- | --- | --- | --- |
-| `agentLoop` | branch | Loop | hot-path | 已提供 `compactCommand` 数据操作；其余方法待按 #1292 迁移 |
-| `loopState` | branch | Loop | hot-path | 待迁移；按 #1292 定义操作面 |
+| `agentLoop` | branch | Loop | hot-path | 已提供 `compact`、`stopTurn`、`state` 与 `observe`；`observe` 带回调，只给同进程调用方 |
 | `prompt` | branch | Prompt | hot-path | 已提供 `adoptSources` 数据操作；其余方法待按 #1292 迁移 |
 | `contextPreparation` | branch | ContextPreparation | hot-path | 已提供 `usageNow` 数据操作；owner 标 `owner-api`，其余方法待按 #2027-B 迁移 |
 | `contextUsage` | branch | ContextUsage | hot-path | 本地请求计数器、请求引用与按序统计；`session.context.usage` 是 App Server RPC。按 #1292 确认是否需要独立插件操作。 |

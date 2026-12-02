@@ -3,7 +3,6 @@ use dim_agent_types::{ModelFailureKind, ModelSelection, PromptScope};
 use rutis::host::BoxFuture;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use tokio::sync::watch;
 
 /// Inputs admitted and not yet consumed by Loop, except one addressed to a
 /// handover: that one is held for its turn and never counted.
@@ -79,11 +78,6 @@ pub enum LoopPhase {
 pub struct LoopSnapshot {
     pub phase: LoopPhase,
     pub turn_id: Option<String>,
-}
-
-pub trait LoopState: Send + Sync + 'static {
-    fn state(&self) -> LoopSnapshot;
-    fn watch(&self) -> watch::Receiver<LoopSnapshot>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -277,7 +277,8 @@ const RELOADING: &str = "Reloading";
 /// cancellation to settle, and a routed call carries data only. The list is
 /// maintained by hand; the generated authoring requests read this same
 /// constant, so the runtime and the declarations cannot disagree.
-pub const LIFECYCLE_METHODS: [(&str, &str); 8] = [
+pub const LIFECYCLE_METHODS: [(&str, &str); 9] = [
+    ("agentLoop", "observe"),
     ("dispatcher", "consume"),
     ("dispatcher", "listen"),
     ("permission", "check"),
@@ -738,6 +739,34 @@ pub(crate) async fn call_face(
     let reply = dispatch.invoke(method, args).map_err(owner)?;
     let value = settle(reply).await.map_err(owner)?;
     reply_value(value)
+}
+
+/// Reads a synchronous operation of `service` in `instance` as data, without
+/// awaiting: the holder's in-process read of a value its runtime needs
+/// ([ADR 027](../../../docs/adr/027-cross-scope-access-by-id.md) D2). A
+/// service that is not installed there answers `None`.
+pub(crate) fn read_face(
+    ctx: &Ctx,
+    instance: rutis::host::InstanceId,
+    service: &str,
+    method: &str,
+    args: Vec<serde_json::Value>,
+) -> std::result::Result<Option<serde_json::Value>, crate::AgentError> {
+    let dispatch = ctx
+        .get_at::<dyn HostDispatch>(&host_key_in(service, instance))
+        .ok_or_else(|| crate::AgentError::Reloading(service.into()))?;
+    let value = dispatch
+        .invoke(
+            method,
+            BridgeValue::List(args.into_iter().map(BridgeValue::Data).collect()),
+        )
+        .map_err(|error| crate::AgentError::fault(service, error.to_string()))?;
+    match value {
+        BridgeValue::Undefined => Ok(None),
+        value => decode_value::<serde_json::Value>(value)
+            .map(Some)
+            .map_err(|error| crate::AgentError::fault(service, error.to_string())),
+    }
 }
 
 /// A method that answers nothing crosses as `undefined`; `null` is a value the

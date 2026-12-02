@@ -1748,7 +1748,7 @@ async fn stop_waits_for_an_unpublished_turn_end_seen_by_a_reloaded_loop() {
             .create_session(SessionConfig::default(), Default::default())
             .await
             .unwrap();
-        let old_loop = session.service::<dyn LoopState>("main").unwrap();
+        let old_loop = session.service::<AgentLoop>("main").unwrap();
         let generation = || session.branch_diagnostics("main").unwrap().plugins
             .into_iter().find(|plugin| plugin.name == "Loop").unwrap();
         let before = generation().generation;
@@ -1768,7 +1768,7 @@ async fn stop_waits_for_an_unpublished_turn_end_seen_by_a_reloaded_loop() {
             }
             tokio::task::yield_now().await;
         }
-        assert_eq!(session.service::<dyn LoopState>("main").unwrap().state().phase, LoopPhase::Idle);
+        assert_eq!(session.service::<AgentLoop>("main").unwrap().state().phase, LoopPhase::Idle);
         drop(old_loop);
         let premature = tokio::time::timeout(Duration::from_millis(25), &mut stop).await;
         release.notify_one();

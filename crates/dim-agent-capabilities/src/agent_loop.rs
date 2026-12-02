@@ -10,10 +10,9 @@ use crate::{
     tool_binding::ToolBinding,
 };
 use dim_agent_runtime::{
-    AgentError, BranchLifecycle, CAPABILITY_RELOADING, Dispatcher, LoopPhase, LoopSnapshot,
-    LoopState, Names, QueryComparison, QueryFilter, QueryOperand, QueryOutput, QueryPage,
-    QueryPick, QuerySelect, QuerySpec, QueryValue, Result, StateCell, Timeline, TimelineQuery,
-    TimelineQueryScope,
+    AgentError, BranchLifecycle, CAPABILITY_RELOADING, Dispatcher, LoopPhase, LoopSnapshot, Names,
+    QueryComparison, QueryFilter, QueryOperand, QueryOutput, QueryPage, QueryPick, QuerySelect,
+    QuerySpec, QueryValue, Result, StateCell, Timeline, TimelineQuery, TimelineQueryScope,
 };
 use dim_agent_types::*;
 use futures_util::FutureExt;
@@ -128,6 +127,10 @@ pub struct AgentLoop {
     /// Locked after `turn`.
     compaction: Mutex<CompactionSlot>,
     observable: Arc<StateCell<LoopSnapshot>>,
+    /// The observers `observe` registered, by id; the owner reports every
+    /// published state to them until their observation is dropped.
+    observers: Arc<Mutex<std::collections::BTreeMap<u64, LoopListener>>>,
+    next_observer: AtomicU64,
     timeline: Arc<Timeline>,
     /// Sequence of the last `stop/interrupt`. Inputs applied before it that
     /// were not consumed no longer drive a turn by themselves; they join the
@@ -155,11 +158,88 @@ pub struct AgentLoop {
     lifecycle: CancellationToken,
     dispatcher: Arc<Dispatcher>,
 }
+/// A registered loop-state listener.
+type LoopListener = Arc<dyn Fn(LoopSnapshot) + Send + Sync>;
+
+/// Why a Loop operation answered no result, as data: the caller maps the
+/// kind to the answer its own protocol reports.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LoopOperationError {
+    pub kind: LoopOperationErrorKind,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LoopOperationErrorKind {
+    /// The branch ended or is closing.
+    Closed,
+    /// The owner is reloading and takes the operation later.
+    Reloading,
+    /// The operation could not be committed.
+    Commit,
+}
+
+impl From<AgentError> for LoopOperationError {
+    fn from(error: AgentError) -> Self {
+        let kind = match &error {
+            AgentError::Closed(_) | AgentError::BranchEnded(_) => LoopOperationErrorKind::Closed,
+            AgentError::Reloading(_) => LoopOperationErrorKind::Reloading,
+            _ => LoopOperationErrorKind::Commit,
+        };
+        Self {
+            kind,
+            message: error.to_string(),
+        }
+    }
+}
+
+/// One observation of the branch's loop state. Dropping it ends the
+/// observation; the owner also ends every observation when it unloads.
+pub struct LoopObservation {
+    observers: Arc<Mutex<std::collections::BTreeMap<u64, LoopListener>>>,
+    id: u64,
+}
+
+impl Drop for LoopObservation {
+    fn drop(&mut self) {
+        self.observers.lock().unwrap().remove(&self.id);
+    }
+}
+
 #[rutis::service]
 impl AgentLoop {
-    /// [`Self::compact`] for a caller that reaches this line by id.
-    pub fn compact_command(&self) -> Result<u64> {
-        self.compact_inner()
+    /// Writes the manual compaction command, or answers the sequence of the
+    /// one still outstanding so every caller waits for that command's result.
+    /// A caller that reaches this line by id calls it as `agentLoop.compact`.
+    pub fn compact(&self) -> std::result::Result<u64, LoopOperationError> {
+        self.compact_inner().map_err(LoopOperationError::from)
+    }
+    /// Stops one turn if it is still the open one, and answers the sequence
+    /// of the `stop/interrupt` it wrote; any other id writes nothing.
+    pub fn stop_turn(
+        &self,
+        turn_id: String,
+        reason: String,
+    ) -> std::result::Result<Option<u64>, LoopOperationError> {
+        self.stop_turn_inner(&turn_id, reason)
+            .map_err(LoopOperationError::from)
+    }
+    /// The branch's loop state: a pure function of its dispatched events.
+    pub fn state(&self) -> LoopSnapshot {
+        self.observable.get()
+    }
+    /// Reports the current state and every later one to `listener`, until the
+    /// returned observation is dropped or the owner unloads.
+    pub fn observe(&self, listener: LoopListener) -> LoopObservation {
+        let id = self.next_observer.fetch_add(1, Ordering::AcqRel);
+        listener(self.observable.get());
+        self.observers.lock().unwrap().insert(id, listener);
+        LoopObservation {
+            observers: self.observers.clone(),
+            id,
+        }
     }
 }
 
@@ -171,10 +251,14 @@ impl AgentLoop {
             Some(turn) if turn.opened_at.is_some() => LoopPhase::Running,
             _ => LoopPhase::Idle,
         };
-        self.observable.set(LoopSnapshot {
+        let snapshot = LoopSnapshot {
             phase,
             turn_id: open.map(|turn| turn.id.clone()),
-        });
+        };
+        self.observable.set(snapshot.clone());
+        for listener in self.observers.lock().unwrap().values() {
+            listener(snapshot.clone());
+        }
     }
     /// Whether an unclaimed applied input asks to run: a steer or queue
     /// input applied after the last interrupt. Append inputs never drive;
@@ -1807,19 +1891,8 @@ impl AgentLoop {
         Ok(())
     }
 }
-impl LoopState for AgentLoop {
-    fn state(&self) -> LoopSnapshot {
-        self.observable.get()
-    }
-    fn watch(&self) -> tokio::sync::watch::Receiver<LoopSnapshot> {
-        self.observable.subscribe()
-    }
-}
-
 pub struct LoopPlugin {
-    state: Key<StateCell<LoopSnapshot>>,
     service: Key<AgentLoop>,
-    loop_state: Key<dyn LoopState>,
     timeline: Key<Timeline>,
     dispatcher: Key<Dispatcher>,
     prepare: Key<PrepareModelHost>,
@@ -1834,9 +1907,7 @@ pub struct LoopPlugin {
 impl LoopPlugin {
     pub fn new(names: &Names<'_>) -> rutis::Result<Self> {
         Ok(Self {
-            state: names.state_cell()?,
             service: names.key()?,
-            loop_state: names.key()?,
             timeline: names.key()?,
             dispatcher: names.key()?,
             prepare: names.key()?,
@@ -1886,6 +1957,8 @@ impl DynPlugin for LoopPlugin {
                 turn: Mutex::new(None),
                 compaction: Mutex::new(CompactionSlot::default()),
                 observable: Arc::new(StateCell::new(LoopSnapshot::default())),
+                observers: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
+                next_observer: AtomicU64::new(0),
                 timeline,
                 interrupted_at: AtomicU64::new(0),
                 pending: Mutex::new(Vec::new()),
@@ -1943,7 +2016,6 @@ impl DynPlugin for LoopPlugin {
                     }),
                 )
                 .await?;
-            ctx.provide_at(self.state.clone(), service.observable.clone())?;
             // The same face in the instance this copy runs in: the exposer
             // serves a service type there as its name, which a `lineCall`
             // reaches.
@@ -1952,7 +2024,6 @@ impl DynPlugin for LoopPlugin {
                 service.clone(),
             )?;
             ctx.provide_at(self.service.clone(), service.clone())?;
-            ctx.provide_at(self.loop_state.clone(), service as Arc<dyn LoopState>)?;
             Ok(Effect::Done)
         })
     }
@@ -1977,15 +2048,4 @@ fn a_new_request_can_help(kind: ModelFailureKind) -> bool {
         | ModelFailureKind::ContentFiltered
         | ModelFailureKind::ContextTooLong => false,
     }
-}
-
-/// [`AgentLoop`]'s compaction command, for a caller that reaches the line by
-/// id.
-pub fn compact(agent: &AgentLoop) -> Result<u64> {
-    agent.compact_inner()
-}
-
-/// [`AgentLoop`]'s interrupt of one turn, for a caller outside its module.
-pub fn stop_turn(agent: &AgentLoop, turn_id: &str, reason: String) -> Result<Option<u64>> {
-    agent.stop_turn_inner(turn_id, reason)
 }

@@ -54,7 +54,7 @@ impl Rig {
         defaults::install(&mut builder);
         // The product marks the same names (its `register_faces`); a route
         // resolves data faces only.
-        builder.internal_name("loopState", "hot-path");
+        builder.internal_name("contextUsage", "hot-path");
         // The product shares the faces a route resolves (`share_names`); the
         // rig shares the ones its cases use and leaves a native-only name
         // unshared.
@@ -676,11 +676,11 @@ async fn routing_resolves_only_data_faces_of_the_scope_it_reaches() {
     );
     assert_eq!(
         scope
-            .line_call(LineCall::new("main", "loopState", "state", vec![]))
+            .line_call(LineCall::new("main", "contextUsage", "read", vec![]))
             .await
             .unwrap_err(),
         RouteError::NotDataFace {
-            service: "loopState".into()
+            service: "contextUsage".into()
         },
         "an internal face is not a data face"
     );

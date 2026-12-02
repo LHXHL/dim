@@ -128,9 +128,10 @@ its owner, and the registration ends when the part unloads
 ToolRegistry or PromptRegistry, or on the method table of its scope, `sessionMethods` (`session`) or
 `managementMethods` (process, served to protected-local v3 only), which Rpc reads per call. Each contribution follows its owner's data-face contract and registration lifetime.
 
-Two mechanism contracts tie the facades to core parts: a branch is published only with a `LoopState`
-provider, and a Session only with a `TimelineLifecycle` provider. Loop and TimelineTree are therefore
-core parts, written in Rust. This design does not change that.
+One mechanism contract ties the facades to a core part: a Session is published only with a
+`TimelineLifecycle` provider, so TimelineTree is a core part, written in Rust. A branch's execution
+state is Loop's own face (`agentLoop.state`), read on demand; the branch does not wait for a provider
+of it. This design does not change that.
 
 ## 5. Events
 

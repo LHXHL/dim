@@ -217,4 +217,3 @@ impl BranchScope {
     }
 }
 impl PublicService for SessionConfig {}
-impl PublicService for dyn LoopState {}

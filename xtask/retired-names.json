@@ -24,6 +24,14 @@
     { "old": "TimelineTree::get", "new": "timelineTree.line" },
     { "old": "TimelineTree::list", "new": "timelineTree.directory" },
     { "old": "TimelineTree::info", "new": "timelineTree.line" },
+    { "old": "loopState", "new": "agentLoop.state" },
+    {
+      "old": "LoopState",
+      "new": "agentLoop.state",
+      "note": "the runtime reads agentLoop.state; a caller observes with agentLoop.observe"
+    },
+    { "old": "AgentLoop::stop_turn", "new": "agentLoop.stopTurn" },
+    { "old": "AgentLoop::compact", "new": "agentLoop.compact" },
     {
       "old": "withdraw_checked",
       "new": "withdraw",
