@@ -50,7 +50,6 @@
     { "old": "initialPromptConfiguration", "new": "promptSources.initial" },
     { "old": "PromptRegistry::names", "new": "PromptSources::initial" },
     { "old": "SessionLanguage::gate", "new": "SessionLanguage::version" },
-    { "old": "SessionLanguage::replace", "new": "SessionLanguage::set" },
-    { "old": "PromptSourcesBranch", "new": "SessionLanguage", "note": "the Session face carries the language; a branch no longer re-exports it" }
+    { "old": "SessionLanguage::replace", "new": "SessionLanguage::set" }
   ]
 }
