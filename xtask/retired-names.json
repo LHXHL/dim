@@ -123,6 +123,10 @@
     {
       "old": "GuideEntryErrorCode",
       "new": "GuideEntryError"
+    },
+    {
+      "old": "ToolSourcesView::subscribe",
+      "new": "ToolSourcesView::observe"
     }
   ]
 }
