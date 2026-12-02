@@ -565,7 +565,9 @@ impl LoopTool {
         if let LoopArgs::List {} = args {
             return tokio::select! {
                 biased;
-                _ = cancel.cancelled() => Err(SchedulerError::new("cancelled", "loop list cancelled")),
+                _ = cancel.cancelled() => {
+                    Err(SchedulerError::new("cancelled", "loop list cancelled"))
+                }
                 result = self.list(&caller, allowed) => result,
             };
         }
@@ -577,10 +579,13 @@ impl LoopTool {
             ));
         }
         if let LoopArgs::Update { loop_id, .. } | LoopArgs::Stop { loop_id } = &args {
+            let stopping = matches!(args, LoopArgs::Stop { .. });
             let actual = tokio::select! {
                 biased;
-                _ = cancel.cancelled() => return Err(SchedulerError::new("cancelled", "loop: cancelled before handover")),
-                result = self.target(loop_id, &caller.branch_id, matches!(args, LoopArgs::Stop { .. })) => result?,
+                _ = cancel.cancelled() => {
+                    return Err(SchedulerError::new("cancelled", "loop: cancelled before handover"));
+                }
+                result = self.target(loop_id, &caller.branch_id, stopping) => result?,
             };
             if actual != (owner, branch.clone()) {
                 return Err(SchedulerError::new(
@@ -722,10 +727,17 @@ impl PolicyToolHandler for LoopTool {
                     caller.branch_id.clone(),
                 )),
                 LoopArgs::Update { loop_id, .. } | LoopArgs::Stop { loop_id } => {
+                    let stopping = matches!(args, LoopArgs::Stop { .. });
                     Some(tokio::select! {
                         biased;
-                        _ = cancel.cancelled() => return Err(HostError::Cancelled("loop: cancelled before handover".into())),
-                        result = self.target(loop_id,&caller.branch_id,matches!(args,LoopArgs::Stop {..})) => result.map_err(|e| HostError::failed(model_error(e)))?,
+                        _ = cancel.cancelled() => {
+                            return Err(HostError::Cancelled(
+                                "loop: cancelled before handover".into(),
+                            ));
+                        }
+                        result = self.target(loop_id, &caller.branch_id, stopping) => {
+                            result.map_err(|error| HostError::failed(model_error(error)))?
+                        }
                     })
                 }
             };

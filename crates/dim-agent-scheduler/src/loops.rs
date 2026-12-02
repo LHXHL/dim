@@ -369,11 +369,14 @@ pub async fn read(
 
 /// Applies `change` to the records under the file lock. `change` returns
 /// whether it modified them; an unmodified list is not written back.
-async fn update<R: Send + 'static>(
+async fn update<R: Send + 'static, F>(
     files: &dim_app_server::plugin_files::FileScope,
     instant: impl FnOnce() -> Timestamp + Send + 'static,
-    change: impl FnOnce(&mut Vec<Loop>, Timestamp) -> Result<(bool, R), SchedulerError> + Send + 'static,
-) -> Result<R, SchedulerError> {
+    change: F,
+) -> Result<R, SchedulerError>
+where
+    F: FnOnce(&mut Vec<Loop>, Timestamp) -> Result<(bool, R), SchedulerError> + Send + 'static,
+{
     files
         .with_lock(LOOPS_FILE, move |current| {
             let now = instant();

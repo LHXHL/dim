@@ -1025,7 +1025,9 @@ impl ToolHandler for ForeignTool {
             };
             let result = tokio::select! {
                 biased;
-                _ = self.generation.cancelled() => return Err(HostError::failed(UNLOADING_AFTER_CALL)),
+                _ = self.generation.cancelled() => {
+                    return Err(HostError::failed(UNLOADING_AFTER_CALL));
+                }
                 result = reply => result,
             }
             .map_err(|error| HostError::failed(error.to_string()))?;

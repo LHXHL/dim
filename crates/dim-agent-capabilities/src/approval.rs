@@ -296,7 +296,9 @@ impl Approval {
                     let (through, decision) = decision?;
                     let result = match decision {
                         _ if cancel.is_cancelled() => Err(HostError::Cancelled(CANCELLED.into())),
-                        Decision::Allow if !admission.advisor_approval => Ok(Admission::Allowed { approved: false }),
+                        Decision::Allow if !admission.advisor_approval => {
+                            Ok(Admission::Allowed { approved: false })
+                        }
                         Decision::Allow | Decision::Ask { .. } => continue,
                         Decision::Deny { reason } => Ok(Admission::Denied { reason }),
                     };
