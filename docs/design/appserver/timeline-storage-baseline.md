@@ -45,7 +45,7 @@ One run on an Apple M4, macOS 27.0.1, `rustc 1.100.1`, release with thin LTO and
 
 The full JSON includes the size of each table and index. The copy and independent read-only backup verification both reopened all 4,500 events and compared the original fields, references, trace and batch ends. The copy time is a v57-to-v57 decode/write measurement. A future conversion must measure its new encoding, migration journal, auxiliary tables and recovery costs independently.
 
-Each identity shape below read one matching row or zero rows for the miss. Counts are successful SQLite VFS read bytes on a fresh connection with the page cache cold. The SQLite results include the exact property verifier. The application-scan column gives elapsed time for the separate full read plus `MemoryTimelineStore` exact query, in hit/miss order. Each full scan read 110,692 bytes on this corpus.
+Each identity shape below read one matching row or zero rows for the miss. The identity measurements use a fresh connection with the SQLite page cache cold. The VFS read-byte counts in this document follow the example's [`readBytes` definition](../../../crates/dim-app-server/examples/timeline_acceptance/README.md), which excludes short-read calls. The SQLite results include the exact property verifier. The application-scan column gives elapsed time for the separate full read plus `MemoryTimelineStore` exact query, in hit/miss order. Each full scan read 110,692 bytes on this corpus.
 
 | Consumer | Hit with hint | Hit without | Miss with hint | Miss without | Application scan, ms |
 | --- | ---: | ---: | ---: | ---: | ---: |

@@ -81,6 +81,8 @@ pub fn interrupt_next_wal_sync() {
 
 pub fn reset_measurement() {
     WAL_BYTES.store(0, Ordering::SeqCst);
+    WAL_FRAMES.store(0, Ordering::Relaxed);
+    READ_BYTES.store(0, Ordering::Relaxed);
     WAL_SYNCS.lock().unwrap().clear();
     CHECKPOINTS.store(0, Ordering::SeqCst);
     WRITER_CPU.lock().unwrap().clear();
