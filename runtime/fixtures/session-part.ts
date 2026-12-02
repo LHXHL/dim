@@ -70,6 +70,8 @@ export const part = definePlugin({
         }
         return { content: JSON.stringify({ ...call, generation, calls, processGeneration: owner?.status().generation }) }
       },
+      async () => false,
+      undefined,
     ).catch((error: Error) => { refused = error.message })
     if (config.concurrency) {
       for (const [name, options] of [
@@ -83,6 +85,7 @@ export const part = definePlugin({
             source: 'extension', risk: 'session',
           },
           async () => ({ content: name }),
+          async () => false,
           options,
         ).catch((error: Error) => { refused = `${name}: ${error.message}` })
       }
@@ -95,6 +98,8 @@ export const part = definePlugin({
           source: 'extension', risk: 'session',
         },
         async () => ({ content: 'fixture' }),
+        async () => false,
+        undefined,
       ).catch((error: Error) => { refused = error.message })
     }
     if (config.badTypeArray) {
@@ -105,6 +110,8 @@ export const part = definePlugin({
           source: 'extension', risk: 'session',
         },
         async () => ({ content: 'fixture' }),
+        async () => false,
+        undefined,
       ).catch((error: Error) => { refused = error.message })
     }
     const namespace = config.namespace ?? 'session.typescript'

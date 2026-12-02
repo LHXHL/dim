@@ -9,11 +9,8 @@ use dim_agent_runtime::{
     AgentError, Names, Registration, Registrations, SessionConfig, SessionLifecycle, SessionScope,
 };
 use dim_agent_types::*;
-use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, InstanceId, Key, TypeKey};
+use rutis::host::{BoxFuture, CallError, CtxHost, DynPlugin, Effect, InstanceId, Key, TypeKey};
 use rutis::{Ctx, Error, Event};
-use rutis_bridge::session::{
-    Error as BridgeError, HostDispatch, Reference, Reply, Value, host_key_in, settle,
-};
 use serde_json::json;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -100,6 +97,22 @@ impl ToolCallPublication {
     }
 }
 
+/// A registered tool's execute callback: the call and the cancellation of
+/// the call it runs.
+pub type ExecuteCallback = Arc<
+    dyn Fn(ToolCall, CancelledFn) -> BoxFuture<'static, Result<ToolResult, ToolCallbackError>>
+        + Send
+        + Sync,
+>;
+
+/// A registered tool's claim callback: whether the call needs a
+/// registration before it is published.
+pub type ClaimCallback = Arc<
+    dyn Fn(ToolCall, ToolExecutionContext) -> BoxFuture<'static, Result<bool, ToolCallbackError>>
+        + Send
+        + Sync,
+>;
+
 pub trait ToolHandler: Send + Sync + 'static {
     /// Resolve a filesystem write's target without effects before admission.
     fn resolve_write(&self, call: ToolCall, _: CancellationToken) -> HostFuture<'_, ToolCall> {
@@ -141,6 +154,12 @@ pub trait ToolHandler: Send + Sync + 'static {
         _: &ToolCallPublication,
     ) -> Option<Box<dyn ToolClaim>> {
         self.claim(call, context)
+    }
+    /// A registration's own claim callback, when the tool came from another
+    /// language. The registry's `claim` operation runs it; this guard-based
+    /// claim path serves a handler that takes an object.
+    fn foreign_claim(&self) -> Option<ClaimCallback> {
+        None
     }
     /// Executes an unclaimed call. A nested batch can still be publishing when
     /// it reaches execution; a dispatched top-level batch is already published.
@@ -260,6 +279,170 @@ pub struct ToolSourceRejection {
     pub reason: String,
 }
 
+/// An adoption's id: a value ToolBinding keeps, never a handler.
+pub type AdoptionId = String;
+
+/// Why a `toolRegistry` operation did not reach its reply. A tool's own
+/// failure is a `ToolResult`, not one of these.
+#[derive(Debug, thiserror::Error, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum ToolError {
+    #[error("{message}")]
+    Invalid { message: String },
+    #[error("{message}")]
+    Unavailable { message: String },
+    #[error("{cause}")]
+    Callback { cause: ToolCallbackError },
+    #[error("the call was cancelled")]
+    Cancelled,
+    #[error("the tool registry is unloading")]
+    Closed,
+}
+
+/// A contributor's own failure, carried unchanged.
+#[derive(Debug, Clone, thiserror::Error, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[error("{code}: {message}")]
+pub struct ToolCallbackError {
+    pub code: String,
+    pub message: String,
+}
+
+impl From<CallError> for ToolCallbackError {
+    fn from(error: CallError) -> Self {
+        match error
+            .raw()
+            .and_then(|raw| raw.downcast_ref::<rutis_bridge::session::Error>())
+        {
+            Some(rutis_bridge::session::Error::Remote { name, message, .. }) => Self {
+                code: name.clone(),
+                message: message.clone(),
+            },
+            Some(other) => Self {
+                code: other.code().unwrap_or("failed").into(),
+                message: other.to_string(),
+            },
+            None => Self {
+                code: "failed".into(),
+                message: error.message().into(),
+            },
+        }
+    }
+}
+
+/// One complete version a source declares: its key, a never-reused version
+/// id and the declarations it offers.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceSet {
+    pub key: String,
+    pub version: String,
+    pub tools: Vec<ToolDefinition>,
+}
+
+/// One call a source's execute callback runs: the set it belongs to, the
+/// tool's name, and the call with its execution context.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceCall {
+    pub key: String,
+    pub tool: String,
+    pub call: ToolCall,
+    pub context: ToolExecutionContext,
+}
+
+/// The generation a request prefix adopted.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Adoption {
+    pub adoption: AdoptionId,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Released {
+    pub released: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Claimed {
+    pub claimed: Vec<String>,
+}
+
+/// The declarations in force and the source versions they came from, read
+/// together for a context fingerprint.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Declarations {
+    pub tools: Vec<ToolDefinition>,
+    pub sources: Vec<ToolSourceVersion>,
+}
+
+/// What the owner did with one source key.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceStatus {
+    pub adopted: Option<String>,
+    pub rejected: Option<ToolSourceRejection>,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourcesReply {
+    pub sources: BTreeMap<String, SourceStatus>,
+}
+
+/// Whether a call may run beside the other calls of its batch, as the data
+/// face names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrderClass {
+    Concurrent,
+    Exclusive,
+}
+
+/// A registration's ordering option: an execution property of the bound
+/// handler, never a declaration field.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ToolRegistrationOptions {
+    #[serde(default)]
+    pub concurrency: Option<OrderClass>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunCall {
+    pub adoption: AdoptionId,
+    pub call: ToolCall,
+    pub caller: ToolExecutionContext,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolveWrite {
+    pub adoption: AdoptionId,
+    pub call: ToolCall,
+}
+
+/// The calls a request asks the registry to claim before it publishes them.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaimCalls {
+    pub adoption: AdoptionId,
+    pub request: String,
+    pub calls: Vec<ToolCall>,
+    pub context: ToolExecutionContext,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReleaseClaims {
+    pub request: String,
+    pub calls: Vec<ToolCall>,
+}
+
 #[derive(Default)]
 struct Sources {
     current: BTreeMap<String, Arc<ToolSourceSet>>,
@@ -280,6 +463,19 @@ const CONTRIBUTED: &str = "#contributed";
 struct Offered {
     registration: Arc<Registration<Arc<ToolContribution>>>,
     set: Arc<ToolSourceSet>,
+}
+
+/// The handlers one adoption keeps alive, with the source versions it
+/// declared. A request names the id, never the handlers.
+struct AdoptionRecord {
+    tools: HashMap<String, Arc<ToolContribution>>,
+    _sets: Vec<Arc<ToolSourceSet>>,
+    row: Option<String>,
+}
+
+struct ClaimEntry {
+    row: Option<String>,
+    claim: Option<Box<dyn ToolClaim>>,
 }
 
 pub struct ToolRegistry {
@@ -310,14 +506,315 @@ pub struct ToolRegistry {
     refreshing: Mutex<()>,
     sources: Mutex<Sources>,
     state: watch::Sender<ToolSourcesState>,
+    /// The generations live adoptions keep, by adoption id.
+    adoptions: Arc<Mutex<HashMap<AdoptionId, AdoptionRecord>>>,
+    /// The pre-publish claims a request holds, by `(request, call)`.
+    claims: Arc<Mutex<HashMap<(String, String), ClaimEntry>>>,
 }
+/// The `toolRegistry` data face: what a part in any language registers, what
+/// a branch adopts, runs and claims, and what a context fingerprint reads.
+/// The table, the generations and the claims stay with this owner; a caller
+/// holds ids and values.
+#[rutis::service(name = "toolRegistry")]
+impl ToolRegistry {
+    /// Publishes `declaration` for the calling row's lifetime. `execute` runs
+    /// one call; `claim` says whether the call needs a registration before it
+    /// is published. The declaration must name its risk.
+    pub fn register(
+        &self,
+        ctx: &Ctx,
+        declaration: ToolDefinition,
+        execute: impl Fn(
+            ToolCall,
+            CancelledFn,
+        ) -> BoxFuture<'static, Result<ToolResult, ToolCallbackError>>
+        + Send
+        + Sync
+        + 'static,
+        claim: impl Fn(
+            ToolCall,
+            ToolExecutionContext,
+        ) -> BoxFuture<'static, Result<bool, ToolCallbackError>>
+        + Send
+        + Sync
+        + 'static,
+        options: Option<ToolRegistrationOptions>,
+    ) -> Result<(), ToolError> {
+        if declaration.risk.as_ref().is_none_or(|risk| risk.is_empty()) {
+            return Err(ToolError::Invalid {
+                message: format!("tool {} must declare its risk", declaration.name),
+            });
+        }
+        let concurrency = match options.and_then(|options| options.concurrency) {
+            Some(OrderClass::Concurrent) => ToolConcurrency::Concurrent,
+            Some(OrderClass::Exclusive) | None => ToolConcurrency::Exclusive,
+        };
+        self.insert_tool(
+            ctx,
+            ToolContribution {
+                definition: declaration,
+                handler: Arc::new(CallbackTool {
+                    execute: Arc::new(execute),
+                    claim: Arc::new(claim),
+                    generation: ctx.cancellation_token(),
+                    concurrency,
+                }),
+            },
+        )
+        .map_err(|error| ToolError::Invalid {
+            message: error.to_string(),
+        })
+    }
+
+    /// The declarations in force and the source versions they came from.
+    pub fn declarations(&self) -> Declarations {
+        let (tools, sets) = self.snapshot();
+        Declarations {
+            tools,
+            sources: sets
+                .iter()
+                .map(|set| ToolSourceVersion {
+                    key: set.key.clone(),
+                    version: set.version.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    /// What the owner did with each source key now.
+    pub fn sources(&self) -> SourcesReply {
+        SourcesReply {
+            sources: self
+                .state
+                .borrow()
+                .0
+                .iter()
+                .map(|(key, status)| {
+                    (
+                        key.clone(),
+                        SourceStatus {
+                            adopted: status.adopted.clone(),
+                            rejected: status.rejected.clone(),
+                        },
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    /// Fixes the generation a request prefix runs and keeps it until
+    /// `release` or the calling row unloads.
+    pub fn adopt(
+        &self,
+        ctx: &Ctx,
+        tools: Vec<ToolDefinition>,
+        sources: Vec<ToolSourceVersion>,
+    ) -> Result<Adoption, ToolError> {
+        let mut sets = Vec::with_capacity(sources.len());
+        for source in &sources {
+            let set = self.source(&source.key, &source.version).ok_or_else(|| {
+                ToolError::Unavailable {
+                    message: format!(
+                        "tool source {}@{} is no longer held",
+                        source.key, source.version
+                    ),
+                }
+            })?;
+            sets.push(set);
+        }
+        let mut handlers = HashMap::with_capacity(tools.len());
+        for definition in &tools {
+            let handler = self
+                .fixed(&definition.name)
+                .filter(|candidate| candidate.definition == *definition)
+                .or_else(|| {
+                    sets.iter()
+                        .flat_map(|set| set.tools.iter())
+                        .find(|candidate| candidate.definition == *definition)
+                        .cloned()
+                })
+                .ok_or_else(|| ToolError::Invalid {
+                    message: format!("tool {} has no handler", definition.name),
+                })?;
+            handlers.insert(definition.name.clone(), handler);
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let row = ctx.row();
+        self.adoptions.lock().unwrap().insert(
+            id.clone(),
+            AdoptionRecord {
+                tools: handlers,
+                _sets: sets,
+                row: row.clone(),
+            },
+        );
+        let adoptions = self.adoptions.clone();
+        ctx.effect(move || async move {
+            adoptions
+                .lock()
+                .unwrap()
+                .retain(|_, record| record.row != row);
+            Ok(())
+        })
+        .map_err(|error| ToolError::Invalid {
+            message: error.to_string(),
+        })?;
+        Ok(Adoption { adoption: id })
+    }
+
+    /// Stops keeping an adoption's generation before its row unloads.
+    pub fn release(&self, adoption: AdoptionId) -> Released {
+        Released {
+            released: self.adoptions.lock().unwrap().remove(&adoption).is_some(),
+        }
+    }
+
+    /// Runs one call of an adopted generation. The contributor's failure is
+    /// the `ToolResult` it returns; this reports only the registry's own.
+    pub async fn run(
+        &self,
+        request: RunCall,
+        cancelled: CancelledFn,
+    ) -> Result<ToolResult, ToolError> {
+        let handler = self.adopted(&request.adoption, &request.call.name)?;
+        let claim = self
+            .claims
+            .lock()
+            .unwrap()
+            .remove(&(request.caller.request_id.clone(), request.call.id.clone()))
+            .and_then(|entry| entry.claim);
+        let cancel = CancellationToken::new();
+        let _finish = cancel.clone().drop_guard();
+        let context = request.caller;
+        let call = request.call;
+        let task_cancel = cancel.clone();
+        call_until_cancelled(cancelled, cancel.clone(), async move {
+            match claim {
+                Some(claim) => claim.dispatch(call, context, task_cancel).await,
+                None => {
+                    handler
+                        .handler
+                        .execute_in_batch(call, context, task_cancel, None)
+                        .await
+                }
+            }
+        })
+        .await
+        .map_err(tool_failure)
+    }
+
+    /// Resolves a write's target without effects, before admission.
+    pub async fn resolve_write(
+        &self,
+        request: ResolveWrite,
+        cancelled: CancelledFn,
+    ) -> Result<ToolCall, ToolError> {
+        let handler = self.adopted(&request.adoption, &request.call.name)?;
+        let cancel = CancellationToken::new();
+        let _finish = cancel.clone().drop_guard();
+        let task_cancel = cancel.clone();
+        call_until_cancelled(cancelled, cancel.clone(), async move {
+            handler
+                .handler
+                .resolve_write(request.call, task_cancel)
+                .await
+        })
+        .await
+        .map_err(tool_failure)
+    }
+
+    /// The class that decides whether the call shares its step.
+    pub fn ordering(&self, adoption: AdoptionId, call: ToolCall) -> Result<OrderClass, ToolError> {
+        let handler = self.adopted(&adoption, &call.name)?;
+        Ok(match handler.handler.concurrency(&call) {
+            ToolConcurrency::Concurrent => OrderClass::Concurrent,
+            ToolConcurrency::Exclusive => OrderClass::Exclusive,
+        })
+    }
+
+    /// Makes each call's pre-publish registration exist before
+    /// `step/tool-call`, and records it with the calling row.
+    pub async fn claim(&self, ctx: &Ctx, request: ClaimCalls) -> Result<Claimed, ToolError> {
+        let row = ctx.row();
+        let mut claimed = Vec::new();
+        for call in &request.calls {
+            let handler = self.adopted(&request.adoption, &call.name)?;
+            let entry = match handler.handler.foreign_claim() {
+                Some(claim) => {
+                    let claimed = (claim.as_ref())(call.clone(), request.context.clone())
+                        .await
+                        .map_err(|cause| ToolError::Callback { cause })?;
+                    claimed.then_some(ClaimEntry {
+                        row: row.clone(),
+                        claim: None,
+                    })
+                }
+                None => handler
+                    .handler
+                    .claim_in_batch(call, &request.context, &ToolCallPublication::default())
+                    .map(|claim| ClaimEntry {
+                        row: row.clone(),
+                        claim: Some(claim),
+                    }),
+            };
+            if let Some(entry) = entry {
+                self.claims
+                    .lock()
+                    .unwrap()
+                    .insert((request.request.clone(), call.id.clone()), entry);
+                claimed.push(call.id.clone());
+            }
+        }
+        let claims = self.claims.clone();
+        ctx.effect(move || async move {
+            claims.lock().unwrap().retain(|_, entry| entry.row != row);
+            Ok(())
+        })
+        .map_err(|error| ToolError::Invalid {
+            message: error.to_string(),
+        })?;
+        Ok(Claimed { claimed })
+    }
+
+    /// Drops the claims a request never dispatched.
+    pub fn release_claims(&self, request: ReleaseClaims) {
+        let mut claims = self.claims.lock().unwrap();
+        for call in &request.calls {
+            claims.remove(&(request.request.clone(), call.id.clone()));
+        }
+    }
+
+    fn adopted(&self, adoption: &str, name: &str) -> Result<Arc<ToolContribution>, ToolError> {
+        self.adoptions
+            .lock()
+            .unwrap()
+            .get(adoption)
+            .ok_or_else(|| ToolError::Invalid {
+                message: format!("unknown tool adoption {adoption}"),
+            })?
+            .tools
+            .get(name)
+            .cloned()
+            .ok_or_else(|| ToolError::Invalid {
+                message: format!("Unknown tool: {name}"),
+            })
+    }
+}
+
+fn tool_failure(error: HostError) -> ToolError {
+    match error {
+        HostError::Cancelled(_) => ToolError::Cancelled,
+        _ => ToolError::Closed,
+    }
+}
+
 impl ToolRegistry {
     /// Registers `tool` under its name on behalf of the part that owns
     /// `ctx`, until that part unloads. It is offered from the next read when
     /// the Session has no mount list or its list names it (#364); Permission
     /// still admits each call. The name must follow the tool name grammar,
     /// and neither a host tool nor another registration may have it.
-    pub fn register(&self, ctx: &Ctx, tool: ToolContribution) -> Result<(), Error> {
+    fn insert_tool(&self, ctx: &Ctx, tool: ToolContribution) -> Result<(), Error> {
         let name = tool.definition.name.clone();
         if !valid_tool_name(&name) {
             return Err(invalid(format!("invalid tool name {name}")));
@@ -331,7 +828,7 @@ impl ToolRegistry {
     /// that owns `ctx`, until that part unloads. Its keys are `<name>` or
     /// `<name>:<instance>`; the name follows the tool name grammar, so they
     /// never meet the registry's own `#contributed:<tool>` keys.
-    pub fn register_source(
+    fn insert_source(
         &self,
         ctx: &Ctx,
         name: impl Into<String>,
@@ -349,7 +846,7 @@ impl ToolRegistry {
     /// request's read, as `snapshot`): the mounted host and registered tools
     /// (in mount list order, or the host's tools then the registered ones by
     /// name), then other source tools by key, in set order.
-    pub fn definitions(&self) -> Vec<ToolDefinition> {
+    fn definitions(&self) -> Vec<ToolDefinition> {
         self.snapshot().0
     }
     fn declared(&self, sources: &Sources) -> Vec<ToolDefinition> {
@@ -405,14 +902,14 @@ impl ToolRegistry {
     }
     /// Declarations and the source sets they were built from, read together,
     /// after taking in what is registered now.
-    pub fn snapshot(&self) -> (Vec<ToolDefinition>, Vec<Arc<ToolSourceSet>>) {
+    fn snapshot(&self) -> (Vec<ToolDefinition>, Vec<Arc<ToolSourceSet>>) {
         self.refresh();
         let sources = self.sources.lock().unwrap();
         let sets: Vec<_> = sources.current.values().cloned().collect();
         (self.declared(&sources), sets)
     }
     /// The mounted host tool of this name.
-    pub fn fixed(&self, name: &str) -> Option<Arc<ToolContribution>> {
+    fn fixed(&self, name: &str) -> Option<Arc<ToolContribution>> {
         if !self.mounts(name) {
             return None;
         }
@@ -422,7 +919,7 @@ impl ToolRegistry {
             .cloned()
     }
     /// The current version of a registered tool.
-    pub fn contributed(&self, name: &str) -> Option<Arc<ToolContribution>> {
+    fn contributed(&self, name: &str) -> Option<Arc<ToolContribution>> {
         if self.excluded.contains(name) {
             return None;
         }
@@ -431,7 +928,7 @@ impl ToolRegistry {
         set.tools.first().cloned()
     }
     /// The current sets, by key.
-    pub fn sources(&self) -> Vec<Arc<ToolSourceSet>> {
+    fn source_sets(&self) -> Vec<Arc<ToolSourceSet>> {
         self.sources
             .lock()
             .unwrap()
@@ -441,7 +938,7 @@ impl ToolRegistry {
             .collect()
     }
     /// The mode in force if `mode` were chosen now.
-    pub fn effective_of_mode(&self, mode: ToolMode) -> ToolMode {
+    fn effective_of_mode(&self, mode: ToolMode) -> ToolMode {
         let declared = self.snapshot().0;
         match mode.entry_tool() {
             Some(entry) if declared.iter().any(|tool| tool.name == entry) => mode,
@@ -449,19 +946,19 @@ impl ToolRegistry {
         }
     }
     /// The operator's chosen mode.
-    pub fn tool_mode(&self) -> ToolMode {
+    fn tool_mode(&self) -> ToolMode {
         *self.mode.lock().unwrap()
     }
     /// The mode in force: the chosen one, or `normal` when its entry tool is
     /// not mounted.
-    pub fn effective_tool_mode(&self) -> ToolMode {
+    fn effective_tool_mode(&self) -> ToolMode {
         let declared = self.snapshot().0;
         self.effective_of(&declared)
     }
     /// The effective mode from the current sets, without reading providers:
     /// for callers on the input or prompt path that must not wait on a
     /// source read.
-    pub fn effective_tool_mode_now(&self) -> ToolMode {
+    fn effective_tool_mode_now(&self) -> ToolMode {
         let sources = self.sources.lock().unwrap();
         let declared = self.declared(&sources);
         self.effective_of(&declared)
@@ -474,27 +971,27 @@ impl ToolRegistry {
         }
     }
     /// Holds the update gate across the record write and the live change.
-    pub async fn lock_mode(&self) -> tokio::sync::MutexGuard<'_, ()> {
+    async fn lock_mode(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.mode_update.lock().await
     }
     /// Replaces the live mode. It does not re-adopt a tool set: the next
     /// request projects the same callable set under the new mode.
-    pub fn set_tool_mode(&self, mode: ToolMode) {
+    fn set_tool_mode(&self, mode: ToolMode) {
         *self.mode.lock().unwrap() = mode;
     }
     /// The declarations the model request carries: the callable set projected
     /// by the effective mode.
-    pub fn visible_definitions(&self) -> Vec<ToolDefinition> {
+    fn visible_definitions(&self) -> Vec<ToolDefinition> {
         let declared = self.snapshot().0;
         project(self.effective_of(&declared), &declared).0
     }
     /// The tool names a Code Mode program may call; empty in the other modes.
-    pub fn delegated_definitions(&self) -> Vec<ToolDefinition> {
+    fn delegated_definitions(&self) -> Vec<ToolDefinition> {
         let declared = self.snapshot().0;
         project(self.tool_mode(), &declared).1
     }
     /// The current or a still-held replaced version of a key.
-    pub fn source(&self, key: &str, version: &str) -> Option<Arc<ToolSourceSet>> {
+    fn source(&self, key: &str, version: &str) -> Option<Arc<ToolSourceSet>> {
         let sources = self.sources.lock().unwrap();
         match sources.current.get(key) {
             Some(set) if set.version == version => Some(set.clone()),
@@ -504,7 +1001,7 @@ impl ToolRegistry {
                 .and_then(Weak::upgrade),
         }
     }
-    pub fn sources_state(&self) -> watch::Receiver<ToolSourcesState> {
+    fn sources_state(&self) -> watch::Receiver<ToolSourcesState> {
         self.state.subscribe()
     }
 
@@ -712,79 +1209,10 @@ impl ToolRegistry {
         }
         Ok(())
     }
-
-    /// Registers a tool of another language: `declaration` is its
-    /// definition and `execute` the caller's function, called with the call
-    /// and a Promise that settles when the call is cancelled.
-    fn register_foreign(
-        &self,
-        ctx: &Ctx,
-        declaration: serde_json::Value,
-        execute: Reference,
-        concurrency: ToolConcurrency,
-    ) -> Result<(), Error> {
-        let definition = foreign_definition(declaration)?;
-        self.register(
-            ctx,
-            ToolContribution {
-                definition,
-                handler: Arc::new(ForeignTool {
-                    execute,
-                    generation: ctx.cancellation_token(),
-                    session_id: self.session_id.clone(),
-                    config: self.config.clone(),
-                    concurrency,
-                }),
-            },
-        )
-    }
-}
-
-/// The ordering class a foreign registration asked for. It is a registration
-/// option rather than a declaration field: the class is a property of the
-/// bound handler, and `ToolDefinition` is persisted in the adopted
-/// configuration, so a key there would change a stored shape.
-fn foreign_concurrency(options: Option<serde_json::Value>) -> Result<ToolConcurrency, Error> {
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase", deny_unknown_fields)]
-    struct Options {
-        concurrency: Option<String>,
-    }
-    let Some(options) = options else {
-        return Ok(ToolConcurrency::Exclusive);
-    };
-    let options: Options = serde_json::from_value(options)
-        .map_err(|error| invalid(format!("invalid tool registration options: {error}")))?;
-    match options.concurrency.as_deref() {
-        None => Ok(ToolConcurrency::Exclusive),
-        Some("concurrent") => Ok(ToolConcurrency::Concurrent),
-        Some(other) => Err(invalid(format!(
-            "unknown tool concurrency `{other}`; the declared values are `concurrent`"
-        ))),
-    }
 }
 
 fn invalid(message: String) -> Error {
     AgentError::InvalidInput(message).into()
-}
-
-/// Parses a foreign tool's declaration, naming the tool and the offending
-/// schema path when it is refused.
-fn foreign_definition(declaration: serde_json::Value) -> Result<ToolDefinition, Error> {
-    let tool = declaration
-        .get("name")
-        .and_then(|name| name.as_str())
-        .map(|name| format!("tool {name}: "))
-        .unwrap_or_default();
-    let definition: ToolDefinition = serde_json::from_value(declaration)
-        .map_err(|error| invalid(format!("invalid tool declaration: {tool}{error}")))?;
-    if definition.risk.as_ref().is_none_or(|risk| risk.is_empty()) {
-        return Err(invalid(format!(
-            "tool {} must declare its risk",
-            definition.name
-        )));
-    }
-    Ok(definition)
 }
 
 /// Whether a source key is a registered tool's. Like a host tool, it is
@@ -826,24 +1254,25 @@ impl ToolHandler for HostTool {
 }
 
 /// A tool of another language: `execute` is the function its row
-/// registered, and `generation` that row's generation. Once the row starts
-/// unloading, a call is not made, and a call in flight is cut short, as it
-/// may already have taken effect.
-struct ForeignTool {
-    execute: Reference,
+/// registered, `claim` its pre-publish answer, and `generation` that row's
+/// generation. Once the row starts unloading, a call is not made.
+struct CallbackTool {
+    execute: ExecuteCallback,
+    claim: ClaimCallback,
     generation: CancellationToken,
-    session_id: String,
-    config: Arc<SessionConfig>,
     concurrency: ToolConcurrency,
 }
-impl ToolHandler for ForeignTool {
+impl ToolHandler for CallbackTool {
     fn concurrency(&self, _: &ToolCall) -> ToolConcurrency {
         self.concurrency
+    }
+    fn foreign_claim(&self) -> Option<ClaimCallback> {
+        Some(self.claim.clone())
     }
     fn execute(
         &self,
         call: ToolCall,
-        context: ToolExecutionContext,
+        _: ToolExecutionContext,
         cancel: CancellationToken,
     ) -> HostFuture<'_, ToolResult> {
         Box::pin(async move {
@@ -852,92 +1281,22 @@ impl ToolHandler for ForeignTool {
                     "tool provider generation is unloading; this call was not made. The tool is offered again once its provider is active; a later request uses the current provider.",
                 ));
             }
-            let cancel = cancel.child_token();
-            let _finish = cancel.clone().drop_guard();
-            let cancelled = Value::future(async move {
-                cancel.cancelled().await;
-                Ok(Value::Undefined)
+            let cancel_for_callback = cancel.clone();
+            let cancelled: CancelledFn = Arc::new(move || {
+                let cancel = cancel_for_callback.clone();
+                Box::pin(async move {
+                    cancel.cancelled().await;
+                    Ok(())
+                })
             });
-            let args = json!({
-                "sessionId": self.session_id,
-                "branchId": context.branch_id,
-                "turnId": context.turn_id,
-                "callId": call.id,
-                "arguments": call.input,
-                "config": self.config,
-            });
-            let reply = async {
-                let reply = self
-                    .execute
-                    .call_async(Value::List(vec![args.into(), cancelled]))
-                    .await?;
-                settle(reply).await?.json()
-            };
             let result = tokio::select! {
                 biased;
                 _ = self.generation.cancelled() => return Err(HostError::failed("tool provider generation is unloading; this call may already have taken effect. Check the operation's state before repeating it with the current provider.")),
-                result = reply => result,
-            }
-            .map_err(|error| HostError::failed(error.to_string()))?;
-            serde_json::from_value(result)
-                .map_err(|error| HostError::failed(format!("invalid tool result: {error}")))
+                _ = cancel.cancelled() => return Err(HostError::Cancelled("tool call cancelled".into())),
+                result = (self.execute.as_ref())(call, cancelled) => result,
+            };
+            result.map_err(|error| HostError::failed(error.to_string()))
         })
-    }
-}
-
-/// `toolRegistry` for other languages: `register(declaration, execute,
-/// options?)` registers a tool for as long as the calling row is loaded.
-struct ForeignRegistry(Arc<ToolRegistry>);
-impl HostDispatch for ForeignRegistry {
-    fn methods(&self) -> Option<serde_json::Value> {
-        Some(json!({ "register": "async" }))
-    }
-    fn invoke(&self, method: &str, args: Value) -> Reply {
-        if method != "register" {
-            return Err(BridgeError::value(format!(
-                "toolRegistry has no method {method}"
-            )));
-        }
-        let caller = rutis_bridge::session::caller_row()
-            .map(|row| row.ctx().clone())
-            .ok_or_else(|| {
-                BridgeError::value(
-                    "register needs the calling row's context: only a row of a language runtime can call it",
-                )
-            })?;
-        let mut args = match args {
-            Value::Undefined => Vec::new(),
-            args => args.list()?,
-        };
-        if args.len() > 3 {
-            return Err(BridgeError::value(format!(
-                "expected at most 3 arguments, received {}",
-                args.len()
-            )));
-        }
-        args.resize(3, Value::Undefined);
-        let mut args = args.into_iter();
-        let declaration = args.next().expect("three arguments").json()?;
-        let Some(Value::Reference(execute)) = args.next().filter(
-            |execute| matches!(execute, Value::Reference(reference) if reference.is_function()),
-        ) else {
-            return Err(BridgeError::value(
-                "register needs the tool's declaration and its execute function",
-            ));
-        };
-        let options = match args.next().expect("three arguments") {
-            Value::Undefined => None,
-            options => Some(options.json()?),
-        };
-        let registered = foreign_concurrency(options)
-            .map_err(|error| BridgeError::value(error.to_string()))
-            .and_then(|concurrency| {
-                self.0
-                    .register_foreign(&caller, declaration, execute, concurrency)
-                    .map_err(|error| BridgeError::value(error.to_string()))
-            })
-            .map(|()| Value::Undefined);
-        Ok(Value::future(async move { registered }))
     }
 }
 
@@ -1074,6 +1433,8 @@ impl DynPlugin for ToolRegistryPlugin {
                 refreshing: Mutex::default(),
                 sources: Mutex::default(),
                 state: watch::Sender::new(ToolSourcesState::default()),
+                adoptions: Arc::default(),
+                claims: Arc::default(),
             });
             let listener = registry.clone();
             ctx.listen::<ToolProviderChanged>()
@@ -1118,13 +1479,6 @@ impl DynPlugin for ToolRegistryPlugin {
             ctx.provide_at(
                 rutis::host::Key::<ToolSourcesView>::of().instance(self.session),
                 view,
-            )?;
-            ctx.provide_at::<dyn HostDispatch>(
-                host_key_in(
-                    &dim_agent_runtime::names::name_of::<ToolRegistry>(),
-                    self.session,
-                ),
-                Arc::new(ForeignRegistry(registry.clone())),
             )?;
             ctx.provide_at(self.registry.clone(), registry.clone())?;
             Ok(Effect::Done)
@@ -1173,6 +1527,8 @@ mod tests {
             refreshing: Mutex::default(),
             sources: Mutex::default(),
             state: watch::Sender::new(ToolSourcesState::default()),
+            adoptions: Arc::default(),
+            claims: Arc::default(),
         }
     }
 
@@ -1204,6 +1560,8 @@ mod tests {
             refreshing: Mutex::default(),
             sources: Mutex::default(),
             state: watch::Sender::new(ToolSourcesState::default()),
+            adoptions: Arc::default(),
+            claims: Arc::default(),
         };
         let names = |definitions: Vec<dim_agent_types::ToolDefinition>| {
             definitions
@@ -1311,20 +1669,24 @@ mod tests {
 
     #[test]
     fn a_registration_option_names_the_class_and_an_unknown_one_is_refused() {
+        let concurrent: Option<ToolRegistrationOptions> =
+            serde_json::from_value(json!({ "concurrency": "concurrent" })).unwrap();
         assert_eq!(
-            foreign_concurrency(None).unwrap(),
-            ToolConcurrency::Exclusive
+            concurrent.unwrap().concurrency,
+            Some(OrderClass::Concurrent)
         );
-        assert_eq!(
-            foreign_concurrency(Some(json!({}))).unwrap(),
-            ToolConcurrency::Exclusive
+        let none: Option<ToolRegistrationOptions> =
+            serde_json::from_value(serde_json::Value::Null).unwrap();
+        assert!(none.is_none());
+        let exclusive: Option<ToolRegistrationOptions> =
+            serde_json::from_value(json!({ "concurrency": "exclusive" })).unwrap();
+        assert_eq!(exclusive.unwrap().concurrency, Some(OrderClass::Exclusive));
+        assert!(
+            serde_json::from_value::<ToolRegistrationOptions>(json!({ "concurrency": "parallel" }))
+                .is_err()
         );
-        assert_eq!(
-            foreign_concurrency(Some(json!({ "concurrency": "concurrent" }))).unwrap(),
-            ToolConcurrency::Concurrent
+        assert!(
+            serde_json::from_value::<ToolRegistrationOptions>(json!({ "other": true })).is_err()
         );
-        assert!(foreign_concurrency(Some(json!({ "concurrency": "parallel" }))).is_err());
-        assert!(foreign_concurrency(Some(json!({ "concurrency": 1 }))).is_err());
-        assert!(foreign_concurrency(Some(json!({ "other": true }))).is_err());
     }
 }

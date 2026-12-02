@@ -499,6 +499,9 @@ export interface ToolResult {
 }
 /** How a registered tool runs a call; `cancelled` settles when the call is cancelled. */
 export type ToolExecute = (call: ToolCall, cancelled: Promise<void>) => Promise<ToolResult>;
+/** Whether a registered tool's call needs a registration before it is
+ * published. A tool whose effects begin when it runs answers false. */
+export type ToolClaim = (call: ToolCall) => Promise<boolean>;
 /** What a registration says besides its declaration and its function. It is an
  * execution property of the bound handler, not part of the persisted
  * `ToolDefinition`. */
@@ -511,7 +514,7 @@ export interface ToolRegistrationOptions {
 /** Session service `toolRegistry`: a Session row registers each of its tools,
  * which stays registered until the row unloads. The declaration must name its risk. */
 export interface ToolRegistry {
-  register(declaration: ToolDefinition, execute: ToolExecute, options?: ToolRegistrationOptions): Promise<void>;
+  register(declaration: ToolDefinition, execute: ToolExecute, claim: ToolClaim, options?: ToolRegistrationOptions): Promise<void>;
 }
 
 /** One entry of the input guide: the markers it explains, its position among

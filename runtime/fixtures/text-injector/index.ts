@@ -24,6 +24,8 @@ export const part: Plugin<Config> = definePlugin<Config>({
         risk: 'session',
       },
       async () => ({ content: 'ok' }),
+      async () => false,
+      undefined,
     )
   },
 })

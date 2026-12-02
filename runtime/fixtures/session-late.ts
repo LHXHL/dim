@@ -14,6 +14,8 @@ export const part = definePlugin({
     await ctx.use<ToolRegistry>('toolRegistry').register(
       { name: 'late', description: 'Late tool', inputSchema: { type: 'object' }, source: 'extension', risk: 'session' },
       async () => { alive(); return { content: 'late result' } },
+      async () => false,
+      undefined,
     )
     await ctx.use<SessionMethods>('sessionMethods').register(
       'session.late',

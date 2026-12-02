@@ -127,6 +127,10 @@
     {
       "old": "ToolSourcesView::subscribe",
       "new": "ToolSourcesView::observe"
+    },
+    {
+      "old": "ForeignRegistry",
+      "new": "ToolRegistry::register"
     }
   ]
 }

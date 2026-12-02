@@ -14,6 +14,8 @@ export const part = definePlugin({
         inputSchema: { type: 'object' }, source: 'extension', risk: 'session',
       },
       async call => ({ content: JSON.stringify(call) }),
+      async () => false,
+      undefined,
     )
   },
 })

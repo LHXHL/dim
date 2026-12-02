@@ -54,6 +54,8 @@ export default (invalidDefinitionGuidance: string = RECOVERY) => definePlugin({
         }
         return { content: reply.content, ...(reply.structured ? { structuredContent: reply.structured } : {}) }
       },
+      async () => false,
+      undefined,
     )
   },
 })
