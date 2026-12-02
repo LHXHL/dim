@@ -174,7 +174,8 @@ void sessions.call({ sessionId: at.sessionId, lineId: at.branchId, service: 'tim
 void sessions.call({ sessionId: at.sessionId, lineId: at.branchId, service: 'timelineContext', method: 'lookup',
   args: ['notebook:unique'] });
 void sessions.history({ ...at, atLeast: 1, limit: 10 });
-void sessions.withdraw({ ...at, inputId: 'input' });
+void sessions.call({ sessionId: at.sessionId, lineId: at.branchId, service: 'inputQueue', method: 'withdraw',
+  args: [{ input_id: 'input' }] });
 void sessions.call({ sessionId: at.sessionId, lineId: at.branchId, service: 'timelineContext', method: 'stop',
   args: ['Stopped by automation'] });
 void sessions.call({ sessionId: at.sessionId, lineId: at.branchId, service: 'timelineContext', method: 'idle', args: [] });

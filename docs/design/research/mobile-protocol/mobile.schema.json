@@ -1,5 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:dim:research:mobile-base",
   "title": "Mobile session conversion profile",
   "description": "Mapped session operations. Select the named reply definition using the outstanding request.",
   "anyOf": [
@@ -164,7 +165,20 @@
         "currentModeId": {"enum": ["agent", "goal"]},
         "toolApprovalMode": {"enum": ["auto", "normal", "approve-for-me"]},
         "reasoningEffort": {"enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "on"]},
-        "serviceTier": {"enum": ["default", "priority", "auto", "flex"]}
+        "serviceTier": {"enum": ["default", "priority", "auto", "flex"]},
+        "workspaceRootHash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "rootLabel": {"type": "string"},
+        "projectLabel": {"type": "string"},
+        "worktree": {
+          "type": "object",
+          "properties": {
+            "parentWorkspaceRootHash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+            "branch": {"type": "string"},
+            "workspaceId": {"type": "string"}
+          },
+          "required": ["parentWorkspaceRootHash", "branch", "workspaceId"],
+          "additionalProperties": false
+        }
       },
       "additionalProperties": false,
       "required": ["id", "title", "updatedAt", "lifecycle", "executionStatus"],
@@ -1139,6 +1153,7 @@
           "properties": {
             "sessionId": {"type": "string"},
             "modelId": {"type": "string"},
+            "providerId": {"type": "string", "minLength": 1, "description": "Required for the proposed model_preference_target_v1 write. The provider from the selection being edited."},
             "effort": {"enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "on"]}
           },
           "additionalProperties": false,
@@ -1174,6 +1189,7 @@
           "properties": {
             "sessionId": {"type": "string"},
             "modelId": {"type": "string"},
+            "providerId": {"type": "string", "minLength": 1, "description": "Required for the proposed model_preference_target_v1 write. The provider from the selection being edited."},
             "serviceTier": {"enum": ["default", "priority", "auto", "flex"]}
           },
           "additionalProperties": false,

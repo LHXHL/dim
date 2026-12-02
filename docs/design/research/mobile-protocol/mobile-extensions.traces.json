@@ -1,0 +1,1513 @@
+[
+  {
+    "case": "activity-no-equivalent",
+    "steps": [
+      {
+        "when": "the specified operation is unavailable for this target",
+        "given": [
+          {
+            "wire": "mobile",
+            "schema": "CancelActivityRequest",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 1,
+              "method": "activity.cancel",
+              "params": {"sessionId": "s", "activityId": "a", "kind": "background_task"}
+            }
+          }
+        ],
+        "expect": [
+          {
+            "wire": "mobile",
+            "schema": "ErrorReply",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 1,
+              "error": {"code": -32601, "message": "Activity cancellation unavailable"}
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "case": "no-command-journal",
+    "steps": [
+      {
+        "when": "the specified operation is unavailable for this target",
+        "given": [
+          {
+            "wire": "mobile",
+            "schema": "CommandStatusRequest",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 1,
+              "method": "command.status",
+              "params": {"workspaceId": "p", "clientMessageId": "item", "target": {"kind": "workspace"}}
+            }
+          }
+        ],
+        "expect": [
+          {
+            "wire": "mobile",
+            "schema": "ErrorReply",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 1,
+              "error": {"code": -32601, "message": "Command status unavailable"}
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "case": "fork-invalid-cut",
+    "steps": [
+      {
+        "when": "the specified operation is unavailable for this target",
+        "given": [
+          {
+            "wire": "mobile",
+            "schema": "ForkRequest",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 1,
+              "method": "session.fork",
+              "params": {"sessionId": "s", "messageId": "unrelated"}
+            }
+          }
+        ],
+        "expect": [
+          {
+            "wire": "mobile",
+            "schema": "ErrorReply",
+            "frame": {"jsonrpc": "2.0", "id": 1, "error": {"code": -32602, "message": "Unknown fork boundary"}}
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "case": "submit-no-causal-run",
+    "steps": [
+      {
+        "when": "the specified operation is unavailable for this target",
+        "given": [
+          {
+            "wire": "mobile",
+            "schema": "SubmitRequest",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 1,
+              "method": "submit",
+              "params": {"sessionId": "s", "message": "hello"}
+            }
+          }
+        ],
+        "expect": [
+          {
+            "wire": "mobile",
+            "schema": "ErrorReply",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 1,
+              "error": {"code": -32000, "message": "Submission unavailable before dispatch"}
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "case": "create-no-causal-run",
+    "steps": [
+      {
+        "when": "the specified operation is unavailable for this target",
+        "given": [
+          {
+            "wire": "mobile",
+            "schema": "CreateRequest",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 1,
+              "method": "session.create_and_submit",
+              "params": {"workspaceRoot": "/example", "message": "hello"}
+            }
+          }
+        ],
+        "expect": [
+          {
+            "wire": "mobile",
+            "schema": "ErrorReply",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 1,
+              "error": {"code": -32000, "message": "Creation unavailable before dispatch"}
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "case": "effort-provider-changed-before-lookup",
+    "mobileCapabilities": ["model_preference_target_v1"],
+    "steps": [
+      {
+        "when": "the phone edits the A/M it displayed before another client selected B/M",
+        "given": [
+          {
+            "wire": "mobile",
+            "schema": "SetEffortRequest",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 2,
+              "method": "session.set_reasoning_effort",
+              "params": {"sessionId": "s", "providerId": "A", "modelId": "M", "effort": "low"}
+            }
+          }
+        ],
+        "expect": [
+          {
+            "wire": "appserver",
+            "schema": "ModelRequest",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 12,
+              "method": "session.model.get",
+              "params": {"sessionId": "s", "branchId": "b"}
+            }
+          }
+        ]
+      },
+      {
+        "when": "the lookup finds B/M; reject without an update call",
+        "modelState": {"committedPreferenceWrites": 0, "providerId": "B", "modelId": "M", "modelPreferences": {"reasoningEffort": "high", "serviceTier": "priority"}},
+        "given": [
+          {
+            "wire": "appserver",
+            "schema": "ModelReply",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 12,
+              "result": {
+                "branchId": "b",
+                "through": 5,
+                "configuration": {"model": {"providerId": "B", "modelId": "M"}}
+              }
+            }
+          }
+        ],
+        "expect": [
+          {
+            "wire": "mobile",
+            "schema": "ErrorReply",
+            "frame": {"jsonrpc": "2.0", "id": 2, "error": {"code": -32000, "message": "Model selection changed"}}
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "case": "legacy-preference-writes-unavailable",
+    "steps": [
+      {
+        "when": "legacy effort and tier requests retain their shapes and fail before any App Server call",
+        "given": [
+          {
+            "wire": "mobile", "schema": "SetEffortRequest",
+            "frame": {"jsonrpc": "2.0", "id": 1, "method": "session.set_reasoning_effort", "params": {"sessionId": "s", "modelId": "M", "effort": "low"}}
+          },
+          {
+            "wire": "mobile", "schema": "SetTierRequest",
+            "frame": {"jsonrpc": "2.0", "id": 2, "method": "session.set_service_tier", "params": {"sessionId": "s", "modelId": "M"}}
+          }
+        ],
+        "expect": [
+          {
+            "wire": "mobile", "schema": "ErrorReply",
+            "frame": {"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "Model preference update unavailable"}}
+          },
+          {
+            "wire": "mobile", "schema": "ErrorReply",
+            "frame": {"jsonrpc": "2.0", "id": 2, "error": {"code": -32000, "message": "Model preference update unavailable"}}
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "case": "negotiated-preference-without-provider-unavailable",
+    "mobileCapabilities": ["model_preference_target_v1"],
+    "steps": [
+      {
+        "when": "a negotiated phone omits the displayed provider; do not infer it from a lookup",
+        "given": [{
+          "wire": "mobile", "schema": "SetEffortRequest",
+          "frame": {"jsonrpc": "2.0", "id": 2, "method": "session.set_reasoning_effort", "params": {"sessionId": "s", "modelId": "M", "effort": "low"}}
+        }],
+        "expect": [{
+          "wire": "mobile", "schema": "ErrorReply",
+          "frame": {"jsonrpc": "2.0", "id": 2, "error": {"code": -32000, "message": "Model preference update unavailable"}}
+        }]
+      }
+    ]
+  },
+  {
+    "case": "tier-provider-changed-before-adoption",
+    "mobileCapabilities": ["model_preference_target_v1"],
+    "steps": [
+      {
+        "when": "the phone requests to clear the tier for the displayed A/M",
+        "given": [{
+          "wire": "mobile", "schema": "SetTierRequest",
+          "frame": {"jsonrpc": "2.0", "id": 2, "method": "session.set_service_tier", "params": {"sessionId": "s", "providerId": "A", "modelId": "M"}}
+        }],
+        "expect": [{
+          "wire": "appserver", "schema": "ModelRequest",
+          "frame": {"jsonrpc": "2.0", "id": 12, "method": "session.model.get", "params": {"sessionId": "s", "branchId": "b"}}
+        }]
+      },
+      {
+        "when": "the lookup still sees A/M and the adapter dispatches the original target",
+        "given": [{
+          "wire": "appserver", "schema": "ModelReply",
+          "frame": {"jsonrpc": "2.0", "id": 12, "result": {"branchId": "b", "through": 5, "configuration": {"model": {"providerId": "A", "modelId": "M"}}}}
+        }],
+        "expect": [{
+          "wire": "appserver", "schema": "ProposedModelPreferenceRequest",
+          "frame": {
+            "jsonrpc": "2.0", "id": 13, "method": "session.model.update",
+            "params": {"sessionId": "s", "branchId": "b", "expectedTarget": {"providerId": "A", "modelId": "M"}, "modelPreferences": {"serviceTier": {"action": "clear"}}}
+          }
+        }]
+      },
+      {
+        "when": "another client selects B/M before adoption and the owner rejects the one dispatched update",
+        "modelState": {"committedPreferenceWrites": 0, "providerId": "B", "modelId": "M", "modelPreferences": {"reasoningEffort": "high", "serviceTier": "priority"}},
+        "given": [{
+          "wire": "appserver", "schema": "ErrorReply",
+          "frame": {"jsonrpc": "2.0", "id": 13, "error": {"code": -32000, "message": "Model selection changed", "data": {"appError": "model_target_changed"}}}
+        }],
+        "expect": [{
+          "wire": "mobile", "schema": "ErrorReply",
+          "frame": {"jsonrpc": "2.0", "id": 2, "error": {"code": -32000, "message": "Model selection changed"}}
+        }]
+      }
+    ]
+  },
+  {
+    "case": "tier-same-displayed-target",
+    "mobileCapabilities": ["model_preference_target_v1"],
+    "steps": [
+      {
+        "when": "the phone requests to clear the tier for the displayed A/M",
+        "given": [{
+          "wire": "mobile", "schema": "SetTierRequest",
+          "frame": {"jsonrpc": "2.0", "id": 2, "method": "session.set_service_tier", "params": {"sessionId": "s", "providerId": "A", "modelId": "M"}}
+        }],
+        "expect": [{
+          "wire": "appserver", "schema": "ModelRequest",
+          "frame": {"jsonrpc": "2.0", "id": 12, "method": "session.model.get", "params": {"sessionId": "s", "branchId": "b"}}
+        }]
+      },
+      {
+        "when": "the displayed provider A still matches the logical provider of the adopted route",
+        "given": [{
+          "wire": "appserver", "schema": "ModelReply",
+          "frame": {
+            "jsonrpc": "2.0", "id": 12,
+            "result": {"branchId": "b", "through": 5, "configuration": {"catalogProviderId": "A", "model": {"providerId": "route-a", "modelId": "M"}, "modelPreferences": {"reasoningEffort": "high", "serviceTier": "priority"}}}
+          }
+        }],
+        "expect": [{
+          "wire": "appserver", "schema": "ProposedModelPreferenceRequest",
+          "frame": {
+            "jsonrpc": "2.0", "id": 13, "method": "session.model.update",
+            "params": {"sessionId": "s", "branchId": "b", "expectedTarget": {"providerId": "A", "modelId": "M"}, "modelPreferences": {"serviceTier": {"action": "clear"}}}
+          }
+        }]
+      },
+      {
+        "when": "the owner adopts exactly one tier clear and preserves the reasoning effort and logical target",
+        "modelState": {"committedPreferenceWrites": 1, "providerId": "A", "modelId": "M", "modelPreferences": {"reasoningEffort": "high"}},
+        "given": [{
+          "wire": "appserver", "schema": "ProposedModelPreferenceReply",
+          "frame": {"jsonrpc": "2.0", "id": 13, "result": {"model": {"providerId": "route-a", "modelId": "M"}, "outcome": "adopted"}}
+        }],
+        "expect": [{
+          "wire": "mobile", "schema": "SetTierReply",
+          "frame": {"jsonrpc": "2.0", "id": 2, "result": {"ok": true}}
+        }]
+      }
+    ]
+  },
+  {
+    "case": "fork-root-success",
+    "steps": [
+      {
+        "when": "already attached to the root, cut 8 is inheritable",
+        "given": [
+          {
+            "wire": "mobile",
+            "schema": "ForkRequest",
+            "frame": {"jsonrpc": "2.0", "id": 3, "method": "session.fork", "params": {"sessionId": "s"}}
+          }
+        ],
+        "expect": [
+          {
+            "wire": "appserver",
+            "schema": "ForkRequest",
+            "frame": {"jsonrpc": "2.0", "id": 13, "method": "session.fork", "params": {"sessionId": "s", "at": 8}}
+          }
+        ]
+      },
+      {
+        "when": "new identity; capability supports an exact targeted catalog read",
+        "given": [
+          {
+            "wire": "appserver",
+            "schema": "ForkReply",
+            "frame": {"jsonrpc": "2.0", "id": 13, "result": {"sessionId": "f", "sequence": 8}}
+          }
+        ],
+        "expect": [
+          {
+            "wire": "appserver",
+            "schema": "CatalogRequest",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 14,
+              "method": "session.catalog",
+              "params": {"sessionIds": ["f"], "limit": 1}
+            }
+          }
+        ]
+      },
+      {
+        "when": "row known open and idle; install subscription for fork",
+        "given": [
+          {
+            "wire": "appserver",
+            "schema": "CatalogReply",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 14,
+              "result": {
+                "sessions": [
+                  {
+                    "sessionId": "f",
+                    "cwd": "/example",
+                    "model": {"providerId": "demo", "modelId": "sample"},
+                    "createdAt": 1000,
+                    "running": false,
+                    "sequence": 8,
+                    "attachedClients": 0,
+                    "title": "Example",
+                    "titleSource": "manual",
+                    "titleRevision": 1,
+                    "updatedAt": 2000,
+                    "closed": false,
+                    "pendingApprovalCount": 0,
+                    "pendingQuestionCount": 0,
+                    "origin": "client"
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "expect": [
+          {
+            "wire": "appserver",
+            "schema": "AttachRequest",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 15,
+              "method": "session.attach",
+              "params": {"sessionId": "f", "display": true}
+            }
+          }
+        ]
+      },
+      {
+        "when": "new attachment active; unsubscribe only the prior session",
+        "given": [
+          {
+            "wire": "appserver",
+            "schema": "AttachReply",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 15,
+              "result": {
+                "sessionId": "f",
+                "cwd": "/example",
+                "model": {"providerId": "demo", "modelId": "sample"},
+                "createdAt": 1000,
+                "running": false,
+                "sequence": 8,
+                "attachedClients": 1,
+                "title": "Example",
+                "titleSource": "manual",
+                "titleRevision": 1,
+                "defaultBranch": {"branchId": "main", "sequence": 8}
+              }
+            }
+          }
+        ],
+        "expect": [
+          {
+            "wire": "appserver",
+            "schema": "DetachRequest",
+            "frame": {"jsonrpc": "2.0", "id": 16, "method": "session.detach", "params": {"sessionId": "s"}}
+          }
+        ]
+      },
+      {
+        "when": "publish new subscription generation and release queued new-session notices only after this reply",
+        "given": [
+          {
+            "wire": "appserver",
+            "schema": "DetachReply",
+            "frame": {"jsonrpc": "2.0", "id": 16, "result": {}}
+          }
+        ],
+        "expect": [
+          {
+            "wire": "mobile",
+            "schema": "ForkReply",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 3,
+              "result": {
+                "session": {
+                  "id": "f",
+                  "title": "Example",
+                  "createdAt": "1970-01-01T00:00:01.000Z",
+                  "updatedAt": "1970-01-01T00:00:02.000Z",
+                  "activityAt": "1970-01-01T00:00:02.000Z",
+                  "lifecycle": "active",
+                  "executionStatus": "idle"
+                }
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "case": "grouped-project-page",
+    "steps": [
+      {
+        "when": "negotiated read-only project grouping; project resolves to the established directory set",
+        "given": [
+          {
+            "wire": "mobile",
+            "schema": "ListRequest",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 4,
+              "method": "session.list",
+              "params": {
+                "workspaceRootHash": "ee307a5502b0f76e760dff0b900390306c8a040b08c6fffbf86d84555a9ae214",
+                "limit": 1
+              }
+            }
+          }
+        ],
+        "expect": [
+          {
+            "wire": "appserver",
+            "schema": "CatalogRequest",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 24,
+              "method": "session.catalog",
+              "params": {"cwd": ["/example/p", "/example/w"], "withAcpSessions": true, "limit": 1}
+            }
+          }
+        ]
+      },
+      {
+        "when": "known managed worktree from the host index; page has a continuation",
+        "given": [
+          {
+            "wire": "appserver",
+            "schema": "CatalogReply",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 24,
+              "result": {
+                "sessions": [
+                  {
+                    "sessionId": "f",
+                    "cwd": "/example/w",
+                    "model": {"providerId": "demo", "modelId": "sample"},
+                    "createdAt": 1000,
+                    "running": false,
+                    "sequence": 8,
+                    "attachedClients": 0,
+                    "title": "Example",
+                    "titleSource": "manual",
+                    "titleRevision": 1,
+                    "updatedAt": 2000,
+                    "closed": false,
+                    "pendingApprovalCount": 0,
+                    "pendingQuestionCount": 0,
+                    "origin": "client",
+                    "sourceCwd": "/example/p"
+                  }
+                ],
+                "nextCursor": "c"
+              }
+            }
+          }
+        ],
+        "expect": [
+          {
+            "wire": "mobile",
+            "schema": "ListReply",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 4,
+              "result": {
+                "sessions": [
+                  {
+                    "id": "f",
+                    "title": "Example",
+                    "createdAt": "1970-01-01T00:00:01.000Z",
+                    "updatedAt": "1970-01-01T00:00:02.000Z",
+                    "activityAt": "1970-01-01T00:00:02.000Z",
+                    "lifecycle": "active",
+                    "executionStatus": "idle",
+                    "workspaceRootHash": "e95e29160c4633a9fee15ebfa04acc399a487300eea9b479f5ea6198dc6ede67",
+                    "rootLabel": "w",
+                    "worktree": {
+                      "workspaceId": "worktree-b",
+                      "parentWorkspaceRootHash": "ee307a5502b0f76e760dff0b900390306c8a040b08c6fffbf86d84555a9ae214",
+                      "branch": "fixture"
+                    }
+                  }
+                ],
+                "hasMore": true,
+                "nextCursor": "c"
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "mobileCapabilities": ["worktree_group_read_v1"]
+  },
+  {
+    "case": "unpaged-replacement-moving-row",
+    "steps": [
+      {
+        "when": "client has A and B, requires complete replacement; page size one used to force a continuation",
+        "given": [
+          {
+            "wire": "mobile",
+            "schema": "ListRequest",
+            "frame": {"jsonrpc": "2.0", "id": 1, "method": "session.list"}
+          }
+        ],
+        "expect": [
+          {
+            "wire": "appserver",
+            "schema": "CatalogRequest",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 2,
+              "method": "session.catalog",
+              "params": {"withAcpSessions": true, "limit": 1}
+            }
+          }
+        ]
+      },
+      {
+        "when": "first page returns A and a continuation; no snapshot or merge-only contract is available",
+        "given": [
+          {
+            "wire": "appserver",
+            "schema": "CatalogReply",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 2,
+              "result": {
+                "sessions": [
+                  {
+                    "sessionId": "s",
+                    "cwd": "/example",
+                    "model": {"providerId": "demo", "modelId": "sample"},
+                    "createdAt": 1000,
+                    "running": false,
+                    "sequence": 8,
+                    "attachedClients": 1,
+                    "title": "Example",
+                    "titleSource": "manual",
+                    "titleRevision": 1,
+                    "updatedAt": 2000,
+                    "closed": false,
+                    "pendingApprovalCount": 0,
+                    "pendingQuestionCount": 0,
+                    "origin": "acp"
+                  }
+                ],
+                "nextCursor": "page-two"
+              }
+            }
+          }
+        ],
+        "expect": [
+          {
+            "wire": "mobile",
+            "schema": "ErrorReply",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 1,
+              "error": {
+                "code": -32000,
+                "message": "Complete directory unavailable; refresh without replacing cached rows"
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "case": "accepted-before-run",
+    "steps": [
+      {
+        "when": "current branch and grant; this fixture assigns the mobile UUID to the native submission",
+        "given": [
+          {
+            "wire": "mobile",
+            "schema": "SendRequest",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 3,
+              "method": "session.send_input",
+              "params": {
+                "target": {"sessionId": "s", "branchId": "b"},
+                "message": "Once",
+                "clientMessageId": "00000000-0000-4000-8000-000000000001"
+              }
+            }
+          }
+        ],
+        "expect": [
+          {
+            "wire": "appserver",
+            "schema": "SubmitRequest",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 21,
+              "method": "session.submit",
+              "params": {
+                "sessionId": "s",
+                "branchId": "b",
+                "submissionId": "00000000-0000-4000-8000-000000000001",
+                "text": "Once",
+                "mode": "queue"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "when": "acknowledge the input immediately; no run yet",
+        "given": [
+          {
+            "wire": "appserver",
+            "schema": "SubmitReply",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 21,
+              "result": {
+                "event": {
+                  "id": "e10",
+                  "sequence": 10,
+                  "create_at": 10000,
+                  "type": "input",
+                  "name": "message",
+                  "data": {
+                    "user": {"content": [{"type": "text", "text": "Once"}]},
+                    "submission_id": "00000000-0000-4000-8000-000000000001",
+                    "mode": "queue"
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "expect": [
+          {
+            "wire": "mobile",
+            "schema": "SendReply",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 3,
+              "result": {
+                "state": "accepted",
+                "inputEventId": "e10",
+                "clientMessageId": "00000000-0000-4000-8000-000000000001",
+                "sessionId": "s",
+                "branchId": "b"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "when": "the real turn starts later",
+        "given": [
+          {
+            "wire": "appserver",
+            "schema": "SessionEvent",
+            "frame": {
+              "jsonrpc": "2.0",
+              "method": "session.event",
+              "params": {
+                "sessionId": "s",
+                "branchId": "b",
+                "event": {
+                  "id": "e20",
+                  "sequence": 20,
+                  "create_at": 20000,
+                  "type": "turn",
+                  "name": "start",
+                  "data": {"turn_id": "t"}
+                }
+              }
+            }
+          }
+        ],
+        "expect": [
+          {
+            "wire": "mobile",
+            "schema": "RunStart",
+            "frame": {
+              "jsonrpc": "2.0",
+              "method": "event/run:started",
+              "params": {"sessionId": "s", "runId": "[\"s\",\"b\",\"run\",\"t\"]"}
+            }
+          }
+        ]
+      }
+    ],
+    "mobileCapabilities": ["input_accepted_v1"]
+  },
+  {
+    "case": "lookup-unknown-no-resend",
+    "steps": [
+      {
+        "when": "new connection, durable mapping is present; lookup only",
+        "given": [
+          {
+            "wire": "mobile",
+            "schema": "StatusRequest",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 1,
+              "method": "session.send_status",
+              "params": {"clientMessageId": "00000000-0000-4000-8000-000000000001"}
+            }
+          }
+        ],
+        "expect": [
+          {
+            "wire": "appserver",
+            "schema": "LookupRequest",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 21,
+              "method": "session.input_lookup",
+              "params": {"sessionId": "s", "branchId": "b", "submissionId": "00000000-0000-4000-8000-000000000001"}
+            }
+          }
+        ]
+      },
+      {
+        "when": "settle only this original input; no submit",
+        "given": [
+          {
+            "wire": "appserver",
+            "schema": "LookupReply",
+            "frame": {"jsonrpc": "2.0", "id": 21, "result": {"status": "unknown"}}
+          }
+        ],
+        "expect": [
+          {
+            "wire": "mobile",
+            "schema": "StatusReply",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 1,
+              "result": {"state": "unknown", "clientMessageId": "00000000-0000-4000-8000-000000000001"}
+            }
+          }
+        ]
+      }
+    ],
+    "mobileCapabilities": ["input_accepted_v1"]
+  },
+  {
+    "case": "lookup-original-input",
+    "steps": [
+      {
+        "when": "new connection, durable mapping is present; lookup only",
+        "given": [
+          {
+            "wire": "mobile",
+            "schema": "StatusRequest",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 1,
+              "method": "session.send_status",
+              "params": {"clientMessageId": "00000000-0000-4000-8000-000000000001"}
+            }
+          }
+        ],
+        "expect": [
+          {
+            "wire": "appserver",
+            "schema": "LookupRequest",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 23,
+              "method": "session.input_lookup",
+              "params": {"sessionId": "s", "branchId": "b", "submissionId": "00000000-0000-4000-8000-000000000001"}
+            }
+          }
+        ]
+      },
+      {
+        "when": "settle only this original input; no submit",
+        "given": [
+          {
+            "wire": "appserver",
+            "schema": "LookupReply",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 23,
+              "result": {
+                "status": "accepted",
+                "event": {
+                  "id": "e10",
+                  "sequence": 10,
+                  "create_at": 10000,
+                  "type": "input",
+                  "name": "message",
+                  "data": {
+                    "user": {"content": [{"type": "text", "text": "Once"}]},
+                    "submission_id": "00000000-0000-4000-8000-000000000001"
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "expect": [
+          {
+            "wire": "mobile",
+            "schema": "StatusReply",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 1,
+              "result": {
+                "state": "accepted",
+                "inputEventId": "e10",
+                "clientMessageId": "00000000-0000-4000-8000-000000000001",
+                "sessionId": "s",
+                "branchId": "b"
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "mobileCapabilities": ["input_accepted_v1"]
+  },
+  {
+    "case": "unknown-create-no-second-create",
+    "steps": [
+      {
+        "when": "durable record shows create dispatched but no returned session ID",
+        "given": [
+          {
+            "wire": "mobile",
+            "schema": "StatusRequest",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 1,
+              "method": "session.send_status",
+              "params": {"clientMessageId": "00000000-0000-4000-8000-000000000001"}
+            }
+          }
+        ],
+        "expect": [
+          {
+            "wire": "mobile",
+            "schema": "StatusReply",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 1,
+              "result": {"state": "unknown", "clientMessageId": "00000000-0000-4000-8000-000000000001"}
+            }
+          }
+        ]
+      }
+    ],
+    "mobileCapabilities": ["input_accepted_v1"]
+  },
+  {
+    "case": "created-first-input-never-sent",
+    "steps": [
+      {
+        "when": "new session saved; validation stopped first input before dispatch",
+        "given": [
+          {
+            "wire": "mobile",
+            "schema": "StatusRequest",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 1,
+              "method": "session.send_status",
+              "params": {"clientMessageId": "00000000-0000-4000-8000-000000000001"}
+            }
+          }
+        ],
+        "expect": [
+          {
+            "wire": "mobile",
+            "schema": "StatusReply",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 1,
+              "result": {
+                "state": "created",
+                "clientMessageId": "00000000-0000-4000-8000-000000000001",
+                "sessionId": "s",
+                "input": "notSubmitted"
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "mobileCapabilities": ["input_accepted_v1"]
+  },
+  {
+    "case": "withdraw-before-losing-allow",
+    "steps": [
+      {
+        "when": "approval requested",
+        "given": [
+          {
+            "wire": "appserver",
+            "schema": "Permission",
+            "frame": {
+              "jsonrpc": "2.0",
+              "method": "approval.request",
+              "params": {
+                "sessionId": "s",
+                "branchId": "b",
+                "requestId": "p",
+                "source": {"kind": "user", "operation_id": "example"},
+                "call": {"name": "echo", "input": {}},
+                "reason": "Example"
+              }
+            }
+          }
+        ],
+        "expect": [
+          {
+            "wire": "mobile",
+            "schema": "Permission",
+            "frame": {
+              "jsonrpc": "2.0",
+              "method": "event/permission:requested",
+              "params": {
+                "sessionId": "s",
+                "requestId": "[\"s\",\"b\",\"approval\",\"p\"]",
+                "toolName": "echo",
+                "toolInput": "{}",
+                "reason": "Example",
+                "options": [{"id": "allow", "kind": "allow_once"}, {"id": "deny", "kind": "reject_once"}]
+              }
+            }
+          }
+        ]
+      },
+      {
+        "when": "remove active card without decision",
+        "given": [
+          {
+            "wire": "appserver",
+            "schema": "Cancelled",
+            "frame": {
+              "jsonrpc": "2.0",
+              "method": "approval.cancelled",
+              "params": {"requestId": "p", "reason": "cancelled", "sessionId": "s", "branchId": "b"}
+            }
+          }
+        ],
+        "expect": [
+          {
+            "wire": "mobile",
+            "schema": "Withdrawn",
+            "frame": {
+              "jsonrpc": "2.0",
+              "method": "event/permission:withdrawn",
+              "params": {"sessionId": "s", "requestId": "[\"s\",\"b\",\"approval\",\"p\"]"}
+            }
+          }
+        ]
+      },
+      {
+        "when": "a late terminal response cannot turn that withdrawn card into a decision",
+        "given": [
+          {
+            "wire": "appserver",
+            "schema": "Resolved",
+            "frame": {
+              "jsonrpc": "2.0",
+              "method": "approval.resolved",
+              "params": {"sessionId": "s", "branchId": "b", "requestId": "p", "decision": "allow"}
+            }
+          }
+        ],
+        "expect": []
+      }
+    ],
+    "mobileCapabilities": ["approval_withdraw_v1"]
+  },
+  {
+    "case": "expired-delta-cursor",
+    "steps": [
+      {
+        "when": "identity verified, temporary page expired; old rows untouched",
+        "given": [
+          {
+            "wire": "mobile",
+            "schema": "SyncRequest",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 9,
+              "method": "session.history.sync",
+              "params": {"checkpoint": "C0", "page": "old-page", "sessionId": "s", "branchId": "b"}
+            }
+          }
+        ],
+        "expect": [
+          {
+            "wire": "mobile",
+            "schema": "SyncReply",
+            "frame": {"jsonrpc": "2.0", "id": 9, "result": {"kind": "reset", "reason": "page_expired"}}
+          }
+        ]
+      }
+    ],
+    "mobileCapabilities": ["history_resume_v1"]
+  },
+  {
+    "case": "unnegotiated-send-zero-writes",
+    "steps": [
+      {
+        "when": "no enhanced send capability",
+        "given": [
+          {
+            "wire": "mobile",
+            "schema": "SendRequest",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 4,
+              "method": "session.send_input",
+              "params": {
+                "target": {"sessionId": "s", "branchId": "b"},
+                "message": "Once",
+                "clientMessageId": "00000000-0000-4000-8000-000000000001"
+              }
+            }
+          }
+        ],
+        "expect": [
+          {
+            "wire": "mobile",
+            "schema": "ErrorReply",
+            "frame": {"jsonrpc": "2.0", "id": 4, "error": {"code": -32601, "message": "Method not available"}}
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "case": "empty-page-restart",
+    "mobileCapabilities": ["history_resume_v1"],
+    "steps": [
+      {
+        "when": "resume on the original connection with a native page limit of 24",
+        "given": [
+          {
+            "wire": "mobile",
+            "schema": "SyncRequest",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 8,
+              "method": "session.history.sync",
+              "params": {"sessionId": "s", "branchId": "b", "checkpoint": "C100"}
+            }
+          }
+        ],
+        "expect": [
+          {
+            "wire": "appserver",
+            "schema": "HistoryRequest",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 30,
+              "method": "session.history",
+              "params": {"sessionId": "s", "branchId": "b", "after": 100, "limit": 24}
+            }
+          }
+        ]
+      },
+      {
+        "when": "the empty projection advances to batch end 124 under watermark 148",
+        "given": [
+          {
+            "wire": "appserver",
+            "schema": "HistoryReply",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 30,
+              "result": {"events": [], "through": 148, "nextAfter": 124, "done": false}
+            }
+          }
+        ],
+        "expect": [
+          {
+            "wire": "mobile",
+            "schema": "SyncReply",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 8,
+              "result": {
+                "kind": "delta",
+                "baseCheckpoint": "C100",
+                "checkpoint": "C124",
+                "changes": [],
+                "nextPage": "P148"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "when": "continue the same page chain under its pinned watermark",
+        "given": [
+          {
+            "wire": "mobile",
+            "schema": "SyncRequest",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 9,
+              "method": "session.history.sync",
+              "params": {"sessionId": "s", "branchId": "b", "checkpoint": "C124", "page": "P148"}
+            }
+          }
+        ],
+        "expect": [
+          {
+            "wire": "appserver",
+            "schema": "HistoryRequest",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 31,
+              "method": "session.history",
+              "params": {"sessionId": "s", "branchId": "b", "after": 124, "limit": 24, "through": 148}
+            }
+          }
+        ]
+      },
+      {
+        "when": "queue the old final page; delivery to the phone is delayed",
+        "given": [
+          {
+            "wire": "appserver",
+            "schema": "HistoryReply",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 31,
+              "result": {"events": [], "through": 148, "nextAfter": 148, "done": true}
+            }
+          }
+        ],
+        "expect": [
+          {
+            "wire": "mobile",
+            "schema": "SyncReply",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 9,
+              "result": {"kind": "delta", "baseCheckpoint": "C124", "checkpoint": "C148", "changes": []}
+            }
+          }
+        ]
+      },
+      {
+        "when": "after C124 is committed and input 149 is published, reconnect with a native page limit of 32 and reuse both RPC IDs",
+        "reset": ["mobile", "appserver"],
+        "given": [
+          {
+            "wire": "mobile",
+            "schema": "SyncRequest",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 9,
+              "method": "session.history.sync",
+              "params": {"sessionId": "s", "branchId": "b", "checkpoint": "C124"}
+            }
+          }
+        ],
+        "expect": [
+          {
+            "wire": "appserver",
+            "schema": "HistoryRequest",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 31,
+              "method": "session.history",
+              "params": {"sessionId": "s", "branchId": "b", "after": 124, "limit": 32}
+            }
+          }
+        ]
+      },
+      {
+        "when": "the new read returns the new input once under the fresh watermark",
+        "given": [
+          {
+            "wire": "appserver",
+            "schema": "HistoryReply",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 31,
+              "result": {
+                "events": [
+                  {
+                    "id": "e149",
+                    "sequence": 149,
+                    "create_at": 149000,
+                    "type": "input",
+                    "name": "message",
+                    "data": {"user": {"content": [{"type": "text", "text": "After reconnect"}]}}
+                  }
+                ],
+                "through": 149,
+                "nextAfter": 149,
+                "done": true
+              }
+            }
+          }
+        ],
+        "expect": [
+          {
+            "wire": "mobile",
+            "schema": "SyncReply",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 9,
+              "result": {
+                "kind": "delta",
+                "baseCheckpoint": "C124",
+                "checkpoint": "C149",
+                "changes": [
+                  {
+                    "op": "upsert",
+                    "message": {
+                      "messageId": "[\"s\",\"b\",\"user\",\"e149\"]",
+                      "role": "user",
+                      "orderKey": "0000000000000149",
+                      "createdAt": "1970-01-01T00:02:29.000Z",
+                      "updatedAt": "1970-01-01T00:02:29.000Z",
+                      "parts": [{"type": "text", "text": "After reconnect"}]
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "case": "phone-empty-page-restart",
+    "actor": "phone",
+    "mobileCapabilities": ["history_resume_v1"],
+    "steps": [
+      {
+        "when": "the authorized phone reopens s/b with empty rows and a persisted C100",
+        "given": [],
+        "expect": [
+          {
+            "wire": "mobile",
+            "schema": "SyncRequest",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 8,
+              "method": "session.history.sync",
+              "params": {"sessionId": "s", "branchId": "b", "checkpoint": "C100"}
+            }
+          }
+        ]
+      },
+      {
+        "when": "commit the empty page and its checkpoint, then request the continuation",
+        "stored": {"checkpoint": "C124", "messages": []},
+        "given": [
+          {
+            "wire": "mobile",
+            "schema": "SyncReply",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 8,
+              "result": {
+                "kind": "delta",
+                "baseCheckpoint": "C100",
+                "checkpoint": "C124",
+                "changes": [],
+                "nextPage": "P148"
+              }
+            }
+          }
+        ],
+        "expect": [
+          {
+            "wire": "mobile",
+            "schema": "SyncRequest",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 9,
+              "method": "session.history.sync",
+              "params": {"sessionId": "s", "branchId": "b", "checkpoint": "C124", "page": "P148"}
+            }
+          }
+        ]
+      },
+      {
+        "when": "terminate the process before delivery of the old final page; reopen storage, renegotiate and resume",
+        "reset": ["mobile"],
+        "stored": {"checkpoint": "C124", "messages": []},
+        "given": [],
+        "expect": [
+          {
+            "wire": "mobile",
+            "schema": "SyncRequest",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 9,
+              "method": "session.history.sync",
+              "params": {"sessionId": "s", "branchId": "b", "checkpoint": "C124"}
+            }
+          }
+        ]
+      },
+      {
+        "when": "deliver the old final page while the new request has the same ID and base checkpoint",
+        "stored": {"checkpoint": "C124", "messages": []},
+        "given": [
+          {
+            "wire": "mobile",
+            "schema": "SyncReply",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 9,
+              "result": {"kind": "delta", "baseCheckpoint": "C124", "checkpoint": "C148", "changes": []}
+            },
+            "generation": 0
+          }
+        ],
+        "expect": []
+      },
+      {
+        "when": "commit the full new row and its checkpoint",
+        "stored": {
+          "checkpoint": "C149",
+          "messages": [
+            {
+              "messageId": "[\"s\",\"b\",\"user\",\"e149\"]",
+              "role": "user",
+              "orderKey": "0000000000000149",
+              "createdAt": "1970-01-01T00:02:29.000Z",
+              "updatedAt": "1970-01-01T00:02:29.000Z",
+              "parts": [{"type": "text", "text": "After reconnect"}]
+            }
+          ]
+        },
+        "given": [
+          {
+            "wire": "mobile",
+            "schema": "SyncReply",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 9,
+              "result": {
+                "kind": "delta",
+                "baseCheckpoint": "C124",
+                "checkpoint": "C149",
+                "changes": [
+                  {
+                    "op": "upsert",
+                    "message": {
+                      "messageId": "[\"s\",\"b\",\"user\",\"e149\"]",
+                      "role": "user",
+                      "orderKey": "0000000000000149",
+                      "createdAt": "1970-01-01T00:02:29.000Z",
+                      "updatedAt": "1970-01-01T00:02:29.000Z",
+                      "parts": [{"type": "text", "text": "After reconnect"}]
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "expect": []
+      },
+      {
+        "when": "reopen storage to observe the durable row and checkpoint",
+        "reset": ["mobile"],
+        "stored": {
+          "checkpoint": "C149",
+          "messages": [
+            {
+              "messageId": "[\"s\",\"b\",\"user\",\"e149\"]",
+              "role": "user",
+              "orderKey": "0000000000000149",
+              "createdAt": "1970-01-01T00:02:29.000Z",
+              "updatedAt": "1970-01-01T00:02:29.000Z",
+              "parts": [{"type": "text", "text": "After reconnect"}]
+            }
+          ]
+        },
+        "given": [],
+        "expect": [
+          {
+            "wire": "mobile",
+            "schema": "SyncRequest",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 9,
+              "method": "session.history.sync",
+              "params": {"sessionId": "s", "branchId": "b", "checkpoint": "C149"}
+            }
+          }
+        ]
+      }
+    ]
+  }
+]

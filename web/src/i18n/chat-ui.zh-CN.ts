@@ -111,7 +111,6 @@ export default {
   "toolDisplay.runCode": "运行代码",
   "toolDisplay.manageBranches": "管理分支",
   "toolDisplay.manageSchedules": "管理定时任务",
-  "toolDisplay.setWakeup": "设置唤醒",
   "toolDisplay.manageEvents": "管理事件",
   "toolDisplay.updateGoal": "更新目标",
   "toolDisplay.agent": "智能体",

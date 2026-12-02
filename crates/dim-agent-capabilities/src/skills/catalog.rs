@@ -479,19 +479,24 @@ impl SkillsCatalog {
         self.reload_settings().await?;
         let recorded = self.installations_locked().await?;
         let previous = recorded.get(id).cloned();
-        let view = self.view(None).await?;
-        match (&replace, &previous) {
-            (Replace::Create, Some(_)) => {
+        let (instance_id, extra) = match replace {
+            Replace::Create if previous.is_some() => {
                 return Err(SkillsError::InstallationExists(id.into()));
             }
-            (Replace::Expected(expected), Some(record)) if record != expected => {
-                return Err(SkillsError::UnknownInstallation(id.into()));
+            Replace::Recorded | Replace::Create => (uuid::Uuid::new_v4(), BTreeMap::new()),
+            Replace::Conditional(expected)
+                if previous.as_ref().map(|r| r.instance_id) != Some(expected.instance_id) =>
+            {
+                return Err(SkillsError::StaleInstallation(id.into()));
             }
-            (Replace::Expected(_), None) => {
-                return Err(SkillsError::UnknownInstallation(id.into()));
+            Replace::Expected(expected) | Replace::Conditional(expected) => {
+                if previous.as_ref() != Some(&expected) {
+                    return Err(SkillsError::UnknownInstallation(id.into()));
+                }
+                (expected.instance_id, expected.extra)
             }
-            _ => {}
-        }
+        };
+        let view = self.view(None).await?;
         if previous.is_none() && install::occupied(&self.user_root, id)? {
             return Err(unmanaged(id, &self.user_root, &view));
         }
@@ -561,10 +566,11 @@ impl SkillsCatalog {
             previous.is_some(),
         )?;
         let installation = SkillInstallation {
+            instance_id,
             source,
             revision: install::selection_revision(&revisions),
             skills: selected.iter().map(|skill| skill.path.clone()).collect(),
-            extra: BTreeMap::new(),
+            extra,
         };
         let written = self
             .settings
@@ -597,17 +603,17 @@ impl SkillsCatalog {
         &self,
         id: &str,
     ) -> Result<(SkillInstallation, CatalogVersion), SkillsError> {
-        self.check_open()?;
-        if !install::valid_id(id) {
-            return Err(SkillsError::UnknownInstallation(id.into()));
-        }
+        self.uninstall_if(id, None).await
+    }
+
+    /// Checks the caller's instance under the installation lock before deletion.
+    pub async fn uninstall_if(
+        &self,
+        id: &str,
+        expected_instance_id: Option<&str>,
+    ) -> Result<(SkillInstallation, CatalogVersion), SkillsError> {
         let _operating = self.operating.lock().await;
-        self.reload_settings().await?;
-        let recorded = self.installations_locked().await?;
-        let previous = recorded
-            .get(id)
-            .cloned()
-            .ok_or_else(|| SkillsError::UnknownInstallation(id.into()))?;
+        let previous = self.matching_installation(id, expected_instance_id).await?;
         install::remove(&self.user_root, id)?;
         self.settings
             .clone()
@@ -631,6 +637,38 @@ impl SkillsCatalog {
     pub async fn installation(&self, id: &str) -> Result<Option<SkillInstallation>, SkillsError> {
         self.query(None).await?;
         Ok(self.installations_locked().await?.get(id).cloned())
+    }
+
+    /// Reads the current record, for removal or to capture the source of an update.
+    pub async fn matching_installation(
+        &self,
+        id: &str,
+        expected_instance_id: Option<&str>,
+    ) -> Result<SkillInstallation, SkillsError> {
+        self.check_open()?;
+        if !install::valid_id(id) {
+            return Err(if expected_instance_id.is_some() {
+                SkillsError::StaleInstallation(id.into())
+            } else {
+                SkillsError::UnknownInstallation(id.into())
+            });
+        }
+        self.reload_settings().await?;
+        let state = self.state.lock().await;
+        let record = state
+            .settings
+            .as_ref()
+            .map_err(Clone::clone)?
+            .installations
+            .get(id);
+        if let Some(expected) = expected_instance_id
+            && !record.is_some_and(|r| r.instance_id.to_string() == expected)
+        {
+            return Err(SkillsError::StaleInstallation(id.into()));
+        }
+        record
+            .cloned()
+            .ok_or_else(|| SkillsError::UnknownInstallation(id.into()))
     }
 
     async fn installations_locked(

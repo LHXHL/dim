@@ -515,5 +515,436 @@
         }
       }
     }
+  },
+  {
+    "case": "empty-cwd-set",
+    "wire": "appserver",
+    "schema": "CatalogRequest",
+    "frame": {"jsonrpc": "2.0", "id": 1, "method": "session.catalog", "params": {"cwd": []}}
+  },
+  {
+    "case": "empty-session-id-set",
+    "wire": "appserver",
+    "schema": "CatalogRequest",
+    "frame": {"jsonrpc": "2.0", "id": 1, "method": "session.catalog", "params": {"sessionIds": []}}
+  },
+  {
+    "case": "too-many-session-ids",
+    "wire": "appserver",
+    "schema": "CatalogRequest",
+    "frame": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "method": "session.catalog",
+      "params": {
+        "sessionIds": [
+          "s0",
+          "s1",
+          "s2",
+          "s3",
+          "s4",
+          "s5",
+          "s6",
+          "s7",
+          "s8",
+          "s9",
+          "s10",
+          "s11",
+          "s12",
+          "s13",
+          "s14",
+          "s15",
+          "s16",
+          "s17",
+          "s18",
+          "s19",
+          "s20",
+          "s21",
+          "s22",
+          "s23",
+          "s24",
+          "s25",
+          "s26",
+          "s27",
+          "s28",
+          "s29",
+          "s30",
+          "s31",
+          "s32",
+          "s33",
+          "s34",
+          "s35",
+          "s36",
+          "s37",
+          "s38",
+          "s39",
+          "s40",
+          "s41",
+          "s42",
+          "s43",
+          "s44",
+          "s45",
+          "s46",
+          "s47",
+          "s48",
+          "s49",
+          "s50",
+          "s51",
+          "s52",
+          "s53",
+          "s54",
+          "s55",
+          "s56",
+          "s57",
+          "s58",
+          "s59",
+          "s60",
+          "s61",
+          "s62",
+          "s63",
+          "s64",
+          "s65",
+          "s66",
+          "s67",
+          "s68",
+          "s69",
+          "s70",
+          "s71",
+          "s72",
+          "s73",
+          "s74",
+          "s75",
+          "s76",
+          "s77",
+          "s78",
+          "s79",
+          "s80",
+          "s81",
+          "s82",
+          "s83",
+          "s84",
+          "s85",
+          "s86",
+          "s87",
+          "s88",
+          "s89",
+          "s90",
+          "s91",
+          "s92",
+          "s93",
+          "s94",
+          "s95",
+          "s96",
+          "s97",
+          "s98",
+          "s99",
+          "s100",
+          "s101",
+          "s102",
+          "s103",
+          "s104",
+          "s105",
+          "s106",
+          "s107",
+          "s108",
+          "s109",
+          "s110",
+          "s111",
+          "s112",
+          "s113",
+          "s114",
+          "s115",
+          "s116",
+          "s117",
+          "s118",
+          "s119",
+          "s120",
+          "s121",
+          "s122",
+          "s123",
+          "s124",
+          "s125",
+          "s126",
+          "s127",
+          "s128",
+          "s129",
+          "s130",
+          "s131",
+          "s132",
+          "s133",
+          "s134",
+          "s135",
+          "s136",
+          "s137",
+          "s138",
+          "s139",
+          "s140",
+          "s141",
+          "s142",
+          "s143",
+          "s144",
+          "s145",
+          "s146",
+          "s147",
+          "s148",
+          "s149",
+          "s150",
+          "s151",
+          "s152",
+          "s153",
+          "s154",
+          "s155",
+          "s156",
+          "s157",
+          "s158",
+          "s159",
+          "s160",
+          "s161",
+          "s162",
+          "s163",
+          "s164",
+          "s165",
+          "s166",
+          "s167",
+          "s168",
+          "s169",
+          "s170",
+          "s171",
+          "s172",
+          "s173",
+          "s174",
+          "s175",
+          "s176",
+          "s177",
+          "s178",
+          "s179",
+          "s180",
+          "s181",
+          "s182",
+          "s183",
+          "s184",
+          "s185",
+          "s186",
+          "s187",
+          "s188",
+          "s189",
+          "s190",
+          "s191",
+          "s192",
+          "s193",
+          "s194",
+          "s195",
+          "s196",
+          "s197",
+          "s198",
+          "s199",
+          "s200"
+        ]
+      }
+    }
+  },
+  {
+    "case": "worktree-missing-parent",
+    "wire": "mobile",
+    "schema": "ListReply",
+    "frame": {
+      "jsonrpc": "2.0",
+      "id": 4,
+      "result": {
+        "sessions": [
+          {
+            "id": "f",
+            "title": "Example",
+            "createdAt": "1970-01-01T00:00:01.000Z",
+            "updatedAt": "1970-01-01T00:00:02.000Z",
+            "activityAt": "1970-01-01T00:00:02.000Z",
+            "lifecycle": "active",
+            "executionStatus": "idle",
+            "workspaceRootHash": "e95e29160c4633a9fee15ebfa04acc399a487300eea9b479f5ea6198dc6ede67",
+            "rootLabel": "w",
+            "worktree": {"workspaceId": "worktree-b", "branch": "fixture"}
+          }
+        ],
+        "hasMore": true,
+        "nextCursor": "c"
+      }
+    }
+  },
+  {
+    "case": "receipt-for-other-uuid",
+    "request": {
+      "wire": "mobile",
+      "schema": "SendRequest",
+      "frame": {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "session.send_input",
+        "params": {
+          "target": {"sessionId": "s", "branchId": "b"},
+          "message": "Once",
+          "clientMessageId": "00000000-0000-4000-8000-000000000001"
+        }
+      }
+    },
+    "wire": "mobile",
+    "schema": "SendReply",
+    "frame": {
+      "jsonrpc": "2.0",
+      "id": 3,
+      "result": {
+        "state": "accepted",
+        "inputEventId": "e10",
+        "clientMessageId": "00000000-0000-4000-8000-000000000002",
+        "sessionId": "s",
+        "branchId": "b"
+      }
+    },
+    "mobileCapabilities": ["input_accepted_v1"]
+  },
+  {
+    "case": "receipt-for-other-branch",
+    "request": {
+      "wire": "mobile",
+      "schema": "SendRequest",
+      "frame": {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "session.send_input",
+        "params": {
+          "target": {"sessionId": "s", "branchId": "b"},
+          "message": "Once",
+          "clientMessageId": "00000000-0000-4000-8000-000000000001"
+        }
+      }
+    },
+    "wire": "mobile",
+    "schema": "SendReply",
+    "frame": {
+      "jsonrpc": "2.0",
+      "id": 3,
+      "result": {
+        "state": "accepted",
+        "inputEventId": "e10",
+        "clientMessageId": "00000000-0000-4000-8000-000000000001",
+        "sessionId": "s",
+        "branchId": "other"
+      }
+    },
+    "mobileCapabilities": ["input_accepted_v1"]
+  },
+  {
+    "case": "existing-target-reported-created",
+    "request": {
+      "wire": "mobile",
+      "schema": "SendRequest",
+      "frame": {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "session.send_input",
+        "params": {
+          "target": {"sessionId": "s", "branchId": "b"},
+          "message": "Once",
+          "clientMessageId": "00000000-0000-4000-8000-000000000001"
+        }
+      }
+    },
+    "wire": "mobile",
+    "schema": "SendReply",
+    "frame": {
+      "jsonrpc": "2.0",
+      "id": 3,
+      "result": {
+        "state": "created",
+        "clientMessageId": "00000000-0000-4000-8000-000000000001",
+        "sessionId": "s",
+        "branchId": "b",
+        "input": "unknown"
+      }
+    },
+    "mobileCapabilities": ["input_accepted_v1"]
+  },
+  {
+    "case": "unnegotiated-input-accepted",
+    "request": {
+      "wire": "mobile",
+      "schema": "SendRequest",
+      "frame": {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "session.send_input",
+        "params": {
+          "target": {"sessionId": "s", "branchId": "b"},
+          "message": "Once",
+          "clientMessageId": "00000000-0000-4000-8000-000000000001"
+        }
+      }
+    },
+    "wire": "mobile",
+    "schema": "SendReply",
+    "frame": {
+      "jsonrpc": "2.0",
+      "id": 3,
+      "result": {
+        "state": "accepted",
+        "inputEventId": "e10",
+        "clientMessageId": "00000000-0000-4000-8000-000000000001",
+        "sessionId": "s",
+        "branchId": "b"
+      }
+    }
+  },
+  {
+    "case": "delta-for-other-checkpoint",
+    "request": {
+      "wire": "mobile",
+      "schema": "SyncRequest",
+      "frame": {
+        "jsonrpc": "2.0",
+        "id": 8,
+        "method": "session.history.sync",
+        "params": {"sessionId": "s", "branchId": "b", "checkpoint": "C100"}
+      }
+    },
+    "wire": "mobile",
+    "schema": "SyncReply",
+    "frame": {
+      "jsonrpc": "2.0",
+      "id": 8,
+      "result": {
+        "kind": "delta",
+        "baseCheckpoint": "other",
+        "checkpoint": "C124",
+        "changes": [],
+        "nextPage": "P148"
+      }
+    },
+    "mobileCapabilities": ["history_resume_v1"]
+  },
+  {
+    "case": "delta-continuation-without-progress",
+    "request": {
+      "wire": "mobile",
+      "schema": "SyncRequest",
+      "frame": {
+        "jsonrpc": "2.0",
+        "id": 8,
+        "method": "session.history.sync",
+        "params": {"sessionId": "s", "branchId": "b", "checkpoint": "C100"}
+      }
+    },
+    "wire": "mobile",
+    "schema": "SyncReply",
+    "frame": {
+      "jsonrpc": "2.0",
+      "id": 8,
+      "result": {
+        "kind": "delta",
+        "baseCheckpoint": "C100",
+        "checkpoint": "C100",
+        "changes": [],
+        "nextPage": "P148"
+      }
+    },
+    "mobileCapabilities": ["history_resume_v1"]
   }
 ]

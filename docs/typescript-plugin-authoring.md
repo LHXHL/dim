@@ -505,7 +505,7 @@ The caller does not own or close the Session by dropping a handle.
 | `input` | Write marked model-facing blocks and optional user content; reply confirms publication. The branch accepts each `submissionId` once: a resubmission writes nothing and replies the first receipt. |
 | `lookup` | Read the input with a `submissionId` without writing. |
 | `history` | Page local events through a fixed published prefix; carry `through` across pages. |
-| `withdraw` | Withdraw a held input; `notHeld` means nothing was deleted. |
+| `withdraw` (line operation) | Call `sessions.call` with `service: "inputQueue"`, `method: "withdraw"`, `args: [{input_id, reason?}]`; `notHeld` means nothing was deleted. |
 | `stop` | Interrupt the branch and wait for settlement. |
 | `idle` | Wait for the first idle point; pending approval can keep it waiting. |
 | `delete` | Close and delete the Session through its existing owner. |

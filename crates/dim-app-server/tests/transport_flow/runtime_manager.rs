@@ -339,6 +339,345 @@ fn load_runtimes(home: &Path, defaults: &Path, environment: Option<Environment>)
     )
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn runtime_defaults_detect_each_system_interpreter_without_acquiring_it() {
+    let defaults = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/default-plugins.json");
+    for available in [0, 1, 2, 4, 7] {
+        let home = tempfile::tempdir().unwrap();
+        let search = home.path().join("bin");
+        std::fs::create_dir(&search).unwrap();
+        for (index, program) in ["node", "python3", "uv"].into_iter().enumerate() {
+            if available & (1 << index) != 0 {
+                write_script(&search, program, "exit 1");
+            } else if available != 0 {
+                std::fs::write(search.join(program), "not executable").unwrap();
+            }
+        }
+        let runtimes = load_runtimes(
+            home.path(),
+            &defaults,
+            Some(environment(search.into_os_string())),
+        );
+        let server = serve(home.path(), runtimes).await;
+        let mut client = Client::new_version(&server, false, 3).await;
+        let listed = client.rpc("runtime.list", json!({})).await;
+        assert_ok(&listed);
+        assert_eq!(listed["result"].as_array().unwrap().len(), 3, "{listed}");
+        for (index, entry) in listed["result"].as_array().unwrap().iter().enumerate() {
+            let source = if available & (1 << index) != 0 {
+                "system"
+            } else {
+                "download"
+            };
+            assert_eq!(entry["source"], source, "{listed}");
+            assert_eq!(entry["auto"], false, "{listed}");
+            assert_eq!(entry["status"], "off", "{listed}");
+            assert!(entry["path"].is_null(), "{listed}");
+        }
+        assert!(!home.path().join("runtimes/config.json").exists());
+        assert!(!home.path().join("runtimes/runtimes.json").exists());
+        drop(client);
+        server.shutdown();
+        server.join().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn runtime_defaults_keep_installed_downloads_at_startup() {
+    let home = tempfile::tempdir().unwrap();
+    let search = home.path().join("bin");
+    std::fs::create_dir(&search).unwrap();
+    let path_node_started = home.path().join("path-node-started");
+    write_script(
+        &search,
+        "node",
+        &format!("echo yes > {:?}; echo v18.0.0", path_node_started),
+    );
+    write_script(&search, "python3", "echo 3.10.0");
+    write_script(&search, "uv", "echo uv 0.10.0");
+
+    let previous_defaults = write_defaults(
+        home.path(),
+        r#"{"node": {"source":"download"}, "python": {"source":"download"}, "uv": {"source":"download"}}"#,
+    );
+    let previous = load_runtimes(home.path(), &previous_defaults, None);
+    let node = previous.plan(Kind::Node);
+    let python = previous.plan(Kind::Python);
+    let uv = previous.plan(Kind::Uv);
+    let node_bin = node.interpreter.parent().unwrap();
+    std::fs::create_dir_all(node_bin).unwrap();
+    write_script(node_bin, "node", "exit 42");
+    let node_packages = node.packages.as_ref().unwrap();
+    std::fs::create_dir_all(previous.js_runtime()).unwrap();
+    let uv_bin = uv.interpreter.parent().unwrap();
+    std::fs::create_dir_all(uv_bin).unwrap();
+    write_script(uv_bin, "uv", "exit 0");
+    let record_file = home.path().join("runtimes/runtimes.json");
+    let records = json!({
+        "node": {"source":"download", "version":node.version, "packages":node_packages.file_name().unwrap().to_str().unwrap()},
+        "python": {"source":"system", "version":"3.12.0", "packages":python.packages.as_ref().unwrap().file_name().unwrap().to_str().unwrap()},
+        "uv": {"source":"download", "version":uv.version},
+    })
+    .to_string();
+    std::fs::write(&record_file, &records).unwrap();
+
+    let defaults = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/default-plugins.json");
+    let runtimes = load_runtimes(
+        home.path(),
+        &defaults,
+        Some(environment(search.into_os_string())),
+    );
+    let server = serve(home.path(), runtimes).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let listed = client.rpc("runtime.list", json!({})).await;
+    assert_ok(&listed);
+    assert_eq!(listed["result"][0]["source"], "download", "{listed}");
+    let launched = status(&mut client, 0, "down").await;
+    assert_eq!(launched["auto"], false, "{launched}");
+    assert_eq!(
+        launched["path"],
+        node.interpreter.to_str().unwrap(),
+        "{launched}"
+    );
+    assert!(
+        launched["reason"].as_str().unwrap().contains("42"),
+        "{launched}"
+    );
+    assert!(!path_node_started.exists());
+    let failed = status(&mut client, 1, "failed").await;
+    assert_eq!(failed["source"], "system", "{failed}");
+    assert!(
+        failed["reason"].as_str().unwrap().contains("3.10.0"),
+        "{failed}"
+    );
+    let installed = status(&mut client, 2, "ready").await;
+    assert_eq!(installed["source"], "download", "{installed}");
+    assert_eq!(
+        installed["path"],
+        uv.interpreter.to_str().unwrap(),
+        "{installed}"
+    );
+    assert!(!home.path().join("runtimes/config.json").exists());
+    assert_eq!(std::fs::read_to_string(record_file).unwrap(), records);
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn runtime_defaults_reacquire_downloads_when_pins_change() {
+    use std::process::Stdio;
+
+    let defaults = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/default-plugins.json");
+    for (version_changed, packages_changed) in [(true, false), (false, true)] {
+        let home = tempfile::tempdir().unwrap();
+        let search = home.path().join("bin");
+        std::fs::create_dir(&search).unwrap();
+        let path_node_started = home.path().join("path-node-started");
+        write_script(
+            &search,
+            "node",
+            &format!("echo yes > {:?}; echo v18.0.0", path_node_started),
+        );
+        let prior = write_defaults(home.path(), r#"{"node": {"source": "download"}}"#);
+        let prior = load_runtimes(
+            home.path(),
+            &prior,
+            Some(environment(search.clone().into_os_string())),
+        );
+        let plan = prior.plan(Kind::Node);
+        let recorded_version = if version_changed {
+            "24.20.0"
+        } else {
+            &plan.version
+        };
+        assert!(!version_changed || recorded_version != plan.version);
+        let archive = archive_directory(&plan.interpreter);
+        let recorded_archive = archive.with_file_name(
+            archive
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .replace(&plan.version, recorded_version),
+        );
+        let packages = plan.packages.as_ref().unwrap();
+        let recorded_packages = if packages_changed {
+            packages.with_file_name("node-packages-1111111111111111")
+        } else {
+            packages.clone()
+        };
+        let recorded_bin = recorded_archive.join("bin");
+        std::fs::create_dir_all(&recorded_bin).unwrap();
+        write_script(&recorded_bin, "node", "exit 42");
+        std::fs::create_dir_all(&recorded_packages).unwrap();
+        let record_file = home.path().join("runtimes/runtimes.json");
+        let record = json!({"node": {
+            "source":"download", "version":recorded_version,
+            "packages":recorded_packages.file_name().unwrap().to_str().unwrap(),
+        }})
+        .to_string();
+        std::fs::write(&record_file, &record).unwrap();
+
+        let socket = home.path().join("ipc/server.sock");
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
+            .args(["--mock-model", "--no-ws", "--unix"])
+            .arg(&socket)
+            .arg("--home")
+            .arg(home.path())
+            .arg("--defaults")
+            .arg(&defaults)
+            .env_clear()
+            .env("PATH", &search)
+            .env("HOME", home.path())
+            .env("DIMCODE_HOME", home.path())
+            .env("HTTPS_PROXY", "http://127.0.0.1:0")
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            BufReader::new(child.stdout.take().unwrap()).read_line(&mut line),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(line.contains("unixPath"), "{line}");
+        let mut client = Client {
+            transport: Transport::Unix(BufReader::new(UnixStream::connect(&socket).await.unwrap())),
+            id: 0,
+            notices: vec![],
+            instance: Value::Null,
+            features: Value::Null,
+        };
+        assert_ok(
+            &client
+                .rpc("hello", json!({"protocolVersion": 3, "clientKind":"other"}))
+                .await,
+        );
+        let listed = client.rpc("runtime.list", json!({})).await;
+        assert_ok(&listed);
+        assert_eq!(listed["result"][0]["source"], "download", "{listed}");
+        let failed = status(&mut client, 0, "failed").await;
+        assert_eq!(failed["auto"], false, "{failed}");
+        assert!(
+            failed["reason"]
+                .as_str()
+                .unwrap()
+                .contains("SHASUMS256.txt"),
+            "{failed}"
+        );
+        assert!(!path_node_started.exists());
+        assert!(recorded_bin.join("node").is_file());
+        assert!(recorded_packages.is_dir());
+        assert_eq!(std::fs::read_to_string(record_file).unwrap(), record);
+        assert!(!home.path().join("runtimes/config.json").exists());
+        child.kill().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn runtime_defaults_preserve_explicit_user_and_preset_choices() {
+    for available in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let search = home.path().join("bin");
+        std::fs::create_dir(&search).unwrap();
+        if available {
+            for program in ["node", "python3", "uv"] {
+                write_script(&search, program, "exit 1");
+            }
+        }
+        let defaults = write_defaults(
+            home.path(),
+            r#"{"node": {"source": "system", "auto": true},
+                "python": {"source": "download", "auto": false},
+                "uv": {"source": "system", "auto": false}}"#,
+        );
+        let config = r#"{"node":{"source":"download","auto":false},"python":{"source":"system"}}"#;
+        std::fs::create_dir(home.path().join("runtimes")).unwrap();
+        std::fs::write(home.path().join("runtimes/config.json"), config).unwrap();
+        let runtimes = load_runtimes(
+            home.path(),
+            &defaults,
+            Some(environment(search.into_os_string())),
+        );
+        let server = serve(home.path(), runtimes).await;
+        let mut client = Client::new_version(&server, false, 3).await;
+        let listed = client.rpc("runtime.list", json!({})).await;
+        assert_ok(&listed);
+        for (index, source) in ["download", "system", "system"].into_iter().enumerate() {
+            let entry = &listed["result"][index];
+            assert_eq!(entry["source"], source, "{listed}");
+            assert_eq!(entry["auto"], false, "{listed}");
+            assert_eq!(entry["status"], "off", "{listed}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("runtimes/config.json")).unwrap(),
+            config
+        );
+        drop(client);
+        server.shutdown();
+        server.join().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn runtime_defaults_report_how_to_recover_from_system_acquisition_failures() {
+    let defaults = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/default-plugins.json");
+    let home = tempfile::tempdir().unwrap();
+    let search = home.path().join("bin");
+    std::fs::create_dir(&search).unwrap();
+    write_script(&search, "node", "echo v24.0.0");
+    write_script(&search, "python3", "echo 3.10.0");
+    write_script(&search, "uv", "echo uv 0.13.7");
+    let runtimes = load_runtimes(
+        home.path(),
+        &defaults,
+        Some(environment(search.clone().into_os_string())),
+    );
+    let server = serve(home.path(), runtimes).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    for (index, name, diagnostic) in [
+        (0, "node", "has no bundled npm at"),
+        (1, "python", "3.10.0, 3.12 or later is required"),
+        (2, "uv", "has no uvx at"),
+    ] {
+        let install = client.rpc("runtime.install", json!({"name": name})).await;
+        assert_ok(&install);
+        let failed = status(&mut client, index, "failed").await;
+        assert_eq!(failed["source"], "system", "{failed}");
+        let reason = failed["reason"].as_str().unwrap();
+        assert!(reason.contains(diagnostic), "{failed}");
+        assert!(
+            reason.contains(&format!("dimcode runtime config {name} --source download")),
+            "{failed}"
+        );
+    }
+    write_script(
+        &search,
+        "python3",
+        "if [ \"$1\" = -c ]; then echo 3.12.0; else echo 'No module named pip' >&2; exit 1; fi",
+    );
+    let install = client
+        .rpc("runtime.install", json!({"name": "python"}))
+        .await;
+    assert_ok(&install);
+    let failed = status(&mut client, 1, "failed").await;
+    let reason = failed["reason"].as_str().unwrap();
+    assert!(reason.contains("No module named pip"), "{failed}");
+    assert!(
+        reason.contains("dimcode runtime config python --source download"),
+        "{failed}"
+    );
+    assert!(!home.path().join("runtimes/config.json").exists());
+    assert!(!home.path().join("runtimes/runtimes.json").exists());
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
 /// `runtime.list` shows the uv tool, off until it is installed, after the two
 /// runtimes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

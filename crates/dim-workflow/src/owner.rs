@@ -649,6 +649,16 @@ fn handler(shared: Arc<Shared>) -> Handler {
     })
 }
 
+async fn canonical_cwd(cwd: String) -> String {
+    if !std::path::Path::new(&cwd).is_absolute() {
+        return cwd;
+    }
+    match tokio::fs::canonicalize(&cwd).await {
+        Ok(path) => path.into_os_string().into_string().unwrap_or(cwd),
+        Err(_) => cwd,
+    }
+}
+
 async fn dispatch(
     shared: &Arc<Shared>,
     call: MethodCall,
@@ -664,9 +674,10 @@ async fn dispatch(
     match call.method.as_str() {
         "workflow.list" => {
             let request: ListParams = params(call.params)?;
+            let cwd = canonical_cwd(request.cwd).await;
             let loaded = shared
                 .catalog
-                .load(&request.cwd)
+                .load(&cwd)
                 .await
                 .map_err(|error| rpc(error.into()))?;
             Ok(listing(&loaded.entries, false))
@@ -679,9 +690,12 @@ async fn dispatch(
                     expected_revision,
                     document,
                 } => (DefinitionSource::User, expected_revision, None, document),
-                SaveParams::Project { cwd, document } => {
-                    (DefinitionSource::Project, None, Some(cwd), document)
-                }
+                SaveParams::Project { cwd, document } => (
+                    DefinitionSource::Project,
+                    None,
+                    Some(canonical_cwd(cwd).await),
+                    document,
+                ),
             };
             let name = shared
                 .catalog
@@ -697,12 +711,13 @@ async fn dispatch(
         }
         "workflow.start" => {
             let request: StartParams = params(call.params)?;
+            let cwd = canonical_cwd(request.cwd).await;
             let run = engine::start(
                 shared,
                 engine::StartRequest {
                     name: request.name,
                     source: request.source,
-                    cwd: request.cwd,
+                    cwd,
                     params: request.params,
                     report_to: request.report_to,
                     started_by: StartedBy::Management,

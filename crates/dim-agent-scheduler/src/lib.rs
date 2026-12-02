@@ -11,20 +11,10 @@ mod loops;
 mod methods;
 mod runs;
 mod session;
-mod wakeups;
 mod watch;
 
 #[cfg(feature = "testing")]
 pub mod testing;
-
-#[cfg(test)]
-extern crate self as dim_agent_scheduler;
-#[cfg(test)]
-#[path = "../tests/support/mod.rs"]
-mod support;
-#[cfg(test)]
-#[path = "../tests/support/wakeup_pass.rs"]
-mod wakeup_pass;
 
 use dim_agent_runtime::{AgentBuilder, Names};
 use rutis::host::DynPlugin;
@@ -34,13 +24,9 @@ pub use loops::{LOOPS_FILE, Loop, LoopState, Loops};
 pub use methods::{ScheduleJobs, SchedulerPlugin};
 pub use runs::{RUNS_FILE, SchedulerError};
 pub use session::SchedulerSession;
-pub use wakeups::Wakeups;
 
-/// Installs the scheduler as an optional feature: the process owner and the
-/// `schedule` tool. Neither is required, so a host without the App Server
-/// services it needs (settings, pluginFiles, managementMethods and sessions),
-/// or with an unreadable run store, still starts and opens Sessions; only
-/// `schedule.*` and the tool are unavailable.
+/// Installs the optional Scheduler process owner and its Session part for
+/// the `schedule` and `loop` tools.
 pub fn install(builder: &mut AgentBuilder) {
     install_with(builder, SchedulerTexts::default()).expect("the built-in texts are valid");
 }
@@ -92,7 +78,6 @@ fn install_inner(
     builder
         .catalog_mut()
         .register_shared(dim_agent_runtime::names::name_of::<ScheduleJobs>())
-        .register_shared(dim_agent_runtime::names::name_of::<Wakeups>())
         .register_shared(dim_agent_runtime::names::name_of::<Loops>());
     let deliveries = methods::DeliveryHolds::default();
     builder.optional_plugin(move |names| {

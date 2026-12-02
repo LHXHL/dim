@@ -432,7 +432,13 @@
           "properties": {
             "limit": {"type": "integer", "minimum": 1, "maximum": 200},
             "cursor": {"type": "string"},
-            "cwd": {"type": "string"},
+            "cwd": {
+              "oneOf": [
+                {"type": "string"},
+                {"type": "array", "minItems": 1, "items": {"type": "string"}}
+              ]
+            },
+            "sessionIds": {"type": "array", "minItems": 1, "maxItems": 200, "items": {"type": "string"}},
             "query": {"type": "string"},
             "withPreview": {"type": "boolean"},
             "includeClosed": {"type": "boolean"},
@@ -1516,6 +1522,61 @@
       },
       "additionalProperties": false,
       "required": ["jsonrpc", "id", "result"]
+    },
+    "ProposedModelPreferenceValue": {
+      "oneOf": [
+        {"type": "string", "minLength": 1},
+        {"type": "object", "properties": {"action": {"const": "clear"}}, "required": ["action"], "additionalProperties": false}
+      ]
+    },
+    "ProposedModelPreferenceRequest": {
+      "description": "Proposed preference-only subset of session.model.update for the guarded mobile traces. This guard is not available on the current App Server wire.",
+      "type": "object",
+      "properties": {
+        "jsonrpc": {"const": "2.0"},
+        "id": {"type": ["string", "number"]},
+        "method": {"const": "session.model.update"},
+        "params": {
+          "type": "object",
+          "properties": {
+            "sessionId": {"type": "string", "minLength": 1},
+            "branchId": {"type": "string", "minLength": 1},
+            "expectedTarget": {"$ref": "urn:dim:research:mobile-extensions:1#/$defs/ModelTarget"},
+            "modelPreferences": {
+              "type": "object",
+              "properties": {
+                "reasoningEffort": {"$ref": "#/$defs/ProposedModelPreferenceValue"},
+                "serviceTier": {"$ref": "#/$defs/ProposedModelPreferenceValue"}
+              },
+              "minProperties": 1,
+              "maxProperties": 1,
+              "additionalProperties": false
+            }
+          },
+          "required": ["sessionId", "branchId", "expectedTarget", "modelPreferences"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["jsonrpc", "id", "method", "params"],
+      "additionalProperties": false
+    },
+    "ProposedModelPreferenceReply": {
+      "type": "object",
+      "properties": {
+        "jsonrpc": {"const": "2.0"},
+        "id": {"type": ["string", "number"]},
+        "result": {
+          "type": "object",
+          "properties": {
+            "model": {"$ref": "urn:dim:research:mobile-extensions:1#/$defs/ModelTarget"},
+            "outcome": {"enum": ["adopted", "unchanged"]}
+          },
+          "required": ["model", "outcome"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["jsonrpc", "id", "result"],
+      "additionalProperties": false
     },
     "UsageRequest": {
       "type": "object",

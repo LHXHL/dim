@@ -27,9 +27,9 @@ collapsed：
 
 fullscreen expanded：
  ◆ Thinking…
- ▎ 先确认缓存失效边界。
- ▎ 读取调用方后再决定是否修改。
- ▎ 还需要核对异步任务的
+ │ 先确认缓存失效边界。
+ │ 读取调用方后再决定是否修改。
+ │ 还需要核对异步任务的
 
 settled collapsed：
  ◆ Thought for 18s · 读取调用方后再决定是否修改。
@@ -137,7 +137,7 @@ renderer 的命中结果需要区分思考标题与正文，并提供当前文�
 ## 标题和正文共用现有 gutter
 
 collapsed 与 expanded 的标题都使用同宽的 `gutter(◆) + label`。
-展开标题不再使用 `gutter(▎) + "◆ " + label`；正文的 `▎` 留在已有 gutter 中，不增加一层缩进。
+scrollback 和 fullscreen 的展开正文都使用细竖线 `│`，留在已有 gutter 中，不增加一层缩进。
 标题预算、正文 wrap 和鼠标命中使用同一可用 cell 宽度，主 transcript 和侧面板都适用。
 不新增容器或另一套 renderer；保持已有视口锚定，只消除额外横移，不保证展开前后高度相同。
 

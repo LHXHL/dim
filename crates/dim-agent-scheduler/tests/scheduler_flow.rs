@@ -12,5 +12,4 @@ mod run_flow;
 mod session_flow;
 mod timer_flow;
 mod tool_flow;
-mod wakeup_flow;
 mod watch_flow;

@@ -851,7 +851,7 @@ mod tests {
                 compaction_rows(&rows, Detail::Expanded),
                 [
                     "✓ Context compacted",
-                    "▎ The cache lock moved into a RwLock.",
+                    "│ The cache lock moved into a RwLock.",
                 ]
             );
             for detail in [Detail::Collapsed, Detail::Summary] {
@@ -892,7 +892,7 @@ mod tests {
                 let rendered = compaction_rows(&shared(&[completed]), Detail::Expanded);
                 let body = rendered[1..]
                     .iter()
-                    .map(|line| line.trim_start_matches("▎ "))
+                    .map(|line| line.trim_start_matches("│ "))
                     .collect::<Vec<_>>()
                     .join(" ");
                 assert_eq!(body, expected);

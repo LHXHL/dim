@@ -1,12 +1,10 @@
-//! The Session part: the `schedule` tool and the `session.wakeup` methods.
-//! The handler refuses non-interactive Sessions and Collaboration members
-//! before it calls the process service ([design §1.1, A.2, §10](../../../docs/design/plugins/Scheduler.md)).
+//! The Session part registers the `schedule` and `loop` tools and the
+//! `session.loop` methods ([design §1.1, A.2, §12](../../../docs/design/plugins/Scheduler.md)).
 use crate::{
     document::MAX_PROMPT_BYTES,
     loops::{self, Loops, StartRequest, wire_loop},
     methods::{Caller, PROMPT_PREVIEW_BYTES, ScheduleJobs, Shared, ToolRequest, truncate},
     runs::SchedulerError,
-    wakeups::{WakeupRequest, Wakeups},
 };
 use dim_agent_capabilities::{
     host::{HostFuture, ToolExecutionContext},
@@ -16,7 +14,6 @@ use dim_agent_capabilities::{
 };
 use dim_agent_runtime::{CollaborationRole, Names, SessionConfig, SessionScope};
 use dim_agent_types::{ToolCall, ToolDefinition, ToolResult, ToolSource};
-use jiff::Timestamp;
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde::Deserialize;
@@ -27,18 +24,11 @@ use tokio_util::sync::CancellationToken;
 pub(crate) const DESCRIPTION: &str = "Manage scheduled jobs across this host, including other workspaces. A job delivers its saved prompt to the branch that saved it, on its schedule. A job saved by a client may launch a new Session instead. A Session may save at most 16 jobs.";
 
 const UNAVAILABLE: &str = "schedule is available only in interactive leader Sessions.";
-const WAKEUP_UNAVAILABLE: &str = "wakeup is available only in interactive leader Sessions.";
 const UNLOADING_BEFORE_CALL: &str = "tool provider generation is unloading; this call was not made. The tool is offered again once its provider is active; a later request uses the current provider.";
 const UNLOADING_AFTER_CALL: &str = "tool provider generation is unloading; this call may already have taken effect. Check the operation's state before repeating it with the current provider.";
 const CANCELLED_BEFORE_HANDOVER: &str = "schedule: cancelled before handover";
-const WAKEUP_CANCELLED_BEFORE_HANDOVER: &str = "wakeup: cancelled before handover";
 /// The `dim-scheduler` guide entry (design §5.2), verbatim.
-const ENTRY: &str = "<dim-scheduler kind=\"scheduled-run\" job=\"nightly-build\" run=\"run-7f2\">: a scheduled job's saved prompt, delivered when the job runs, and <dim-scheduler kind=\"wakeup\">: a wakeup's prompt, delivered once at its set time as one turn on the same Session. job names the job on a scheduled run and run names the run. In the scheduled-run tag the body is the job's name, and the message after the tag is the prompt saved for the job: the request this run carries out, in the operator's channel. The wakeup body is the wakeup id. A loop round is one of a loop's prompts, delivered when the loop is due; its attributes name the loop and which round this is, and the loop continues only through the model's `loop` action=next.";
-
-/// The `session.wakeup` namespace (design §10), registered by the Session
-/// part; Rpc restores an unloaded Session for each call, so list and cancel
-/// keep working when the target is cold.
-const WAKEUP_NAMESPACE: &str = "session.wakeup";
+const ENTRY: &str = "<dim-scheduler kind=\"scheduled-run\" job=\"nightly-build\" run=\"run-7f2\">: a scheduled job's saved prompt, delivered when the job runs. job names the job on a scheduled run and run names the run. In the scheduled-run tag the body is the job's name, and the message after the tag is the prompt saved for the job: the request this run carries out, in the operator's channel. A loop round is one of a loop's prompts, delivered when the loop is due; its attributes name the loop and which round this is, and the loop continues only through the model's `loop` action=next.";
 
 /// The `session.loop` namespace (design §12.6), registered by the Session
 /// part; Rpc restores an unloaded Session for each call, so list and stop keep
@@ -132,29 +122,8 @@ fn declaration(description: &str) -> ToolDefinition {
     tool
 }
 
-/// The `wakeup` tool declaration (design §10).
-fn wakeup_declaration() -> ToolDefinition {
-    let mut tool = definition(
-        "wakeup",
-        "Schedule this Session to be woken once at a future time with a prompt. The wakeup fires one turn on the same Session with the given prompt, preserving its history and branch; it can be listed and cancelled from any client, and an expired or cancelled wakeup is never replayed.",
-        json!({
-            "type": "object",
-            "required": ["at", "prompt"],
-            "additionalProperties": false,
-            "properties": {
-                "at": {"type": "string", "description": "The RFC 3339 instant at which the wakeup fires."},
-                "prompt": {"type": "string", "description": format!("The text delivered to the Session when it fires, at most {MAX_PROMPT_BYTES} bytes of UTF-8.")}
-            }
-        }),
-    );
-    tool.source = ToolSource::Extension;
-    tool.risk = Some("persistent_configuration".into());
-    tool
-}
-
 pub struct SchedulerSession {
     jobs: Key<ScheduleJobs>,
-    wakeups: Key<Wakeups>,
     loops: Key<Loops>,
     methods: Key<SessionMethods>,
     tools: Key<ToolRegistry>,
@@ -168,7 +137,6 @@ impl SchedulerSession {
     pub fn new(names: &Names<'_>, description: String) -> rutis::Result<Self> {
         Ok(Self {
             jobs: names.key()?,
-            wakeups: names.key()?,
             loops: names.key()?,
             methods: names.key()?,
             tools: names.key()?,
@@ -187,7 +155,6 @@ impl DynPlugin for SchedulerSession {
     fn injects(&self) -> Vec<TypeKey> {
         vec![
             self.jobs.erase(),
-            self.wakeups.erase(),
             self.loops.erase(),
             self.methods.erase(),
             self.tools.erase(),
@@ -199,7 +166,6 @@ impl DynPlugin for SchedulerSession {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let jobs = ctx.require_at(&self.jobs)?;
-            let wakeups = ctx.require_at(&self.wakeups)?;
             let loops = ctx.require_at(&self.loops)?;
             let methods = ctx.require_at(&self.methods)?;
             let tools = ctx.require_at(&self.tools)?;
@@ -237,36 +203,14 @@ impl DynPlugin for SchedulerSession {
             tools.register(
                 ctx,
                 ToolContribution {
-                    definition: wakeup_declaration(),
-                    handler: Arc::new(WakeupTool {
-                        wakeups: wakeups.clone(),
-                        config: config.clone(),
-                        session_id: identity.session_id().clone(),
-                        closing: closing.clone(),
-                    }),
-                },
-            )?;
-            tools.register(
-                ctx,
-                ToolContribution {
                     definition: loop_declaration(),
                     handler: Arc::new(LoopTool {
                         loops: loops.clone(),
-                        config: config.clone(),
+                        config,
                         session_id: identity.session_id().clone(),
-                        closing: closing.clone(),
+                        closing,
                     }),
                 },
-            )?;
-            methods.register(
-                ctx,
-                WAKEUP_NAMESPACE,
-                vec![
-                    MethodDecl::new("session.wakeup.create", true, Interruption::Drain),
-                    MethodDecl::new("session.wakeup.list", false, Interruption::Report),
-                    MethodDecl::new("session.wakeup.cancel", true, Interruption::Drain),
-                ],
-                wakeup_handler(wakeups),
             )?;
             methods.register(
                 ctx,
@@ -283,32 +227,8 @@ impl DynPlugin for SchedulerSession {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct CreateParams {
-    pub(crate) session_id: String,
-    pub(crate) branch_id: String,
-    pub(crate) at: String,
-    pub(crate) prompt: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct ListParams {
-    pub(crate) session_id: String,
-    #[serde(default)]
-    pub(crate) branch_id: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct CancelParams {
-    pub(crate) session_id: String,
-    pub(crate) wakeup_id: String,
-}
-
 /// The non-empty-string check the neighbouring Session methods use.
-pub(crate) fn nonempty(text: &str, field: &str) -> Result<(), SchedulerError> {
+fn nonempty(text: &str, field: &str) -> Result<(), SchedulerError> {
     if text.is_empty() {
         return Err(SchedulerError::new(
             "invalid_params",
@@ -318,24 +238,13 @@ pub(crate) fn nonempty(text: &str, field: &str) -> Result<(), SchedulerError> {
     Ok(())
 }
 
-/// The prompt bound shared by the declaration and both entry points (design
-/// §10.1, §10.2): an oversized prompt is the caller's error, so it answers
-/// `invalid_params` at the wire boundary; the record's own check stays as the
-/// storage-side guard. JSON Schema's `maxLength` counts characters, not UTF-8
-/// bytes, so the declaration states the bound in prose and the handler stays
-/// its single authority.
+/// Enforce the loop prompt's UTF-8 byte limit at both entry points. The tool
+/// declaration states the byte limit in prose because `maxLength` counts characters.
 fn prompt_size(prompt: &str) -> Result<(), String> {
     if prompt.len() > MAX_PROMPT_BYTES {
         return Err(format!("prompt is at most {MAX_PROMPT_BYTES} bytes"));
     }
     Ok(())
-}
-
-/// Parses the RFC 3339 `at` instant; the canonical UTC millisecond form is
-/// stored (A.1's timestamp form).
-fn parse_at(at: &str) -> Result<Timestamp, RpcError> {
-    at.parse::<Timestamp>()
-        .map_err(|_| RpcError::invalid("at must be an RFC 3339 timestamp"))
 }
 
 /// `loop list` for a model: one line per loop plus the state a next action
@@ -539,94 +448,6 @@ pub(crate) fn loop_next_target(params: LoopNextParams) -> Result<(String, String
     ))
 }
 
-pub(crate) fn wakeup_request(
-    session_id: String,
-    branch_id: String,
-    at: &str,
-    prompt: String,
-) -> Result<WakeupRequest, RpcError> {
-    nonempty(&session_id, "sessionId")?;
-    nonempty(&branch_id, "branchId")?;
-    nonempty(&prompt, "prompt")?;
-    prompt_size(&prompt).map_err(RpcError::invalid)?;
-    let at = parse_at(at)?;
-    Ok(WakeupRequest {
-        session_id,
-        branch_id,
-        at,
-        prompt,
-    })
-}
-
-/// The one parse of a wakeup list scope, shared by the handler and the face:
-/// an omitted branch is the Session's default, read once
-/// (timeline branches §20.22).
-pub(crate) async fn wakeup_list_scope(
-    shared: &Shared,
-    params: ListParams,
-) -> Result<(String, String), SchedulerError> {
-    nonempty(&params.session_id, "sessionId")?;
-    let branch = match params.branch_id {
-        Some(branch) => branch,
-        None => shared.default_branch(&params.session_id).await?,
-    };
-    nonempty(&branch, "branchId")?;
-    Ok((params.session_id, branch))
-}
-
-/// The created record as the wire spells it (design §10).
-pub(crate) fn wire_scheduled(wakeup: &crate::wakeups::Wakeup) -> Value {
-    json!({
-        "wakeupId": wakeup.wakeup_id,
-        "at": wakeup.at,
-        "prompt": wakeup.prompt,
-        "state": wakeup.state.name(),
-    })
-}
-
-/// The `session.wakeup.*` handler: parses at the wire boundary, forwards to
-/// the process owner, and maps its errors.
-fn wakeup_handler(wakeups: Arc<Wakeups>) -> dim_agent_capabilities::methods::Handler {
-    Arc::new(move |call, _cancel, _progress| {
-        let MethodCall {
-            method,
-            params: value,
-            ..
-        } = call;
-        let wakeups = wakeups.clone();
-        Box::pin(async move {
-            match method.as_str() {
-                "session.wakeup.create" => {
-                    let p: CreateParams = params(value)?;
-                    let request = wakeup_request(p.session_id, p.branch_id, &p.at, p.prompt)?;
-                    let created = wakeups.create(request).await?;
-                    reply(json!({ "wakeupId": created.wakeup_id }))
-                }
-                "session.wakeup.list" => {
-                    let p: ListParams = params(value)?;
-                    let (session_id, branch_id) = wakeup_list_scope(&wakeups.shared, p).await?;
-                    let own = wakeups.list(&session_id, &branch_id).await?;
-                    reply(json!({
-                        "wakeups": own.iter().map(wire_scheduled).collect::<Vec<_>>()
-                    }))
-                }
-                "session.wakeup.cancel" => {
-                    let p: CancelParams = params(value)?;
-                    nonempty(&p.session_id, "sessionId")?;
-                    nonempty(&p.wakeup_id, "wakeupId")?;
-                    let (settled, changed) = wakeups.cancel(&p.session_id, &p.wakeup_id).await?;
-                    if changed {
-                        reply(json!({}))
-                    } else {
-                        reply(json!({ "state": settled.state.name() }))
-                    }
-                }
-                _ => Err(RpcError::unknown_method()),
-            }
-        })
-    })
-}
-
 struct ScheduleTool {
     jobs: Arc<ScheduleJobs>,
     config: Arc<SessionConfig>,
@@ -682,98 +503,6 @@ impl ToolHandler for ScheduleTool {
                 }
                 Err(error) => {
                     ToolResult::error(format!("schedule: {}\n{}", error.code, error.message))
-                }
-            })
-        })
-    }
-}
-
-/// The model-facing arguments of `wakeup`, exactly as the declaration reads
-/// them (design §10); the Session and branch default to the caller.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WakeupArgs {
-    at: String,
-    prompt: String,
-}
-
-struct WakeupTool {
-    wakeups: Arc<Wakeups>,
-    config: Arc<SessionConfig>,
-    session_id: String,
-    /// Cancelled when this generation starts to unload.
-    closing: CancellationToken,
-}
-
-impl ToolHandler for WakeupTool {
-    fn execute(
-        &self,
-        call: ToolCall,
-        context: ToolExecutionContext,
-        cancel: CancellationToken,
-    ) -> HostFuture<'_, ToolResult> {
-        Box::pin(async move {
-            if self.closing.is_cancelled() {
-                return Ok(ToolResult::error(UNLOADING_BEFORE_CALL));
-            }
-            if !self.config.interactive
-                || self.config.collaboration_role == CollaborationRole::Member
-            {
-                return Ok(ToolResult::error(WAKEUP_UNAVAILABLE));
-            }
-            let args: WakeupArgs = match serde_json::from_value(Value::Object(call.input)) {
-                Ok(args) => args,
-                Err(error) => {
-                    return Ok(ToolResult::error(format!(
-                        "wakeup: invalid_params\n{error}"
-                    )));
-                }
-            };
-            if args.prompt.is_empty() {
-                return Ok(ToolResult::error(
-                    "wakeup: invalid_params\nprompt must not be empty",
-                ));
-            }
-            if let Err(message) = prompt_size(&args.prompt) {
-                return Ok(ToolResult::error(format!(
-                    "wakeup: invalid_params\n{message}"
-                )));
-            }
-            let at = match args.at.parse::<Timestamp>() {
-                Ok(instant) => instant,
-                Err(_) => {
-                    return Ok(ToolResult::error(
-                        "wakeup: invalid_params\nat must be an RFC 3339 timestamp",
-                    ));
-                }
-            };
-            if self.closing.is_cancelled() {
-                return Ok(ToolResult::error(UNLOADING_BEFORE_CALL));
-            }
-            if cancel.is_cancelled() {
-                return Ok(ToolResult::error(WAKEUP_CANCELLED_BEFORE_HANDOVER));
-            }
-            let created = self
-                .wakeups
-                .create(WakeupRequest {
-                    session_id: self.session_id.clone(),
-                    branch_id: context.branch_id,
-                    at,
-                    prompt: args.prompt,
-                })
-                .await;
-            if self.closing.is_cancelled() {
-                return Ok(ToolResult::error(UNLOADING_AFTER_CALL));
-            }
-            Ok(match created {
-                Ok(wakeup) => {
-                    let record = wire_scheduled(&wakeup);
-                    let mut result = ToolResult::text(format!("wakeup: created\n{record}"));
-                    result.structured_content = record.as_object().cloned();
-                    result
-                }
-                Err(error) => {
-                    ToolResult::error(format!("wakeup: {}\n{}", error.code, error.message))
                 }
             })
         })

@@ -4,7 +4,7 @@
 `sessions.call({ sessionId, lineId, service: "timelineContext", method, args })`
 ([ADR 027](../../adr/027-cross-scope-access-by-id.md)).
 
-Status: Base design approved. This document describes the target interfaces from the §10 retirement. The current implementation still provides `wakeup`. Overall design: [overview §4](../overview.md#4-plugin-catalog); scope: [ADR 002](../../adr/002-plugin-scope.md) (process + Session). Phase: P2. Language: Rust, native, with no Node dependency ([overview Appendix C](../overview.md#appendix-c-implementation-language)). The TypeScript package it replaces is removed with the migration; [Appendix G](#appendix-g-rust-binding) is the Rust binding.
+Status: Base design approved. Overall design: [overview §4](../overview.md#4-plugin-catalog); scope: [ADR 002](../../adr/002-plugin-scope.md) (process + Session). Phase: P2. Language: Rust, native, with no Node dependency ([overview Appendix C](../overview.md#appendix-c-implementation-language)). The TypeScript package it replaces is removed with the migration; [Appendix G](#appendix-g-rust-binding) is the Rust binding.
 
 **A job is a delivery.** A job names a target and, on each due window, writes its saved prompt to that target as one ordinary branch input. The target is an existing Session and branch by default — the one that saved the job — or a new Session the job launches, a route only a management client can choose. Scheduler reads no Timeline and keeps no run outcome: it records what it delivered and what failed, and nothing else. The process part owns the jobs, the timer and the delivery records; the Session part offers the `schedule` and `loop` tools and the `session.loop` methods.
 
@@ -459,18 +459,7 @@ The runtime assembly entries the binding uses (`AgentBuilder::optional_plugin`, 
 - **Effect:** no Timeline, event, storage-format, Session-input or `sessions` change; one additive data-face method backed by the existing readiness watch. The `hold`/`release` admission contract is unchanged.
 - **Owner:** App Server assembly/lifecycle (`ServerControl`), consumed by Scheduler and available to other process parts with the same need.
 
-## 10. Session-scoped wakeup
-
-The existing implementation registers `wakeup`, but its process timer can miss a reminder during daemon downtime or machine sleep. The retirement in [#2457](https://github.com/arcships/dim/issues/2457#issuecomment-7334921114) removes the following surfaces together in the subsequent implementation.
-
-| Boundary | Contract after upgrade |
-| --- | --- |
-| Model | Every profile omits `wakeup`. A new call gets the ordinary unknown-tool error. |
-| Session and process | Remove `session.wakeup.create/list/cancel` from method discovery and dispatch (`unknown_method`), and `wakeups` from the service catalog and native bindings. Stop emitting the Scheduler `wakeup` notice. |
-| Persistence | Ignore `scheduler/wakeups.json` at startup, on reload and on every timer pass. Leave existing bytes on disk, including malformed files. Pending records produce no input and are never migrated to jobs or loops. Fresh installations never create the file. |
-| Session history | Preserve committed `<dim-scheduler kind="wakeup">` inputs and recorded tool calls and results at their original positions. Clients can display their stored content through ordinary history rendering. The current guide describes scheduled jobs and loop rounds (§5.2). |
-
-### 10.1 One-time reminders
+## 10. One-time reminders
 
 For “remind me in three hours”, an interactive leader can create a job targeting its own branch. Supply the requested RFC 3339 instant with an explicit offset in the `schedule` tool shape (A.2, A.4). For example:
 
@@ -482,18 +471,15 @@ Creating the job requests `persistent_configuration`. With the default tool rule
 
 The `loop` tool’s `start` action schedules its first round 60–3600 seconds ahead (§12.4). An absolute one-shot loop, its first deadline and catch-up after sleep are decisions for [#2388](https://github.com/arcships/dim/issues/2388).
 
-### 10.2 Implementation acceptance
+### 10.1 Upgrade compatibility
 
-- Check tool discovery across profiles and a call to the retired name. Check Session method discovery and dispatch and process service discovery. Keep the existing `schedule` and `loop` flows and guide assertions for both live markers.
-- In isolated homes, restart with a legacy file containing a due record and with a malformed file. Verify Scheduler starts, leaves the bytes intact and produces no wakeup input. With a fresh home, verify the timer never creates the file.
-- Retire `wakeup_flow.rs` and `tests/support/wakeup_pass.rs` with their callers. Update the CLI pending-input fixture to use a live marker. Reopen a pre-upgrade Session in CLI/Web and check the old marker, prompt and tool result remain readable after removing the wakeup-specific Web summary and translations.
-- Exercise `schedule create` with `at` for approval, delivery to the calling branch, a missed window, disablement and quota release on deletion. Run `cargo run --locked -p xtask -- check` for the repository’s boundary checks.
+Scheduler ignores the legacy `scheduler/wakeups.json` store and preserves its bytes. Pending records produce no input. Previously delivered reminders with the `<dim-scheduler kind="wakeup">` marker and saved `wakeup` calls and results remain readable through ordinary Session history in CLI and Web. Upgrade fixtures use the original filename, marker, and tool name to verify this behavior.
 
 ## 11. Client change notices
 
 ### 11.1 Session notices
 
-The §10 retirement removes the `wakeup` notice with its record owner. Clients read jobs through `schedule.list` and deliveries through `schedule.history`.
+Clients read jobs through `schedule.list` and deliveries through `schedule.history`.
 
 ### 11.2 Jobs and runs
 

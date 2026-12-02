@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 from jsonschema import Draft202012Validator, FormatChecker
+from referencing import Registry, Resource
 
 HERE = Path(__file__).resolve().parent
 
@@ -40,6 +41,27 @@ def check_reply(wire, kind, result, params, capabilities):
             raise ValueError("paged list requires hasMore")
         if kind == "ListReply" and not params and result.get("hasMore"):
             raise ValueError("unpaged list must return the complete collection")
+        if kind in ("SendReply", "StatusReply"):
+            if "input_accepted_v1" not in capabilities:
+                raise ValueError("input receipts require input_accepted_v1")
+            if result["clientMessageId"] != params["clientMessageId"]:
+                raise ValueError("receipt for another client message")
+            target = params.get("target", {})
+            if "sessionId" in target:
+                if result["state"] == "created":
+                    raise ValueError("created receipt for an existing target")
+                if result["state"] == "accepted" and (result["sessionId"], result["branchId"]) != (
+                    target["sessionId"], target["branchId"]
+                ):
+                    raise ValueError("receipt for another target")
+        if kind == "SyncReply":
+            if "history_resume_v1" not in capabilities:
+                raise ValueError("history sync requires history_resume_v1")
+            if result["kind"] == "delta":
+                if params["checkpoint"] != result["baseCheckpoint"]:
+                    raise ValueError("delta for another checkpoint")
+                if "nextPage" in result and result["baseCheckpoint"] == result["checkpoint"]:
+                    raise ValueError("intermediate delta did not advance")
         if kind == "UsageReply" and result["sessionId"] != params["sessionId"]:
             raise ValueError("usage returned another session")
         return
@@ -68,6 +90,10 @@ def verify(cases, schemas):
         pending = {}
         generation = {"mobile": 0, "appserver": 0}
         for step in case["steps"]:
+            if "stored" in step:
+                for row in step["stored"]["messages"]:
+                    schemas["mobile"]["Message"].validate(row)
+                check_mobile_page(step["stored"])
             for wire in step.get("reset", []):
                 generation[wire] += 1
                 pending = {key: value for key, value in pending.items() if key[0] != wire}
@@ -103,33 +129,47 @@ def verify(cases, schemas):
 
 
 def compare(cases, candidate):
-    expected = {case["case"]: [[{"wire": item["wire"], "frame": item["frame"]} for item in step["expect"]]
-                               for step in case["steps"]] for case in cases}
-    if expected.keys() != candidate.keys():
+    if {case["case"] for case in cases} != candidate.keys():
         raise ValueError("candidate case names differ from the fixture")
-    for name, steps in expected.items():
-        if len(candidate[name]) != len(steps):
+    for case in cases:
+        name = case["case"]
+        if len(candidate[name]) != len(case["steps"]):
             raise ValueError(f"{name}: step count differs")
-        for index, frames in enumerate(steps):
-            actual = candidate[name][index]
-            if json.dumps(actual, sort_keys=True) != json.dumps(frames, sort_keys=True):
-                raise ValueError(f"{name}, step {index + 1}: output frames differ")
+        for index, step in enumerate(case["steps"]):
+            frames = [{"wire": item["wire"], "frame": item["frame"]} for item in step["expect"]]
+            observations = {key: step[key] for key in ("stored", "modelState") if key in step}
+            expected = {"frames": frames, **observations} if observations else frames
+            if json.dumps(candidate[name][index], sort_keys=True) != json.dumps(expected, sort_keys=True):
+                raise ValueError(f"{name}, step {index + 1}: output differs")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--actual", type=Path, help="JSON object of output frames by case and step")
+    parser.add_argument("--actual", type=Path, help="JSON object of outputs and observations by case and step")
+    parser.add_argument("--actor", choices=("adapter", "phone"), default="adapter",
+                        help="whose --actual observations to compare (default: adapter)")
     args = parser.parse_args()
-    validators = {}
-    for wire in ("appserver", "mobile"):
-        schema = read(HERE / f"{wire}.schema.json")
+    validators = {"mobile": {}, "appserver": {}}
+    registry = Registry()
+    formats = FormatChecker()
+    for wire, file in (("mobile", "mobile"), ("mobile", "mobile-extensions"), ("appserver", "appserver")):
+        schema = read(HERE / f"{file}.schema.json")
         Draft202012Validator.check_schema(schema)
-        validators[wire] = {
-            name: Draft202012Validator({"$ref": f"#/$defs/{name}", "$defs": schema["$defs"]},
-                                       format_checker=FormatChecker())
-            for name in schema["$defs"]
-        }
-    cases = read(HERE / "traces.json")
+        uri = schema.get("$id", f"urn:dim:research:{file}")
+        registry = registry.with_resource(uri, Resource.from_contents(schema))
+        for name in schema["$defs"]:
+            if name in validators[wire]:
+                raise ValueError(f"duplicate {wire} definition: {name}")
+            validators[wire][name] = Draft202012Validator(
+                {"$ref": f"{uri}#/$defs/{name}"}, registry=registry, format_checker=formats
+            )
+    samples = read(HERE / "mobile-extensions.cases.json")
+    for sample in samples:
+        if validators["mobile"][sample["shape"]].is_valid(sample["value"]) != sample["valid"]:
+            raise ValueError(f'unexpected {sample["shape"]} validation result for {sample["value"]}')
+    cases = read(HERE / "traces.json") + read(HERE / "mobile-extensions.traces.json")
+    if len({case["case"] for case in cases}) != len(cases):
+        raise ValueError("duplicate trace name")
     frames = verify(cases, validators)
     invalid = read(HERE / "invalid-frames.json")
     for sample in invalid:
@@ -151,8 +191,9 @@ def main():
         if validator.is_valid(sample["frame"]):
             raise ValueError(f'{sample["case"]}: invalid sample was accepted')
     if args.actual:
-        compare(cases, read(args.actual))
-    print(f"{len(cases)} traces, {frames} frames verified, {len(invalid)} negative cases rejected")
+        compare([case for case in cases if case.get("actor", "adapter") == args.actor], read(args.actual))
+    print(f"{len(cases)} traces, {frames} frames verified, {len(invalid)} negative cases rejected, "
+          f"{len(samples)} extension payload cases verified")
 
 
 if __name__ == "__main__":

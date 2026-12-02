@@ -82,7 +82,6 @@ export const toolMessagesEn: Record<ChatUiToolLabelKey, string> = {
   "toolDisplay.runCode": "Run code",
   "toolDisplay.manageBranches": "Manage lines",
   "toolDisplay.manageSchedules": "Manage schedules",
-  "toolDisplay.setWakeup": "Set wakeup",
   "toolDisplay.manageEvents": "Manage events",
   "toolDisplay.updateGoal": "Update goal",
   "toolDisplay.agent": "Agent",

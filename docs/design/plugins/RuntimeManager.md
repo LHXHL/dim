@@ -84,13 +84,13 @@ The default configuration file ([PluginManager §2.3](PluginManager.md#23-the-de
 
 ```json
 "runtimes": {
-  "node":   { "source": "download", "auto": false },
-  "python": { "source": "download", "auto": false },
-  "uv":     { "source": "download", "auto": false }
+  "node":   { "auto": false },
+  "python": { "auto": false },
+  "uv":     { "auto": false }
 }
 ```
 
-- `source`: `download` uses the archive above; `system` uses the interpreter on `PATH` (`node`; `python3`, or `python` on Windows; `uv`), checked when it is acquired: Node 22.19 or later (the `engines` of `@arcships/rutis-runtime`) with its bundled npm (`npm-cli.js` where the official archives and installers put it; a Node without it fails with a reason naming that path), Python 3.12 or later with pip, uv 0.11.0 or later with `uvx` beside it. A check that fails is that runtime's or tool's failure (§3.3).
+- `source` is optional: an explicit user choice overrides the preset. When neither sets a source, a `download` install record (§2.4) keeps that source across restarts and pin changes. The current plan and installed files determine whether acquisition needs to run again (§3.4). Without a `download` record, RuntimeManager resolves the interpreter on its host's `PATH` and selects `system` if it finds an executable file, or `download` if it does not. This detection runs whenever configuration is applied. It starts no interpreter, installs nothing and writes no user preference. The shipped preset leaves the source unspecified. `download` uses the archive above; `system` uses the interpreter on `PATH` (`node`; `python3`, or `python` on Windows; `uv`), checked when it is acquired: Node 22.19 or later (the `engines` of `@arcships/rutis-runtime`) with its bundled npm (`npm-cli.js` where the official archives and installers put it; a Node without it fails with a reason naming that path), Python 3.12 or later with pip, uv 0.11.0 or later with `uvx` beside it. A check that fails is that runtime's or tool's failure (§3.3).
 - `auto`: `true` acquires the runtime or tool at every start. `false` leaves it off until `runtime.install` (§5); once installed, it is recorded (§2.4) and acquired at every start like an `auto` one.
 - The shipped file sets all three to `auto: false`, so a first start downloads nothing. A Node plugin such as Workflow needs `runtime.install` (the `/runtime` panel, or `dimcode runtime install node`) before it can run; a Python MCP server that starts with `uvx` needs `dimcode runtime install uv`.
 - The user overrides the preset in `<home>/runtimes/config.json`, the same shape, merged per runtime and field over the preset; a client writes it through `runtime.configure` (§5), which keeps that merge. It is in the home, so only the user's local configuration changes it; no project source does.
@@ -152,6 +152,8 @@ A plugin's dependencies are installed by the same npm routine, at PluginManager'
 ### 3.3 Failure and offline
 
 A runtime whose acquisition fails is `failed` with its reason, which lists each source and its error, in `runtime.list`. Nothing was replaced: a partial directory is removed on the next attempt and the previous installed version, if any, stays. Plugin rows needing it stay Pending, waiting for its connection row's session. The next attempt is the next start or `runtime.install` (§5); there is no automatic retry.
+
+If the system interpreter check or package installation fails, the reason includes the original error and the command `dimcode runtime config NAME --source download`. Selecting Download in a client's Runtime settings also applies that choice through `runtime.configure`.
 
 A configuration changed while Dim runs applies on `runtime.install`: the call reads `<home>/runtimes/config.json` and the environment again, and when the `source` it gives differs from the one in effect it withdraws that runtime's launch command, disposes the running connection and acquires under the new source, so the connection row starts again with the new interpreter. A tool has no launch command and no connection to withdraw; a changed source only acquires it again. Nothing else restarts. A configuration that does not read fails the call with its error and leaves the runtime as it was. There is no file watcher: a file no action applies changes nothing.
 

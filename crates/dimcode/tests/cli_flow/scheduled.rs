@@ -84,8 +84,8 @@ fn automatic_inputs_stay_out_of_the_user_queue_after_resume_and_live_delivery() 
                 "data":{"user":{"content":[{"type":"text","text":text},
                     {"type":"text","text":"<dim-hooks kind=\"prompt-submit\">extra context</dim-hooks>"}]},"mode":"queue"}}}));
             wire.notice("session.event", json!({"sessionId":"session","branchId":"main",
-                "event":{"id":"wakeup","sequence":11,"create_at":1,"type":"input","name":"message",
-                "data":{"blocks":[{"type":"raw","text":"<dim-scheduler kind=\"wakeup\">wake</dim-scheduler>"}],
+                "event":{"id":"scheduled-live","sequence":11,"create_at":1,"type":"input","name":"message",
+                "data":{"blocks":[{"type":"raw","text":"<dim-scheduler kind=\"scheduled-run\" job=\"job-1\" run=\"run-1\">Reminder</dim-scheduler>"}],
                     "user":{"content":[{"type":"text","text":"AUTOMATIC LIVE"}]},"mode":"queue"}}}));
             let recall = wire.read("session.input.withdraw");
             assert_eq!(recall["params"]["inputId"], "<dim-scheduler>typed by user</dim-scheduler>");
@@ -136,6 +136,51 @@ fn automatic_inputs_stay_out_of_the_user_queue_after_resume_and_live_delivery() 
         terminal.wait();
         daemon.join().unwrap();
     }
+}
+
+#[test]
+fn resuming_a_session_keeps_the_retired_wakeup_call_result_and_reminder() {
+    let home = Home::new();
+    fs::write(
+        home.0.join("config.json"),
+        json!({"tuiToolDetails":"expanded"}).to_string(),
+    )
+    .unwrap();
+    let daemon = home.daemon(|wire| {
+        wire.hello(&[]);
+        let attach = wire.read("session.attach");
+        wire.reply(&attach, attach_record(&attach));
+        let history = wire.read("session.history");
+        wire.reply(&history, json!({"events":[
+            {"id":"call","sequence":1,"create_at":1,"type":"step","name":"tool-use","data":{
+                "turn_id":"t1","request_id":"r1","call":{"id":"w1","name":"wakeup",
+                "input":{"at":"2020-01-01T12:00:00Z","prompt":"check the old build"}}}},
+            {"id":"result","sequence":2,"create_at":2,"type":"step","name":"tool-result","data":{
+                "turn_id":"t1","request_id":"r1","results":[{"call_id":"w1","result":{"content":"saved reminder id"}}]}},
+            {"id":"reminder","sequence":3,"create_at":3,"type":"input","name":"message","data":{
+                "mode":"queue","blocks":[{"type":"raw","text":"<dim-scheduler kind=\"wakeup\">w1</dim-scheduler>"}],
+                "user":{"content":[{"type":"text","text":"check the old build"}]}}},
+            {"id":"applied","sequence":4,"create_at":4,"type":"input","name":"applied","data":{"input_id":"reminder"}},
+            {"id":"consumed","sequence":5,"create_at":5,"type":"input","name":"consumed","data":{"input_id":"reminder"}}
+        ],"through":8,"nextAfter":8,"done":true}));
+        wire.no_context();
+        let providers = wire.read("account.providers");
+        wire.reply(&providers, json!([]));
+        wire.hold();
+    });
+    let mut command = home.command();
+    command.arg("--fullscreen");
+    let mut terminal = Terminal::resume_tui(command);
+    terminal.until("saved reminder id");
+    terminal.until_anywhere("check the old build");
+    assert!(
+        strip_ansi(&terminal.transcript)
+            .to_ascii_lowercase()
+            .contains("wakeup")
+    );
+    home.kill(&terminal);
+    terminal.wait();
+    daemon.join().unwrap();
 }
 
 fn hello(wire: &mut Wire) {

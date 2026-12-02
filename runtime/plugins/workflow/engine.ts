@@ -371,12 +371,18 @@ export class Workflow {
       }
       if (complete && (this.closing || run.state === 'stopping' || failed(run))) {
         if (!history.consumed) {
-          const withdrawn = await this.sessions.withdraw({ sessionId, branchId: 'main', inputId, reason: 'workflow stopping' })
+          const withdrawn = await this.sessions.call({
+            sessionId,
+            lineId: 'main',
+            service: 'inputQueue',
+            method: 'withdraw',
+            args: [{ input_id: inputId, reason: 'workflow stopping' }],
+          })
           if (withdrawn.ok && withdrawn.value.status === 'deleted') {
             await this.store.update(runs => { need(runs, id).stages.find(stage => stage.id === stageId)!.state = 'stopped' })
             return
           }
-          if (!withdrawn.ok && withdrawn.error.code !== 'reloading') {
+          if (!withdrawn.ok && withdrawn.error.code !== 'reloading' && withdrawn.error.code !== 'session_reloading') {
             await this.store.update(runs => {
               const stage = need(runs, id).stages.find(stage => stage.id === stageId)!
               stage.state = 'failed'; stage.reason = withdrawn.error.code

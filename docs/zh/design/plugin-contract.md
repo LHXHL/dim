@@ -100,7 +100,7 @@ process (root)                 process parts: storage, catalogs, connections, Ag
 | `pluginFiles` | 进程 | 宿主 | 是，当宿主提供根目录时 | 进程部件自己的文件 |
 | `workflowFiles` | 进程 | App Server | 是 | 标记了 `#[rutis::service]` |
 | `eventHub` | 进程 | EventHub | 已设计，未实现 | 生产方声明来源并发布事件；EventHub 经 Agents 的 `sessions` 把它投递给订阅了的 Session ([EventHub](plugins/EventHub.md)) |
-| `collaborationMembers:<kind>` | 进程 | 成员提供者 | 已设计，未实现 | [ExternalAgent](plugins/ExternalAgent.md)；实现时向 Collaboration 登记（rutis 使用 R6） |
+| `collaborationMembers` | 进程 | Collaboration | 提案 | [ExternalAgent 成员注册需求](plugins/ExternalAgent.md#92-collaboration-成员提供方) |
 | `timelineTree` | `session` | TimelineTree | 是 | 按分支 id 的 `input`、`create`、`list`、`info` |
 | `sessionScope` | `session` | SessionScope | 是 | `describe()`：`{sessionId, restored, config, agent}`（身份、是否恢复、创建配置、所属 Agent） |
 | `sessionLifecycle` | `session` | SessionScope | 是 | `activated`、`closing`、`unloading`、`hold`、`release`：hold 是调用方的行拥有的 id，由 `release(id)` 或该行卸载结束。`reportFault` 上报故障，`failure` 读取当前故障，`observeFault` 订阅。调用 `release(id)` 或卸载该行会结束订阅。 |

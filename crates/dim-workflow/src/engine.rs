@@ -2032,8 +2032,14 @@ async fn withdraw(
 ) -> Result<bool, WorkflowError> {
     let reply = sessions(
         shared.sessions.as_ref(),
-        "withdraw",
-        json!({"sessionId": session_id, "branchId": branch_id, "inputId": input_id, "reason": "workflow stopping"}),
+        "call",
+        json!({
+            "sessionId": session_id,
+            "lineId": branch_id,
+            "service": "inputQueue",
+            "method": "withdraw",
+            "args": [{"input_id": input_id, "reason": "workflow stopping"}],
+        }),
     )
     .await
     .map_err(|message| WorkflowError::new("service_unavailable", message))?;

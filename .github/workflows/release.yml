@@ -162,7 +162,7 @@ jobs:
             target: x86_64-pc-windows-msvc
             runner: windows-2022
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
+    timeout-minutes: 120
     env:
       DIM_BUILD_PLATFORM: ${{ matrix.platform }}
       DIM_BUILD_TARGET: ${{ matrix.target }}

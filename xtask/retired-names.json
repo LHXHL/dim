@@ -30,6 +30,8 @@
       "note": "the queue runs the checks itself"
     },
     { "old": "withdrawChecked", "new": "withdraw" },
+    { "old": "sessions.pending", "new": "inputQueue.pending" },
+    { "old": "sessions.withdraw", "new": "inputQueue.withdraw" },
     { "old": "Session::branches", "new": "timelineTree.directory" },
     { "old": "Session::directory", "new": "timelineTree.directory" },
     { "old": "Session::end_branch", "new": "timelineTree.end" },

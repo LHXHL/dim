@@ -15,7 +15,7 @@ pub const USER_MARK: &str = "\u{2503}";
 /// The mark in front of an assistant thought summary.
 pub const ASSISTANT_MARK: &str = "\u{25c6}";
 /// The bar in front of a thought shown whole.
-pub const THINKING_BAR: &str = "\u{258e}";
+pub const THINKING_BAR: &str = "\u{2502}";
 /// The mark in front of an error row.
 pub const ERROR_MARK: &str = "\u{25a0}";
 /// The mark in front of a status or skipped row.
@@ -37,13 +37,7 @@ pub const LINE_MARK: &str = "\u{2442}";
 /// others (`$`, `·`, `✓`, `✗`, `↑`, `⑂`) can start assistant prose, which has
 /// no gutter. Fullscreen copy retains these ambiguous marks on margin-prefixed
 /// rows, including shell and status rows, until rows report their own chrome.
-pub const MARGIN_MARKS: &[&str] = &[
-    USER_MARK,
-    ASSISTANT_MARK,
-    THINKING_BAR,
-    ERROR_MARK,
-    STATUS_MARK,
-];
+pub const MARGIN_MARKS: &[&str] = &[USER_MARK, ASSISTANT_MARK, ERROR_MARK, STATUS_MARK];
 
 pub fn display_width(text: &str) -> usize {
     UnicodeWidthStr::width(text)

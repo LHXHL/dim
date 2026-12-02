@@ -252,8 +252,7 @@ Dim 的部件如何消费总线事件，以及 Dim 定义了哪些公开总线�
     （[#364](https://github.com/arcships/dim/issues/364)）；有挂载列表的 Session 声明其中列出的工具。创建 Session
     时不拒绝列出但没有任何部件登记的工具；ToolRegistry 在读取工具时报告它。
   - 预先注册、`toolContribution:*`、`sessionMethods:*` 和 `managementMethods:*` 这些名字、sidecar 令牌，以及
-    App Server 对外来行 `provides` 的翻译都去掉。ExternalAgent 设计中的 `collaborationMembers:<kind>` 在实现时
-    也同样向 Collaboration 登记。
+    App Server 对外来行 `provides` 的翻译都去掉。[外部成员提供方提案](plugins/ExternalAgent.md#92-collaboration-成员提供方)也按这一规则向 Collaboration 登记。
 - **影响：**对 Timeline 没有影响。工具采样保持 ToolBinding 现有的逐 turn 规则。
 - **所有者：**Dim 运行时（ToolRegistry、PromptRegistry）和 App Server（Rpc），[#382](https://github.com/arcships/dim/issues/382)。
   已实现：工具、工具来源和提示词来源向 ToolRegistry 和 PromptRegistry 登记，方法命名空间向 Rpc 每次调用时读取的两张

@@ -36,7 +36,7 @@ A plugin is split by the owner of its state into parts, each placed in its owner
 | [Workflow](Workflow.md) | runs (definitions in Settings or project files) | `workflow` tool | — | P2 |
 | [Code Mode](CodeMode.md) | `CodeMode`: structural bounds, the branch runner map, the program semaphore and part registrations (when installed) | `codemode` tool (v4 clients only) | one-shot QuickJS program execution, child call batches, effects and cancellation; client boundary in [child tool batches](../appserver/child-tool-batches.md) | Draft P3; native crate `crates/dim-codemode/`; [#1276](https://github.com/arcships/dim/issues/1276) |
 | [Collaboration](Collaboration.md) | member relations and temporary agents | `agent` tool, including the `models` action that lists the models a new member can run; reports and messages; the two markers' guide entries | the delegation's facts, wake inputs and settlement | #551 |
-| [ExternalAgent](ExternalAgent.md) | external conversations, Collaboration member kind `external-agent`; bridge row per node | — (delegation and decisions are Collaboration's) | — | P3 |
+| [ExternalAgent](ExternalAgent.md) | external conversations on the workspace host, optional Collaboration member kind `external-agent` | — (delegation and decisions are Collaboration's) | — | P3 |
 | [AcpGateway](AcpGateway.md) | client-host plugin: ACP/RPC connections, requests and cleanup; outside the daemon | — | — | #436; PR #441; [acceptance](../acp-gateway-acceptance.md) |
 | [TemporaryMcp](TemporaryMcp.md) | registered by the existing MCP feature | temporary bindings, MCP server children and tools; no settings writes | — | #436 |
 | [Tui](Tui.md) | — (client tree in the CLI process: `DaemonLink`, `Tui`, `WebHold`; not daemon plugins) | — | — | P1 |

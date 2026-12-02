@@ -1,7 +1,7 @@
 use dim_agent_capabilities::defaults;
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::{AgentBuilder, AgentConfig};
-use dim_agent_scheduler::{Loops, ScheduleJobs, Wakeups};
+use dim_agent_scheduler::{Loops, ScheduleJobs};
 use dim_app_server::{RunningServer, ServerConfig, serve};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, TypeKey};
@@ -20,10 +20,8 @@ impl DynPlugin for Probe {
         vec![
             host_key("sessions").erase(),
             host_key("scheduleJobs").erase(),
-            host_key("wakeups").erase(),
             host_key("loops").erase(),
             TypeKey::of::<ScheduleJobs>(),
-            TypeKey::of::<Wakeups>(),
             TypeKey::of::<Loops>(),
             TypeKey::of::<dim_app_server::plugin_files::PluginFiles>(),
         ]
@@ -172,29 +170,6 @@ impl Rig {
         entered_rx.await.unwrap();
         (release, task)
     }
-
-    async fn hold_wakeup_file(&self) -> (std::sync::mpsc::Sender<()>, tokio::task::JoinHandle<()>) {
-        let files = self
-            .ctx
-            .require::<dim_app_server::plugin_files::PluginFiles>()
-            .unwrap()
-            .open(&self.ctx)
-            .unwrap();
-        let (release, held) = std::sync::mpsc::channel();
-        let (entered, entered_rx) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(async move {
-            files
-                .with_lock("scheduler/wakeups.json", move |_| {
-                    entered.send(()).unwrap();
-                    held.recv_timeout(Duration::from_secs(30)).unwrap();
-                    (None, ())
-                })
-                .await
-                .unwrap();
-        });
-        entered_rx.await.unwrap();
-        (release, task)
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -249,236 +224,11 @@ async fn scheduler_faces_match_the_native_operations_over_a_bridge() {
         json!({"code":native.code,"message":native.message})
     );
 
-    let created = rig.call("wakeups", "create", json!({"sessionId":"saved-session", "branchId":"other", "at":"2020-01-01T00:00:00Z", "prompt":"already expired"})).await;
-    let id = created["wakeupId"].as_str().unwrap();
-    let listed = rig
-        .call(
-            "wakeups",
-            "list",
-            json!({"sessionId":"saved-session","branchId":"other"}),
-        )
-        .await;
-    let native = rig
-        .ctx
-        .require::<Wakeups>()
-        .unwrap()
-        .list("saved-session", "other")
-        .await
-        .unwrap();
-    let record = &native[0];
-    assert_eq!(
-        listed,
-        json!({"wakeups":[{"wakeupId":record.wakeup_id, "at":record.at, "prompt":record.prompt,"state":record.state.name()}]})
-    );
-    assert_eq!(listed["wakeups"][0]["state"], "expired");
-    assert_eq!(
-        rig.call(
-            "wakeups",
-            "cancel",
-            json!({"sessionId":"saved-session","wakeupId":id})
-        )
-        .await,
-        json!({"state":"expired"})
-    );
-    let created = rig.call("wakeups", "create", json!({"sessionId":"saved-session", "branchId":"main", "at":"2030-01-01T00:00:00Z", "prompt":"later"})).await;
-    assert_eq!(
-        rig.call(
-            "wakeups",
-            "cancel",
-            json!({"sessionId":"saved-session","wakeupId":created["wakeupId"]})
-        )
-        .await,
-        json!({})
-    );
-    let listed = rig
-        .call(
-            "wakeups",
-            "list",
-            json!({"sessionId":"saved-session","branchId":"main"}),
-        )
-        .await;
-    assert_eq!(listed["wakeups"][0]["state"], "cancelled");
-    rig.close().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn malformed_bridge_calls_return_the_documented_data_errors() {
-    let rig = Rig::start().await;
-    let valid =
-        json!({"sessionId":"s", "branchId":"main", "at":"2030-01-01T00:00:00Z", "prompt":"later"});
-    for (field, value) in [
-        ("sessionId", json!("")),
-        ("branchId", json!("")),
-        ("prompt", json!("")),
-        ("at", json!("bad")),
-        ("prompt", json!("字".repeat(10923))),
-        ("extra", json!(true)),
-    ] {
-        let mut request = valid.clone();
-        request[field] = value;
-        assert_eq!(
-            rig.call("wakeups", "create", request).await["code"],
-            "invalid_params",
-            "{field}"
-        );
-    }
-    for (method, request) in [
-        ("create", json!({})),
-        ("list", json!({"sessionId":""})),
-        ("list", json!({"sessionId":"s","branchId":""})),
-        ("cancel", json!({"sessionId":"s","wakeupId":""})),
-    ] {
-        assert_eq!(
-            rig.call("wakeups", method, request).await["code"],
-            "invalid_params",
-            "{method}"
-        );
-    }
     assert_eq!(
         rig.call("scheduleJobs", "call", json!({"action":"unknown"}))
             .await["code"],
         "schedule_invalid"
     );
-    for args in [
-        Value::List(vec![]),
-        Value::List(vec![valid.clone().into(), json!(1).into()]),
-        Value::List(vec![valid.clone().into(), Value::Signal, json!(1).into()]),
-    ] {
-        let result = rig
-            .client
-            .invoke_settled("wakeups", "create", args)
-            .unwrap()
-            .await
-            .unwrap()
-            .json()
-            .unwrap();
-        assert_eq!(result["code"], "invalid_params");
-    }
-    rig.close().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn bridge_cancellation_accepts_signals_and_promises_and_keeps_committed_writes() {
-    let rig = Rig::start().await;
-    let args = Value::List(vec![
-        json!({"sessionId":"s","branchId":"main"}).into(),
-        Value::Signal,
-    ]);
-    let reply = rig
-        .client
-        .invoke_settled("wakeups", "list", args)
-        .unwrap()
-        .await
-        .unwrap()
-        .json()
-        .unwrap();
-    assert_eq!(reply, json!({"wakeups":[]}));
-    let (release, held) = rig.hold_wakeup_file().await;
-    let cancel = tokio_util::sync::CancellationToken::new();
-    let signal = cancel.clone();
-    let cancelled = Value::future(async move {
-        signal.cancelled().await;
-        Ok(json!(null).into())
-    });
-    let args = Value::List(vec![
-        json!({"sessionId":"s","branchId":"main"}).into(),
-        cancelled,
-    ]);
-    let call = rig.client.invoke_settled("wakeups", "list", args).unwrap();
-    let mut call = Box::pin(call);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(50), &mut call)
-            .await
-            .is_err()
-    );
-    cancel.cancel();
-    let reply = tokio::time::timeout(Duration::from_secs(5), call)
-        .await
-        .unwrap()
-        .unwrap()
-        .json()
-        .unwrap();
-    assert_eq!(reply["code"], "cancelled");
-    release.send(()).unwrap();
-    held.await.unwrap();
-
-    let (release, held) = rig.hold_wakeup_file().await;
-    let request = json!({"sessionId":"s","branchId":"main","at":"2030-01-01T00:00:00Z","prompt":"keep committed"});
-    let call = rig
-        .client
-        .invoke_settled(
-            "wakeups",
-            "create",
-            Value::List(vec![request.into(), Value::Signal]),
-        )
-        .unwrap();
-    let mut call = Box::pin(call);
-    tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::select! {
-            _ = rig.holds.wakeup_create.notified() => (),
-            result = &mut call => panic!("the held write must stay pending: {result:?}"),
-        }
-    })
-    .await
-    .unwrap();
-    drop(call);
-    release.send(()).unwrap();
-    held.await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let listed = rig
-                .call(
-                    "wakeups",
-                    "list",
-                    json!({"sessionId":"s","branchId":"main"}),
-                )
-                .await;
-            if !listed["wakeups"].as_array().unwrap().is_empty() {
-                assert_eq!(listed["wakeups"][0]["prompt"], "keep committed");
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-
-    let (release, held) = rig.hold_wakeup_file().await;
-    let cancel = tokio_util::sync::CancellationToken::new();
-    let signal = cancel.clone();
-    let args = Value::List(vec![
-        json!({"sessionId":"s","branchId":"main","at":"2030-01-01T00:00:00Z","prompt":"finish accepted"}).into(),
-        Value::future(async move { signal.cancelled().await; Ok(json!(null).into()) }),
-    ]);
-    let mut call = Box::pin(
-        rig.client
-            .invoke_settled("wakeups", "create", args)
-            .unwrap(),
-    );
-    tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::select! {
-            _ = rig.holds.wakeup_create.notified() => (),
-            result = &mut call => panic!("the held write must stay pending: {result:?}"),
-        }
-    })
-    .await
-    .unwrap();
-    cancel.cancel();
-    assert!(
-        tokio::time::timeout(Duration::from_millis(50), &mut call)
-            .await
-            .is_err(),
-        "an accepted write settles before replying"
-    );
-    release.send(()).unwrap();
-    held.await.unwrap();
-    let reply = tokio::time::timeout(Duration::from_secs(5), call)
-        .await
-        .unwrap()
-        .unwrap()
-        .json()
-        .unwrap();
-    assert!(reply["wakeupId"].is_string(), "{reply}");
     rig.close().await;
 }
 

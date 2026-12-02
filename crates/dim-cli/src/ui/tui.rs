@@ -9817,6 +9817,24 @@ impl Document for App {
         })
     }
 
+    fn has_detail_rail(&self, block: Option<usize>, row: usize) -> bool {
+        match block {
+            Some(id) => {
+                row >= 2
+                    && id.checked_sub(self.dropped()).is_some_and(|index| {
+                        matches!(
+                            self.active_history().get(index),
+                            Some(
+                                Block::Thinking { expanded: true, .. }
+                                    | Block::Compaction { expanded: true, .. }
+                            )
+                        )
+                    })
+            }
+            None => self.live_thought(row).is_some_and(|(_, start)| row > start),
+        }
+    }
+
     fn collapsible_body(
         &self,
         block: Option<usize>,
@@ -20013,8 +20031,15 @@ mod tests {
             let body = |transcript: String| {
                 transcript
                     .lines()
-                    .filter_map(|row| row.trim_start().strip_prefix('▎'))
-                    .filter(|row| !row.contains('◆'))
+                    .map(str::trim_start)
+                    .skip_while(|row| {
+                        !row.strip_prefix('◆').is_some_and(|title| {
+                            let title = title.trim_start();
+                            title.starts_with("Thinking") || title.starts_with("Thought")
+                        })
+                    })
+                    .skip(1)
+                    .map_while(|row| row.strip_prefix('│'))
                     .flat_map(str::chars)
                     .filter(|c| !c.is_whitespace() && *c != '\0')
                     .collect::<String>()
@@ -20024,7 +20049,8 @@ mod tests {
                 .chars()
                 .filter(|c| !c.is_whitespace())
                 .collect();
-            assert_eq!(body(drawn.transcript()), expected);
+            let transcript = drawn.transcript();
+            assert_eq!(body(transcript.clone()), expected, "{transcript}");
             for expanded in [false, true] {
                 drawn.app.thinking_detail = if expanded {
                     Detail::Expanded

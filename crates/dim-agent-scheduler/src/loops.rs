@@ -1,11 +1,11 @@
 //! The loop file `scheduler/loops.json`: one inner v1 JSON document inside the
 //! host's `{version, text}` envelope, kept by the same
 //! [`FileScope`](dim_app_server::plugin_files::FileScope) withLock and replace transactions as the run
-//! history and the wakeups (design §12). A loop is a session-scoped record
+//! history (design §12). A loop is a session-scoped record
 //! whose rounds are ordinary `input/message` inputs of one branch.
 //!
 //! A fixed cadence skips a due window while its previous round is still pending
-//! in the target branch, which it reads through `sessions.pending`; a skipped
+//! in the target branch, which it reads through `inputQueue.pending`; a skipped
 //! window writes nothing and the next one is computed again (design 12.2).
 use crate::{
     document::{MAX_PROMPT_BYTES, canonical_instant, format_instant},
@@ -162,7 +162,7 @@ pub struct Loop {
     pub created_at: String,
     /// The input id of the last delivered round, while it may still be
     /// pending in the target branch. Fixed cadence reads
-    /// `sessions.pending` for it before a window delivers again (§12.5).
+    /// `inputQueue.pending` for it before a window delivers again (§12.5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_input_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -361,9 +361,7 @@ const LOOP_NOT_FOUND: &str = "loop_not_found";
 /// `loop_limit` is the per-Session bound (§12.5).
 const LOOP_LIMIT: &str = "loop_limit";
 
-/// The process-side service the Session part forwards to: the same shape as
-/// [`Wakeups`](crate::wakeups::Wakeups), keyed by the Session part with
-/// `names.key()`.
+/// Process owner of the loop records used by the Session tool and methods.
 pub struct Loops {
     pub(crate) shared: Arc<Shared>,
 }
@@ -696,15 +694,17 @@ enum Pending {
 }
 
 /// Asks the owner whether a round's input is still pending, through the
-/// public `sessions.pending` read. Scheduler reads no Timeline (design §5), so
-/// the branch's own InputQueue answers (design 12.2).
+/// branch's own `inputQueue.pending` operation. Scheduler reads no Timeline
+/// (design §5), so the branch's InputQueue answers (design 12.2).
 async fn pending(service: &dyn HostDispatch, record: &Loop, input_id: &str) -> Pending {
     let request = json!({
         "sessionId": record.session_id,
-        "branchId": record.branch_id,
-        "inputId": input_id,
+        "lineId": record.branch_id,
+        "service": "inputQueue",
+        "method": "pending",
+        "args": [{"inputId": input_id}],
     });
-    match sessions(service, "pending", request).await {
+    match sessions(service, "call", request).await {
         Ok(Ok(Some(reply))) => {
             if reply.get("pending").and_then(|pending| pending.as_bool()) == Some(true) {
                 Pending::Held
@@ -771,10 +771,10 @@ fn merge(left: Lookup, right: Lookup) -> Lookup {
 }
 
 impl Loops {
-    /// One pass of the timer over the loops, in the same one-second pass that
-    /// serves the jobs and the wakeups (design §12.3): a running loop whose
-    /// `next_at` is due delivers its round, a loop past `expires_at` settles
-    /// `expired`, and a settled record past the retention window is removed.
+    /// Evaluates loops on the same one-second timer as scheduled jobs (§12.3).
+    /// A running loop whose `next_at` is due delivers its round, a loop past
+    /// `expires_at` settles `expired`, and a settled record past the retention
+    /// window is removed.
     ///
     /// The pass reads the file once, takes one clock reading and writes at most
     /// once over the records it changed. It holds `shared.loops` across the

@@ -289,6 +289,9 @@ pub enum Replace {
     /// [`SkillsError::UnknownInstallation`], so an update cannot undo a removal
     /// or another install made while its source was acquired.
     Expected(SkillInstallation),
+    /// The caller also conditioned this update on the captured instance.
+    /// A missing or different instance is `StaleInstallation` at commit.
+    Conditional(SkillInstallation),
 }
 
 #[derive(Debug, Clone)]
@@ -309,6 +312,8 @@ pub enum SkillsError {
     InstallationExists(String),
     #[error("unknown Skill installation: {0}")]
     UnknownInstallation(String),
+    #[error("Skill installation {0:?} no longer matches the expected instance")]
+    StaleInstallation(String),
     /// `<user root>/<id>` holds something no record owns, which is never
     /// replaced: the user root is where hand-written Skills live.
     #[error("{0}")]
@@ -353,6 +358,7 @@ impl SkillsError {
             Self::SettingsRead(_) | Self::RootUnreadable { .. } => "skills_unavailable",
             Self::InstallationExists(_) => "skills_install_exists",
             Self::UnknownInstallation(_) => "skills_install_unknown",
+            Self::StaleInstallation(_) => "skills_install_stale",
             Self::UnmanagedDirectory(_) => "skills_install_unmanaged",
             Self::StalePreview { .. } => "skills_preview_stale",
             Self::SelectionInvalid(_) => "skills_selection_invalid",

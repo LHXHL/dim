@@ -232,6 +232,48 @@ async fn a_session_job_writes_one_input_to_its_branch_and_no_report() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restart_leaves_a_due_legacy_reminder_untouched() {
+    let home = home();
+    let model = Arc::new(Script::default());
+    let server = start(home.path(), model.clone()).await;
+    let mut client = connect(&server).await;
+    let session = create_session(&mut client, home.path(), true).await;
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let file = home.path().join("scheduler/wakeups.json");
+    let due = clock(home.path())
+        .now()
+        .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string();
+    let legacy = json!({"version": 1, "wakeups": [{
+        "wakeup_id": "pre-upgrade", "session_id": session, "branch_id": "main",
+        "at": due, "created_at": due, "prompt": "Old reminder", "state": "scheduled"
+    }]});
+    let envelope = json!({"version": 1, "text": legacy.to_string()}).to_string();
+    std::fs::write(&file, &envelope).unwrap();
+
+    let server = start(home.path(), model.clone()).await;
+    let mut client = connect(&server).await;
+    step(home.path(), 2).await;
+    let events = branch_events(&mut client, &session).await;
+    assert!(
+        !events.iter().any(|event| {
+            event["type"] == "input"
+                && event["name"] == "message"
+                && !event["data"]["user"].is_null()
+        }),
+        "a legacy reminder must not write an input: {events:?}"
+    );
+    assert_eq!(model.count(), 0, "a legacy reminder must not start a turn");
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), envelope.as_bytes());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pending_block_presence_distinguishes_a_delivery_without_changing_its_execution() {
     let home = home();
     let model = Arc::new(Script::default());
@@ -266,7 +308,7 @@ async fn pending_block_presence_distinguishes_a_delivery_without_changing_its_ex
         .rpc(
             "session.submit",
             json!({"sessionId": session, "branchId": "main",
-            "text": "<dim-scheduler kind=\"wakeup\">typed by the user</dim-scheduler>",
+            "text": "<dim-scheduler kind=\"scheduled-run\">typed by the user</dim-scheduler>",
             "mode": "queue"}),
         )
         .await
@@ -351,6 +393,104 @@ async fn pending_block_presence_distinguishes_a_delivery_without_changing_its_ex
         .await
         .unwrap();
     assert_eq!(empty["inputs"], json!([]));
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// A reminder created through the `schedule` tool uses the normal job
+/// permission and the normal 60-second grace, even on its own branch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_at_reminder_requires_approval_and_a_missed_window_writes_no_input() {
+    let home = home();
+    let model = Arc::new(Script::default());
+    let server = start(home.path(), model.clone()).await;
+    let mut client = connect(&server).await;
+    let clock = clock(home.path());
+    let at = clock.now() + jiff::SignedDuration::from_hours(3);
+    let stamp = at.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+    for preset in ["read-only", "workspace-write"] {
+        let session = client
+            .rpc(
+                "session.create",
+                json!({
+                    "cwd": home.path(), "tools": ["schedule"], "interactive": true,
+                    "permissionPolicy": {"preset": preset}
+                }),
+            )
+            .await
+            .unwrap()["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let request = json!({"action":"create", "job":{
+            "name": "reminder", "schedule": {"at": stamp}, "prompt": "Check the build."
+        }});
+        client
+            .rpc("session.attach", json!({"sessionId":session}))
+            .await
+            .unwrap();
+        model.push(vec![call(preset, request)]);
+        client.rpc("session.submit", json!({"sessionId": session, "branchId": "main", "text": "remind me in three hours"})).await.unwrap();
+        if preset == "read-only" {
+            wait_for("the read-only turn to receive the refusal", || {
+                model.count() >= 2
+            })
+            .await;
+            client
+                .rpc(
+                    "session.idle",
+                    json!({"sessionId": session, "branchId": "main"}),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                client.rpc("schedule.list", json!({})).await.unwrap()["jobs"],
+                json!([])
+            );
+            continue;
+        }
+        let approval = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                if let dim_client::Message::Notice { method, params } = client.next().await.unwrap()
+                    && method == "approval.request"
+                    && params["sessionId"] == session
+                {
+                    assert_eq!(params["call"]["name"], "schedule");
+                    break params["requestId"].clone();
+                }
+            }
+        })
+        .await
+        .expect("the schedule create call asks for approval");
+        assert_eq!(
+            client.rpc("schedule.list", json!({})).await.unwrap()["jobs"],
+            json!([])
+        );
+        client.rpc("approval.respond", json!({"sessionId":session,"branchId":"main","requestId":approval,"decision":"allow"})).await.unwrap();
+        client
+            .rpc(
+                "session.idle",
+                json!({"sessionId": session, "branchId": "main"}),
+            )
+            .await
+            .unwrap();
+        let job = client.rpc("schedule.list", json!({})).await.unwrap()["jobs"][0].clone();
+        assert_eq!(job["target"]["session_id"], session);
+        assert_eq!(job["target"]["branch_id"], "main");
+        clock.advance_to(at + jiff::SignedDuration::from_secs(60));
+        step(home.path(), 2).await;
+        let history = client
+            .rpc("schedule.history", json!({"job_id":job["id"]}))
+            .await
+            .unwrap();
+        assert_eq!(history["runs"][0]["state"], "missed", "{history}");
+        assert_eq!(
+            client.rpc("schedule.list", json!({})).await.unwrap()["jobs"][0]["enabled"],
+            false
+        );
+        assert!(scheduled_inputs(&mut client, &session).await.is_empty());
+    }
     drop(client);
     server.shutdown();
     server.join().await.unwrap();

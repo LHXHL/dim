@@ -269,10 +269,8 @@ async fn the_schedule_tool_saves_jobs_for_interactive_sessions_only() {
         !texts.contains("Inspect the old-to-new authority transition"),
         "the declaration carries no policy sentence"
     );
-    assert!(
-        texts.contains(GUIDE_ENTRY),
-        "the dim-scheduler guide entry reaches the model"
-    );
+    assert!(texts.contains(GUIDE_ENTRY));
+    assert!(texts.contains("delivered when the loop is due"));
     assert!(
         !texts.contains("transition"),
         "a tool save carries no authority transition: {texts}"
@@ -280,13 +278,9 @@ async fn the_schedule_tool_saves_jobs_for_interactive_sessions_only() {
 
     {
         let requests = model.requests.lock().unwrap();
-        let tool = requests[0]
-            .tools
-            .as_ref()
-            .unwrap()
-            .iter()
-            .find(|tool| tool.name == "schedule")
-            .unwrap();
+        let tools = requests[0].tools.as_ref().unwrap();
+        let tool = tools.iter().find(|tool| tool.name == "schedule").unwrap();
+        assert_eq!(tool.risk.as_deref(), Some("persistent_configuration"));
         let schema = serde_json::to_value(&tool.input_schema).unwrap();
         let schedule = &schema["properties"]["job"]["properties"]["schedule"];
         assert_eq!(schedule["type"], "object");
@@ -748,7 +742,7 @@ async fn the_factory_description_replaces_the_declaration() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_seventeenth_tool_job_of_a_session_is_refused() {
+async fn deleting_a_disabled_tool_job_releases_its_sessions_slot() {
     let home = tempfile::tempdir().unwrap();
     std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::create_dir_all(home.path().join("scheduler")).unwrap();
@@ -843,6 +837,59 @@ async fn the_seventeenth_tool_job_of_a_session_is_refused() {
     .await;
     let listed: Value = client.typed("schedule.list", json!({})).await.unwrap();
     assert_eq!(listed["jobs"].as_array().unwrap().len(), 16, "{listed}");
+
+    client
+        .rpc("schedule.delete", json!({"job_id": "seed-0"}))
+        .await
+        .unwrap();
+    let at = jiff::Timestamp::now()
+        .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string();
+    model.push(vec![call(
+        "reminder",
+        json!({"action":"create", "job": {
+            "name": "one more", "schedule": {"at": at}, "prompt": "One more."
+        }}),
+    )]);
+    client
+        .rpc(
+            "session.submit",
+            json!({"sessionId": session, "branchId": "main", "text": "schedule the reminder"}),
+        )
+        .await
+        .unwrap();
+    wait_for("the saved reminder", || {
+        model.tool_result("reminder").is_some()
+    })
+    .await;
+    let (content, error) = model.tool_result("reminder").unwrap();
+    assert!(!error, "{content}");
+    let job = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let listed: Value = client.typed("schedule.list", json!({})).await.unwrap();
+            let jobs = listed["jobs"].as_array().unwrap();
+            assert_eq!(jobs.len(), 16);
+            if let Some(job) = jobs
+                .iter()
+                .find(|job| job["name"] == "one more" && job["enabled"] == false)
+            {
+                break job.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the tool-created reminder delivers once and disables");
+    let history = client
+        .rpc("schedule.history", json!({"job_id": job["id"]}))
+        .await
+        .unwrap();
+    let runs = history["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 1, "{history}");
+    assert_eq!(runs[0]["state"], "delivered");
+    assert_eq!(runs[0]["session_id"], session);
+    assert_eq!(runs[0]["branch_id"], "main");
+    assert_eq!(runs[0]["window"], at);
 
     drop(client);
     server.shutdown();

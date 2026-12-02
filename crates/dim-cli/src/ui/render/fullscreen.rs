@@ -36,7 +36,7 @@ use crate::ui::render::Frame;
 use crate::ui::render::panel::{clip, escape_len, strip_escapes};
 use crate::ui::render::screen::scrub;
 use crate::ui::terminal::{MouseEvent, MouseKind};
-use crate::ui::text::{MARGIN_MARKS, display_width};
+use crate::ui::text::{MARGIN_MARKS, THINKING_BAR, display_width};
 use crate::ui::theme::Palette;
 use crate::ui::theme::ansi::{Paint, fg, paint};
 
@@ -109,6 +109,10 @@ pub trait Document {
         _row: usize,
     ) -> Option<(String, usize)> {
         None
+    }
+    /// Whether a leading `│` in these row coordinates is a detail gutter rather than content.
+    fn has_detail_rail(&self, _block: Option<usize>, _row: usize) -> bool {
+        false
     }
     /// Whether a panel thought identity is current; body rows must still be expanded.
     fn panel_thought(&self, _key: &str, _body: bool) -> bool {
@@ -214,8 +218,10 @@ impl PanelThought {
         let text = content.strip_prefix(' ').unwrap_or(&content);
         let inset = MARGIN_MARKS
             .iter()
+            .copied()
+            .chain(self.body.then_some(THINKING_BAR))
             .find_map(|mark| {
-                text.strip_prefix(*mark)
+                text.strip_prefix(mark)
                     .map(|rest| margin + display_width(mark) + usize::from(rest.starts_with(' ')))
             })
             .unwrap_or(margin);
@@ -303,7 +309,7 @@ impl Selection {
     }
 
     /// The columns `[start, end)` selected on `row`, if any. `inset` is that
-    /// row's chrome ([`text_inset`]); text before it is not selected.
+    /// row's chrome ([`FullScreen::text_inset`]); text before it is not selected.
     fn columns(&self, row: usize, inset: usize) -> Option<(usize, usize)> {
         let ((r0, c0), (r1, c1)) = self.ordered();
         if row < r0 || row > r1 {
@@ -312,27 +318,6 @@ impl Selection {
         let start = if row == r0 { c0 } else { 0 };
         let end = if row == r1 { c1 + 1 } else { usize::MAX };
         Some((start.max(inset), end))
-    }
-}
-
-/// Columns of chrome before the copyable text of a plain row.
-///
-/// Committed rows have one margin space. This fallback recognizes
-/// [`MARGIN_MARKS`] after it. Ambiguous marks after the margin are kept, including shell/status chrome;
-/// content starting with a margin mark is stripped. Per-row chrome metadata
-/// is needed to distinguish those cases.
-fn text_inset(plain: &str) -> usize {
-    use unicode_segmentation::UnicodeSegmentation;
-    let mut glyphs = plain.graphemes(true);
-    let Some(first) = glyphs.next() else {
-        return 0;
-    };
-    if first != " " {
-        return 0;
-    }
-    match glyphs.next() {
-        Some(mark) if MARGIN_MARKS.contains(&mark) => 1 + display_width(mark),
-        _ => 1,
     }
 }
 
@@ -1141,7 +1126,7 @@ impl FullScreen {
                 let bounds = if panel {
                     self.thought_rows[&row].copy_columns()
                 } else {
-                    text_inset(&plain)..width
+                    self.text_inset(index, &plain, doc)..width
                 };
                 let inset = bounds.start;
                 let span = match count {
@@ -1523,8 +1508,9 @@ impl FullScreen {
                         _ => match self
                             .selection
                             .filter(|s| s.dragged && !s.panel)
-                            .and_then(|s| s.columns(index, text_inset(&strip_escapes(row))))
-                        {
+                            .and_then(|s| {
+                                s.columns(index, self.text_inset(index, &strip_escapes(row), doc))
+                            }) {
                             Some(range) => highlight(row, range, width),
                             None => {
                                 let row = clip(row, width).0;
@@ -1978,6 +1964,24 @@ impl FullScreen {
         Some((start + first, start + last))
     }
 
+    /// Columns of chrome before the copyable text of a transcript row.
+    fn text_inset(&self, index: usize, plain: &str, doc: &dyn Document) -> usize {
+        use unicode_segmentation::UnicodeSegmentation;
+        let Some(content) = plain.strip_prefix(' ') else {
+            return 0;
+        };
+        match content.graphemes(true).next() {
+            Some(mark) if MARGIN_MARKS.contains(&mark) => 1 + display_width(mark),
+            Some(THINKING_BAR)
+                if let MouseOutcome::Click { block, row } = self.spot(index)
+                    && doc.has_detail_rail(block, row) =>
+            {
+                1 + display_width(THINKING_BAR)
+            }
+            _ => 1,
+        }
+    }
+
     fn selected_text(&self, selection: &Selection, doc: &dyn Document) -> String {
         let ((r0, _), (r1, _)) = selection.ordered();
         let width = content_width(self.layout_cols);
@@ -2011,7 +2015,7 @@ impl FullScreen {
             };
             let plain = strip_escapes(&row);
             let (start, end) = selection
-                .columns(index, text_inset(&plain))
+                .columns(index, self.text_inset(index, &plain, doc))
                 .unwrap_or((0, 0));
             lines.push(columns_of(&plain, start, end).trim_end().to_owned());
         }
@@ -2603,9 +2607,9 @@ mod tests {
             let mut doc = Self::new();
             doc.say(&[
                 " ◆ Thinking",
-                " ▎ alpha beta",
-                " ▎",
-                " ▎ https://example.com",
+                " │ alpha beta",
+                " │",
+                " │ https://example.com",
             ]);
             doc.headers.insert((Some(0), 1), "thought".into());
             for row in 2..=4 {
@@ -2669,6 +2673,9 @@ mod tests {
                 .max()
                 .unwrap_or(1);
             Some((key, header))
+        }
+        fn has_detail_rail(&self, block: Option<usize>, row: usize) -> bool {
+            self.bodies.contains_key(&(block, row))
         }
         fn panel_thought(&self, key: &str, body: bool) -> bool {
             self.panel
@@ -2824,7 +2831,7 @@ mod tests {
             &[
                 "  ╭──────────────────────╮",
                 "  │ ◆ Thinking           │",
-                "  │ ▎alpha beta          │",
+                "  │ │alpha beta          │",
                 "  ╰──────────────────────╯",
                 "> x",
             ],
@@ -2843,7 +2850,7 @@ mod tests {
         doc.panel.insert("panel/thought".into(), true);
         let mut f = thought_panel();
         draw(&mut screen, &mut emu, &f, &doc);
-        assert!(emu.row(5).contains("▎alpha beta"));
+        assert!(emu.row(5).contains("│alpha beta"));
         let at = |kind, column, row| MouseEvent { kind, column, row };
         screen.mouse(at(MouseKind::Press, 7, 4), &doc);
         assert_eq!(
@@ -2867,7 +2874,7 @@ mod tests {
         );
         f.live.push("status".into());
         draw(&mut screen, &mut emu, &f, &doc);
-        assert!(emu.row(4).contains("▎alpha beta"));
+        assert!(emu.row(4).contains("│alpha beta"));
         assert_eq!(
             screen.pending_click(&doc, due),
             Some(MouseOutcome::Thought {
@@ -2964,7 +2971,7 @@ mod tests {
             assert_eq!(screen.click_wait(Instant::now()), None);
         }
         let link = crate::ui::render::osc8::hyperlink("https://example.com", "alpha beta");
-        f.live[2] = format!("  │ ▎{link}          │");
+        f.live[2] = format!("  │ │{link}          │");
         draw(&mut screen, &mut emu, &f, &doc);
         screen.mouse(at(MouseKind::Press, 7, 5), &doc);
         assert_eq!(
@@ -3161,7 +3168,7 @@ mod tests {
             let (mut screen, mut emu) = setup();
             let doc = Doc::thought();
             draw(&mut screen, &mut emu, &frame(&[], &DOCK), &doc);
-            assert_eq!(emu.row(3).trim_end(), " ▎ alpha beta");
+            assert_eq!(emu.row(3).trim_end(), " │ alpha beta");
             let at = |kind| MouseEvent { kind, column, row };
             let before = Instant::now();
             screen.mouse(at(MouseKind::Press), &doc);
@@ -3856,7 +3863,7 @@ mod tests {
             " $ cargo test",
             " $10 kept",
             " ✓ installed",
-            " - kept",
+            " │ kept",
         ]);
         let palette = terminal_palette(ColorMode::TrueColor, Appearance::Dark);
         let dock = ["> x"];
@@ -3867,7 +3874,7 @@ mod tests {
         assert_eq!(
             screen.mouse(at(MouseKind::Release, 24, 11), &doc),
             MouseOutcome::Copy(
-                " Thought for 3.2s\n something failed\n status note\n$ cargo test\n$10 kept\n✓ installed\n- kept"
+                " Thought for 3.2s\n something failed\n status note\n$ cargo test\n$10 kept\n✓ installed\n│ kept"
                     .to_owned()
             )
         );

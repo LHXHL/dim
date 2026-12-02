@@ -10,7 +10,7 @@ import type { ApprovalRequest, ModelRetryProgress, PendingQuestion, SessionEvent
 import { useChatStore } from "../stores/chat"
 import { useConnectionStore } from "../stores/connection"
 import { useSessionsStore } from "../stores/sessions"
-import { readNotification } from "../rpc/read"
+import { readHistory, readNotification } from "../rpc/read"
 import { createRowMapper } from "./rows"
 import { createWebChatUiHost } from "./web-host"
 import WebChatTimeline from "./WebChatTimeline.vue"
@@ -158,6 +158,32 @@ describe("WebChatTimeline", () => {
     expect(line?.textContent).toContain("parser race")
     line!.click()
     expect(openLine).toHaveBeenCalledWith("b-7c0ffee1")
+  })
+
+  it("renders a saved wakeup call, result and delivered reminder after retirement", async () => {
+    const marker = '<dim-scheduler kind="wakeup">w1</dim-scheduler>'
+    const page = readHistory({ through: 3, nextAfter: 3, done: true, events: [
+      { id: "call", sequence: 1, create_at: 1, type: "step", name: "tool-use", data: {
+        turn_id: "t1", request_id: "r1", call: { id: "w1", name: "wakeup", input: { at: "2020-01-01T12:00:00Z", prompt: "check the old build" } },
+      } },
+      { id: "result", sequence: 2, create_at: 2, type: "step", name: "tool-result", data: {
+        turn_id: "t1", request_id: "r1", results: [{ call_id: "w1", result: { content: "saved reminder id" } }],
+      } },
+      { id: "reminder", sequence: 3, create_at: 3, type: "input", name: "message", data: {
+        mode: "queue", blocks: [{ type: "raw", text: marker }], user: { content: [{ type: "text", text: "check the old build" }] },
+      } },
+    ] })
+    expect(page.events[2]?.content).toMatchObject({ kind: "input", blocks: [{ text: marker }] })
+    const { root } = mountWith(project(page.events).rows)
+    await settle()
+    expect(root.querySelector(".timeline-user-bubble")?.textContent?.trim()).toBe("check the old build")
+    root.querySelector<HTMLButtonElement>("[data-testid='timeline-work-summary'] button")!.click()
+    await settle()
+    const tool = root.querySelector<HTMLElement>("[data-testid='timeline-tool-block']")!
+    expect(tool.textContent).toContain("wakeup")
+    tool.querySelector<HTMLElement>("[role='button'], button")!.click()
+    await settle()
+    expect(tool.textContent).toContain("saved reminder id")
   })
 
   it("copies the assistant answer through the Web clipboard fallback on an insecure origin", async () => {

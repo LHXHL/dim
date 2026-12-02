@@ -137,7 +137,7 @@ Proposed target operations: [Resource and repository operations](contracts/resou
 | `toolHost` | `execute(call, caller, cancelled)` | ToolDriver、工具声明 |
 | `approval` | `pending()`、`pendingSummary()`、`decide(requestId, decision)` | 待处理请求、批次准入 |
 | `permission` | `check(call, risk, cancelled)` | 预设、权限状态、advisor |
-| `inputQueue` | `withdraw(command)` | 排序、恢复、InputSnapshot；带 Steer 时由 owner 经 `submitChecksFace.check` 跑 Session 的提交检查 |
+| `inputQueue` | `withdraw(command)`、`pending(request)` | 排序、恢复、InputSnapshot；带 Steer 时由 owner 经 `submitChecksFace.check` 跑 Session 的提交检查；`pending` 在 owner 内等待派发到捕获的发布头 |
 | `wait` | `wait(taskId, timeoutMs, cancelled)` | 到达记录、单次等待槽 |
 
 形状与错误见所有者：[Permission](../architecture/rust-agent/plugins/Permission.md#permission-data-face)、
@@ -145,7 +145,7 @@ Proposed target operations: [Resource and repository operations](contracts/resou
 [InputQueue](../architecture/rust-agent/plugins/InputQueue.md#data-face)、
 [Wait](../architecture/rust-agent/plugins/Wait.md#data-face) 与
 [toolHost](../architecture/rust-agent/tool-contributions.md#21-宿主工具的-toolhost-数据面)。
-`inputQueue.withdraw` 是唯一入口：带 Steer 时 owner 自己跑 `submitChecksFace.check`，被拒时答 `input_blocked`，通过则写 replacement 并带回 warnings。
+`inputQueue.withdraw` 是唯一入口：带 Steer 时 owner 自己跑 `submitChecksFace.check`，被拒时答 `input_blocked`，通过则写 replacement 并带回 warnings。`inputQueue.pending` 是待处理读的唯一入口：owner 等待派发到捕获的发布头，再回答 §2 的规则。
 
 `mcpSession` 与 `backgroundExec` 的数据面以 id 加操作暴露：
 
@@ -266,10 +266,6 @@ managedSearch.search {query, count}
 - 取消是协议动作（调用方丢弃调用或发 bridge cancel），不是请求字段。
 - `ManagedProviders` 在 owner 内处理登录、凭据和租约。搜索调用迁到 `managedSearch` 后，批次按 §2.6 收敛旧登记（[#1398](https://github.com/arcships/dim/pull/1398)）。
 - Web 的搜索使用 `managedSearch`；进程内绑定直接调用同一类型化操作，wire 在边界解码与编码。绑定与 wire 共用取消行为，丢弃调用取消本次搜索，不取消调用方的父 token。Web 的 settings 仍走 `settings`。
-
-### 4.7 `wakeups`
-
-现行实现提供 `wakeups.create/list/cancel`。[Scheduler §10](plugins/Scheduler.md#10-session-scoped-wakeup) 规定随 Session 方法一起退役进程目录中的 `wakeups` 及原生绑定。升级后的目录不提供此名称。
 
 ### 4.7b `loops`
 

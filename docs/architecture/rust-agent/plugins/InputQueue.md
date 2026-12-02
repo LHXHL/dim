@@ -85,7 +85,18 @@ operations ([service faces §3.4](../../../design/service-faces.md#34-对象句�
 inputQueue.withdraw(command: {input_id, reason?, steer?})
   -> {status: "deleted", sequence} | {status: "notHeld"}
   -> error {code, message}
+
+inputQueue.pending(request: {inputId, publishedCutoff?})
+  -> {pending: boolean}
+  -> error {code, message}
 ```
+
+`inputQueue.pending` is the process data-face pending read. The owner captures the
+published head, or uses `publishedCutoff`, waits for dispatch through it, then
+reads the queue; an id the branch does not hold answers `false`. An empty
+`inputId` is `InvalidInput`. The wait ends normally when dispatch reaches the
+cutoff; a part unload or branch close before that ends it with the same
+lifecycle errors as the line's own operations.
 
 Writing input is the line's own operation (`timelineContext.input`); a queue
 only decides when a held input is released. A plain withdrawal only withdraws,

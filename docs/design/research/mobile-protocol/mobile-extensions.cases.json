@@ -1,0 +1,270 @@
+[
+  {
+    "shape": "SendParams",
+    "valid": true,
+    "value": {
+      "target": {"sessionId": "s1", "branchId": "b1"},
+      "message": "hello",
+      "clientMessageId": "00000000-0000-4000-8000-000000000001"
+    }
+  },
+  {
+    "shape": "SendParams",
+    "valid": true,
+    "value": {
+      "target": {"workspaceId": "p1", "model": {"providerId": "p", "modelId": "m"}},
+      "message": "first",
+      "clientMessageId": "00000000-0000-4000-8000-000000000001"
+    }
+  },
+  {
+    "shape": "SendParams",
+    "valid": true,
+    "value": {
+      "target": {"sessionId": "s1", "branchId": "b1"},
+      "message": "",
+      "attachments": [{"uploadId": "up", "name": "a.txt", "mediaType": "text/plain", "size": 3}],
+      "clientMessageId": "00000000-0000-4000-8000-000000000001"
+    }
+  },
+  {
+    "shape": "SendParams",
+    "valid": false,
+    "value": {
+      "target": {"sessionId": "s1"},
+      "message": "x",
+      "clientMessageId": "00000000-0000-4000-8000-000000000001"
+    }
+  },
+  {
+    "shape": "SendParams",
+    "valid": false,
+    "value": {
+      "target": {"workspaceId": "p", "sessionId": "s1", "branchId": "b1"},
+      "message": "x",
+      "clientMessageId": "00000000-0000-4000-8000-000000000001"
+    }
+  },
+  {
+    "shape": "SendParams",
+    "valid": false,
+    "value": {
+      "target": {"sessionId": "s1", "branchId": "b1"},
+      "message": " ",
+      "clientMessageId": "00000000-0000-4000-8000-000000000001"
+    }
+  },
+  {
+    "shape": "SendParams",
+    "valid": false,
+    "value": {"target": {"sessionId": "s1", "branchId": "b1"}, "message": "x", "clientMessageId": "pending-local"}
+  },
+  {
+    "shape": "StatusParams",
+    "valid": true,
+    "value": {"clientMessageId": "00000000-0000-4000-8000-000000000001"}
+  },
+  {
+    "shape": "SendResult",
+    "valid": true,
+    "value": {
+      "state": "accepted",
+      "inputEventId": "e1",
+      "clientMessageId": "00000000-0000-4000-8000-000000000001",
+      "sessionId": "s1",
+      "branchId": "b1"
+    }
+  },
+  {
+    "shape": "SendResult",
+    "valid": true,
+    "value": {
+      "state": "created",
+      "sessionId": "new",
+      "input": "notSubmitted",
+      "clientMessageId": "00000000-0000-4000-8000-000000000001"
+    }
+  },
+  {
+    "shape": "SendResult",
+    "valid": true,
+    "value": {
+      "state": "created",
+      "sessionId": "new",
+      "branchId": "b",
+      "input": "unknown",
+      "clientMessageId": "00000000-0000-4000-8000-000000000001"
+    }
+  },
+  {
+    "shape": "SendResult",
+    "valid": true,
+    "value": {
+      "state": "notWritten",
+      "reason": "input_blocked",
+      "clientMessageId": "00000000-0000-4000-8000-000000000001"
+    }
+  },
+  {
+    "shape": "SendResult",
+    "valid": true,
+    "value": {"state": "unknown", "clientMessageId": "00000000-0000-4000-8000-000000000001"}
+  },
+  {
+    "shape": "SendResult",
+    "valid": true,
+    "value": {
+      "state": "conflict",
+      "reason": "intent_mismatch",
+      "clientMessageId": "00000000-0000-4000-8000-000000000001"
+    }
+  },
+  {
+    "shape": "SendResult",
+    "valid": false,
+    "value": {
+      "state": "accepted",
+      "inputEventId": "e1",
+      "clientMessageId": "00000000-0000-4000-8000-000000000001",
+      "sessionId": "s1",
+      "branchId": "b1",
+      "runId": "invented"
+    }
+  },
+  {
+    "shape": "SendResult",
+    "valid": false,
+    "value": {
+      "state": "accepted",
+      "clientMessageId": "00000000-0000-4000-8000-000000000001",
+      "sessionId": "s1",
+      "branchId": "b1"
+    }
+  },
+  {
+    "shape": "SendResult",
+    "valid": false,
+    "value": {"state": "created", "input": "unknown", "clientMessageId": "00000000-0000-4000-8000-000000000001"}
+  },
+  {
+    "shape": "SendResult",
+    "valid": false,
+    "value": {
+      "state": "created",
+      "sessionId": "new",
+      "input": "unknown",
+      "clientMessageId": "00000000-0000-4000-8000-000000000001"
+    }
+  },
+  {
+    "shape": "SendResult",
+    "valid": false,
+    "value": {
+      "state": "unknown",
+      "inputEventId": "unverified",
+      "clientMessageId": "00000000-0000-4000-8000-000000000001"
+    }
+  },
+  {"shape": "WithdrawnParams", "valid": true, "value": {"sessionId": "s1", "requestId": "approval1"}},
+  {
+    "shape": "WithdrawnParams",
+    "valid": false,
+    "value": {"sessionId": "s1", "requestId": "approval1", "decision": "deny"}
+  },
+  {
+    "shape": "SyncParams",
+    "valid": true,
+    "value": {"sessionId": "s1", "branchId": "b1", "checkpoint": "C1", "page": "P1"}
+  },
+  {
+    "shape": "SyncParams",
+    "valid": false,
+    "value": {"sessionId": "s1", "branchId": "b1", "checkpoint": 100}
+  },
+  {
+    "shape": "SyncResult",
+    "valid": true,
+    "value": {
+      "kind": "delta",
+      "baseCheckpoint": "C1",
+      "checkpoint": "C2",
+      "changes": [
+        {
+          "op": "upsert",
+          "message": {
+            "messageId": "m1",
+            "role": "user",
+            "createdAt": "2000-01-01T00:00:00Z",
+            "orderKey": "0000000000000002",
+            "parts": [{"type": "text", "text": "hello"}]
+          }
+        },
+        {"op": "remove", "messageId": "m2"}
+      ],
+      "nextPage": "P2"
+    }
+  },
+  {
+    "shape": "SyncResult",
+    "valid": true,
+    "value": {"kind": "delta", "baseCheckpoint": "C2", "checkpoint": "C3", "changes": []}
+  },
+  {"shape": "SyncResult", "valid": true, "value": {"kind": "reset", "reason": "window_required"}},
+  {
+    "shape": "SyncResult",
+    "valid": false,
+    "value": {
+      "kind": "delta",
+      "baseCheckpoint": "C1",
+      "checkpoint": "C2",
+      "changes": [{"op": "upsert", "message": {"messageId": "unfinished"}}],
+      "nextPage": "P2"
+    }
+  },
+  {
+    "shape": "SyncResult",
+    "valid": false,
+    "value": {
+      "kind": "delta",
+      "baseCheckpoint": "C1",
+      "checkpoint": "C2",
+      "changes": [{"op": "remove", "text": "no id"}],
+      "nextPage": "P2"
+    }
+  },
+  {
+    "shape": "SyncResult",
+    "valid": false,
+    "value": {"kind": "reset", "reason": "window_required", "changes": []}
+  },
+  {
+    "shape": "AttachmentSlotFields",
+    "valid": true,
+    "value": {
+      "attachmentIndex": 0,
+      "contentDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  },
+  {
+    "shape": "AttachmentSlotFields",
+    "valid": false,
+    "value": {
+      "attachmentIndex": -1,
+      "contentDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  },
+  {
+    "shape": "ModelGuardFields",
+    "valid": true,
+    "value": {"expectedTarget": {"providerId": "p", "modelId": "m"}}
+  },
+  {"shape": "ModelGuardFields", "valid": false, "value": {"expectedTarget": {"modelId": "m"}}},
+  {
+    "shape": "LoadOptInFields",
+    "valid": true,
+    "value": {"includeTarget": true, "includeCheckpoint": true}
+  },
+  {"shape": "LoadOptInFields", "valid": false, "value": {"includeTarget": false}},
+  {"shape": "LoadResultFields", "valid": true, "value": {"branchId": "b1", "checkpoint": "C1"}},
+  {"shape": "LoadResultFields", "valid": false, "value": {"checkpoint": "C1"}}
+]

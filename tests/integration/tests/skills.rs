@@ -2014,24 +2014,23 @@ async fn an_update_cannot_reinstall_an_installation_removed_or_replaced_meanwhil
     let record = catalog.installation("acme-skills").await.unwrap().unwrap();
     catalog.uninstall("acme-skills").await.unwrap();
 
-    let resurrect = catalog
-        .install(
-            "acme-skills",
-            path_source(&source),
-            &source,
-            &operation_dir(&dirs),
-            &[SelectedSkill {
-                path: "writing/review".into(),
-                revision: None,
-            }],
-            Replace::Expected(record),
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(resurrect, SkillsError::UnknownInstallation(ref id) if id == "acme-skills"),
-        "{resurrect}"
-    );
+    for (replace, error) in [
+        (Replace::Expected(record.clone()), "skills_install_unknown"),
+        (Replace::Conditional(record), "skills_install_stale"),
+    ] {
+        let resurrect = catalog
+            .install(
+                "acme-skills",
+                path_source(&source),
+                &source,
+                &operation_dir(&dirs),
+                &[selected(&preview, "writing/review")],
+                replace,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(resurrect.code(), error);
+    }
     assert!(!user_root(&dirs).join("acme-skills").exists());
     assert!(recorded(&settings).await.is_empty());
 
@@ -2058,24 +2057,23 @@ async fn an_update_cannot_reinstall_an_installation_removed_or_replaced_meanwhil
         )
         .await
         .unwrap();
-    let refused = catalog
-        .install(
-            "acme-skills",
-            path_source(&source),
-            &source,
-            &dirs.dir("operation-3"),
-            &[SelectedSkill {
-                path: "writing/review".into(),
-                revision: None,
-            }],
-            Replace::Expected(stale),
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(refused, SkillsError::UnknownInstallation(_)),
-        "{refused}"
-    );
+    for (replace, error) in [
+        (Replace::Expected(stale.clone()), "skills_install_unknown"),
+        (Replace::Conditional(stale), "skills_install_stale"),
+    ] {
+        let refused = catalog
+            .install(
+                "acme-skills",
+                path_source(&source),
+                &source,
+                &dirs.dir("operation-3"),
+                &[selected(&preview, "writing/review")],
+                replace,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), error);
+    }
     assert!(
         user_root(&dirs)
             .join("acme-skills/tooling/lint/SKILL.md")

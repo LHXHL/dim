@@ -4,7 +4,7 @@
 `sessions.call({ sessionId, lineId, service: "timelineContext", method, args })` 到达
 （[ADR 027](../../adr/027-cross-scope-access-by-id.md)）。
 
-状态：基础设计已批准。本文按 §10 的退役方案描述目标接口，当前实现仍提供 `wakeup`。总体设计：[overview §4](../overview.md#4-插件目录)；作用域：[ADR 002](../../adr/002-plugin-scope.md)(进程 + Session)。阶段：P2。语言：Rust，原生，无 Node 依赖([overview 附录 C](../overview.md#附录-c-实现语言))。TypeScript 包已随迁移移除；[附录 G](#附录-g-rust-绑定) 是 Rust 绑定。
+状态：基础设计已批准。总体设计：[overview §4](../overview.md#4-插件目录)；作用域：[ADR 002](../../adr/002-plugin-scope.md)(进程 + Session)。阶段：P2。语言：Rust，原生，无 Node 依赖([overview 附录 C](../overview.md#附录-c-实现语言))。TypeScript 包已随迁移移除；[附录 G](#附录-g-rust-绑定) 是 Rust 绑定。
 
 **任务即一次投递。** 任务命名一个目标，并在每个到期窗口把保存的提示词作为一条普通分支输入写到该目标。目标默认是保存该任务的 Session 与分支，或者该任务启动的新 Session——后者只有管理客户端能选。Scheduler 不读 Timeline，也不保留运行结果：它只记录投递了什么、失败了什么，别的什么都不记。进程部分拥有任务、定时器与投递记录；Session 部分提供 `schedule`、`loop` 工具与 `session.loop` 方法。
 
@@ -416,18 +416,7 @@ Settings 在边界处应用这些默认值并校验外部文档一次。非法�
 - **影响：** 不改变 Timeline、事件、存储格式、Session 输入或 `sessions`；新增一个由既有就绪 watch 支撑的数据面方法。`hold`/`release` 准入合同不变。
 - **所有者：** App Server 装配/生命周期(`ServerControl`)，由 Scheduler 消费，也可供有同样需求的其他进程部件使用。
 
-## 10. Session 作用域的一次性唤醒
-
-当前实现注册了 `wakeup`，守护进程停止或机器睡眠都可能让进程内定时器错过提醒。[#2457 的决定](https://github.com/arcships/dim/issues/2457#issuecomment-7334921114)要求后续实现在一次变更中退役以下各面。
-
-| 边界 | 升级后的契约 |
-| --- | --- |
-| 模型 | 所有 profile 均移除 `wakeup` 声明。新调用得到常规的未知工具错误。 |
-| Session 与进程 | 方法发现与分派移除 `session.wakeup.create/list/cancel`，调用返回 `unknown_method`。服务目录与原生绑定移除 `wakeups`，Scheduler 停发 `wakeup` 通知。 |
-| 持久化 | 启动、重载和每次定时扫描都忽略 `scheduler/wakeups.json`。磁盘上的文件按原字节保留，包括损坏的文件。遗留记录不投递、不转换为任务或 loop。全新安装不会创建该文件。 |
-| Session 历史 | 已提交的 `<dim-scheduler kind="wakeup">` 输入、工具调用及结果保留在原位置。客户端通过历史展示读取原始内容。当前 guide 描述计划任务和 loop 轮次（§5.2）。 |
-
-### 10.1 一次性提醒
+## 10. 一次性提醒
 
 对于「三小时后提醒我」，交互式 leader 可在调用分支创建一个计划任务。按 A.2、A.4 的 `schedule` 工具格式，给 `at` 填入所需的 RFC 3339 绝对时刻及明确时区偏移。例如：
 
@@ -439,18 +428,15 @@ Settings 在边界处应用这些默认值并校验外部文档一次。非法�
 
 模型用 `loop` 工具的 `start` 动作把第一轮安排在 60–3600 秒之后（§12.4）。loop 的绝对时间单次模式、首次到期时刻和睡眠后的补发规则由 [#2388](https://github.com/arcships/dim/issues/2388) 决定。
 
-### 10.2 实现验收
+### 10.1 升级兼容性
 
-- 检查各类 profile 的工具发现及调用退役名称的结果，核对 Session 方法发现与分派、进程服务发现。保留 `schedule`、`loop` 的流程和两种现用标记的 guide 断言。
-- 在隔离 home 中分别放入含到期记录的遗留文件和损坏文件，重启后验证 Scheduler 可用、文件字节保留且没有 wakeup 输入。另在全新 home 验证定时扫描不会创建旧文件。
-- 随相关调用移除 `wakeup_flow.rs` 与 `tests/support/wakeup_pass.rs`。CLI 待处理输入的测试改用现用标记。移除 Web 的 wakeup 专用摘要与翻译后，在 CLI/Web 打开升级前的 Session，核对历史标记、提示词和工具结果仍可读。
-- 用带 `at` 的 `schedule create` 验证审批、向调用分支投递、错过窗口、禁用与删除后释放配额。运行 `cargo run --locked -p xtask -- check` 校验仓库边界。
+Scheduler 忽略旧的 `scheduler/wakeups.json` 并保留文件原字节，待执行记录不会产生输入。带有 `<dim-scheduler kind="wakeup">` 标记的已投递提醒，以及已保存的 `wakeup` 调用和结果，仍可通过 CLI 和 Web 的常规 Session 历史查看。升级测试使用原文件名、标记和工具名来验证这些行为。
 
 ## 11. 客户端变更通知
 
 ### 11.1 Session 通知
 
-§10 的退役会随记录所有者一并移除 `wakeup` 通知。客户端通过 `schedule.list` 读取任务，通过 `schedule.history` 读取投递记录。
+客户端通过 `schedule.list` 读取任务，通过 `schedule.history` 读取投递记录。
 
 ### 11.2 任务与运行
 

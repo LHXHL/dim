@@ -1,0 +1,289 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:dim:research:mobile-extensions:1",
+  "title": "Mobile session conversion profile: negotiated extensions",
+  "description": "Payloads of the capabilities negotiated after hello. The base mobile and App Server schemas keep describing the existing wire; these definitions add negotiated fields and the mobile methods that carry them.",
+  "$defs": {
+    "ExistingTarget": {
+      "type": "object",
+      "properties": {
+        "sessionId": {"type": "string", "minLength": 1},
+        "branchId": {"type": "string", "minLength": 1}
+      },
+      "required": ["sessionId", "branchId"],
+      "additionalProperties": false
+    },
+    "ModelTarget": {
+      "type": "object",
+      "properties": {
+        "providerId": {"type": "string", "minLength": 1},
+        "modelId": {"type": "string", "minLength": 1}
+      },
+      "required": ["providerId", "modelId"],
+      "additionalProperties": false
+    },
+    "CreateTarget": {
+      "type": "object",
+      "properties": {
+        "workspaceId": {"type": "string", "minLength": 1},
+        "model": {"$ref": "#/$defs/ModelTarget"}
+      },
+      "required": ["workspaceId"],
+      "additionalProperties": false
+    },
+    "SendParams": {
+      "type": "object",
+      "properties": {
+        "target": {"oneOf": [{"$ref": "#/$defs/ExistingTarget"}, {"$ref": "#/$defs/CreateTarget"}]},
+        "clientMessageId": {"type": "string", "format": "uuid"},
+        "message": {"type": "string"},
+        "attachments": {
+          "type": "array",
+          "items": {"$ref": "urn:dim:research:mobile-base#/$defs/AttachmentRef"}
+        }
+      },
+      "required": ["target", "clientMessageId", "message"],
+      "additionalProperties": false,
+      "anyOf": [
+        {"properties": {"message": {"pattern": "\\S"}}},
+        {"required": ["attachments"], "properties": {"attachments": {"minItems": 1}}}
+      ]
+    },
+    "StatusParams": {
+      "type": "object",
+      "properties": {"clientMessageId": {"type": "string", "format": "uuid"}},
+      "required": ["clientMessageId"],
+      "additionalProperties": false
+    },
+    "SendResult": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "state": {"const": "accepted"},
+            "clientMessageId": {"type": "string", "format": "uuid"},
+            "sessionId": {"type": "string", "minLength": 1},
+            "branchId": {"type": "string", "minLength": 1},
+            "inputEventId": {"type": "string", "minLength": 1}
+          },
+          "required": ["state", "clientMessageId", "sessionId", "branchId", "inputEventId"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": {"const": "notWritten"},
+            "clientMessageId": {"type": "string", "format": "uuid"},
+            "reason": {"type": "string", "minLength": 1}
+          },
+          "required": ["state", "clientMessageId", "reason"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": {"const": "created"},
+            "clientMessageId": {"type": "string", "format": "uuid"},
+            "sessionId": {"type": "string", "minLength": 1},
+            "branchId": {"type": "string", "minLength": 1},
+            "input": {"enum": ["notSubmitted", "unknown"]}
+          },
+          "required": ["state", "clientMessageId", "sessionId", "input"],
+          "additionalProperties": false,
+          "if": {"properties": {"input": {"const": "unknown"}}},
+          "then": {"required": ["branchId"]}
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": {"const": "unknown"},
+            "clientMessageId": {"type": "string", "format": "uuid"}
+          },
+          "required": ["state", "clientMessageId"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": {"const": "conflict"},
+            "clientMessageId": {"type": "string", "format": "uuid"},
+            "reason": {"type": "string", "minLength": 1}
+          },
+          "required": ["state", "clientMessageId", "reason"],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "WithdrawnParams": {
+      "type": "object",
+      "properties": {
+        "sessionId": {"type": "string", "minLength": 1},
+        "requestId": {
+          "description": "The same composite approval ID sent in event/permission:requested, derived from the native session ID, branch ID, approval kind, and request ID.",
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": ["sessionId", "requestId"],
+      "additionalProperties": false
+    },
+    "SyncParams": {
+      "type": "object",
+      "properties": {
+        "sessionId": {"type": "string", "minLength": 1},
+        "branchId": {"type": "string", "minLength": 1},
+        "checkpoint": {"type": "string", "minLength": 1},
+        "page": {"type": "string", "minLength": 1}
+      },
+      "required": ["sessionId", "branchId", "checkpoint"],
+      "additionalProperties": false
+    },
+    "SyncResult": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "delta"},
+            "baseCheckpoint": {"type": "string", "minLength": 1},
+            "checkpoint": {"type": "string", "minLength": 1},
+            "changes": {
+              "type": "array",
+              "items": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "op": {"const": "upsert"},
+                      "message": {"$ref": "urn:dim:research:mobile-base#/$defs/Message"}
+                    },
+                    "required": ["op", "message"],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "op": {"const": "remove"},
+                      "messageId": {"type": "string", "minLength": 1}
+                    },
+                    "required": ["op", "messageId"],
+                    "additionalProperties": false
+                  }
+                ]
+              }
+            },
+            "nextPage": {"type": "string", "minLength": 1}
+          },
+          "required": ["kind", "baseCheckpoint", "checkpoint", "changes"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "reset"},
+            "reason": {"enum": ["target_changed", "checkpoint_invalid", "projection_changed", "window_required", "page_expired"]}
+          },
+          "required": ["kind", "reason"],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "AttachmentSlotFields": {
+      "type": "object",
+      "properties": {
+        "attachmentIndex": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+        "contentDigest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}
+      },
+      "required": ["attachmentIndex", "contentDigest"],
+      "additionalProperties": false
+    },
+    "ModelGuardFields": {
+      "type": "object",
+      "properties": {"expectedTarget": {"$ref": "#/$defs/ModelTarget"}},
+      "required": ["expectedTarget"],
+      "additionalProperties": false
+    },
+    "LoadOptInFields": {
+      "type": "object",
+      "properties": {
+        "includeTarget": {"const": true},
+        "includeCheckpoint": {"const": true}
+      },
+      "required": [],
+      "additionalProperties": false,
+      "minProperties": 1
+    },
+    "LoadResultFields": {
+      "type": "object",
+      "properties": {
+        "branchId": {"type": "string", "minLength": 1},
+        "checkpoint": {"type": "string", "minLength": 1}
+      },
+      "required": ["branchId"],
+      "additionalProperties": false
+    },
+    "SendRequest": {
+      "type": "object",
+      "properties": {
+        "jsonrpc": {"const": "2.0"},
+        "id": {"type": ["string", "integer"]},
+        "method": {"const": "session.send_input"},
+        "params": {"$ref": "#/$defs/SendParams"}
+      },
+      "required": ["jsonrpc", "id", "method", "params"],
+      "additionalProperties": false
+    },
+    "SendReply": {
+      "type": "object",
+      "properties": {
+        "jsonrpc": {"const": "2.0"},
+        "id": {"type": ["string", "integer"]},
+        "result": {"$ref": "#/$defs/SendResult"}
+      },
+      "required": ["jsonrpc", "id", "result"],
+      "additionalProperties": false
+    },
+    "StatusRequest": {
+      "type": "object",
+      "properties": {
+        "jsonrpc": {"const": "2.0"},
+        "id": {"type": ["string", "integer"]},
+        "method": {"const": "session.send_status"},
+        "params": {"$ref": "#/$defs/StatusParams"}
+      },
+      "required": ["jsonrpc", "id", "method", "params"],
+      "additionalProperties": false
+    },
+    "StatusReply": {"$ref": "#/$defs/SendReply"},
+    "Withdrawn": {
+      "type": "object",
+      "properties": {
+        "jsonrpc": {"const": "2.0"},
+        "method": {"const": "event/permission:withdrawn"},
+        "params": {"$ref": "#/$defs/WithdrawnParams"}
+      },
+      "required": ["jsonrpc", "method", "params"],
+      "additionalProperties": false
+    },
+    "SyncRequest": {
+      "type": "object",
+      "properties": {
+        "jsonrpc": {"const": "2.0"},
+        "id": {"type": ["string", "integer"]},
+        "method": {"const": "session.history.sync"},
+        "params": {"$ref": "#/$defs/SyncParams"}
+      },
+      "required": ["jsonrpc", "id", "method", "params"],
+      "additionalProperties": false
+    },
+    "SyncReply": {
+      "type": "object",
+      "properties": {
+        "jsonrpc": {"const": "2.0"},
+        "id": {"type": ["string", "integer"]},
+        "result": {"$ref": "#/$defs/SyncResult"}
+      },
+      "required": ["jsonrpc", "id", "result"],
+      "additionalProperties": false
+    }
+  }
+}

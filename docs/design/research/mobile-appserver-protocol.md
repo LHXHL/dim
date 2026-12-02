@@ -4,7 +4,7 @@
 
 ## 1. 规格的读法
 
-两个 JSON Schema 按 Draft 2020-12 编写。它们描述本次可转换的会话协议子集，每个 `$defs` 命名一种请求、回复、通知或数据结构。例如，手机 `LoadReply` 的 `result.messages[]` 引用 `Message`，其 `parts[]` 引用 `Part`。v4 的 `DisplayReply` 接受正式产品事件和显示摘要。选择回复 Schema 时要用同一连接上先前的请求方法和 ID。单凭 `{result:{}}` 无法辨别是哪种操作。
+基础和扩展 JSON Schema 按 Draft 2020-12 编写。它们描述本次可转换的会话协议子集，每个 `$defs` 命名一种请求、回复、通知或数据结构。例如，手机 `LoadReply` 的 `result.messages[]` 引用 `Message`，其 `parts[]` 引用 `Part`。v4 的 `DisplayReply` 接受正式产品事件和显示摘要。选择回复 Schema 时要用同一连接上先前的请求方法和 ID。单凭 `{result:{}}` 无法辨别是哪种操作。
 
 `required` 列出必填字段；其余已列字段可以省略。只有类型明确列出 `null` 才可发送空值，空数组是已知的空集合。Schema 是本次转换的输入/输出范围；真实端点新增的事件或可选扩展可能落在范围之外。遇到覆盖范围外的可见内容或必填语义，应报告该操作不完整。不得把它转换成一次成功的空读取。所有样例的目录、标识、时间和正文均为虚构值。[App Server 协议](../../../crates/dim-app-server/src/protocol.rs) · [产品事件及显示通知](../../../crates/dim-app-server/src/tree_protocol.rs) · [JSON Schema](https://json-schema.org/draft/2020-12)
 
@@ -25,7 +25,7 @@
 | `result.sessions[].id/title/createdAt/updatedAt` | `sessions[].sessionId/title/createdAt/updatedAt` | ID 原样，时间用 `time`。列表活动时间亦可用于 `activityAt`。手机 title 必填，未生成标题时采用手机约定的 New session 显示值；目录路径不作标题。 |
 | `lifecycle/executionStatus/pendingInteraction` | `closed/running/pendingApprovalCount/pendingQuestionCount` 及当前分支状态 | 手机 archived 表示会话已经结束，进入只读。v4 closed 仅表示本次服务进程关闭过此会话，重启后可清除。可确定仍开放的会话给 active；仅有进程关闭标记时，完整手机目录行缺少必填的生命周期事实，应报告此范围无法完整转换。已知待审批→waiting_permission，其次待答→waiting_user，其次已知 stopping、running，再是已确认 idle。waiting_permission 或 waiting_user 时给 pendingInteraction:true。待办计数属于其报告的范围，不能据此给其他分支标状态。清单未知不可判 idle。paused 需要独立状态。 |
 | `preview/selectedProviderId/selectedModelId` | `preview`、选中分支 `session.model.get.result.configuration` | 预览有值才传。当前选择使用已采用的模型，展示 provider 优先用 `catalogProviderId`，否则用 `model.providerId`；模型为 `model.modelId`。目录中的创建模型不一定是当前配置。 |
-| `result.hasMore/nextCursor` | `session.catalog.result.nextCursor` | 有任一手机筛选或分页参数时返回分页形态：有游标给 true 和 nextCursor，末页给 false 并省略游标。手机省略 params 或传 {} 请求完整列表；固定筛选逐页读至末页，按会话 ID 合并再回 {sessions}。游标重复或读取预算耗尽时返回读取错误，不交付不完整的成功结果。过期游标从相同筛选的首页重新开始。 |
+| `result.hasMore/nextCursor` | `session.catalog.result.nextCursor` | 有任一手机筛选或分页参数时返回分页形态：有游标给 true 和 nextCursor，末页给 false 并省略游标。手机省略 params 或传 {} 请求完整列表。视图一致或调用方只按 ID 合并时，固定筛选逐页读至末页，按会话 ID 合并再回 {sessions}。对于会整表替换的旧端，若视图可变且读到续页，返回可重读错误。游标重复或读取预算耗尽也返回读取错误。过期游标从相同筛选的首页重新开始。 |
 | `session.load.params.sessionId` | `session.attach.params.sessionId`，再以 S、B 调用 `session.history.display` 或 `session.history` | 同时支持 display/detail 才在 attach 传 `display:true`。attach 成功后取 `defaultBranch.branchId`。首次向后读**省略 through**，由这次历史读取取得安装订阅以后的固定上界 H。 |
 | `load.result.messages` 与 `load_older.result.messages` | 显示页 `result.items[]` 或原始页 `result.events[]` | 按第 3 节生成完整消息。首屏回复先于该页以后的手机实时通知；翻旧页不切换订阅。仅经确认的空会话返回空页。 |
 | `result.hasMore/beforeMessageId` → 下一次 `params.beforeMessageId` | 页模式、H、排他 `nextBefore` | 手机旧页协议要求有下一页时当前页非空，且 `beforeMessageId == messages[0].messageId`。转换方按当前读取和首条消息标识保存真实 v4 边界。再次收到该消息标识时取回 H 和 `nextBefore`，原样传回 v4。重连后失去对应关系则刷新首屏，不解析消息标识来猜序号。 |
@@ -106,7 +106,7 @@
 | 附件 `name/size/mediaType/uploadId` | 独立原生连接 hello 后发 `native.uploadSessionFile{sessionId,name,byteLength,image}`。size→byteLength，依据内容种类确定 image。收到 ready 才开始写声明的字节数，同时监听相同 RPC ID 的终态。服务端提前报错时停止发送。写满后仍须等最终成功回复。结果为 path、可选 image。可据此构造 v4 支持的输入内容；没有手机文件服务器的读取约定，不能把 path 当作 uploadId。创建会话前暂存及同一文件断点续传均没有由该入口提供。丢回执后可能已保存，不能声称上传失败或引用未确认文件。[上传实现](../../../crates/dim-client/src/upload.rs) |
 | `session.context_usage.result.snapshot` | 读取所选分支的 `session.context.usage` 与已采用模型。在同一配置下，`estimatedInputTokens/contextWindow` → `usedTokens/contextWindowTokens`，保留估算含义，estimated=true。手机取整型计数，只有非负整数用量和正整数窗口才可无损转换，估值的小数部分不能直接截掉。model/provider 与该次估算匹配才发快照。配置缺失或变动时留空或重读。cumulativeTokens、promptTokens 和缓存命中量不能从这些估值计算。[用量字段](../../../crates/dim-agent-capabilities/src/context_preparation.rs) |
 | `session.set_model.params.{providerId,modelId}` | 在已选择的 S、B 向 `session.model.update` 传 providerId/modelId。与创建时的 `model.provider` 拼写不同。只有收到 `outcome:adopted/unchanged` 的成功回复才答手机 `{ok:true}`。并发更新被覆盖时重读配置。 |
-| `session.set_reasoning_effort.effort`、`session.set_service_tier.serviceTier` | 两者都携带 modelId，须与当前选择及其能力匹配。分别设置 `modelPreferences.reasoningEffort/serviceTier`，省略另一偏好以保留。显式恢复默认可用 `{"action":"clear"}`；不得把缺失参数误作某个具体级别。若服务端无法约束对同一模型的更新，在并发切模型时无法保证原操作语义，需按业务结果重读。 |
+| `session.set_reasoning_effort.effort`、`session.set_service_tier.serviceTier` | 旧版只传 `modelId`，两项单独写入均返回不可用。第 7 节提出有条件的增强写入。显式选模继续使用 `session.set_model`。 |
 | `session.settings.currentModeId/toolApprovalMode`、provider 启用和刷新 | 手机必填的 agent/goal 模式和审批预设是产品语义。仅拿到模型配置不能生成完整 settings 回复。provider 全局启用与每会话选模各有作用范围，未证明等价的操作不挂入口。 |
 | `workspace.directory.list.root/entries[]/hasMore/nextCursor` | `workspace.files.directories.params.path` 取选定路径，`result.path/directories[].{name,path}` 映射到 root/entries。小目录一次读完可答 hasMore=false。v4 没有该手机接口的游标；大目录需对同一份结果分页，不能把手机 cursor 传到 v4。Windows 盘符列表的 path 可为 null，手机 root 必须为字符串，未定义根选择时留空。 |
 | 首页聚合、侧栏、文件版本、代码审阅、PTY | 工作区基本列表可读 `session.workspace.summaries`，目录可读 `workspace.files.directories`。完整首页、置顶、文件 rewind/reapply、PR/MR 评论/合并、PTY 屏幕/控制权/恢复不在本转换范围。新端缺少对应能力时手机留空。 |
@@ -124,7 +124,27 @@
 | 会话、聊天、审批和提问 | 13 | 23 |
 | 每个平台合计 | 77 | 40 |
 
-## 7. 验证
+## 7. 增强端协商与恢复
+
+手机和插件在每次连接上重新协商。下表中的新方法沿用 JSON-RPC 2.0，回复沿用本连接的请求 ID。已有方法的新增字段按请求选择。所有字段组、请求及回复定义见[扩展 Schema](mobile-protocol/mobile-extensions.schema.json)。
+
+| 能力或条件 | 字段与行为 |
+| --- | --- |
+| `input_accepted_v1` | `session.send_input` 携带持久化的 `clientMessageId`（UUID）和原目标。已有会话用 S/B，新建用 workspaceId 及可选模型。`accepted` 回显 UUID、实际 S/B 和已提交的 `inputEventId`。只有真实 `turn/start` 才发布运行通知。`notWritten` 表示确认写前拒绝；`created` 区分首发 `notSubmitted` 与 `unknown`，后者须给出原 B；`unknown` 保留草稿；`conflict` 要求显式解决意图冲突。换连接用原 UUID 调 `session.send_status`，只查原目标。旧版普通提交及新建首发若无法给出有因果依据的 runId，须在任何写入之前拒绝。 |
+| `input_accepted_v1` / `history_resume_v1` | `session.load` 可分别请求 `includeTarget:true` / `includeCheckpoint:true`。任一项被请求都回实际 `branchId`。只有请求了断点且能证明最近窗口完整覆盖其位置时才回 `checkpoint`。旧端继续取最近窗口和向前翻页。 |
+| `history_resume_v1` | `session.history.sync(S,B,checkpoint,page?)` 的 `delta` 回显原 `baseCheckpoint`，按序给出完整行的 `upsert` 或按 `messageId` 的 `remove`。客户端同事务保存变更与新断点。非末页的 `nextPage` 绑定本轮上界 H，即使 `changes` 为空，断点也须前进。`reset` 仅携原因，需重读最近窗口；失权直接报授权错误。 |
+| `approval_withdraw_v1` | `approval.cancelled` 携带原会话 S、分支 B 和原生 `requestId`。转换方发送 `event/permission:withdrawn {sessionId,requestId}`，其中 `requestId` 使用第 5 节中发卡时的同一复合标识 `K(S,B,"approval",requestId)`。手机按 `sessionId` 和这个复合标识匹配卡片，原生请求 ID 即使在同一会话的不同分支重用，也会指向不同的卡片。手机保持首个终态；迟到的 allow 不会生成第二个决定。 |
+| `attachment_slot_resume_v1` | `attachment.upload` 的新增字段 `attachmentIndex` 和 `contentDigest` 绑定原操作与附件位置；重放核对内容、大小和元数据，完整接收后验证 SHA-256。 |
+| `model_preference_target_v1`（提案） | 手机与插件协商成功，且 App Server 明确支持下述原子条件时，才启用单独写推理档位或服务档位。两种请求都须在现有 `modelId` 旁携带原页面的 `providerId`。缺少协商、原子条件支持或原目标身份时，在发出 App Server 更新前返回不可用。 |
+| `worktree_group_read_v1` / `catalog_merge_v1` | 前者按经核实的父项目归组，`session.catalog.cwd` 可带多个实际目录。手机 Session 可带 `workspaceRootHash/rootLabel/projectLabel`，worktree 带 `parentWorkspaceRootHash/branch/workspaceId`。打开路由保留原工作区。后者允许按 ID 合并局部页；局部缺行不能移除缓存。整表替换的旧端在视图可变且有续页时收到读取错误。根 fork 成功后用 `sessionIds` 精确查询新会话，再交接订阅。 |
+
+**模型偏好目标（供本 PR 评审的提案）。** 手机在编辑偏好时保留实际展示的 `selectedProviderId/selectedModelId`，提交时发送原配对。适配器须能从原视图的路由绑定确定 S/B。显示、适配器预检和所有者的原子比较使用同一逻辑身份，即 `catalogProviderId` 存在时用它，否则使用 `model.providerId`，模型 ID 取 `model.modelId`。预检发现 A/M 已变成 B/M 时，适配器报目标变更，发出零次更新。预检通过时，适配器把手机提交的原配对原样传给拟议的 `session.model.update.params.expectedTarget`，只在 `modelPreferences` 中设置本次修改的一项。档位请求未传 `serviceTier` 表示清除覆盖，发 `{"action":"clear"}`。原生 `providerId/modelId` 选模参数留空。
+
+App Server 目前没有 `expectedTarget` 支持。提案要求模型所有者在采用配置的同一个原子步骤比较目标，并在匹配时合并所请求的一项偏好，保留另一项。若切换发生在预检后，已经发出的一次更新返回拟议的 `model_target_changed`，该请求产生零次偏好提交。两种目标冲突都由手机重读当前选择。[所有者提案](https://github.com/arcships/dim/issues/2438#issuecomment-7336375260) · [交付范围](https://github.com/arcships/dim/issues/2446)
+
+**空页后的重启。** 旧连接读取上界 148，原始批次已读至 124，手机收到 `changes:[]` 后保存 `C124`。同一连接续页携带 `P148`，v4 固定 `through:148`。手机退出后，期间提交了消息 149。新连接仅携 `C124`，v4 从 124 后取得新上界 149。旧末页与新请求具有相同 RPC ID 和 `baseCheckpoint:C124`；即使它在新末页前到达也须按连接代次丢弃。新页落盘后只有一条 149，最终断点为 `C149`。适配器的双向输出和手机重开后读到的持久状态可分别核对。[断点评审](https://github.com/arcships/dim/issues/2442#issuecomment-7336906680)
+
+## 8. 验证
 
 在仓库根目录运行以下命令。校验器逐条读取虚构时序，对两端 JSON 帧做 Schema 校验，并按连接上的请求 ID 检查回复类型。测试环境需 Python 3.10+ 与 `jsonschema[format]` 4.x。
 
@@ -132,4 +152,8 @@
 uv run --isolated --with 'jsonschema[format]>=4.18,<5' python docs/design/research/mobile-protocol/verify.py
 ```
 
-每步的 `given` 为输入，`expect` 为该步按顺序产生的输出，两者都标出 wire、Schema 定义和原始 frame。连接代次从 0 起。步骤的 reset 让指定一侧进入下一代并废弃旧 RPC ID。输入可附 generation 指明由哪一代连接读到；旧代帧只能丢弃，不能完成新代复用相同 ID 的请求。空输出表示该时刻不能向对端作出承诺。后续实现可按用例名输出每步的输出数组，元素形如 `{"wire":"mobile","frame":{...}}`，wire 取接收端 mobile 或 appserver，再把文件作为 `--actual` 参数传入，比较接收端、完整字段、值、数组顺序和应当没有输出的步骤。比较前测试驱动固定示例时钟和 RPC ID。发送待确认时没有 runId 回复是已记录的兼容缺口。另外提供必填字段缺失、非法 null、错误联合分支和互斥参数等单帧反例，以及每帧单独合法但违反请求协商或游标约束的请求/回复反例。输入标识被误填进 runId 时两者仍是合法字符串，这种错配由预期输出比对捕获。[报文样例](mobile-protocol/traces.json) · [非法报文](mobile-protocol/invalid-frames.json) · [校验器](mobile-protocol/verify.py)
+每步的 `given` 为输入，`expect` 为该步按顺序产生的输出，两者都标出 wire、Schema 定义和原始 frame。连接代次从 0 起。步骤的 reset 让指定一侧进入下一代并废弃旧 RPC ID。输入可附 generation 指明由哪一代连接读到；旧代帧只能丢弃，不能完成新代复用相同 ID 的请求。空输出表示该时刻不能向对端作出承诺。后续实现可按用例名输出每步的输出数组，元素形如 `{"wire":"mobile","frame":{...}}`，wire 取接收端 mobile 或 appserver，再把文件作为 `--actual` 参数传入，比较接收端、完整字段、值、数组顺序和应当没有输出的步骤。比较前测试驱动固定示例时钟和 RPC ID。`--actual adapter.json` 默认核对适配器的全部用例，包括基线与补充时序。对于 `actor:"phone"` 的手机用例，`wire:"mobile"` 表示手机业务连接，`expect` 是手机发出的请求。用 `--actor phone --actual phone.json` 单独比对手机观察结果。在声明 `stored` 的步骤，驱动读取本机实际持久库并返回 `{"frames":[...],"stored":{"checkpoint":"…","messages":[...]}}`。`messages` 是用例中当前账号、电脑、S/B 对应的有序完整行。重开步骤保留上次已提交的数据，延迟的旧连接回复保留原 `generation`。`*Fields` 定义单独校验扩展字段组，原方法的基础载荷仍需通过原有校验。[补充时序](mobile-protocol/mobile-extensions.traces.json) · [扩展载荷正反例](mobile-protocol/mobile-extensions.cases.json)
+
+模型偏好提案的合成时序通过 `expect` 检查适配器发出的更新调用，通过 `modelState` 检查所有者的观察结果。在声明 `modelState` 的步骤，候选返回 `{"frames":[...],"modelState":{...}}`。`modelState` 包含当前逻辑 `providerId/modelId`、已采用的 `modelPreferences` 和 `committedPreferenceWrites`。提交计数只统计本次偏好请求，独立客户端的切模不计入。实际驱动从所有者读取状态和提交事实。其余步骤仍返回帧数组。合成时序覆盖看到 B/M 后零次更新调用、预检后发生切模时一次更新调用但零次提交，以及同一目标只清除服务档位并保留推理档位。`ProposedModelPreference*` 定义只用于这组提案时序。
+
+发送待确认时没有 runId 回复是已记录的兼容缺口。另外提供必填字段缺失、非法 null、错误联合分支和互斥参数等单帧反例，以及每帧单独合法但违反请求协商或游标约束的请求/回复反例。输入标识被误填进 runId 时两者仍是合法字符串，这种错配由预期输出比对捕获。[报文样例](mobile-protocol/traces.json) · [非法报文](mobile-protocol/invalid-frames.json) · [校验器](mobile-protocol/verify.py)

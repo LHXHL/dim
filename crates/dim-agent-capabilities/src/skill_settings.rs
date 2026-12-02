@@ -28,11 +28,14 @@ pub struct SkillSettingsSnapshot {
     pub installations: BTreeMap<String, SkillInstallation>,
 }
 
-/// Where an installation was acquired from. A Git source keeps the URL as the
-/// user gave it, like `plugins.json`; replies project it.
+/// The persisted record for one lifetime at an installation id.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillInstallation {
+    /// Stable across updates. Storage persists an identity for legacy records
+    /// (decoded as nil) before returning a SkillSettingsSnapshot.
+    #[serde(default, skip_serializing_if = "uuid::Uuid::is_nil")]
+    pub instance_id: uuid::Uuid,
     pub source: SkillInstallSource,
     /// The revision of the installed selection, in install order.
     pub revision: String,
@@ -42,6 +45,7 @@ pub struct SkillInstallation {
     pub extra: BTreeMap<String, serde_json::Value>,
 }
 
+/// Where an installation was acquired from. Replies project the source URL.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum SkillInstallSource {

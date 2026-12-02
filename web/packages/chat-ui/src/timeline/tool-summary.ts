@@ -76,7 +76,6 @@ const TOOL_DISPLAY_NAMES: Record<string, ChatUiToolLabelKey> = {
   codemode: 'toolDisplay.runCode',
   branch: 'toolDisplay.manageBranches',
   schedule: 'toolDisplay.manageSchedules',
-  wakeup: 'toolDisplay.setWakeup',
   events: 'toolDisplay.manageEvents',
   goal_update: 'toolDisplay.updateGoal',
   agent: 'toolDisplay.agent',

@@ -202,23 +202,7 @@ impl Runtimes {
                 return Err(format!("unknown runtime {name}"));
             }
         }
-        let choice = |kind: Kind| {
-            let preset = preset.get(kind.name()).copied().unwrap_or_default();
-            let user = user.get(kind.name()).copied().unwrap_or_default();
-            (
-                user.source.or(preset.source).unwrap_or(Source::Download),
-                user.auto.or(preset.auto).unwrap_or(false),
-            )
-        };
-        Self::new(
-            home,
-            root,
-            preset.clone(),
-            environment,
-            choice(Kind::Node),
-            choice(Kind::Python),
-            choice(Kind::Uv),
-        )
+        Self::new(home, root, preset.clone(), environment, &user)
     }
 
     /// The configuration this value was loaded with, read again (§2.2): the
@@ -234,9 +218,7 @@ impl Runtimes {
         root: PathBuf,
         preset: Choices,
         environment: Option<Environment>,
-        node: (Source, bool),
-        python: (Source, bool),
-        uv: (Source, bool),
+        user: &Choices,
     ) -> Result<Self, String> {
         let pins: Pins = serde_json::from_str(PINS).expect("runtime/runtimes.json is valid");
         let platform = platform();
@@ -270,114 +252,106 @@ impl Runtimes {
             parts.iter().for_each(|part| hash.update(part.as_bytes()));
             hex(&hash.finalize())[..16].to_owned()
         };
-        let archive = |pin: &Pin, directory: String| {
-            pin.files.get(&platform).map(|file| {
-                let archive = Archive {
-                    file: file.clone(),
-                    checksums: pin.checksums.replace("{version}", &pin.version),
+        let records = read_records(&root.join("runtimes.json"));
+        let plan =
+            |kind: Kind, packages: Option<PathBuf>, indexes: Vec<String>| -> Result<Plan, String> {
+                let name = kind.name();
+                let (pin, directory, program, mirror_variable) = match kind {
+                    Kind::Node => (
+                        &pins.node,
+                        format!("node-v{}-{platform}", pins.node.version),
+                        "node",
+                        "DIMCODE_NODE_MIRROR",
+                    ),
+                    Kind::Python => (
+                        &pins.python,
+                        format!("python-{}-{platform}", pins.python.version),
+                        if cfg!(windows) { "python" } else { "python3" },
+                        "DIMCODE_PYTHON_MIRROR",
+                    ),
+                    Kind::Uv => (
+                        &pins.uv,
+                        format!("uv-{}-{platform}", pins.uv.version),
+                        "uv",
+                        "DIMCODE_UV_MIRROR",
+                    ),
                 };
-                (archive, root.join(directory))
-            })
-        };
-        let node_archive = archive(
-            &pins.node,
-            format!("node-v{}-{platform}", pins.node.version),
-        );
-        let node_interpreter = match node.0 {
-            Source::Download => {
-                let (_, directory) = node_archive
-                    .as_ref()
-                    .ok_or_else(|| format!("no Node download for {platform}"))?;
-                if cfg!(windows) {
-                    directory.join("node.exe")
+                let directory = root.join(directory);
+                let interpreter = if cfg!(windows) {
+                    directory.join(format!("{program}.exe"))
+                } else if kind.launches_runtime() {
+                    directory.join("bin").join(program)
                 } else {
-                    directory.join("bin/node")
+                    directory.join(program)
+                };
+                let archive = pin.files.get(&platform).map(|file| {
+                    (
+                        Archive {
+                            file: file.clone(),
+                            checksums: pin.checksums.replace("{version}", &pin.version),
+                        },
+                        directory,
+                    )
+                });
+                let defaults = preset.get(name).copied().unwrap_or_default();
+                let user = user.get(name).copied().unwrap_or_default();
+                let mut plan = Plan {
+                    source: Source::Download,
+                    auto: user.auto.or(defaults.auto).unwrap_or(false),
+                    version: pin.version.clone(),
+                    interpreter,
+                    archive,
+                    sources: sources(pin, mirror_variable),
+                    packages,
+                    indexes,
+                };
+                let configured = user.source.or(defaults.source);
+                let recorded_download = records
+                    .get(name)
+                    .is_some_and(|record| record.source == Source::Download);
+                let system = match configured {
+                    Some(Source::Download) => None,
+                    Some(Source::System) => Some(
+                        which(program, search)
+                            .unwrap_or_else(|| root.join(format!("no-system-{name}"))),
+                    ),
+                    None if recorded_download => None,
+                    None => which(program, search),
+                };
+                if let Some(interpreter) = system {
+                    plan.source = Source::System;
+                    plan.interpreter = interpreter;
+                    plan.archive = None;
+                } else if plan.archive.is_none() {
+                    return Err(format!("no {name} download for {platform}"));
                 }
-            }
-            Source::System => which("node", search).unwrap_or_else(|| root.join("no-system-node")),
-        };
-        let python_archive = archive(
-            &pins.python,
-            format!("python-{}-{platform}", pins.python.version),
-        );
-        let python_interpreter = match python.0 {
-            Source::Download => {
-                let (_, directory) = python_archive
-                    .as_ref()
-                    .ok_or_else(|| format!("no Python download for {platform}"))?;
-                if cfg!(windows) {
-                    directory.join("python.exe")
-                } else {
-                    directory.join("bin/python3")
-                }
-            }
-            Source::System => {
-                let name = if cfg!(windows) { "python" } else { "python3" };
-                which(name, search).unwrap_or_else(|| root.join("no-system-python"))
-            }
-        };
-        let node_plan = Plan {
-            source: node.0,
-            auto: node.1,
-            version: pins.node.version.clone(),
-            interpreter: node_interpreter,
-            archive: (node.0 == Source::Download)
-                .then_some(node_archive)
-                .flatten(),
-            sources: sources(&pins.node, "DIMCODE_NODE_MIRROR"),
-            packages: Some(root.join(format!(
+                Ok(plan)
+            };
+        let node = plan(
+            Kind::Node,
+            Some(root.join(format!(
                 "node-packages-{}",
                 digest(&[NODE_PACKAGE, NODE_LOCK])
             ))),
-            indexes: registries,
-        };
-        let python_plan = Plan {
-            source: python.0,
-            auto: python.1,
-            version: pins.python.version.clone(),
-            interpreter: python_interpreter,
-            archive: (python.0 == Source::Download)
-                .then_some(python_archive)
-                .flatten(),
-            sources: sources(&pins.python, "DIMCODE_PYTHON_MIRROR"),
-            packages: Some(root.join(format!(
+            registries,
+        )?;
+        let python = plan(
+            Kind::Python,
+            Some(root.join(format!(
                 "python-packages-{}",
                 digest(&[PYTHON_REQUIREMENTS])
             ))),
             indexes,
-        };
-        let uv_archive = archive(&pins.uv, format!("uv-{}-{platform}", pins.uv.version));
-        let uv_interpreter = match uv.0 {
-            Source::Download => {
-                let (_, directory) = uv_archive
-                    .as_ref()
-                    .ok_or_else(|| format!("no uv download for {platform}"))?;
-                if cfg!(windows) {
-                    directory.join("uv.exe")
-                } else {
-                    directory.join("uv")
-                }
-            }
-            Source::System => which("uv", search).unwrap_or_else(|| root.join("no-system-uv")),
-        };
-        let uv_plan = Plan {
-            source: uv.0,
-            auto: uv.1,
-            version: pins.uv.version.clone(),
-            interpreter: uv_interpreter,
-            archive: (uv.0 == Source::Download).then_some(uv_archive).flatten(),
-            sources: sources(&pins.uv, "DIMCODE_UV_MIRROR"),
-            packages: None,
-            indexes: vec![],
-        };
+        )?;
+        let uv = plan(Kind::Uv, None, vec![])?;
         Ok(Self {
             root,
             home: home.to_owned(),
             environment,
             preset,
-            node: node_plan,
-            python: python_plan,
-            uv: uv_plan,
+            node,
+            python,
+            uv,
         })
     }
 
@@ -451,7 +425,18 @@ fn which(program: &str, search: Option<&OsStr>) -> Option<PathBuf> {
         } else {
             std::path::absolute(&candidate).ok()?
         };
-        candidate.is_file().then_some(candidate)
+        let metadata = candidate.metadata().ok()?;
+        if !metadata.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.permissions().mode() & 0o111 == 0 {
+                return None;
+            }
+        }
+        Some(candidate)
     })
 }
 
@@ -1108,9 +1093,18 @@ impl RuntimeService {
     async fn acquire(&self, kind: Kind) -> Result<String, String> {
         let runtimes = self.runtimes.lock().unwrap().clone();
         let plan = self.plans.lock().unwrap()[Self::index(kind)].clone();
+        let with_recovery = |reason| match plan.source {
+            Source::Download => reason,
+            Source::System => format!(
+                "{reason}\nTo use a managed download, run `dimcode runtime config {} --source download` or select Download in your client's Runtime settings.",
+                kind.name()
+            ),
+        };
         let version = match plan.source {
             Source::Download => plan.version.clone(),
-            Source::System => check_system(kind, &plan.interpreter).await?,
+            Source::System => check_system(kind, &plan.interpreter)
+                .await
+                .map_err(with_recovery)?,
         };
         let marker = (kind == Kind::Python)
             .then(|| externally_managed(&plan))
@@ -1173,10 +1167,11 @@ impl RuntimeService {
             && !packages.is_dir()
         {
             match kind {
-                Kind::Node => npm_ci(&plan, packages).await?,
-                Kind::Python => pip_install(&plan, packages).await?,
+                Kind::Node => npm_ci(&plan, packages).await,
+                Kind::Python => pip_install(&plan, packages).await,
                 Kind::Uv => unreachable!("a tool has no packages"),
             }
+            .map_err(with_recovery)?;
         }
         // A Python directory that was already unpacked when this started gets
         // the marker here, before the record marks it installed.

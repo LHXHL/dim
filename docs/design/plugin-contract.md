@@ -109,7 +109,7 @@ Dim service names follow the identity and shape rules in [rutis usage §3](rutis
 | `pluginFiles` | process | host | yes, when the host supplies a root | A process part's own files |
 | `workflowFiles` | process | App Server | yes | Marked `#[rutis::service]` |
 | `eventHub` | process | EventHub | designed, not implemented | A producer declares a source and publishes an event; EventHub delivers it to the Sessions subscribed, through Agents' `sessions` ([EventHub](plugins/EventHub.md)) |
-| `collaborationMembers:<kind>` | process | the member provider | designed, not implemented | [ExternalAgent](plugins/ExternalAgent.md); registers with Collaboration when built (rutis usage R6) |
+| `collaborationMembers` | process | Collaboration | proposed | [ExternalAgent registration requirement](plugins/ExternalAgent.md#92-collaboration-member-providers) |
 | `timelineTree` | `session` | TimelineTree | yes | `input` by branch id, `create`, `list`, `info` |
 | `sessionScope` | `session` | SessionScope | yes | `describe()`: `{sessionId, restored, config, agent}` - the Session's identity, whether it was restored, the configuration it was created with and the Agent that owns it; `lineCall` resolves one of its own lines |
 | `sessionLifecycle` | `session` | SessionScope | yes | `activated`, `closing`, `unloading`, `hold`, `release`: `unloading()` says the Session is leaving by idle release rather than a business close; a hold is an id the calling row owns, ended by `release(id)` or that row's unload. `reportFault` reports a fault, `failure` reads it and `observeFault` subscribes. The calling row releases its subscription with `release(id)` or on unload. |

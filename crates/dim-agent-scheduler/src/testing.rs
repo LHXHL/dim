@@ -27,8 +27,6 @@ pub struct Holds {
     launch: Mutex<Option<Arc<Notify>>>,
     fail_release: AtomicBool,
     lose_input_reply: AtomicBool,
-    /// Notified after a wakeup create acquires process admission.
-    pub wakeup_create: Notify,
     /// Notified after a loop start acquires process admission.
     pub loop_start: Notify,
     /// Fails the armed number of `sessions.lookup` replies with a transient

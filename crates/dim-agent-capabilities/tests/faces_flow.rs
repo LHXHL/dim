@@ -3,7 +3,7 @@ use dim_agent_capabilities::{
     approval::{AdmitCall, Approval},
     defaults,
     host::*,
-    input_queue::InputQueue,
+    input_queue::{InputQueue, PendingRequest},
     permission::Permission,
     wait::{Wait, WaitResult},
 };
@@ -352,6 +352,36 @@ async fn input_queue_withdraws_as_the_typed_service_does() {
             .unwrap()
             .is_none()
     );
+    host.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn input_queue_pending_answers_as_the_typed_service_does() {
+    let Fixture {
+        host,
+        session,
+        branch_ctx,
+        branch_instance,
+        ..
+    } = fixture(Arc::new(MockTools)).await;
+    let queue = session.service::<InputQueue>("main").unwrap();
+    let typed = queue
+        .pending(PendingRequest {
+            input_id: "not-held".into(),
+            published_cutoff: None,
+        })
+        .await
+        .unwrap();
+    let wire = call(
+        &branch_ctx,
+        branch_instance,
+        "inputQueue",
+        "pending",
+        vec![json!({"inputId": "not-held"}).into()],
+    )
+    .await;
+    assert_eq!(serde_json::to_value(typed).unwrap(), wire);
+    assert_eq!(wire, json!({"pending": false}));
     host.close().await.unwrap();
 }
 

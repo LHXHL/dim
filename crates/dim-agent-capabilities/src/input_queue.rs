@@ -206,6 +206,22 @@ impl QueueState {
         vec![Decision::Apply(entry.id.clone(), mode)]
     }
 }
+/// What one `inputQueue.pending` call asks.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PendingRequest {
+    pub input_id: String,
+    #[serde(default)]
+    pub published_cutoff: Option<u64>,
+}
+
+/// Whether the queue still held the input at the cutoff.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingReply {
+    pub pending: bool,
+}
+
 /// Consumes `input/message` and decides by its mode when Loop may consume
 /// it, writing `input/applied` with the mode then: steer and append inputs
 /// at once; a queue input when no turn runs or is about to start,
@@ -220,6 +236,7 @@ pub struct InputQueue {
     observable: Arc<StateCell<InputSnapshot>>,
     pending_snapshot: Mutex<Option<(u64, usize)>>,
     timeline: Arc<Timeline>,
+    dispatcher: Arc<Dispatcher>,
     /// Answers to `input/withdraw` commands by their sequence, until the
     /// withdrawal that wrote each one collects it.
     answers: Mutex<HashMap<u64, Option<(u64, WithdrawalAnswer)>>>,
@@ -291,16 +308,61 @@ impl InputQueue {
     }
     /// Whether `input_id` is still pending: held by this queue and neither
     /// consumed nor deleted (session-access §2). An id this queue does not
-    /// hold is not pending. The answer is this queue's state at the published
-    /// head, so a caller that asks after a write sees what it wrote.
-    #[service(skip)]
-    pub fn pending(&self, input_id: &str) -> bool {
-        self.state
+    /// hold is not pending. The answer is this queue's state at
+    /// `publishedCutoff`, or at the published head this call captures, after
+    /// dispatch has consumed through that head.
+    pub async fn pending(&self, request: PendingRequest) -> Result<PendingReply> {
+        if request.input_id.is_empty() {
+            return Err(AgentError::InvalidInput("inputId must not be empty".into()));
+        }
+        let through = request
+            .published_cutoff
+            .unwrap_or_else(|| self.timeline.sequence());
+        self.wait_dispatched(through).await?;
+        let pending = self
+            .state
             .lock()
             .unwrap()
             .entries
             .iter()
-            .any(|entry| entry.id == input_id)
+            .any(|entry| entry.id == request.input_id);
+        Ok(PendingReply { pending })
+    }
+
+    /// Waits until dispatch consumed through `through`; a close or failure
+    /// answers what dispatch reached, as the holder's own read does.
+    async fn wait_dispatched(&self, through: u64) -> Result<()> {
+        let mut dispatch = self.dispatcher.watch();
+        let short = || {
+            self.dispatcher
+                .failure()
+                .or_else(|| self.timeline.failure())
+                .unwrap_or_else(|| AgentError::Closed("InputQueue".into()))
+        };
+        loop {
+            if let Some(error) = self.dispatcher.failure() {
+                return Err(error);
+            }
+            if self.dispatcher.sequence() >= through {
+                return Ok(());
+            }
+            tokio::select! {
+                _ = self.lifecycle.cancelled() => {
+                    return match self.dispatcher.sequence() >= through {
+                        true => Ok(()),
+                        false => Err(self.dispatcher.failure().or_else(|| self.timeline.failure()).unwrap_or_else(|| AgentError::Closed("InputQueue".into()))),
+                    };
+                }
+                result = dispatch.changed() => {
+                    if result.is_err() {
+                        return match self.dispatcher.sequence() >= through {
+                            true => Ok(()),
+                            false => Err(short()),
+                        };
+                    }
+                }
+            }
+        }
     }
 
     /// Withdraws an input by its `input_id` and replies with this queue's
@@ -455,6 +517,7 @@ impl DynPlugin for InputQueuePlugin {
                 pending_snapshot: Mutex::new(None),
                 scope,
                 timeline,
+                dispatcher: dispatcher.clone(),
                 answers: Mutex::new(HashMap::new()),
                 answered: tokio::sync::Notify::new(),
                 lifecycle: ctx.cancellation_token(),

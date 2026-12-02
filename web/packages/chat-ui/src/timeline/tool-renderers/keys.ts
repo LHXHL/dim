@@ -26,7 +26,6 @@ export type ChatUiToolLabelKey =
   | 'toolDisplay.runCode'
   | 'toolDisplay.manageBranches'
   | 'toolDisplay.manageSchedules'
-  | 'toolDisplay.setWakeup'
   | 'toolDisplay.manageEvents'
   | 'toolDisplay.updateGoal'
   | 'toolDisplay.agent'
