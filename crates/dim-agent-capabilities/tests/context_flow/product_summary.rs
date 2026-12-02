@@ -57,9 +57,9 @@ async fn projected(session: &dim_agent_runtime::Session, branch: &str) -> Vec<Me
 
 /// Asks the branch to compact and waits for that command's fact.
 async fn compact_now(session: &dim_agent_runtime::Session) -> (u64, Vec<Arc<AgentEvent>>) {
-    let command =
-        dim_agent_capabilities::agent_loop::compact(&session.service::<AgentLoop>("main").unwrap())
-            .unwrap();
+    let command = (session.service::<AgentLoop>("main").unwrap())
+        .compact()
+        .unwrap();
     let events = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let events = match chain_events(session, "main", ..).await {
@@ -535,9 +535,9 @@ async fn every_summary_request_fits_the_window_for_cjk_history() {
             .unwrap();
         session.idle("main").await.unwrap();
     }
-    let command =
-        dim_agent_capabilities::agent_loop::compact(&session.service::<AgentLoop>("main").unwrap())
-            .unwrap();
+    let command = (session.service::<AgentLoop>("main").unwrap())
+        .compact()
+        .unwrap();
     let events = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let events = chain_events(&session, "main", ..).await.unwrap();
@@ -909,9 +909,9 @@ async fn compact_first_turn(session: &dim_agent_runtime::Session) -> Vec<Arc<Age
             .unwrap();
         session.idle("main").await.unwrap();
     }
-    let command =
-        dim_agent_capabilities::agent_loop::compact(&session.service::<AgentLoop>("main").unwrap())
-            .unwrap();
+    let command = (session.service::<AgentLoop>("main").unwrap())
+        .compact()
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let events = chain_events(session, "main", ..).await.unwrap();

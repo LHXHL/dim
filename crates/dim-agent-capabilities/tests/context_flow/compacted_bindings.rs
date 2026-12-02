@@ -254,10 +254,9 @@ impl Files {
     }
     /// A manual compaction, waited for, returning its `retain_from`.
     async fn compact(&self, session: &Session) -> String {
-        let command = dim_agent_capabilities::agent_loop::compact(
-            &session.service::<AgentLoop>("main").unwrap(),
-        )
-        .unwrap();
+        let command = (session.service::<AgentLoop>("main").unwrap())
+            .compact()
+            .unwrap();
         let events = until(session, |events| {
             events.iter().any(|event| {
                 matches!(&event.kind,

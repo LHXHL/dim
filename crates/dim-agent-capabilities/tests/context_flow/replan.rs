@@ -159,11 +159,10 @@ async fn turns(session: &dim_agent_runtime::Session, turns: usize, chars: usize)
 /// Runs the Loop's manual step and returns the branch's events once its
 /// result is committed.
 async fn compact_now(session: &dim_agent_runtime::Session) -> (u64, Vec<Arc<AgentEvent>>) {
-    let command = dim_agent_capabilities::agent_loop::compact(
-        &session
-            .service::<dim_agent_capabilities::agent_loop::AgentLoop>("main")
-            .unwrap(),
-    )
+    let command = (session
+        .service::<dim_agent_capabilities::agent_loop::AgentLoop>("main")
+        .unwrap())
+    .compact()
     .unwrap();
     let events = tokio::time::timeout(Duration::from_secs(10), async {
         loop {

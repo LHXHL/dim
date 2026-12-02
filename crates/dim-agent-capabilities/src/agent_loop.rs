@@ -2014,12 +2014,6 @@ fn a_new_request_can_help(kind: ModelFailureKind) -> bool {
     }
 }
 
-/// [`AgentLoop`]'s compaction command, for a caller that reaches the line by
-/// id.
-pub fn compact(agent: &AgentLoop) -> Result<u64> {
-    agent.compact_inner()
-}
-
 /// [`AgentLoop`]'s interrupt of one turn, for a caller outside its module.
 pub fn stop_turn(agent: &AgentLoop, turn_id: &str, reason: String) -> Result<Option<u64>> {
     agent.stop_turn_inner(turn_id, reason)

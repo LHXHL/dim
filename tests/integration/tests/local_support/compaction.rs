@@ -116,9 +116,9 @@ fn diagnostics() -> StrategyDiagnostics {
 
 /// The Loop's manual compaction, waited for, with the branch's events.
 pub async fn compact_now(session: &Session) -> (u64, Vec<Arc<AgentEvent>>) {
-    let command =
-        dim_agent_capabilities::agent_loop::compact(&session.service::<AgentLoop>("main").unwrap())
-            .unwrap();
+    let command = (session.service::<AgentLoop>("main").unwrap())
+        .compact()
+        .unwrap();
     let events = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let events = branch_events(session, "main", ..).await.unwrap();
