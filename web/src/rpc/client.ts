@@ -259,31 +259,29 @@ function rpcError(value: unknown): RpcError {
   )
 }
 
-/**
- * Trades a `#bootstrap=<token>` fragment for the access cookie. The fragment
- * is removed from the address bar first, so the token never stays in history.
- * A refused token needs no handling of its own: a cookie from an earlier
- * exchange may still be valid, and the socket reports when none is.
- */
-export async function exchangeBootstrapToken(): Promise<void> {
-  const exchange = async (): Promise<void> => {
-    const token = new URLSearchParams(location.hash.slice(1)).get("bootstrap")
+type BootstrapFailure = "invalid" | "throttled" | "unavailable"
+
+/** Trades the current link for a cookie. A failed link stays available for reload. */
+export async function exchangeBootstrapToken(onFailure: (failure: BootstrapFailure) => void, onRecovered: () => void): Promise<void> {
+  let latest = 0
+  const exchange = async (replacement: boolean): Promise<void> => {
+    const attempt = ++latest
+    const hash = location.hash
+    const token = new URLSearchParams(hash.slice(1)).get("bootstrap")
     if (token === null) return
-    let response: Response
-    try {
-      response = await fetch("/api/auth/exchange", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ token }),
-      })
-    } catch {
-      return
+    const response = await fetch("/api/auth/exchange", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token }),
+    }).catch(() => undefined)
+    if (attempt !== latest || hash !== location.hash) return
+    if (!response?.ok) {
+      onFailure(response?.status === 401 ? "invalid" : response?.status === 429 ? "throttled" : "unavailable")
+    } else {
+      history.replaceState(history.state, "", `${location.pathname}${location.search}`)
+      if (replacement) onRecovered()
     }
-    // A token that did not buy a cookie stays in the address bar: a reload asks
-    // the entry again instead of leaving a page that looks signed in.
-    if (!response.ok) return
-    history.replaceState(history.state, "", `${location.pathname}${location.search}`)
   }
-  window.addEventListener("hashchange", () => { void exchange() })
-  await exchange()
+  window.addEventListener("hashchange", () => { void exchange(true) })
+  await exchange(false)
 }

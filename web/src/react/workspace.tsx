@@ -31,7 +31,6 @@ import { readBranches } from "../rpc/read"
 import { SkillSettings } from "./skill-settings"
 import { ScheduledSettings, type SchedulePage } from "./scheduled-settings"
 import { Timeline } from "./timeline"
-import { ToastRegion } from "./toast-region"
 
 const archive = useArchiveStore()
 const ui = useUiStore()
@@ -442,7 +441,6 @@ export function WorkspaceApp() {
           </div>}
           {newSessionButton}
         </header>
-        <ToastRegion />
         <div className="rw-panes">
           {route.kind === "new" && <NewSession key={route.cwd ?? ""} preferredWorkspace={route.cwd} workspaces={workspaces.map(({ cwd }) => cwd)} enabled={phase === "connected"} onCreated={select} />}
           {route.kind === "settings" && <div className="rw-settings-layout" data-index={settingsIndex}>
