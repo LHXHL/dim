@@ -19,7 +19,7 @@ dim-app-server process tree (account build `dimcode`, product home set)
 DimOAuth independently provides `sessionTitleGenerator` for SessionTitle. That optional named
 service and its cancellation protocol are defined by [SessionTitle](../../../docs/design/plugins/SessionTitle.md#33-generation-routing-and-optional-service).
 Its account request implementation is described in the [runtime contract](runtime-contract.md#session-title-generation).
-It neither extends `ManagedProvider` nor introduces routing in Provider or AuxiliaryModel.
+It neither extends `ManagedProvider` nor introduces routing in Provider or the provider-service face.
 ```
 
 | Part | Owns |

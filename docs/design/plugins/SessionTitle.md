@@ -40,7 +40,7 @@ only outcome and duration.
 | Timeline reads | Use the Session’s branch query facade on `main`, with a fixed published cutoff. Read only the adopted input identity, its user content or Goal objective, and the adopted model fields (§0.1). |
 | Configuration | Existing named Settings and row source declaration, user scope only (A.3/A12). Read settings.read({source:"session-title",scope:"user"}) at each decision and use its validated/defaulted document directly. |
 | Metadata/notice | S5b #60/#96 defines the process service `sessionMetadata` (`read` and `setTitle`, both async), its errors `conflict`/`not_found`/`storage`, the handover and the v3 list fields `title`/`titleSource`/`titleRevision` ([title metadata](../appserver/session-title-metadata.md)); A.2 restates that contract. After each commit SessionStore calls `session_broadcast::notify`, and Rpc forwards the record to attached v3 clients as `session.notice {sessionId, source, kind, data}` (C6 #49/#85, [Session broadcast notices](../appserver/session-notices.md)). Names, modes, handover and errors follow S5b. |
-| Auxiliary request | The profile's model-selection owner implements AuxiliaryModel and its named `auxiliaryModel.complete` HostDispatch/catalog binding: Provider in the product profile, ConfiguredModels in the model-config profile. Inject it through ordinary C4 dependencies; credentials stay with that owner ([S4 §4.3](../appserver/auxiliary-model.md#43-named-binding)). |
+| Auxiliary request | The profile's model-selection owner serves `providerService.invoke` with `mode: "once"`: Provider in the product profile, ConfiguredModels in the model-config profile. Inject `providerService` through ordinary C4 dependencies; credentials stay with that owner ([S4 §4.3](../appserver/auxiliary-model.md#43-named-binding)). |
 | Policies | A1–A12 define the first implementation. Appendix D requires public-flow acceptance; documentation CI alone is not runtime acceptance. |
 
 C7 #50 is already unnecessary (#86). S4 owns its own credential/connection resolution. Missing
@@ -72,7 +72,7 @@ it does not start an asynchronous initialization job. Its creation configuration
 The plugin depends on the existing public Rust Settings and sessionMetadata bindings; it does not expose or alter their implementations. Plugin behavior and cross-plugin title flows live in this crate's tests and use the public client and host APIs. App Server tests have no dependency on this crate and install no title plugin implicitly.
 
 The part injects its required dependencies: the process services
-`settings`, `sessionMetadata` and `auxiliaryModel`, and the Session services branch queries, `sessionScope`,
+`settings`, `sessionMetadata` and `providerService`, and the Session services branch queries, `sessionScope`,
 `sessionScope`, `sessionLifecycle` and `sessionMethods`. The optional `sessionTitleGenerator`
 is read by name when used, without injection or a readiness gate, under the
 [required/optional binding contract](../rutis-usage.md#3-services-by-name).
@@ -96,7 +96,7 @@ idle unload follows the same cancellation and store-handover rules.
 ```mermaid
 flowchart LR
   subgraph PROC["Process"]
-    AUX["AuxiliaryModel (model-selection owner)"]
+    AUX["ProviderService (model-selection owner)"]
     META["SessionStore title metadata"]
     Settings["Settings source session-title"]
     Rpc["Rpc"]
@@ -123,7 +123,7 @@ flowchart LR
 | Part | Scope | Depends on | Provides |
 | --- | --- | --- | --- |
 | `session-title` | Process | Settings and part registry | Registers the Settings source and Session part |
-| `SessionTitle` | Session | Session services `sessionScope`, `sessionScope`, `sessionLifecycle` and `sessionMethods`; Session branch queries; process Settings, title metadata `sessionMetadata` (S5b) and required `auxiliaryModel` (a profile without an owner of model selection keeps the row Pending); optional `sessionTitleGenerator` read at use | Registers session.rename with sessionMethods |
+| `SessionTitle` | Session | Session services `sessionScope`, `sessionScope`, `sessionLifecycle` and `sessionMethods`; Session branch queries; process Settings, title metadata `sessionMetadata` (S5b) and required `providerService` (a profile without an owner of model selection keeps the row Pending); optional `sessionTitleGenerator` read at use | Registers session.rename with sessionMethods |
 
 Dependencies stay in the Session or enclosing process. Session observation, branch queries and Settings supply observation, field reads and configuration; S5b supplies title metadata and C6 the notices; the profile's model-selection owner supplies the named auxiliary operation. The plugin's row registers its source in its `apply`. Real provider reloads cancel the row's work (ADR 002 D3); SessionStore index reload does not. Business data changes never reload the plugin (D4).
 
@@ -200,7 +200,7 @@ Rpc resolves the Session as for any Session method, loading it if needed. On `co
 
 ### 3.3 Generation routing and optional service
 
-SessionTitle owns routing. An explicit Settings `model` goes directly to `auxiliaryModel`.
+SessionTitle owns routing. An explicit Settings `model` goes directly to `providerService.invoke`.
 Otherwise it reads the process service `sessionTitleGenerator` at use time, without a required
 dependency, and passes the provider of the latest adopted model in the fixed history prefix.
 It never routes from a global default or from the existence of account credentials. A missing,
@@ -220,7 +220,7 @@ selection, persistence or fallback. Its only method is async `generate(request, 
 | Cancellation | Optional function returning a promise that resolves on cancellation. The caller resolves it and awaits the original call; the provider cancels its I/O and settles accepted work before unloading |
 
 After an unavailable or failed service call, SessionTitle uses the adopted model through
-`auxiliaryModel`. A missing model, auxiliary error, empty normalized output or the shared 30 s
+`providerService.invoke`. A missing model, auxiliary error, empty normalized output or the shared 30 s
 generation deadline uses the input excerpt as a fallback title: collapse whitespace, trim and apply the configured Unicode length bound while preserving punctuation, and write through the same revision-checked
 metadata operation with source `auto`. Account-service failure alone does not consume one of
 the three failed attempts that cannot complete a metadata write. Session closing or explicit cancellation never falls back.
@@ -233,7 +233,7 @@ back to the excerpt.
 
 DimOAuth implements this optional service for its own provider; its endpoint, authentication,
 refresh and rejection classification belong to its [runtime contract](../../../crates/dim-oauth/docs/runtime-contract.md).
-SessionTitle receives neither credentials nor an issuer. The model-selection owner, AuxiliaryModel,
+SessionTitle receives neither credentials nor an issuer. The model-selection owner, `providerService.invoke`,
 model execution, Timeline and Dispatcher have no title routing policy. No additional registry or wiring plugin is used.
 
 ### 3.4 The title a Session's creation requested
@@ -333,7 +333,7 @@ The first eligible input's text is sent only to the generation paths selected by
 | Principles §4 rule 4 (no business meaning in core) | The delivered C6 Session broadcast notice in §9 is a generic record for any owner of process-level Session state. |
 | Principles §4 rule 5 (batch) | The trigger acts on `input/applied` when it is consumed, in sequence order. |
 | Principles §4 rule 6 (context from handed-over events) | SessionTitle adds nothing to model context; the auxiliary request contains only adopted input text. |
-| Principles §4 rule 7 (public events and services only) | It uses the Session broadcast, fixed-prefix read, SessionStore `setTitle`, `AuxiliaryModel`, optional `sessionTitleGenerator` (§3.3) and Settings, all public. |
+| Principles §4 rule 7 (public events and services only) | It uses the Session broadcast, fixed-prefix read, SessionStore `setTitle`, `providerService`, optional `sessionTitleGenerator` (§3.3) and Settings, all public. |
 | Principles §4 rule 8 (requirements to mechanism owners) | C6 and S5b deliver the notice and metadata contracts in §9. None for #4: SessionTitle uses the Session services, the Session channel and named process services through existing owner contracts. Requirements to other plugins (SessionStore title metadata and notice emission, Rpc forwarding of notices) are listed in [overview Appendix B.2](../overview.md#b2-app-server-process-plugins). |
 | Principles §4 rule 9 (only facts later decisions use) | The title is process-level SessionStore state: it never enters the Timeline, changes through `setTitle` and reaches UIs as a Session broadcast notice. |
 | Principles §1 (Capability and App Server boundary) | SessionTitle is a Session part, not a Capability: it injects neither Dispatcher nor Timeline; Rpc only dispatches `session.rename` and reads title fields from SessionStore. |
@@ -360,7 +360,7 @@ post-commit title notices. SessionTitle consumes these delivered contracts.
 
 **#4: None.** Observation uses the Session services and the Session channel; branch queries are Session services; Settings, `sessionMetadata` and the auxiliary model are process services. SessionTitle injects no branch service.
 
-**The model-selection owner (S4): the named `auxiliaryModel` binding.** Provider (product) and ConfiguredModels (model-config) bind their existing `AuxiliaryModel` operation for C4 injection ([S4 §4.3](../appserver/auxiliary-model.md#43-named-binding)). A profile without such an owner keeps SessionTitle's row Pending through its ordinary required dependency. No core mechanism is needed.
+**The model-selection owner (S4): `providerService.invoke`.** Provider (product) and ConfiguredModels (model-config) serve the operation for C4 injection ([S4 §4.3](../appserver/auxiliary-model.md#43-named-binding)). A profile without such an owner keeps SessionTitle's row Pending through its ordinary required dependency. No core mechanism is needed.
 
 **DimOAuth:** implement the optional generation service defined in §3.3; account requests and settlement remain in its runtime contract. No Provider or Core mechanism change is required.
 
@@ -383,7 +383,7 @@ Registered with `sessionMethods` (Session, namespace `session.rename`) with one 
 | SessionStore `sessionMetadata` (S5b) | `read` | async | `{sessionId}` | `{revision, title: {text, source: "auto" \| "manual"} \| null}`; errors `not_found`, `storage` ([S5b §4](../appserver/session-title-metadata.md#4-operations)) |
 | SessionStore `sessionMetadata` (S5b) | `setTitle` | async | `{sessionId, expectedRevision, title: {text, source} \| null}` | `{revision}`; errors `conflict`, `not_found`, `storage`. The call is the handover; after a commit SessionStore emits the title notice |
 | SessionStore (S5b) | title notice | Session broadcast notice (C6 record, §9) | — | `{source: "SessionStore", kind: "title", data: {title, titleSource, titleRevision}}` on the Session's broadcast channel; no sequence number, not replayed |
-| `AuxiliaryModel` (the profile's model-selection owner) | `complete` | async | `{model: {providerId, modelId}, request: {system, messages: [{role: "user", content: text}]}}`, optional `cancelled: () => Promise<void>` ([S4 §4.3](../appserver/auxiliary-model.md#43-named-binding)) | `{text, stopReason, usage}`; rejects with the existing error code/message. Resolve the cancellation reference on timeout or closing and await the original call's settlement |
+| `ProviderService` (the profile's model-selection owner) | `invoke` | async | `{request: {providerId, modelId, messages: [{role: "user", content: text}]}, mode: "once"}`, optional `cancelled: () => Promise<void>` ([S4 §4.3](../appserver/auxiliary-model.md#43-named-binding)) | `{text, stopReason, usage}`; rejects with the existing error code/message. Resolve the cancellation reference on timeout or closing and await the original call's settlement |
 
 ### A.3 Configuration
 
@@ -504,7 +504,7 @@ auxiliary binding use the owner contracts in §0. The optional service contract 
 | Namespace `session.rename` registered with `sessionMethods` | The Session part calls `methods.register(ctx, "session.rename", Vec<MethodDecl>, handler)` on a `Key<SessionMethods>` dependency |
 | Published branch properties | Required `Key<TimelineTree>`; `TimelineTree::read("main", TimelineQuery)` with branch scope, `include_publishing: false` and one-row `QuerySelect::Fields` results. Configuration paths are `data.settings.providerId` and `data.settings.modelId`. |
 | Title metadata | `SessionMetadataService::read` and `SessionMetadataService::set_title` |
-| Auxiliary call | `AuxiliaryModel.0.complete` with its cancellation token |
+| Auxiliary call | `ProviderService.invoke(InvokeRequest, cancelled_by(token))` with `mode: Once` |
 | Optional generation | `ctx.get_at(&host_key("sessionTitleGenerator"))` at use; `HostDispatch.generate` with a cancellable callback promise, using the request/reply types exported by `dim-session-title` |
 | Session broadcast listener | Listener on `session_channel(session_id)` for `Event` records, removed by `ctx.effect` |
 | Generation task | Spawned under `ctx.effect` |
@@ -516,7 +516,7 @@ fn set_title(&self, session_id: &str, expected_revision: u64, title: Option<Titl
     -> impl Future<Output = Result<u64, MetadataError>>; // Conflict | NotFound | Storage; the call is the handover
 pub struct SessionMetadata { pub revision: u64, pub title: Option<Title> }
 pub struct Title { pub text: String, pub source: TitleSource }   // Auto | Manual
-// AuxiliaryModel (the profile's model-selection owner)
-async fn complete(&self, model: ModelId, request: AuxiliaryRequest,
-    cancel: CancellationToken) -> Result<AuxiliaryReply, AuxiliaryError>;
+// ProviderService (the profile's model-selection owner)
+async fn invoke(&self, request: InvokeRequest, cancelled: CancelledFn)
+    -> Result<InvokeReply, ModelPortError>;
 ```
