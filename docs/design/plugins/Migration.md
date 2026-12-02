@@ -150,7 +150,7 @@ Elapsed 02:14     Ctrl+C: stop after accepted writes settle
 
 ### 客户端协议
 
-以下为拟新增的异步 `migration.*` 管理方法，字段为协议数据，目标由连接固定。`requestId` 是客户端为一次开始意图生成并在传输重试时复用的 UUID。`source` 是普通交互传入的 `{pairId}`，只有本机 socket 命令可传 `{path}`。Web 可见任务必须属于其宿主识别的配对，每个按任务 ID 的操作都按此检查。Web 传路径或自定义任务 ID 不会触发探测或泄漏其存在。具体准入见[本机 Web 协议](../web-workspace.md#25-protocol-on-the-entry)。
+以下为拟新增的异步 `migration.*` 管理方法，字段为协议数据，目标由连接固定。`requestId` 是客户端为一次开始意图生成并在传输重试时复用的 UUID。`source` 是普通交互传入的 `{pairId}`，只有本机 socket 命令可传 `{path}`。Migration 从 [Rpc 提供的可信入口](../appserver/management-methods.md#dispatch-and-lifecycle) 确定范围。本机 socket 可以访问本目标的全部任务；本机 Web 只可访问宿主识别的配对。Migration 先按此范围列举任务、校验配对、任务 ID 和游标，再读取报告或执行操作。Web 查询自定义来源的任务与查询不存在的任务均返回 `not_found`。入口准入见[本机 Web 协议](../web-workspace.md#25-protocol-on-the-entry)。
 
 | 方法 | 请求 → 返回及语义 |
 | --- | --- |
@@ -158,14 +158,20 @@ Elapsed 02:14     Ctrl+C: stop after accepted writes settle
 | `migration.defer` | `{pairId}` → 更新后的同一配对摘要；重复调用幂等，有任务时保留任务优先级 |
 | `migration.start` | `{source,sourceStopped:true,requestId}` → `{taskId}`；受理持久化后立即返回 |
 | `migration.retry` | `{taskId,sourceStopped:true,requestId,source?}` → `{taskId}`；从终态新建并记录 `retryOf`。默认用旧来源；本机命令保留显式来源覆盖，重作配对、快照和对象核对 |
-| `migration.status` | `{taskId,includeRecent?:bool}` → `{task,stopRequested,closing?,recent?}`；`task` 含 `id,retryOf?,status,stage,processed,total,error?`，其中 `total` 可为空，诊断来自固定原因。`status` 的值为 `running/completed/partial/failed/cancelled/interrupted`。可选 `closing` 原因为 `daemon_shutdown` 或 `plugin_unload`，让仍连接的视图显示正在结算。聊天页省略 `includeRecent`，只显示阶段和计数；打开详情或显式命令才取至多 8 个已落盘结果。定时读取只在任务活动且视图可见时进行，只有一个在途读取 |
-| `migration.list` | `{}` → 当前目标内有权查看的任务摘要；显式命令仍可汇总多个目标。启动首页先调用 `notice` |
+| `migration.status` | `{taskId,includeRecent?:bool}` → `{task,stopRequested,closing?,recent?}`；`task` 含 `id,retryOf?,status,stage,processed,total,error?`，其中 `total` 可为空，诊断来自固定原因。`status` 的值为 `running/completed/partial/failed/cancelled/interrupted`。插件卸载期间已受理的查询可返回 `closing: "plugin_unload"`。聊天页省略 `includeRecent`，只显示阶段和计数；打开详情或显式命令才取至多 8 个已落盘结果。定时读取只在任务活动且视图可见时进行，只有一个在途读取 |
+| `migration.list` | `{}` → 当前入口可见的任务数组。本机 socket 的每项使用下述 CLI `TaskState`，Web 的每项使用 `status.task` 摘要。显式命令仍可汇总多个目标。启动首页先调用 `notice` |
 | `migration.cancel` | `{taskId}` → 当前 `status`；写入该任务的取消意图，已经结算的返回其终态；调用或连接结束不等同于停止 |
-| `migration.report` | `{taskId,cursor?,limit?}` → `{objects,nextCursor?}`；终态按 `(kind,id)` 稳定排序，游标绑定任务，默认 50、上限 100。活动期显式详情与 `show` 可固定一次只读视图。沿用逐项 `kind,id,outcome,targetId?,reason?,omitted`，原因和标识经宿主筛选，排除正文、凭据、任意诊断原文。翻页不重新读取全部结果 |
+| `migration.report` | `{taskId,cursor?,limit?}` → `{objects,nextCursor?,task?}`；本机 socket 的第一页同时返回该只读视图的 CLI `TaskState`。终态按 `(kind,id)` 稳定排序，游标绑定任务，默认 50、上限 100。活动期显式详情与 `show` 可固定一次只读视图。沿用逐项 `kind,id,outcome,targetId?,reason?,omitted`，原因和标识经宿主筛选，排除正文、凭据、任意诊断原文。翻页不重新读取全部结果 |
 
-CLI 无 daemon 时的行为见[命令合同](../cli-commands.md#migration-interaction)。格式 1/2 的账本读取与旧报告投影由 Migration 共用，离线查询只读取持久化记录并根据任务租约投影状态；清理、回执核对和重试由在线任务所有者负责。在线 `show` 及脚本执行结果聚合分页，仍输出已有单 home 或分发行版 JSON。`show` 查看运行中任务时也可分页：第一页由所有者固定已落盘结果的只读视图，续页以同一视图为准；游标过期返回 `cursor_expired`，CLI 从第一页重读，不混合两次读取。既有 `cancel` 命令仍返回 `TaskReport`，从同一任务读取状态和结果页。活动报告视图有生存期，连接关闭或消费完即释放；旧格式单项很多时以有界临时文件归并生成只读页，聊天页不建立索引。首次探测和提醒不插入管道、脚本、JSON 或显式命令输出。旧 daemon 缺少在线方法时提示使用支持此合同的 daemon，保留目标和旧客户端。
+本机 socket 和离线查询共用 Migration 的格式 1/2 账本读取与 CLI `TaskState` 投影。离线查询按任务租约投影状态；清理、回执核对和重试由在线所有者负责。[无 daemon 时的命令行为](../cli-commands.md#migration-interaction)
 
-错误按 `{code,message}` 传递。缺确认 `source_not_stopped`，来源缺失/不安全 `invalid_source`，当前入口不可见的配对或任务 `not_found`，其他配对写入中 `target_busy`，目标正在退出 `service_reloading`，参数或游标无效 `invalid_params`，运行中报告视图已释放 `cursor_expired`。`target_busy` 仅在调用方有权看见占用者时带其任务 ID。重连先取 `notice/status`，传输超时不撤销受理；业务冲突和暂缓是逐项结果。账本损坏或目标存储不可用是任务级失败，给出可核对的固定原因。
+`format` 为脚本格式 `1`，`sourceHome` 和 `current` 取任务保存的来源目录和当前对象。其余字段沿用 `id,retryOf?,status,stage,processed,total,error`；`current/total/error` 缺值输出 `null`，只有无父任务的 `retryOf` 省略。Web 报告只含对象页和游标。
+
+在线 `show/cancel` 和等待 `run/retry` 的命令均以报告第一页的任务头和同一视图的全部对象组成 `TaskReport`，保留单 home 或分发行版 JSON。第一页同时固定任务头和已落盘结果，运行中仍可翻页；游标过期返回 `cursor_expired`，CLI 丢弃旧页从头读取。活动报告视图有生存期，连接关闭或消费完即释放；旧格式单项很多时以有界临时文件归并生成只读页，聊天页不建立索引。
+
+首次探测和提醒不插入管道、脚本、JSON 或显式命令输出。旧 daemon 缺少在线方法时提示使用支持此合同的 daemon，保留目标和旧客户端。
+
+错误按 `{code,message}` 传递。缺确认 `source_not_stopped`，来源缺失/不安全 `invalid_source`，当前入口不可见的配对或任务 `not_found`，其他配对写入中 `target_busy`，所有者停止接单时 `service_reloading`（已进入 daemon 关闭流程的 RPC 见下文），参数或游标无效 `invalid_params`，运行中报告视图已释放 `cursor_expired`。`target_busy` 仅在调用方有权看见占用者时带其任务 ID。重连先取 `notice/status`，传输超时不撤销受理；业务冲突和暂缓是逐项结果。账本损坏或目标存储不可用是任务级失败，给出可核对的固定原因。
 
 ### 任务受理、停止与中断
 
@@ -173,7 +179,7 @@ CLI 无 daemon 时的行为见[命令合同](../cli-commands.md#migration-intera
 2. 新任务须先取得 `processActivity.hold()`；返回空则不建任务。持目标受理锁与任务租约，原子持久化 ID、请求 ID、配对、`retryOf`、受理顺序、`running` 后才允许后台执行并回复。重复点击的请求别名也须在应答前持久化。拟定在线私有任务格式 2，读者显式支持格式 1，向旧命令投影原 `TaskState/TaskReport`。受理失败释放 hold 和租约。无状态且无结果的空目录按旧规则清理，损坏的非空账本报告错误。`list/notice` 由同一账本恢复，无需保存客户端连接 ID。
 3. 工作循环使用**每任务独有**的取消信号。返回聊天、丢失 socket、关闭最后一个窗口只结束观察；hold 持续到最后一次写入、清理和终态落盘。显式停止意图在回复前持久化，界面显示“正在停止”，停止接收下一对象；已交给所有者的事务完成或回滚，已发布对象保留，废弃暂存并写 `cancelled` 后释放 hold。任务结束与取消竞态以持久化终态为准。重试使用新的取消信号。
 4. **CLI 升级**沿用[空闲关闭合同](../../../crates/dim-app-server/README.md#process-activity)。升级只请求 `daemon.shutdown {ifIdle: true}`。Migration 的活动 hold 使 daemon 返回 `daemon_busy`，同一任务继续执行。若在短暂重试期间持续繁忙，升级以现有提示退出，用户可等任务结束后重试。
-5. **显式正常关闭 daemon**（不带 `ifIdle`）按下文提出的 App Server 协调点结算。Migration 在受理临界区停止接收新任务，活动任务停止取下一对象。已交给所有者的操作完成或回滚，Migration 清理并持久化 `interrupted`，然后 `processActivity.release(holdId)`。此前已持久化的用户停止意图结算为 `cancelled`，已结算的任务保留原终态。写盘失败时协调器报告关闭失败，重启从最后持久状态与回执恢复。卸载或重载 Migration 行时，行自身遵循同一停止受理与结算顺序。打开的详情显示“服务关闭，正在结算”；终端和 Web 断线后显示“等待重新连接”，重连后按同一任务 ID 读取终态，等待型命令据此映射原退出码。强制终止或掉电后，重启凭已消失的运行租约认定 `running` 为 `interrupted`，核对回执，要求用户再次确认旧版已关闭才开始新任务。
+5. **显式正常关闭 daemon**（不带 `ifIdle`）按下文提出的 App Server 协调点结算。Migration 在受理临界区停止接收新任务，活动任务停止取下一对象。已交给所有者的操作完成或回滚，Migration 清理并持久化 `interrupted`，然后 `processActivity.release(holdId)`。此前已持久化的用户停止意图结算为 `cancelled`，已结算的任务保留原终态。写盘失败时协调器报告关闭失败，重启从最后持久状态与回执恢复。卸载或重载 Migration 行时，行自身遵循同一停止受理与结算顺序。关闭开始后，传输层可在 `migration.status` 分派前返回 `-32603`（`Server is shutting down`），也可能先断线。两种情况下终端和 Web 均显示“等待重新连接”。重连后按原任务 ID 查询，等待型命令按持久化终态给出退出码。强制终止或掉电后，重启凭已消失的运行租约认定 `running` 为 `interrupted`，核对回执，要求用户再次确认旧版已关闭才开始新任务。
 
 ### 逐对象提交、发布与恢复
 
@@ -201,6 +207,7 @@ CLI 无 daemon 时的行为见[命令合同](../cli-commands.md#migration-intera
   > current draft_
   Migration: sessions 42/317      /migration for details
   Details -> [Stop task...] [Back / Esc]
+  Shutdown error or disconnect -> Waiting to reconnect -> Status for the same task
 ```
 
 确认后立即恢复原工作区焦点。CLI 只刷新底部阶段与已知计数，详情 `Esc` 返回聊天，停止有独立操作。Web 侧栏显示同一进度，收起后从“设置 → 数据迁移”进入主栏；目录增量刷新保留当前会话、滚动位置和草稿。显式 CLI `/migration` 可重开已延后的配对、看任务或报告。
@@ -208,10 +215,11 @@ CLI 无 daemon 时的行为见[命令合同](../cli-commands.md#migration-intera
 用一次性 v2 来源和隔离目标验证。以下是后续实现的通过条件，数值是待评审预算：
 
 - 在隔离 fixture 同时放置 CN 和 Global 旧库，分别从 CLI 和本机 Web 首次打开非 Alpha CN、非 Alpha Global、Alpha 目标，核对提醒中的来源和目标与上表一致。在一端选稍后，另一端可从迁移页重开，同一来源的另一目标仍可首次提醒。显式隔离 home 只显示自身来源；只有其他 home 有旧库时直接进入工作区。另测全新安装、已有格式 1 手工账本和再次进入，脚本字节结构和退出码与现行命令对照。
-- 停止目标 daemon 后，对格式 1/2 账本执行 `list/show`，验证单 home 和分发行版 JSON 形状照旧，失去租约的 `running` 显示为 `interrupted`。对该任务执行 `cancel` 返回已有报告，仍有活动租约但无法连到所有者时报告错误。确认任务记录及取消意图无变化。用已确认关闭的旧来源执行 `inspect`，验证返回清单。四个命令均不启动 daemon 或打开目标库。
+- 在同一目标 home 中分别准备默认来源和自定义来源的任务。本机 socket 的 `list {}` 返回两者，Web 的 `list {}` 只返回前者；Web 按自定义任务 ID 查询状态、取报告、取消或重试均返回 `not_found`，任务保持原状。更改客户端声明的 `clientKind` 不扩大范围。
+- 对同一份静止的格式 1/2 账本比较 daemon 在线及停止时的 `list/show --json`，逐字段核对单 home 和分发行版结果。验证两种私有格式均输出 `format: 1`，覆盖自定义 `sourceHome`、非空 `current`、空值及 `retryOf` 的省略；另在活动任务翻页时推进进度，报告须保留第一页的任务头和对象视图。失去租约的 `running` 显示为 `interrupted`。对该任务执行 `cancel` 返回已有报告，仍有活动租约但无法连到所有者时报告错误。确认任务记录及取消意图无变化。用已确认关闭的旧来源执行 `inspect`，验证返回清单。daemon 停止时，四个命令均不启动 daemon 或打开目标库。
 - 从 Web 开始时在 CLI 持续流式回复、编辑草稿和新建聊天，反向也测；每次首次可见的旧 Session 可立即读完整历史、打开附件并续聊。双击、丢失受理回复、关闭两端再打开，均得到同一任务或结果；不同来源不能抢占目标。
 - 只有活动迁移 hold 阻止空闲关闭时，从 CLI 发起升级并让任务跨过升级的短暂重试窗口。验证收到 `daemon_busy`、升级以繁忙退出、daemon 继续服务，同一任务仍可查询并继续提交。
-- 在一个对象已交给所有者且尚未结算时发出显式 `daemon.shutdown`。验证停止接收新任务和下一对象，所有者完成或回滚该操作，清理与 `interrupted` 落盘先于释放 hold 及所有者停用，随后关闭成功。重启按同一 ID 查到终态，已提交的对象和回执仍可查。
+- 在一个对象已交给所有者且尚未结算时发出显式 `daemon.shutdown`。验证停止接收新任务和下一对象，所有者完成或回滚该操作，清理与 `interrupted` 落盘先于释放 hold 及所有者停用，随后关闭成功。分别覆盖详情轮询先收到关停错误和连接先断开的情形，CLI/Web 显示等待重连；重启按同一 ID 查到终态，已提交的对象和回执仍可查。
 - 覆盖用户取消后重试、硬杀后重试。注入失败点覆盖快照复制、附件暂存、最后发布前、发布成功而进度未落盘、文件替换前后。中断前不可见的 Session 始终不可见，已发布只出现一份，普通删除后重试仍显示已删除，活动暂存不被 sweep 回收。
 - 扫描与提交之间更改 Provider 默认模型、清除设置、删除 job、切换账号或退出。核对实际业务读回、覆盖字段及通知顺序；损坏或模糊意图必须保留目标并给出逐项原因。源数据库、WAL、JSON、附件内容和目录项在前后相同，不产生源 SHM。
 - 对比同一机器、相同前台写入负载的空闲基线和迁移：逐步放大数据库、已提交 WAL 与附件总量至两组相差 4 倍，另加一个远大于单个写块的会话。数据库/WAL/文件用固定大小缓冲复制，流式转换、落盘和分页，沿用来源 JSON 8 MiB、单个复制 blob/档案 16 MiB、单条转换记录 8 MiB 的上限；记录块大小、峰值 RSS、前台输入至持久化确认的 p95/max、最长回复停顿。建议每 100 ms 注入一次可计时的前台写，至少 200 次并覆盖最终发布；p95 较基线增加不超过 200 ms、任一写入额外延迟小于 1 s、无 busy 超时。放大总量时迁移新增峰值 RSS 相差不超过 64 MiB（同一最大单条记录）。预算超出则调整块与调度、重测，不靠放宽 SQLite busy timeout 通过。
@@ -221,6 +229,8 @@ CLI 无 daemon 时的行为见[命令合同](../cli-commands.md#migration-intera
 ## Requirements raised to mechanism owners
 
 [#2454](https://github.com/arcships/dim/issues/2454) 请求下列所有者操作，均为提案。`reserveFile` 需要已发布的 Session，`createOwnedSession` 会提前公开目录，单次长事务阻塞前台写；SessionStore/SQLite 需提供按 ID 准备、分块和一次发布的操作，自己验证可见性、扫除及重启边界。`settings.update`、Provider 编辑、调度保存或普通文件替换后另写回执会留下可重放窗口；各配置所有者需提供校验、条件提交和同批去重，文件跨存储时由文件所有者结算持久化意图。请求/结果、竞态及恢复用例见[所有者操作](../contracts/resource-owner-operations.md#unpublished-session-import-proposed)。这些操作不改变分支序号、Dispatcher、运行中 Timeline 批次或重载语义；不向 rutis 提基础设施要求。
+
+**App Server 调用来源。** 同名的 `migration.list {}` 在本机 socket 和 Web 上具有不同范围，现有 `connectionId` 只标识连接。提议由 App Server 按[管理方法合同](../appserver/management-methods.md#dispatch-and-lifecycle)传递连接已经认证的入口，再由 Migration 应用配对权限。该要求限于调用元数据，不改变 Timeline、调用中断或行重载语义。
 
 **App Server 正常关闭协调点（[#2454](https://github.com/arcships/dim/issues/2454)，待机制所有者确认）。** 活动 hold 可否决空闲关闭。现有 `coordinate` 在树卸载前已使 Provider 停止接单，再结算 Agent 工作和排空 RPC，行卸载时才开始结算会太晚。提议在已受理的关闭请求完成移交、协调器确认走正常关闭之后，由 App Server 协调器通知并等待已装载的进程任务所有者结算，早于 Provider 停止接单、Agent 结算、RPC 排空及树卸载。Migration 拥有任务终态与 hold，业务所有者在此阶段保持可用并结算各自的写入，协调器拥有后续拆卸和关闭回复，结算错误计入关闭结果。接入方式由 App Server 所有者定稿。该阶段限于进程正常关闭，Timeline 沿用现有序号与批次语义，分支中断和行级重载仍由各自的所有者结算。
 
