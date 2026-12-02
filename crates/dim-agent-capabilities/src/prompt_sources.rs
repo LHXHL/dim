@@ -99,7 +99,6 @@ pub fn install_with_config(
                     configure: names.key()?,
                     prompts: names.state_cell()?,
                     language: names.key()?,
-                    service: names.key()?,
                     every,
                 }))
             }),
@@ -467,25 +466,20 @@ pub struct SessionLanguageReply {
 
 #[rutis::service]
 impl SessionLanguage {
-    /// The reply language the operator selected, as data. The App Server's
-    /// `session.language.get` answers the same value; its update also writes
-    /// the Session record and has Prompt adopt the source, so changing the
-    /// value is not this face's operation.
+    /// The reply language the operator selected, as data.
     pub fn get(&self) -> SessionLanguageReply {
         SessionLanguageReply {
             language: *self.language.lock().expect("session language"),
         }
     }
-}
-
-/// The Session's reply-language cell, reachable from its branches: the App
-/// Server's Session methods read and change it through `main`'s service.
-pub struct PromptSourcesBranch {
-    language: Arc<SessionLanguage>,
-}
-impl PromptSourcesBranch {
-    pub fn language(&self) -> Arc<SessionLanguage> {
-        self.language.clone()
+    /// Replaces the live value and answers the one now in force. The Session
+    /// record is written by the owner of the store, before this operation;
+    /// the gate is held across the replacement, so a branch's check reads
+    /// either the value it replaces or its replacement, never both.
+    pub async fn update(&self, language: Option<ReplyLanguage>) -> SessionLanguageReply {
+        let _gate = self.gate.lock().await;
+        self.replace(language);
+        self.get()
     }
 }
 
@@ -705,7 +699,6 @@ pub struct PromptSourcesBranchPlugin {
     configure: Key<Prompt>,
     prompts: Key<StateCell<PromptSnapshot>>,
     language: Key<SessionLanguage>,
-    service: Key<PromptSourcesBranch>,
     every: Duration,
 }
 impl DynPlugin for PromptSourcesBranchPlugin {
@@ -822,10 +815,6 @@ impl DynPlugin for PromptSourcesBranchPlugin {
                 tasks.wait().await;
                 Ok(())
             })?;
-            ctx.provide_at(
-                self.service.clone(),
-                Arc::new(PromptSourcesBranch { language }),
-            )?;
             Ok(Effect::Done)
         })
     }

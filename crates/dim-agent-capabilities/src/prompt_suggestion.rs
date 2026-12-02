@@ -1183,7 +1183,7 @@ impl Part {
             reply = self.hosts.scope.line_call(LineCall::new(
                 line,
                 "contextPreparation",
-                "usageNow",
+                "usage",
                 vec![],
             )) => reply,
             _ = cancel.cancelled() => return false,

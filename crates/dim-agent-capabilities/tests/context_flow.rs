@@ -1084,7 +1084,7 @@ async fn a_final_request_transform_does_not_calibrate_the_canonical_context() {
     let usage = session
         .service::<dim_agent_capabilities::context_preparation::ContextPreparation>("main")
         .unwrap()
-        .usage(CancellationToken::new())
+        .usage()
         .await
         .unwrap();
     assert_eq!(usage.baseline_source, BaselineSource::FullEstimate);
@@ -1122,7 +1122,7 @@ async fn provider_usage_baseline_counts_new_history_and_ignores_unusable_measure
         session
             .service::<dim_agent_capabilities::context_preparation::ContextPreparation>("main")
             .unwrap()
-            .usage(CancellationToken::new())
+            .usage()
             .await
             .unwrap();
         store.property_queries.lock().unwrap().clear();
@@ -1135,7 +1135,7 @@ async fn provider_usage_baseline_counts_new_history_and_ignores_unusable_measure
         session
             .service::<dim_agent_capabilities::context_preparation::ContextPreparation>("main")
             .unwrap()
-            .usage(CancellationToken::new())
+            .usage()
             .await
             .unwrap();
         assert_eq!(
@@ -1208,7 +1208,7 @@ async fn provider_usage_baseline_counts_new_history_and_ignores_unusable_measure
         let usage = session
             .service::<dim_agent_capabilities::context_preparation::ContextPreparation>("main")
             .unwrap()
-            .usage(CancellationToken::new())
+            .usage()
             .await
             .unwrap();
         let history = HistoryRenderer::default()
@@ -1249,7 +1249,7 @@ async fn provider_usage_baseline_counts_new_history_and_ignores_unusable_measure
         let usage = session
             .service::<dim_agent_capabilities::context_preparation::ContextPreparation>("main")
             .unwrap()
-            .usage(CancellationToken::new())
+            .usage()
             .await
             .unwrap();
         assert_eq!(usage.context_window, 8192.);

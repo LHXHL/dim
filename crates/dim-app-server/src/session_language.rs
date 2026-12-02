@@ -5,10 +5,10 @@
 use crate::storage::Store;
 use dim_agent_capabilities::{
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params},
-    prompt_sources::{self, PromptSourcesBranch},
+    prompt_sources,
     timeline_tree::TimelineTree,
 };
-use dim_agent_runtime::{LineCall, Names, ReplyLanguage, RouteError, SessionScope};
+use dim_agent_runtime::{LineCall, Names, ReplyLanguage, RouteError, SessionCall, SessionScope};
 use dim_agent_types::ROOT_BRANCH_ID;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
@@ -87,9 +87,13 @@ impl DynPlugin for SessionLanguagePlugin {
 /// `session.language.get`: the value the Session holds now, `null` when the
 /// operator selected none.
 async fn read(scope: &SessionScope) -> Result<Value, RpcError> {
-    let language = cell(scope)?.language();
-    let _guard = language.gate().await;
-    Ok(language_value(language.get().language))
+    let reply = scope
+        .call(SessionCall::new("sessionLanguage", "get", vec![]))
+        .await?;
+    let reply: prompt_sources::SessionLanguageReply =
+        serde_json::from_value(reply.unwrap_or_default())
+            .map_err(|error| RpcError::app(-32603, "language_read", error.to_string()))?;
+    Ok(language_value(reply.language))
 }
 
 /// `session.language.update`: writes the record, replaces the live cell and
@@ -133,10 +137,8 @@ async fn change(
         }) => None,
         Change::Code(code) => Some(code),
     };
-    let language_cell = cell(scope)?.language();
-    let _guard = language_cell.gate().await;
     // A failure before this write leaves the value unchanged; once the record
-    // is written and the cell replaced, a later failure or a cancellation
+    // is written and the value replaced, a later failure or a cancellation
     // keeps the new value stored and leaves its delivery to each branch's
     // periodic check.
     if let Some(store) = store {
@@ -145,7 +147,17 @@ async fn change(
             .await
             .map_err(|error| RpcError::app(-32000, FAILED, error.to_string()))?;
     }
-    let applied = language_cell.replace(language);
+    let applied = scope
+        .call(SessionCall::new(
+            "sessionLanguage",
+            "update",
+            vec![serde_json::to_value(language).expect("a reply language is data")],
+        ))
+        .await?;
+    let applied: prompt_sources::SessionLanguageReply =
+        serde_json::from_value(applied.unwrap_or_default())
+            .map_err(|error| RpcError::app(-32603, "language_update", error.to_string()))?;
+    let applied = applied.language;
     let adoption = adopt_language(scope, ROOT_BRANCH_ID);
     let outcome = tokio::select! {
         result = adoption => {
@@ -180,34 +192,31 @@ async fn change(
     Ok(answer)
 }
 
-/// The branch service that carries the Session's cell. An assembly without
-/// PromptSources has none, which is an explicit unavailable result and never a
-/// default language.
-fn cell(scope: &SessionScope) -> Result<Arc<PromptSourcesBranch>, RpcError> {
-    match dim_agent_runtime::line_owner::<PromptSourcesBranch>(scope, ROOT_BRANCH_ID) {
-        Ok(service) => Ok(service),
-        Err(RouteError::SessionClosing(_)) => Err(RpcError::closed()),
-        Err(_) => Err(RpcError::app(
-            -32000,
-            UNAVAILABLE,
-            "This Session's prompt sources are unavailable",
-        )),
-    }
-}
-
 /// Has `line`'s Prompt adopt the Session's language source, through the
 /// line's own face.
 async fn adopt_language(
     scope: &SessionScope,
     line: &str,
 ) -> Result<dim_agent_runtime::ConfigureOutcome, RpcError> {
-    let request = prompt_sources::language_update();
-    let language = cell(scope)?.language();
-    let value = language.get().language;
+    let value = scope
+        .call(SessionCall::new("sessionLanguage", "get", vec![]))
+        .await
+        .map_err(|error| match error {
+            RouteError::SessionClosing(_) => RpcError::closed(),
+            other => RpcError::app(-32000, UNAVAILABLE, other.to_string()),
+        })
+        .and_then(|reply| {
+            serde_json::from_value::<prompt_sources::SessionLanguageReply>(
+                reply.unwrap_or_default(),
+            )
+            .map_err(|error| RpcError::app(-32603, "language_read", error.to_string()))
+        })?
+        .language;
+    let language_source = prompt_sources::language_update();
     let request = dim_agent_capabilities::prompt::PromptConfigure {
-        model: request.model,
+        model: language_source.model,
         reload: Vec::new(),
-        sources: request
+        sources: language_source
             .reload
             .into_iter()
             .map(

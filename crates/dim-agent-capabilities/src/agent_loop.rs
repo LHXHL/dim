@@ -155,11 +155,46 @@ pub struct AgentLoop {
     lifecycle: CancellationToken,
     dispatcher: Arc<Dispatcher>,
 }
+/// Why the manual compaction command was not written, as data.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CompactCommandError {
+    pub kind: CompactCommandErrorKind,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CompactCommandErrorKind {
+    /// The line ended or is closing.
+    Closed,
+    /// The owner is reloading and takes the command later.
+    Reloading,
+    /// The command could not be committed.
+    Commit,
+}
+
+impl From<AgentError> for CompactCommandError {
+    fn from(error: AgentError) -> Self {
+        let kind = match &error {
+            AgentError::Closed(_) | AgentError::BranchEnded(_) => CompactCommandErrorKind::Closed,
+            AgentError::Reloading(_) => CompactCommandErrorKind::Reloading,
+            _ => CompactCommandErrorKind::Commit,
+        };
+        Self {
+            kind,
+            message: error.to_string(),
+        }
+    }
+}
+
 #[rutis::service]
 impl AgentLoop {
-    /// [`Self::compact`] for a caller that reaches this line by id.
-    pub fn compact_command(&self) -> Result<u64> {
-        self.compact_inner()
+    /// Writes the manual compaction command, or answers the sequence of the
+    /// one still outstanding so every caller waits for that command's result.
+    /// A caller that reaches this line by id calls it as `agentLoop.compact`.
+    pub fn compact(&self) -> std::result::Result<u64, CompactCommandError> {
+        self.compact_inner().map_err(CompactCommandError::from)
     }
 }
 

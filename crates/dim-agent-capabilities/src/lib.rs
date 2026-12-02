@@ -128,7 +128,6 @@ fn register_names_in(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     register::<approval::Approval>(catalog, branch);
     catalog.register_shared_instance("approval", BRANCH_GROUP);
     catalog.register_shared_instance("skillsBranch", BRANCH_GROUP);
-    register::<prompt_sources::PromptSourcesBranch>(catalog, branch);
     register::<workspace_tools::background::BackgroundExec>(catalog, branch);
     catalog.register_shared_instance("backgroundExec", BRANCH_GROUP);
     register::<shell_session::ShellSession>(catalog, branch);
@@ -164,7 +163,6 @@ impl PublicService for workspace_tools::file_reads::FileReads {}
 impl PublicService for timeline_tree::BranchLine {}
 impl PublicService for tool_registry::ToolRegistry {}
 impl PublicService for timeline_tree::TimelineTree {}
-impl PublicService for prompt_sources::PromptSourcesBranch {}
 impl PublicService for wait::Wait {}
 impl PublicService for skills::SkillsBranch {}
 impl PublicService for prompt::Prompt {}

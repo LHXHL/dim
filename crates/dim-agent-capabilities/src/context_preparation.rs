@@ -904,18 +904,17 @@ impl ContextPreparationOwner {
         }
     }
 
-    /// The current head's budget for a caller that reaches this line by id:
-    /// the same read as [`Self::usage`], ended when the caller drops the call.
-    pub async fn usage_now(&self) -> std::result::Result<ContextUsage, ContextUsageError> {
+    /// The current head's budget; writes nothing. The read ends when the
+    /// caller drops the call.
+    pub async fn usage(&self) -> std::result::Result<ContextUsage, ContextUsageError> {
         let cancel = CancellationToken::new();
         let _dropped = cancel.clone().drop_guard();
-        self.usage(cancel).await.map_err(ContextUsageError::from)
+        self.read_usage(cancel)
+            .await
+            .map_err(ContextUsageError::from)
     }
-}
 
-impl ContextPreparationOwner {
-    /// The current head's budget; writes nothing.
-    pub async fn usage(
+    async fn read_usage(
         &self,
         cancel: CancellationToken,
     ) -> std::result::Result<ContextUsage, ContextOpError> {
@@ -1277,8 +1276,8 @@ pub mod face {
     impl ContextPreparation {
         /// The current head's budget, for a caller that reaches this line by
         /// id: the owner's own read, ended when the caller drops the call.
-        pub async fn usage_now(&self) -> std::result::Result<ContextUsage, ContextUsageError> {
-            self.0.usage_now().await
+        pub async fn usage(&self) -> std::result::Result<ContextUsage, ContextUsageError> {
+            self.0.usage().await
         }
     }
 }

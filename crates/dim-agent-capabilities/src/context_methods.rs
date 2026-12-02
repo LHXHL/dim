@@ -88,12 +88,7 @@ async fn compact(
 ) -> Result<Value, RpcError> {
     let command: u64 = serde_json::from_value(
         scope
-            .line_call(LineCall::new(
-                branch_id,
-                "agentLoop",
-                "compactCommand",
-                vec![],
-            ))
+            .line_call(LineCall::new(branch_id, "agentLoop", "compact", vec![]))
             .await?
             .unwrap_or_default(),
     )
@@ -234,7 +229,7 @@ async fn usage(
     let call = scope.line_call(LineCall::new(
         branch_id,
         "contextPreparation",
-        "usageNow",
+        "usage",
         vec![],
     ));
     let reply_or_cancel = tokio::select! {

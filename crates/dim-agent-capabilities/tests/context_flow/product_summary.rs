@@ -1630,7 +1630,7 @@ async fn startup_summaries_keep_selection_and_strategy_reasoning_without_narrowi
         let usage = session
             .service::<ContextPreparation>("main")
             .unwrap()
-            .usage(CancellationToken::new())
+            .usage()
             .await
             .unwrap();
         assert_eq!(usage.context_window, WINDOW as f64);
