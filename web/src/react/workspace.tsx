@@ -27,7 +27,7 @@ import { ProviderSettings } from "./provider-settings"
 import { chat, connection, sessions, useStoreValue } from "./stores"
 import { SessionDirectory, titleFor, type BranchDirectory } from "./sidebar"
 import { Lines } from "../lines"
-import { readBranches } from "../rpc/read"
+import { readBranchDetail, readBranches } from "../rpc/read"
 import { SkillSettings } from "./skill-settings"
 import { ScheduledSettings, type SchedulePage } from "./scheduled-settings"
 import { Timeline } from "./timeline"
@@ -145,11 +145,13 @@ export function WorkspaceApp() {
   const activeBranch = route.kind === "session" ? route.branchId : undefined
   const conversation = settingsOpen ? currentRoute(new URL(settingsReturn.current, location.origin)) : route
   const [drawer, setDrawer] = useState(false)
-  const [expandedSessions, setExpandedSessions] = useState<ReadonlySet<string>>(() => new Set())
+  const [collapsedSessions, setCollapsedSessions] = useState<ReadonlySet<string>>(() => new Set())
   const [discoveredBranches, setDiscoveredBranches] = useState<ReadonlyMap<string, BranchDirectory>>(() => new Map())
   const [branchErrors, setBranchErrors] = useState<ReadonlyMap<string, string>>(() => new Map())
+  const [branchPurposes, setBranchPurposes] = useState<ReadonlyMap<string, ReadonlyMap<string, string>>>(() => new Map())
   const [newBranch, setNewBranch] = useState<{ sessionId: string; branchId: string; cut: number }>()
   const loadingBranches = useRef(new Set<string>())
+  const loadingBranchPurposes = useRef(new Set<string>())
   const attachedBranches = useStoreValue(readAttachedBranches)
   const branchDirectories = new Map([...discoveredBranches, ...attachedBranches])
   const [openedMembers, setOpenedMembers] = useState<ReadonlyMap<string, { title: string; parentId: string }>>(() => new Map())
@@ -211,13 +213,20 @@ export function WorkspaceApp() {
 
   useEffect(() => {
     if (active !== undefined && activeBranch !== undefined) {
-      setExpandedSessions((previous) => previous.has(active) ? previous : new Set([...previous, active]))
+      setCollapsedSessions((previous) => {
+        if (!previous.has(active)) return previous
+        const next = new Set(previous)
+        next.delete(active)
+        return next
+      })
     }
   }, [active, activeBranch])
 
   useEffect(() => {
     if (phase !== "connected") return
-    for (const id of expandedSessions) void discoverBranches(id)
+    setDiscoveredBranches((previous) => previous.size ? new Map() : previous)
+    setBranchErrors((previous) => previous.size ? new Map() : previous)
+    setBranchPurposes((previous) => previous.size ? new Map() : previous)
   }, [phase])
 
   useEffect(() => {
@@ -256,7 +265,6 @@ export function WorkspaceApp() {
   }
 
   function openBranch(sessionId: string, branchId: string) {
-    setExpandedSessions((previous) => previous.has(sessionId) ? previous : new Set([...previous, sessionId]))
     select(sessionId, false, undefined, branchId)
   }
 
@@ -264,6 +272,7 @@ export function WorkspaceApp() {
     if (loadingBranches.current.has(id) || attachedBranches.has(id)) return
     loadingBranches.current.add(id)
     setBranchErrors((previous) => {
+      if (!previous.has(id)) return previous
       const next = new Map(previous)
       next.delete(id)
       return next
@@ -277,6 +286,20 @@ export function WorkspaceApp() {
       setBranchErrors((previous) => new Map(previous).set(id, cause instanceof Error ? cause.message : String(cause)))
     } finally {
       loadingBranches.current.delete(id)
+    }
+  }
+
+  async function loadBranchPurpose(sessionId: string, branchId: string) {
+    if (!connection.supports("session.branch.get") || branchPurposes.get(sessionId)?.has(branchId)) return
+    const key = JSON.stringify([sessionId, branchId])
+    if (loadingBranchPurposes.current.has(key)) return
+    loadingBranchPurposes.current.add(key)
+    try {
+      const purpose = await connection.client.call("session.branch.get", { sessionId, branchId }, readBranchDetail)
+        .then((detail) => detail.purpose ?? "", () => "")
+      setBranchPurposes((previous) => new Map(previous).set(sessionId, new Map(previous.get(sessionId)).set(branchId, purpose)))
+    } finally {
+      loadingBranchPurposes.current.delete(key)
     }
   }
 
@@ -351,19 +374,18 @@ export function WorkspaceApp() {
   const newSessionButton = <button type="button" className="rw-sidebar-icon rw-new-session"
     aria-label={newSessionLabel} title={newSessionLabel} onClick={() => newSession()}><SquarePen size={15} aria-hidden="true" /></button>
   const directoryProps = {
-    workspaces, members, expandedSessions, branchDirectories, branchErrors, active, activeBranch, phase, loaded: directorySettled, error: directoryError || archiveError,
+    workspaces, members, collapsedSessions, branchDirectories, branchErrors, branchPurposes, loadBranchPurpose, active, activeBranch, phase, loaded: directorySettled, error: directoryError || archiveError,
     query, setQuery, runningOnly, setRunningOnly, select, newSession, archiveSession, openArchive: () => openSettings("archived"),
     openSettings: () => openSettings("index"),
     settingsLabel: text("Settings", "设置"),
     toggleSession: (id: string) => {
-      const next = new Set(expandedSessions)
-      if (!next.delete(id)) {
-        next.add(id)
-        if (phase === "connected") void discoverBranches(id)
-      }
-      setExpandedSessions(next)
+      setCollapsedSessions((previous) => {
+        const next = new Set(previous)
+        if (!next.delete(id)) next.add(id)
+        return next
+      })
     },
-    retryBranches: (id: string) => { if (phase === "connected") void discoverBranches(id) },
+    loadBranches: (id: string) => { if (phase === "connected" && connection.supports("session.branches")) void discoverBranches(id) },
     openBranch,
     createBranch: (sessionId: string, branchId: string) => {
       if (active !== sessionId || sessionReadOnly || phase !== "connected" || !connection.supports("session.branch_create")) return undefined

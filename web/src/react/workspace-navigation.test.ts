@@ -318,6 +318,51 @@ test("the session menu archives an idle session without hiding running work", as
   }
 })
 
+test("only sessions with children have a disclosure, and their children start visible", async () => {
+  const parent = { ...summary("branch-parent"), title: "Parent session" }
+  const leaf = { ...summary("branch-leaf"), title: "Leaf session" }
+  const member = { ...summary("branch-member", "internal"), parentSessionId: parent.sessionId, title: "Nested session" }
+  sessions.summaries = [parent, leaf, member]
+  vi.spyOn(connection, "supports").mockImplementation(method => ["session.branches", "session.branch.get"].includes(method))
+  const branchReply = deferred()
+  const detailReply = deferred()
+  const worker = { branchId: "worker-id", parentBranchId: "main", branchPoint: 0, head: 0, state: "open" }
+  vi.spyOn(connection.client, "call").mockImplementation(async (method, { sessionId, branchId }, read) => {
+    if (method === "session.branch.get" && sessionId === parent.sessionId && branchId === worker.branchId) return read(await detailReply.promise)
+    if (method !== "session.branches") throw new Error(`Unexpected request: ${method}`)
+    return read(sessionId === parent.sessionId ? await branchReply.promise : { defaultBranchId: "main", branches: [] })
+  })
+  try {
+    await withSettings("/chat/new", async (host) => {
+      const button = (name: string) => host.querySelector<HTMLButtonElement>(`button[aria-label="${name}"]`)
+      const toggle = button("Hide nested sessions and branches for Parent session")!
+      const leafRow = button("Leaf session")!.parentElement!
+      expect(leafRow.querySelector("[aria-expanded]:not([aria-haspopup])")).toBeNull()
+      expect(toggle.getAttribute("aria-expanded")).toBe("true")
+      expect(toggle.nextElementSibling).toBe(button("Actions for Parent session"))
+      expect(button("Nested session")!.closest("[hidden]")).toBeNull()
+
+      await act(async () => branchReply.resolve({ defaultBranchId: "main", branches: [worker] }))
+      expect(button("worker-id")).toBeNull()
+      expect(button("Untitled branch")).not.toBeNull()
+      await act(async () => detailReply.resolve({ ...worker, purpose: "Review branch" }))
+      expect(button("Review branch")!.closest("[hidden]")).toBeNull()
+      expect(location.pathname).toBe("/chat/new")
+
+      await act(async () => toggle.click())
+      expect(toggle.getAttribute("aria-expanded")).toBe("false")
+      expect(button("Review branch")!.closest("[hidden]")).not.toBeNull()
+      expect(button("Nested session")!.closest("[hidden]")).not.toBeNull()
+      expect(location.pathname).toBe("/chat/new")
+
+      await act(async () => toggle.click())
+      expect(button("Review branch")!.closest("[hidden]")).toBeNull()
+    })
+  } finally {
+    sessions.summaries = []
+  }
+})
+
 test("a new session is created on send and a lost first message reply can be retried", async () => {
   const create = vi.spyOn(sessions, "create").mockResolvedValue("created")
   vi.spyOn(chat, "open").mockImplementation(() => {})

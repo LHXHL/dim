@@ -1,6 +1,6 @@
 import { Button, Dropdown, Popover } from "@heroui/react"
 import { Archive, ArrowDownUp, ChevronRight, Ellipsis, Folder, Plus, Search, Settings, X } from "lucide-react"
-import { useCallback, useId, useRef, useState, type KeyboardEvent } from "react"
+import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent } from "react"
 import { sortKey } from "../components/sidebar-sort"
 import { ROOT_BRANCH_ID, type SessionSummary } from "../rpc/protocol"
 import type { LineView } from "../lines"
@@ -23,9 +23,11 @@ export type BranchDirectory = { lines: readonly LineView[]; defaultBranchId: str
 type DirectoryBranches = {
   branchDirectories: ReadonlyMap<string, BranchDirectory>
   branchErrors: ReadonlyMap<string, string>
-  expandedSessions: ReadonlySet<string>
+  branchPurposes: ReadonlyMap<string, ReadonlyMap<string, string>>
+  collapsedSessions: ReadonlySet<string>
   toggleSession: (id: string) => void
-  retryBranches: (id: string) => void
+  loadBranches: (id: string) => void
+  loadBranchPurpose: (sessionId: string, branchId: string) => void
   openBranch: (sessionId: string, branchId: string) => void
   createBranch: (sessionId: string, branchId: string) => (() => void) | undefined
   activeBranch: string | undefined
@@ -67,7 +69,12 @@ export function SessionDirectory({ workspaces, members, openMember, active, phas
       const matchParent = matches(session)
       const children = (members.get(session.sessionId) ?? []).filter((member) => (!runningOnly || member.running) && (matchParent || matches(member))).sort(bySort)
       const directory = branchProps.branchDirectories.get(session.sessionId)
-      const lines = directory?.lines.filter((line) => line.id !== ROOT_BRANCH_ID || directory.defaultBranchId !== ROOT_BRANCH_ID) ?? []
+      const purposes = branchProps.branchPurposes.get(session.sessionId)
+      const lines = directory?.lines.filter((line) => line.id !== ROOT_BRANCH_ID || directory.defaultBranchId !== ROOT_BRANCH_ID)
+        .map((line) => {
+          const purpose = purposes?.get(line.id)
+          return !line.purpose && purpose ? { ...line, purpose } : line
+        }) ?? []
       const visibleIds = new Set(lines.filter((line) => (!runningOnly || line.state.kind === "working")
         && (matchParent || includes(line.purpose || line.id))).map((line) => line.id))
       for (const line of [...lines].reverse()) {
@@ -139,7 +146,7 @@ export function SessionDirectory({ workspaces, members, openMember, active, phas
 const initialRows = 5
 const additionalRows = 20
 
-function SessionGroup({ workspace, rows, active, filtered, phase, expandedSessions, toggleSession, retryBranches, activeBranch, openBranch, createBranch, branchErrors, openMember, select, newSession, archiveSession }: DirectoryBranches & {
+function SessionGroup({ workspace, rows, active, filtered, phase, collapsedSessions, toggleSession, loadBranches, loadBranchPurpose, activeBranch, openBranch, createBranch, branchErrors, openMember, select, newSession, archiveSession }: DirectoryBranches & {
   workspace: Workspace
   rows: DirectoryRow[]
   active: string | undefined
@@ -157,6 +164,17 @@ function SessionGroup({ workspace, rows, active, filtered, phase, expandedSessio
   const visible = filtered ? rows : rows.slice(0, limit)
   const hasMore = visible.length < rows.length
   const activeWork = !open && rows.some(({ session, members, branches }) => session.running || members.some((member) => member.running) || branches.some((line) => line.state.kind === "working"))
+  useEffect(() => {
+    if (!open || phase !== "connected") return
+    for (const { session: { sessionId }, directory, branches } of visible) {
+      if (directory === undefined && !branchErrors.has(sessionId)) loadBranches(sessionId)
+      if (filtered || !collapsedSessions.has(sessionId)) {
+        for (const { id, purpose, state } of branches) {
+          if (id !== ROOT_BRANCH_ID && !purpose && state.kind !== "creation-failed") loadBranchPurpose(sessionId, id)
+        }
+      }
+    }
+  }, [open, phase, visible, branchErrors, loadBranches, filtered, collapsedSessions, loadBranchPurpose])
   return <section className="rw-directory-group" aria-label={workspace.name}>
     <div className="rw-group-heading">
       <button className="rw-group-toggle" type="button" aria-expanded={open} aria-controls={listId} aria-disabled={filtered || undefined} title={workspace.cwd}
@@ -178,8 +196,8 @@ function SessionGroup({ workspace, rows, active, filtered, phase, expandedSessio
           const title = titleFor(session)
           const preview = session.preview === title ? undefined : session.preview
           const sessionId = session.sessionId
-          const childrenOpen = filtered || expandedSessions.has(sessionId)
-          const canExpand = branches.length > 0 || members.length > 0 || (!filtered && directory === undefined)
+          const childrenOpen = filtered || !collapsedSessions.has(sessionId)
+          const hasChildren = branches.length > 0 || members.length > 0
           const discoveryError = directory === undefined ? branchErrors.get(sessionId) : undefined
           const defaultLine = directory?.lines.find(({ id }) => id === directory.defaultBranchId)
           const create = defaultLine && createBranch(sessionId, defaultLine.id)
@@ -192,6 +210,11 @@ function SessionGroup({ workspace, rows, active, filtered, phase, expandedSessio
                 {session.running && <span className="rw-live" aria-hidden="true" />}
               </button>
               <div className="rw-directory-row-actions">
+                {hasChildren && !filtered && <button type="button" className="rw-sidebar-icon rw-member-toggle"
+                  aria-label={translate(childrenOpen ? "sidebar.hideChildren" : "sidebar.showChildren", { name: title })} aria-expanded={childrenOpen}
+                  aria-controls={`${listId}-children-${sessionId}`} onClick={() => toggleSession(sessionId)}>
+                  <ChevronRight size={14} aria-hidden="true" />
+                </button>}
                 {(create || !session.running) && <Dropdown>
                   <Dropdown.Trigger className="rw-sidebar-icon rw-row-menu" aria-label={actionsLabel}>
                     <Ellipsis size={15} aria-hidden="true" />
@@ -203,17 +226,12 @@ function SessionGroup({ workspace, rows, active, filtered, phase, expandedSessio
                     </Dropdown.Menu>
                   </Dropdown.Popover>
                 </Dropdown>}
-                {canExpand && <button type="button" className="rw-sidebar-icon rw-member-toggle"
-                  aria-label={`Branches and members for ${title}`} aria-expanded={childrenOpen} disabled={filtered || (phase !== "connected" && !directory && !members.length)}
-                  aria-controls={`${listId}-children-${sessionId}`} onClick={() => toggleSession(sessionId)}>
-                  <ChevronRight size={14} aria-hidden="true" />
-                </button>}
               </div>
             </div>
-            {canExpand && <ul className="rw-member-list" id={`${listId}-children-${sessionId}`} hidden={!childrenOpen}>
+            {(hasChildren || discoveryError) && <ul className="rw-member-list" id={`${listId}-children-${sessionId}`} hidden={!childrenOpen}>
               {directory && branches.map((line) => {
                 const isRoot = line.id === ROOT_BRANCH_ID
-                const name = isRoot ? translate("lines.rootBranch") : line.purpose || line.id
+                const name = isRoot ? translate("lines.rootBranch") : line.purpose || translate("lines.untitledBranch")
                 return <li key={line.id} className="rw-branch-row" style={{ marginInlineStart: `${Math.max(0, Math.min(line.depth - 1, 3)) * .65}rem` }}>
                   <button type="button" className="rw-directory-session rw-directory-member" aria-label={name}
                     aria-current={active === sessionId && activeBranch === line.id ? "page" : undefined}
@@ -222,12 +240,11 @@ function SessionGroup({ workspace, rows, active, filtered, phase, expandedSessio
                     {line.state.kind === "working" && <span className="rw-live" aria-hidden="true" />}
                   </button>
                   {line.id !== directory.defaultBranchId && <BranchActions sessionId={sessionId} line={line} lines={directory.lines} defaultBranchId={directory.defaultBranchId}
-                    connected={phase === "connected"} useDefault={() => select(sessionId)} refresh={() => retryBranches(sessionId)} create={createBranch(sessionId, line.id)} />}
+                    connected={phase === "connected"} useDefault={() => select(sessionId)} refresh={() => loadBranches(sessionId)} create={createBranch(sessionId, line.id)} />}
                 </li>
               })}
-              {!filtered && directory === undefined && <li className="rw-branch-discovery">
-                {discoveryError ? <><small role="alert">{discoveryError}</small><button type="button" onClick={() => retryBranches(sessionId)}>Retry</button></>
-                  : <small role="status">{phase === "connected" ? "Loading branches…" : "Waiting for connection…"}</small>}
+              {discoveryError && <li className="rw-branch-discovery">
+                <small role="alert">{discoveryError}</small><button type="button" disabled={phase !== "connected"} onClick={() => loadBranches(sessionId)}>Retry</button>
               </li>}
               {members.map((member) => {
                 const memberTitle = titleFor(member)

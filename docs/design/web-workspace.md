@@ -267,19 +267,27 @@ The main chat and every line share one timeline with two history controls:
 │ [composer]                                │
 ```
 
-The Session List shows each Session's branches beneath its row, with an
-indent and a connector. Expand the Session to read its branch directory.
-Attached Sessions reflect branch lifecycle notices in the list. Search matches
-titles in directories already read and reveals their ancestor rows.
+The Session List shows branches and member Sessions directly beneath their
+owning Session by default, with an indent and a connector. A Session with
+visible children can be collapsed using the control between its title and
+row menu. Search and running filters keep matching children visible.
+The list reads branch directories for the Session rows it shows, not for
+collapsed workspace groups or rows beyond Show more. An unread or empty
+directory adds no child row; a failed read offers Retry. Attached Sessions
+reflect branch lifecycle notices in the list. For a visible branch without a
+known title, the sidebar reads its purpose with `session.branch.get` without
+opening its transcript. Until a title is available, it shows Untitled branch
+instead of the branch ID. Search matches titles already read and reveals their
+ancestor rows.
 Selecting a branch opens its transcript in the main conversation area.
 A Session title opens its current default conversation. If a child is the
-default, the expanded Session also shows a Root branch row that opens the
+default, the Session also shows a Root branch row that opens the
 root without changing that default.
 The row menu offers available branch actions and keeps the end confirmation.
 
 ```text
 Session List                        Conversation
-  Update cache              [v]       Check parser
+  Update cache        [v] [...]       Check parser
     L Root branch
     L Check parser        [...]       [branch transcript]
     L Review docs         [...]       [branch composer]
