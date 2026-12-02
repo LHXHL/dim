@@ -974,8 +974,8 @@ storage format or Timeline event. Archiving changes nothing the daemon owns.
 
 **Ordinary list.** The sidebar lists `session.summaries`; a hidden id is dropped before grouping and search, so a
 workspace group disappears with its last visible Session. The sidebar keeps its own rule of excluding the internal and
-automation origins (§4), so a Session of those origins is never listed and cannot be archived from here. A row offers
-Archive while the Session is not `running`: the row is the only place its run state and a pending approval are visible
+automation origins (§4), so a Session of those origins is never listed and cannot be archived from here. The session row's
+actions menu offers Archive while the Session is not `running`: the row is the only place its run state and a pending approval are visible
 for a Session the user is not looking at, so hiding a working Session would hide work in flight. Under that condition
 Archive needs no confirmation and makes no server call. Archiving the Session the page shows navigates to the
 new-Session page, because a Session the workspace does not list should not stay on screen as if it were still there;

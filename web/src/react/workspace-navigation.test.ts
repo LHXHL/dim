@@ -291,6 +291,33 @@ function readySession(sessionId: string): SessionView {
   }
 }
 
+test("the session menu archives an idle session without hiding running work", async () => {
+  const idle = { ...summary("idle-archive"), title: "Idle session" }
+  const running = { ...summary("running-archive"), title: "Running session", running: true }
+  sessions.summaries = [idle, running]
+  vi.spyOn(sessions, "refresh").mockResolvedValue()
+  const archive = useArchiveStore()
+  try {
+    await withSettings("/chat/new", async (host) => {
+      const button = (name: string) => host.querySelector<HTMLButtonElement>(`button[aria-label="${name}"]`)
+      expect(button("Archive Idle session")).toBeNull()
+      expect(button("Actions for Running session")).toBeNull()
+      expect(button("Running session")).not.toBeNull()
+      await act(async () => button("Actions for Idle session")!.click())
+      const item = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((node) => node.textContent === "Archive")
+      expect(item).toBeDefined()
+      await act(async () => item!.click())
+      expect(archive.hidden).toContain(idle.sessionId)
+      expect(archive.hidden).not.toContain(running.sessionId)
+      expect(button("Idle session")).toBeNull()
+      expect(button("Running session")).not.toBeNull()
+    })
+  } finally {
+    archive.restore(idle.sessionId)
+    sessions.summaries = []
+  }
+})
+
 test("a new session is created on send and a lost first message reply can be retried", async () => {
   const create = vi.spyOn(sessions, "create").mockResolvedValue("created")
   vi.spyOn(chat, "open").mockImplementation(() => {})

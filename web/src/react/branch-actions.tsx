@@ -67,7 +67,7 @@ export function BranchActions({ sessionId, line, lines, defaultBranchId, connect
 
   return <>
     <Dropdown>
-      <Dropdown.Trigger className="rw-sidebar-icon rw-branch-action" aria-label={`Actions for ${name}`} isDisabled={!connected || pending}>
+      <Dropdown.Trigger className="rw-sidebar-icon rw-row-menu" aria-label={`Actions for ${name}`} isDisabled={!connected || pending}>
         <Ellipsis size={15} aria-hidden="true" />
       </Dropdown.Trigger>
       <Dropdown.Popover placement="bottom end">

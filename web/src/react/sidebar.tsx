@@ -1,5 +1,5 @@
-import { Button, Popover } from "@heroui/react"
-import { Archive, ArrowDownUp, ChevronRight, Folder, GitBranch, GitFork, MessageSquare, Plus, Search, Settings, X } from "lucide-react"
+import { Button, Dropdown, Popover } from "@heroui/react"
+import { Archive, ArrowDownUp, ChevronRight, Ellipsis, Folder, GitBranch, GitFork, MessageSquare, Plus, Search, Settings, X } from "lucide-react"
 import { useCallback, useId, useRef, useState, type KeyboardEvent } from "react"
 import { sortKey } from "../components/sidebar-sort"
 import { ROOT_BRANCH_ID, type SessionSummary } from "../rpc/protocol"
@@ -182,6 +182,8 @@ function SessionGroup({ workspace, rows, active, filtered, phase, expandedSessio
           const canExpand = branches.length > 0 || members.length > 0 || (!filtered && directory === undefined)
           const discoveryError = directory === undefined ? branchErrors.get(sessionId) : undefined
           const defaultLine = directory?.lines.find(({ id }) => id === directory.defaultBranchId)
+          const create = defaultLine && createBranch(sessionId, defaultLine.id)
+          const actionsLabel = translate("sidebar.sessionActions", { name: title })
           return <li key={session.sessionId}>
             <div className="rw-directory-row-main">
               <button className="rw-directory-session" type="button" aria-label={title} aria-description={session.running ? "Running" : undefined}
@@ -191,11 +193,17 @@ function SessionGroup({ workspace, rows, active, filtered, phase, expandedSessio
                 {session.running && <span className="rw-live" aria-hidden="true" />}
               </button>
               <div className="rw-directory-row-actions">
-                {defaultLine && directory && <BranchActions sessionId={sessionId} line={defaultLine} lines={directory.lines}
-                  defaultBranchId={directory.defaultBranchId} connected={phase === "connected"} useDefault={() => select(sessionId)}
-                  refresh={() => retryBranches(sessionId)} create={createBranch(sessionId, defaultLine.id)} />}
-                {!session.running && <button type="button" className="rw-sidebar-icon rw-directory-row-action"
-                  aria-label={translate("sidebar.archiveSession", { name: title })} onClick={() => archiveSession(session.sessionId)}><Archive size={14} aria-hidden="true" /></button>}
+                {(create || !session.running) && <Dropdown>
+                  <Dropdown.Trigger className="rw-sidebar-icon rw-row-menu" aria-label={actionsLabel}>
+                    <Ellipsis size={15} aria-hidden="true" />
+                  </Dropdown.Trigger>
+                  <Dropdown.Popover placement="bottom end">
+                    <Dropdown.Menu aria-label={actionsLabel}>
+                      {create && <Dropdown.Item onAction={create}>New branch</Dropdown.Item>}
+                      {!session.running && <Dropdown.Item onAction={() => archiveSession(sessionId)}>{translate("sidebar.archive")}</Dropdown.Item>}
+                    </Dropdown.Menu>
+                  </Dropdown.Popover>
+                </Dropdown>}
                 {canExpand && <button type="button" className="rw-sidebar-icon rw-member-toggle"
                   aria-label={`Branches and members for ${title}`} aria-expanded={childrenOpen} disabled={filtered || (phase !== "connected" && !directory && !members.length)}
                   aria-controls={`${listId}-children-${sessionId}`} onClick={() => toggleSession(sessionId)}>

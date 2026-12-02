@@ -306,6 +306,7 @@ const zhCN: Messages = {
   "sidebar.archive": "归档",
   "sidebar.archiveFailed": "无法归档此会话：浏览器存储不可用。",
   "sidebar.archiveSession": "归档 {name}",
+  "sidebar.sessionActions": "{name}的操作",
   "sidebar.collapseWorkspace": "折叠 {name}",
   "sidebar.expandWorkspace": "展开 {name}",
   "sidebar.newInWorkspace": "在 {name} 中新建会话",

@@ -302,6 +302,7 @@ const en = {
   "sidebar.archive": "Archive",
   "sidebar.archiveFailed": "This Session could not be archived: browser storage is unavailable.",
   "sidebar.archiveSession": "Archive {name}",
+  "sidebar.sessionActions": "Actions for {name}",
   "sidebar.collapseWorkspace": "Collapse {name}",
   "sidebar.expandWorkspace": "Expand {name}",
   "sidebar.newInWorkspace": "New session in {name}",

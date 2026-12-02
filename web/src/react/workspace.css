@@ -162,7 +162,7 @@ button:disabled { cursor: default; }
 }
 .rw-directory-member { min-block-size: 30px; }
 .rw-branch-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; border-radius: .35rem; }
-.rw-branch-action { inline-size: 24px; min-inline-size: 24px; block-size: 24px; }
+.rw-row-menu { inline-size: 24px; min-inline-size: 24px; block-size: 24px; }
 .rw-branch-error, .rw-branch-discovery { grid-column: 1 / -1; padding: .35rem .45rem; color: var(--rw-muted); overflow-wrap: anywhere; }
 .rw-branch-discovery button, .rw-branch-unavailable button { margin-inline-start: .4rem; text-decoration: underline; }
 .rw-branch-unavailable { padding: 1rem; color: var(--rw-muted); }
@@ -176,9 +176,6 @@ button:disabled { cursor: default; }
   padding-block-start: .35rem;
   border-block-start: 1px solid var(--rw-line);
   font-size: .85rem;
-}
-@media (hover: hover) and (pointer: fine) {
-  .rw-directory-row-main:not(:hover):not(:has(:focus-visible)) .rw-directory-row-action { opacity: 0; }
 }
 .rw-live { inline-size: .42rem; block-size: .42rem; border-radius: 50%; background: var(--primary); flex: none; }
 .rw-mobile-menu, .rw-show-sidebar { display: none; }
