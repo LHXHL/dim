@@ -6,7 +6,7 @@
 
 Status: Base design approved. Overall design: [overview §4](../overview.md#4-plugin-catalog); scope: [ADR 002](../../adr/002-plugin-scope.md) (process + Session). Phase: P2. Language: Rust, native, with no Node dependency ([overview Appendix C](../overview.md#appendix-c-implementation-language)). The TypeScript package it replaces is removed with the migration; [Appendix G](#appendix-g-rust-binding) is the Rust binding.
 
-The shipped Rust binding exposes `schedule` and `loop` to models (§1.1 and [Appendix G](#appendix-g-rust-binding)). The target contract in this document follows the [#2388 decision](https://github.com/arcships/dim/issues/2388#issuecomment-7352771597) and exposes a single model tool, `loop`. The first implementation delivers §5, §7, §10, §12 and A.2. A second implementation delivers the job pending-input check in §12.5. Both are needed to close the issue.
+The Rust binding exposes `loop` as the single model tool. Bounded tasks and persistent jobs retain their respective permission names and storage (§7, §12 and A.2). The persistent job pending-input check in §12.5 is a separate implementation required to close #2388. [Maintainer decision](https://github.com/arcships/dim/issues/2388#issuecomment-7352771597)
 
 **A job is a delivery.** A job names a target and, on each due window, writes its saved prompt to that target as one ordinary branch input. The target is an existing Session and branch by default — the one that saved the job — or a new Session the job launches, a route only a management client can choose. Scheduler reads no Timeline and keeps no run outcome: it records what it delivered and what failed, and nothing else. The process part owns the jobs, the timer and the delivery records; the Session part offers the `loop` tool and the `session.loop` methods.
 
@@ -38,7 +38,7 @@ unloading while waiting finishes the owned tasks without spending an attempt.
 
 ## 1. Structure
 
-The diagram and part table show the target assembly for #2388. §1.1 records the existing binding.
+The diagram and part table show the assembly. §1.1 describes its bindings.
 
 ```mermaid
 flowchart LR
@@ -95,11 +95,11 @@ text. The stable process dependency boundary still applies. This settles the
 
 | Surface | Current implementation and consequence |
 | --- | --- |
-| Session tool | A C4 Session definition, registered by the process row with `partRegistry`, injects `toolRegistry` and registers `schedule` and `loop` from its apply with their declarations and asynchronous `execute`. Registration does no I/O. Registration and provider-generation changes follow the current C4 binding (§1.1). |
+| Session tool | A C4 Session definition, registered by the process row with `partRegistry`, injects `toolRegistry` and registers the `loop` declaration and its operation-specific admission handler. The contribution reserves `schedule` for persistent job permissions (§7). Registration does no I/O. Registration and provider-generation changes follow the current C4 binding (§1.1). |
 | Process package / `scheduleJobs` | One optional process row, `Scheduler`, registered with `AgentBuilder::optional_plugin`, installs the process owner; its `apply` registers the `SchedulerSession` part with `partRegistry`. The Session part reads `scheduleJobs` through `names.key()` (§1.1). |
 | Management namespace | The process row restores its delivery store before registering `schedule` with `managementMethods` and publishing `scheduleJobs`. A failed restore retains the fault and still registers the namespace before failing the row, so subsequent calls report that row's failed status. Native per-call admission and `report`/`drain` follow the registering row's lifetime and status. |
 | Settings | The process row alone registers source `schedule`, user file `schedule.json`, no `projectFile` (§7.1). Read the validated/defaulted document at use, and CAS with its document revision. The native binding uses typed owner reads/writes; clients manage jobs through `schedule.*`, not generic `settings.*`. |
-| Storage | The [public binding](../process-typescript.md#52-public-pluginfiles-binding) supplies pluginFiles at the authorized product root. The embedding host provisions `scheduler/` before enabling the row; a missing parent returns `io` before the transaction callback. Scheduler inner v1 (A.7) and host outer v1 are unchanged. |
+| Storage | The [public binding](../process-typescript.md#52-public-pluginfiles-binding) supplies pluginFiles at the authorized product root. The embedding host provisions `scheduler/` before enabling the row; a missing parent returns `io` before the transaction callback. Delivery history uses inner v1 (A.7), bounded tasks use inner v2 (§12.1), and the host envelope uses v1. |
 | Sessions | Calls use `{ok:true,value}` / `{ok:false,error:{code,message,retryable}}`. `launch` returns `{sessionId,policy}`, the line's `timelineContext.input` (through `sessions.call`) returns `InputWrite {event, written}` at commit, `waitPublished(event.sequence)` confirms publication, and `timelineContext.lookup` returns the input or `null`. Keep data in these existing shapes. |
 | Native lifetime | Each S2 call holds its own lease. Agents' automatic idle unload is delivered by [#331](https://github.com/arcships/dim/pull/331) for [#126](https://github.com/arcships/dim/issues/126). Scheduler does not turn detachment into close or add its own unload loop. |
 
@@ -539,11 +539,11 @@ User `/loop` starts a recurring check with its first marked round due immediatel
 
 ### 12.3 Recurrence and changes
 
-The clock advances an `every` schedule even when the model makes no scheduling call. If the previous input is still queued, skip the due window. After sleep consider at most one due round, then advance to the first future window. Updating a bounded schedule reanchors it at the successful update time. `every_minutes` waits one new interval, `after_minutes` counts from that update, and `at` names the new due instant. A prompt-only edit keeps the next due time. Edits affect future handovers. An already accepted input keeps its identity. Editing cannot extend the original expiry or revive a terminal record. Persistent updates retain the job anchor in A.4.
+The clock advances an `every` schedule even when the model makes no scheduling call. If the previous input is still queued, skip the due window. After sleep consider at most one due round, then advance to the first future window. A bounded `every_minutes` edit anchors its next round one full interval after the owner obtains the file lock and applies the edit. For a one-shot edit, `at` supplies the deadline directly and `after_minutes` is converted to a deadline at request validation (§12.4). A prompt-only edit keeps the next due time. Edits affect future handovers. An already accepted input keeps its identity. During recovery, a schedule edit returns `service_reloading` until the previous handover's outcome is known. Editing cannot extend the original expiry or revive a terminal record. Persistent updates retain the job anchor in A.4.
 
 ### 12.4 One-time deadlines
 
-At the tool boundary, convert positive integral `after_minutes` to an absolute `at` using one clock reading. Both forms select a future instant. On bounded create and update require `due < expires_at`. Reject an out-of-range instant with `loop_invalid` and explain the persistent alternative. On a due pass count `now == expires_at` as expired. Resume before expiry catches up once. Persistent jobs follow A.4.
+At the tool boundary, convert positive integral `after_minutes` to an absolute `at` using one clock reading. Both forms select a future instant. Bounded requests require `after_minutes < 10080` before conversion. At create or update the owner requires `due < expires_at`, using the record's original expiry for an update. Reject an out-of-range instant with `loop_invalid` and explain the persistent alternative. On a due pass count `now == expires_at` as expired. Resume before expiry catches up once. Persistent jobs follow A.4.
 
 ### 12.5 Limits and outcomes
 
@@ -589,7 +589,7 @@ The public RPC set before this change is `session.loop.start/list/stop`. Add `se
 
 ### 12.8 Requirements raised to mechanism owners
 
-The current Permission binding classifies explicit rules by the declared tool name. A Scheduler handler runs after admission and cannot safely grant itself another identity. The ToolRegistry/Permission owners need a way to evaluate the applicable existing identity before execution and to keep it bound through approval and use (§7, #2388). Coordinate with the pre-admission policy-name requirement R5 in [#2399](https://github.com/arcships/dim/pull/2399#issuecomment-7274110253). Its approval example and Scheduler have different parent-name deny rules: a `loop` deny covers bounded operations, while a durable operation continues to use `schedule`. Reuse existing admission and grants if they can express this contract. Any extension must restrict identities to those owned by the registered contribution and keep model-supplied arguments untrusted. This changes no Timeline ordering, batch, interruption or replay semantics. §8 covers the remaining §4 and ADR 002 rules.
+`ToolRegistry::register_policy_tool` reserves the registered contribution's permission names. Before Permission evaluates a call, `PolicyToolHandler::prepare` uses trusted Session and branch identities and the two owners' records to bind each operation to one of those names. Approval and the continuation share the resolved identity and target. The owner checks the target again in its write transaction. For a combined list, the continuation receives the permitted subset. Cancellation and errors abort the call. §7 specifies the Scheduler rules, including independent `loop` and `schedule` grants. [Related mechanism requirement R5](https://github.com/arcships/dim/pull/2399#issuecomment-7274110253)
 
 ## Appendix A. Interface details
 
@@ -874,7 +874,7 @@ Known limit: a `launch` can finish after its caller disappears, before its ident
 
 ## Appendix G. Rust binding
 
-This appendix describes the binding before #2388. The revised declaration and owner operations are specified in A.2 and §12.6.
+A.2 specifies the model declaration and §12.6 specifies the owner operations.
 
 Scheduler is native Rust with no TypeScript package, Node process or fallback.
 The contract above is unchanged; only its binding moves.
@@ -883,23 +883,23 @@ Placement: a dedicated business crate, `crates/dim-agent-scheduler`, not App
 Server code (principles §1). The product entry point installs it through the App
 Server's native-profile installer (`process_entry(args, provider, install)`), so
 the App Server crate does not depend on it; a host that does not install it has
-no `schedule.*` methods or `schedule` tool. The process part is added with
+no `schedule.*` methods or Scheduler `loop` tool. The process part is added with
 `AgentBuilder::optional_plugin` and registers its `SchedulerSession` part through
 `partRegistry` from its `apply`. Both parts use the Rust names that exist today:
 `Names::key`, `Key<T>`, `require_at`, `provide_as` and `PartRegistry::register`.
 
 | Neutral | Rust |
 | --- | --- |
-| Tool `schedule` registered with `toolRegistry` | Session part keys `ToolRegistry` from `names.key()` and calls `tools.register(ctx, ToolContribution {definition, handler})` in `apply`, as `dim-agent-questions` does |
+| Tool `loop` registered with `toolRegistry` | Session part calls `register_policy_tool` with `schedule` as the additional reserved policy name (§7) |
 | Namespace `schedule` registered with `managementMethods` | Process part keys `ManagementMethods` and calls `methods.register(ctx, "schedule", declarations, handler)`; Rpc looks it up per call and holds no dependency on Scheduler |
-| `scheduleJobs`, `loops` | Process-group data faces registered shared and provided at their `host_key`. Native `ScheduleJobs` and `Loops` are bindings to the same owner operations, provided under their type keys. The native Session part declares them with `names.key()` and calls them directly. Wire projection happens only at the bridge boundary. `loops` serves `start`, `next`, `list` and `stop`; the delivery pass, recovery and `settle_delivering` stay internal (§12.6) |
+| `scheduleJobs`, `loops` | Process-group data faces registered shared and provided at their `host_key`. Native `ScheduleJobs` and `Loops` are bindings to the same owner operations, provided under their type keys. The native Session part declares them with `names.key()` and calls them directly. Wire projection happens only at the bridge boundary. `loops` serves `start`, `update`, `list` and `stop`; the delivery pass, recovery and `settle_delivering` stay internal (§12.6) |
 | `settings`, `pluginFiles` | Typed App Server services (`SettingsService`, `PluginFiles`) keyed with `names.key()`; the crate depends on `dim-app-server`, which `xtask check` allows |
 | `sessions` | The shared host-dispatch name, called with its JSON envelope; its native request types are private to App Server |
-| Process storage | The typed `PluginFiles` service of App Server ([trusted plugin storage](../../../crates/dim-app-server/README.md#trusted-plugin-storage)). The host writes the `{version: 1, text}` envelope; Scheduler supplies the inner v1 text, the same bytes the TypeScript version wrote. |
-| Timer, delivery writes and the stop timer | Owned by the process part: the timer, delivery tasks and retention run in its task tracker and start after its methods and services are registered and the process is published (§9 R1). On unload (`ctx.cancellation_token()`), new work stops, waits end, and cleanup joins the tracker before the storage scope closes; an admitted `sessions` call settles first. A record still `delivering` is left in the file for the next generation's recovery. The Session tools return the unloading results of §1.3. A `schedule` call cancelled before handover returns `schedule: cancelled before handover`. |
-| Policy text | `install_with(builder, SchedulerTexts {description})`; `install` uses the built-in text. The description is protocol only, so no evaluation member is carried and no validation is needed. |
+| Process storage | The typed `PluginFiles` service of App Server ([trusted plugin storage](../../../crates/dim-app-server/README.md#trusted-plugin-storage)). The host writes the `{version: 1, text}` envelope; Scheduler writes delivery history as inner v1 (A.7) and migrates the bounded loop store to inner v2 (§12.1). |
+| Timer, delivery writes and the stop timer | Owned by the process part: the timer, delivery tasks and retention run in its task tracker and start after its methods and services are registered and the process is published (§9 R1). On unload (`ctx.cancellation_token()`), new work stops, waits end, and cleanup joins the tracker before the storage scope closes; an admitted `sessions` call settles first. A record still `delivering` is left in the file for the next generation's recovery. The Session tools return the unloading results of §1.3. Cancellation before owner handover leaves storage unchanged. An accepted write runs under the process task tracker through its transaction and follow-up work. |
+| Policy text | `install_with(builder, SchedulerTexts {description})`; `install` uses the built-in text. The description applies to `loop`. Model-guidance evaluation follows §5.1. |
 | Guide entry | The Session part keys `GuideEntries` and registers the §5.2 entry, session-scoped, order 110 |
 | Optional row | `AgentBuilder::optional_plugin`: the host does not wait for the row, so missing dependencies or an unreadable delivery store fail only Scheduler (Appendix D item 14) |
 | Cron and time zones | `croner` and `chrono-tz`, checked by `deny.toml`. Scheduler skips an occurrence whose wall time falls in a DST gap and fires a repeated fall-back time once, at its earlier instant |
 | Clock and waits | One crate-local `Clock` trait (`src/clock.rs`) owns every instant the process part reads and every wait it crosses: `now()` and `wait_until(until, stop)`. `SystemClock` is the production seat: the product `install` path reads the system time and waits in real time. A test seats `ManualClock`, which reads real time plus an offset `advance` adds, so a flow that never advances runs in real time and a flow that advances moves only this Scheduler's deadlines. Behind feature `testing`. |
-| Tests | Public flows through the management methods, the `schedule` and `loop` tools and the CLI wire tests, with a scripted model that can hold a turn; private helper unit tests are not added (AGENTS.md Testing) |
+| Tests | Public flows through the management methods, the `loop` tool and the CLI wire tests, with a scripted model that can hold a turn; private helper unit tests are not added (AGENTS.md Testing) |

@@ -100,7 +100,51 @@ impl ToolCallPublication {
     }
 }
 
-pub trait ToolHandler: Send + Sync + 'static {
+/// A handler resolving independently authorizable operations from its own records.
+/// Preparation is read-only. The continuation captures the resolved records and
+/// targets, and must check their scope again as part of each mutation.
+pub trait PolicyToolHandler: Send + Sync + 'static {
+    fn prepare(
+        &self,
+        call: ToolCall,
+        context: ToolExecutionContext,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, PreparedToolCall>;
+}
+
+pub type ExecutePolicyTool =
+    Box<dyn FnOnce(Vec<String>, CancellationToken) -> HostFuture<'static, ToolResult> + Send>;
+
+pub struct PreparedToolCall {
+    /// One call per owner, including the resolved target shown at approval.
+    /// A single operation names one owner; a combined read may name several.
+    pub calls: Vec<ApprovalCallData>,
+    /// Receives the nonempty subset actually admitted, in preparation order.
+    pub execute: ExecutePolicyTool,
+}
+
+pub(crate) struct PolicyTool {
+    pub names: Vec<String>,
+    pub handler: Arc<dyn PolicyToolHandler>,
+    pub generation: CancellationToken,
+}
+
+impl ToolHandler for PolicyTool {
+    fn execute(
+        &self,
+        _: ToolCall,
+        _: ToolExecutionContext,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ToolResult> {
+        Box::pin(async {
+            Err(HostError::failed(
+                "tool requires operation-specific admission",
+            ))
+        })
+    }
+}
+
+pub trait ToolHandler: std::any::Any + Send + Sync {
     /// Resolve a filesystem write's target without effects before admission.
     fn resolve_write(&self, call: ToolCall, _: CancellationToken) -> HostFuture<'_, ToolCall> {
         Box::pin(async move { Ok(call) })
@@ -180,6 +224,19 @@ pub trait ToolClaim: Send + Sync {
 pub struct ToolContribution {
     pub definition: ToolDefinition,
     pub handler: Arc<dyn ToolHandler>,
+}
+
+impl ToolContribution {
+    pub(crate) fn policy(&self) -> Option<&PolicyTool> {
+        (self.handler.as_ref() as &dyn std::any::Any).downcast_ref()
+    }
+
+    fn policy_names(&self) -> &[String] {
+        match self.policy() {
+            Some(policy) => &policy.names,
+            None => std::slice::from_ref(&self.definition.name),
+        }
+    }
 }
 
 /// After replacing its sets, a provider emits `ToolProviderChanged` under
@@ -347,14 +404,72 @@ impl ToolRegistry {
     /// still admits each call. The name must follow the tool name grammar,
     /// and neither a host tool nor another registration may have it.
     pub fn register(&self, ctx: &Ctx, tool: ToolContribution) -> Result<(), Error> {
-        let name = tool.definition.name.clone();
-        if !valid_tool_name(&name) {
-            return Err(invalid(format!("invalid tool name {name}")));
+        if tool.policy().is_some() {
+            return Err(invalid(
+                "a policy tool belongs to its registering contribution".into(),
+            ));
         }
-        if self.is_host(&name) {
-            return Err(invalid(format!("tool {name} is a host tool")));
+        self.register_tool(ctx, tool)
+    }
+
+    /// Registers one visible tool and reserves its additional permission names in
+    /// the same namespace. Only this registration can select those names, and no
+    /// additional model declaration is created.
+    pub fn register_policy_tool(
+        &self,
+        ctx: &Ctx,
+        definition: ToolDefinition,
+        additional_names: &[&str],
+        handler: Arc<dyn PolicyToolHandler>,
+    ) -> Result<(), Error> {
+        let names = std::iter::once(definition.name.clone())
+            .chain(additional_names.iter().map(|name| (*name).to_owned()))
+            .collect();
+        self.register_tool(
+            ctx,
+            ToolContribution {
+                definition,
+                handler: Arc::new(PolicyTool {
+                    names,
+                    handler,
+                    generation: ctx.cancellation_token(),
+                }),
+            },
+        )
+    }
+
+    fn register_tool(&self, ctx: &Ctx, tool: ToolContribution) -> Result<(), Error> {
+        // Registration and source adoption share this lock. A name cannot be
+        // acquired between checking it and publishing its owner.
+        let sources = self.sources.lock().unwrap();
+        let registered = self.tools.all();
+        let mut names = HashSet::new();
+        for name in tool.policy_names() {
+            if !valid_tool_name(name) {
+                return Err(invalid(format!("invalid tool name {name}")));
+            }
+            if self.is_host(name) {
+                return Err(invalid(format!("tool {name} is a host tool")));
+            }
+            if !names.insert(name)
+                || registered
+                    .iter()
+                    .any(|row| row.value.policy_names().contains(name))
+            {
+                return Err(invalid(format!("{name} is registered already")));
+            }
+            if tool.policy().is_some()
+                && sources.current.values().any(|set| {
+                    !is_contributed(&set.key)
+                        && set.tools.iter().any(|other| other.definition.name == *name)
+                })
+            {
+                return Err(invalid(format!("tool {name} belongs to another source")));
+            }
         }
-        self.tools.register(ctx, name, Arc::new(tool)).map(|_| ())
+        self.tools
+            .register(ctx, tool.definition.name.clone(), Arc::new(tool))
+            .map(|_| ())
     }
     /// Registers a dynamic tool source under `name` on behalf of the part
     /// that owns `ctx`, until that part unloads. Its keys are `<name>` or
@@ -596,12 +711,6 @@ impl ToolRegistry {
     /// source held is retried once that name is free.
     fn refresh(&self) {
         let _serial = self.refreshing.lock().unwrap();
-        let registered: HashSet<String> = self
-            .tools
-            .all()
-            .iter()
-            .map(|registration| registration.name.clone())
-            .collect();
         let providers = self.providers.all();
         let offered: Vec<(&str, BTreeMap<String, Arc<ToolSourceSet>>)> =
             std::iter::once((CONTRIBUTED, self.contributed_sets()))
@@ -616,6 +725,12 @@ impl ToolRegistry {
                 })
                 .collect();
         let mut sources = self.sources.lock().unwrap();
+        let registered: HashSet<String> = self
+            .tools
+            .all()
+            .iter()
+            .flat_map(|row| row.value.policy_names().iter().cloned())
+            .collect();
         let mut statuses = self.state.borrow().clone();
         let withdrawn: Vec<String> = sources
             .current
@@ -719,6 +834,11 @@ impl ToolRegistry {
         let mut names = HashSet::new();
         for tool in &set.tools {
             let tool_name = &tool.definition.name;
+            if tool.policy().is_some() && !is_contributed(&set.key) {
+                return Err(format!(
+                    "policy tool {tool_name} belongs to its registering contribution"
+                ));
+            }
             if !valid_tool_name(tool_name) {
                 return Err(format!("invalid tool name {tool_name}"));
             }
@@ -854,6 +974,9 @@ impl ToolHandler for HostTool {
     }
 }
 
+pub(crate) const UNLOADING_BEFORE_CALL: &str = "tool provider generation is unloading; this call was not made. The tool is offered again once its provider is active; a later request uses the current provider.";
+pub(crate) const UNLOADING_AFTER_CALL: &str = "tool provider generation is unloading; this call may already have taken effect. Check the operation's state before repeating it with the current provider.";
+
 /// A tool of another language: `execute` is the function its row
 /// registered, and `generation` that row's generation. Once the row starts
 /// unloading, a call is not made, and a call in flight is cut short, as it
@@ -877,9 +1000,7 @@ impl ToolHandler for ForeignTool {
     ) -> HostFuture<'_, ToolResult> {
         Box::pin(async move {
             if self.generation.is_cancelled() {
-                return Err(HostError::failed(
-                    "tool provider generation is unloading; this call was not made. The tool is offered again once its provider is active; a later request uses the current provider.",
-                ));
+                return Err(HostError::failed(UNLOADING_BEFORE_CALL));
             }
             let cancel = cancel.child_token();
             let _finish = cancel.clone().drop_guard();
@@ -904,7 +1025,7 @@ impl ToolHandler for ForeignTool {
             };
             let result = tokio::select! {
                 biased;
-                _ = self.generation.cancelled() => return Err(HostError::failed("tool provider generation is unloading; this call may already have taken effect. Check the operation's state before repeating it with the current provider.")),
+                _ = self.generation.cancelled() => return Err(HostError::failed(UNLOADING_AFTER_CALL)),
                 result = reply => result,
             }
             .map_err(|error| HostError::failed(error.to_string()))?;

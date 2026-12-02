@@ -570,16 +570,13 @@ fn acp_loop_commands_keep_native_ids_and_require_an_unambiguous_branch_target() 
         wire.reply(&list, json!({"loops":[]}));
         let mut records = Vec::new();
         for (id, prompt, interval) in [
-            ("self-paced", "检查 deployment", None),
-            ("fixed", "check again", Some(300)),
+            ("default", "检查 deployment", 600),
+            ("fixed", "check again", 61),
         ] {
             let start = wire.read("session.loop.start");
             assert_eq!(start["params"]["branchId"], "main");
             assert_eq!(start["params"]["prompt"], prompt);
-            assert_eq!(
-                start["params"].get("everySeconds"),
-                interval.map(|value| json!(value)).as_ref()
-            );
+            assert_eq!(start["params"]["everySeconds"], interval);
             let record = json!({"loopId":id,"branchId":"main","state":"running","round":1,"nextAt":null,"lastRoundAt":null,"expiresAt":"2026-11-18T00:00:00Z","stoppedReason":null,"settledAt":null});
             records.push(record.clone());
             if id == "fixed" {
@@ -608,7 +605,7 @@ fn acp_loop_commands_keep_native_ids_and_require_an_unambiguous_branch_target() 
         let list = wire.read("session.loop.list");
         wire.reply(&list, json!({"loops":records}));
         let stop = wire.read("session.loop.stop");
-        assert_eq!(stop["params"]["loopId"], "self-paced");
+        assert_eq!(stop["params"]["loopId"], "default");
         records[0]["state"] = json!("stopped");
         wire.reply(&stop, json!({"loop":records[0]}));
         let list = wire.read("session.loop.list");
@@ -638,12 +635,12 @@ fn acp_loop_commands_keep_native_ids_and_require_an_unambiguous_branch_target() 
     let empty = peer.command(30, "session", "/loop stop");
     assert!(
         peer.command(3, "session", "/loop 检查 deployment")
-            .contains("self-paced started")
+            .contains("default started on main (first round due now, then every 10 minutes)")
     );
     peer.send(
         4,
         "session/prompt",
-        json!({"sessionId":"session","prompt":[{"type":"text","text":"/loop 5m check again"}]}),
+        json!({"sessionId":"session","prompt":[{"type":"text","text":"/loop 61s check again"}]}),
     );
     waiting.recv_timeout(PATIENCE).unwrap();
     writeln!(
@@ -662,18 +659,18 @@ fn acp_loop_commands_keep_native_ids_and_require_an_unambiguous_branch_target() 
     release.send(()).unwrap();
     assert_eq!(peer.response(4)["result"]["stopReason"], "cancelled");
     assert!(
-        peer.updates
-            .iter()
-            .any(|frame| frame["params"]["update"]["content"]["text"]
+        peer.updates.iter().any(|frame| {
+            frame["params"]["update"]["content"]["text"]
                 .as_str()
-                .is_some_and(
-                    |text| text.contains("fixed started") && text.contains("every 300 seconds")
-                )),
+                .is_some_and(|text| {
+                    text.contains("fixed started") && text.contains("every 2 minutes")
+                })
+        }),
         "cancellation drains the accepted command without pretending the loop was undone"
     );
     let ambiguous = peer.command(5, "session", "/loop stop");
     assert!(ambiguous.contains("choose /loop stop ID"));
-    assert!(ambiguous.contains("self-paced") && ambiguous.contains("fixed"));
+    assert!(ambiguous.contains("default") && ambiguous.contains("fixed"));
     assert!(
         peer.command(6, "session", "/loop stop other-branch-id")
             .contains("not on main")
@@ -685,7 +682,7 @@ fn acp_loop_commands_keep_native_ids_and_require_an_unambiguous_branch_target() 
     );
     assert!(
         peer.command(9, "session", "/loop stop")
-            .contains("self-paced stopped")
+            .contains("default stopped")
     );
     let no_live = peer.command(10, "session", "/loop stop");
     assert!(

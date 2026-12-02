@@ -295,7 +295,7 @@ async fn loops(
             .await?;
         return Ok(
             if stopped.settled == Some(false)
-                && !matches!(stopped.r#loop.state.as_str(), "stopped" | "expired")
+                && matches!(stopped.r#loop.state.as_str(), "running" | "waiting")
             {
                 format!(
                     "Loop {target} stop requested; an accepted round is still settling. Use /loop to inspect it."
@@ -314,22 +314,19 @@ async fn loops(
                 .checked_mul(scale)
         })
         .filter(|seconds| *seconds > 0 && !rest.is_empty());
-    let mut params =
-        json!({"sessionId":id,"branchId":branch,"prompt":if seconds.is_some() {rest} else {words}});
-    if let Some(seconds) = seconds {
-        params["everySeconds"] = json!(seconds);
-    }
+    let prompt = if seconds.is_some() { rest } else { words };
+    let every_seconds = seconds.unwrap_or(600);
+    let params = dim_client::wire::loop_start(id, branch, prompt, every_seconds);
     #[derive(Deserialize)]
     struct Started {
         r#loop: Loop,
     }
     let started: Started = rpc.typed("session.loop.start", params).await?;
+    let minutes = every_seconds.div_ceil(60);
+    let unit = if minutes == 1 { "minute" } else { "minutes" };
     Ok(format!(
-        "Loop {} started on main ({}).",
+        "Loop {} started on main (first round due now, then every {minutes} {unit}).",
         started.r#loop.loop_id,
-        seconds
-            .map(|seconds| format!("every {seconds} seconds"))
-            .unwrap_or_else(|| "self-paced".into())
     ))
 }
 

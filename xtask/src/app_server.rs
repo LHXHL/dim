@@ -69,7 +69,7 @@ pub struct Overrides {
     /// The `events` tool's description in place of the shipped one (EventHub
     /// design A.4).
     pub eventhub_tool: Option<Arc<str>>,
-    /// The `schedule` tool's description in place of the shipped one
+    /// The `loop` tool's description in place of the shipped one
     /// (Scheduler design §5.1).
     pub scheduler_description: Option<Arc<str>>,
 }
@@ -310,7 +310,7 @@ pub async fn serve_home(
     dim_app_server::collaboration::install(&mut builder);
     dim_agent_questions::install(&mut builder);
     // The product installs Scheduler (`crates/dimcode/src/main.rs`), so the
-    // served profile installs it too; its `schedule` description comes from
+    // served profile installs it too; its `loop` description comes from
     // the factory configuration the product leaves at the shipped text
     // (Scheduler design §5.1).
     let mut scheduler = dim_agent_scheduler::SchedulerTexts::default();

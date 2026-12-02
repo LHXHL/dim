@@ -1,10 +1,13 @@
 pub mod read;
 
 use crate::{
-    approval::{AdmitCall, Approval},
+    approval::{Admission, AdmitCall, Approval},
     host::*,
     tool_binding::ToolBinding,
-    tool_registry::{ToolCallPublication, ToolClaim, ToolConcurrency, ToolContribution},
+    tool_registry::{
+        ExecutePolicyTool, ToolCallPublication, ToolClaim, ToolConcurrency, ToolContribution,
+        UNLOADING_AFTER_CALL, UNLOADING_BEFORE_CALL,
+    },
 };
 use dim_agent_runtime::{
     AgentError, BranchLifecycle, CAPABILITY_RELOADING, Dispatcher, Names, QueryComparison,
@@ -680,10 +683,18 @@ impl DynPlugin for ToolExecutorPlugin {
 
 /// What admission produced for one call: the handler it will run and the call
 /// Approval admitted.
-struct Admitted {
-    tool: Arc<ToolContribution>,
-    claim: Option<Box<dyn ToolClaim>>,
-    call: ToolCall,
+enum Admitted {
+    Tool {
+        tool: Arc<ToolContribution>,
+        claim: Option<Box<dyn ToolClaim>>,
+        call: ToolCall,
+    },
+    Owners {
+        tool: Arc<ToolContribution>,
+        approval: Arc<Approval>,
+        granted: Vec<(ApprovalCallData, bool)>,
+        execute: ExecutePolicyTool,
+    },
 }
 
 /// Admits one call through Approval. It starts the moment the batch starts
@@ -691,7 +702,7 @@ struct Admitted {
 /// questions appear together and one call never waits for a sibling's.
 async fn admit(
     binding: &ToolBinding,
-    approval: &Approval,
+    approval: &Arc<Approval>,
     call: ToolCall,
     context: &ToolExecutionContext,
     cancel: CancellationToken,
@@ -705,6 +716,67 @@ async fn admit(
         // An unknown tool is denied here, without an approval question.
         Err(message) => return Err(HostError::failed(message)),
     };
+    let source = |call: &ToolCall| BranchSource::Tool {
+        turn_id: context.turn_id.clone(),
+        request_id: context.request_id.clone(),
+        call_id: call.id.clone(),
+    };
+    if let Some(policy) = tool.policy() {
+        let source = source(&call);
+        let cancel = cancel.child_token();
+        let _finish = cancel.clone().drop_guard();
+        let prepare = async {
+            let prepared = policy
+                .handler
+                .prepare(call, context.clone(), cancel.clone())
+                .await?;
+            let mut names = std::collections::HashSet::new();
+            if prepared.calls.is_empty()
+                || prepared
+                    .calls
+                    .iter()
+                    .any(|call| !policy.names.contains(&call.name) || !names.insert(&call.name))
+            {
+                return Err(HostError::failed(
+                    "tool requested an unregistered or duplicate permission identity",
+                ));
+            }
+            let admissions = prepared.calls.into_iter().map(|call| async {
+                let admitted = approval
+                    .admit_owner(
+                        AdmitCall {
+                            source: source.clone(),
+                            call: call.clone(),
+                        },
+                        tool.definition.risk.clone(),
+                        cancelled_fn(&cancel),
+                    )
+                    .await?;
+                Ok::<_, HostError>((call, admitted))
+            });
+            let mut granted = Vec::new();
+            let mut denial = None;
+            for (call, verdict) in futures_util::future::try_join_all(admissions).await? {
+                match verdict {
+                    Admission::Allowed { approved } => granted.push((call, approved)),
+                    Admission::Denied { reason } => {
+                        denial.get_or_insert(reason);
+                    }
+                }
+            }
+            if granted.is_empty() {
+                return Err(HostError::failed(denial.expect("every owner refused")));
+            }
+            Ok((granted, prepared.execute))
+        };
+        let (granted, execute) = before_dispatch(&policy.generation, &cancel, prepare).await?;
+        return Ok(Admitted::Owners {
+            tool,
+            approval: approval.clone(),
+            granted,
+            execute,
+        });
+    }
     let claim = binding.take_claim(&context.request_id, &call.id);
     let risk = tool.handler.risk(&call).or(tool.definition.risk.as_deref());
     let call = if risk == Some("write_filesystem") {
@@ -715,11 +787,7 @@ async fn admit(
     approval
         .admit(
             AdmitCall {
-                source: BranchSource::Tool {
-                    turn_id: context.turn_id.clone(),
-                    request_id: context.request_id.clone(),
-                    call_id: call.id.clone(),
-                },
+                source: source(&call),
                 call: ApprovalCallData {
                     name: call.name.clone(),
                     input: call.input.clone(),
@@ -729,7 +797,7 @@ async fn admit(
             cancel.clone(),
         )
         .await?;
-    Ok(Admitted { tool, claim, call })
+    Ok(Admitted::Tool { tool, claim, call })
 }
 
 /// Runs an admitted call through its handler.
@@ -739,15 +807,92 @@ async fn run(
     cancel: CancellationToken,
     publication: Option<ToolCallPublication>,
 ) -> Result<ToolResult, HostError> {
-    match admitted.claim {
-        Some(claim) => claim.dispatch(admitted.call, context, cancel).await,
-        None => {
-            admitted
-                .tool
-                .handler
-                .execute_in_batch(admitted.call, context, cancel, publication)
+    match admitted {
+        Admitted::Tool {
+            claim: Some(claim),
+            call,
+            ..
+        } => claim.dispatch(call, context, cancel).await,
+        Admitted::Tool { tool, call, .. } => {
+            tool.handler
+                .execute_in_batch(call, context, cancel, publication)
                 .await
         }
+        Admitted::Owners {
+            tool,
+            approval,
+            granted,
+            execute,
+        } => {
+            let policy = tool.policy().expect("prepared policy tool");
+            let recheck = async {
+                let mut names = Vec::new();
+                let mut denial = None;
+                for (call, approved) in granted {
+                    let name = call.name.clone();
+                    match approval
+                        .recheck_owner(
+                            call,
+                            tool.definition.risk.clone(),
+                            approved,
+                            cancelled_fn(&cancel),
+                        )
+                        .await?
+                    {
+                        Some(reason) => {
+                            denial.get_or_insert(reason);
+                        }
+                        None => names.push(name),
+                    }
+                }
+                if names.is_empty() {
+                    return Err(HostError::failed(denial.expect("every grant was refused")));
+                }
+                Ok(names)
+            };
+            let names = before_dispatch(&policy.generation, &cancel, recheck).await?;
+            let executing = cancel.child_token();
+            let mut result = execute(names, executing.clone());
+            tokio::select! {
+                biased;
+                _ = policy.generation.cancelled() => {
+                    // The owner may already have handed off a write. Signal it
+                    // and let it finish cleanup before settling this call.
+                    executing.cancel();
+                    let _ = result.await;
+                    Err(HostError::failed(UNLOADING_AFTER_CALL))
+                }
+                result = &mut result => result,
+            }
+        }
+    }
+}
+
+/// The cancellation callback used on the branch Approval data face.
+fn cancelled_fn(token: &CancellationToken) -> CancelledFn {
+    let token = token.clone();
+    Arc::new(move || token.clone().cancelled_owned().map(Ok).boxed())
+}
+
+/// Read-only preparation, approvals and policy rechecks retire with either
+/// the batch or the exact provider generation pinned by the request.
+async fn before_dispatch<T>(
+    generation: &CancellationToken,
+    cancel: &CancellationToken,
+    work: impl Future<Output = Result<T, HostError>>,
+) -> Result<T, HostError> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {},
+        _ = generation.cancelled() => {},
+        result = work => {
+            if !cancel.is_cancelled() && !generation.is_cancelled() { return result; }
+        }
+    }
+    if cancel.is_cancelled() {
+        Err(HostError::Cancelled("Tool execution cancelled".into()))
+    } else {
+        Err(HostError::failed(UNLOADING_BEFORE_CALL))
     }
 }
 

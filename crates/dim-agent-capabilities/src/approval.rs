@@ -9,7 +9,7 @@
 //! policy settlement registers removal with its terminal. A removed request is
 //! not replayed.
 use crate::{
-    host::HostError,
+    host::{CancelledFn, HostError, call_until_cancelled},
     permission::{Decision, Permission, PermissionState},
     session_broadcast::AttentionSource,
 };
@@ -34,6 +34,17 @@ use tokio_util::sync::CancellationToken;
 
 const CANCELLED: &str = "Tool execution cancelled";
 
+/// A refusal can omit one owner of a combined read. An admission failure or
+/// cancellation always ends the whole call.
+#[derive(Debug, serde::Serialize)]
+#[serde(tag = "decision", rename_all = "lowercase")]
+pub enum Admission {
+    Allowed { approved: bool },
+    Denied { reason: String },
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AdmitCall {
     pub source: BranchSource,
     pub call: ApprovalCallData,
@@ -130,6 +141,36 @@ impl Approval {
         risk: Option<&str>,
         cancel: CancellationToken,
     ) -> Result<(), HostError> {
+        match self.resolve_admission(call, risk, cancel).await? {
+            Admission::Allowed { .. } => Ok(()),
+            Admission::Denied { reason } => Err(HostError::failed(reason)),
+        }
+    }
+
+    /// Admits one resolved owner operation, preserving the distinction between
+    /// a refusal and an interrupted or failed admission.
+    pub async fn admit_owner(
+        &self,
+        call: AdmitCall,
+        risk: Option<String>,
+        cancelled: CancelledFn,
+    ) -> Result<Admission, HostError> {
+        let cancel = CancellationToken::new();
+        let _dropped = cancel.clone().drop_guard();
+        call_until_cancelled(
+            cancelled,
+            cancel.clone(),
+            self.resolve_admission(call, risk.as_deref(), cancel),
+        )
+        .await
+    }
+
+    async fn resolve_admission(
+        &self,
+        call: AdmitCall,
+        risk: Option<&str>,
+        cancel: CancellationToken,
+    ) -> Result<Admission, HostError> {
         let mut policies = self.policy.subscribe();
         let mut dispatched = self.dispatcher.watch();
         let admission = self
@@ -140,8 +181,12 @@ impl Approval {
             Decision::Allow if cancel.is_cancelled() => {
                 return Err(HostError::Cancelled(CANCELLED.into()));
             }
-            Decision::Allow => return Ok(()),
-            Decision::Deny { reason } => return Err(HostError::failed(reason)),
+            Decision::Allow => {
+                return Ok(Admission::Allowed {
+                    approved: admission.advisor_allowed,
+                });
+            }
+            Decision::Deny { reason } => return Ok(Admission::Denied { reason }),
             Decision::Ask { reason } => reason,
         };
         if cancel.is_cancelled() {
@@ -251,12 +296,13 @@ impl Approval {
                     let (through, decision) = decision?;
                     let result = match decision {
                         _ if cancel.is_cancelled() => Err(HostError::Cancelled(CANCELLED.into())),
-                        Decision::Allow if !admission.advisor_approval => Ok(()),
+                        Decision::Allow if !admission.advisor_approval => Ok(Admission::Allowed { approved: false }),
                         Decision::Allow | Decision::Ask { .. } => continue,
-                        Decision::Deny { reason } => Err(HostError::failed(reason)),
+                        Decision::Deny { reason } => Ok(Admission::Denied { reason }),
                     };
                     let reason = match &result {
-                        Ok(()) => "Approval no longer required by the permission policy".into(),
+                        Ok(Admission::Allowed { .. }) => "Approval no longer required by the permission policy".into(),
+                        Ok(Admission::Denied { reason }) => reason.clone(),
                         Err(error) => error.to_string(),
                     };
                     let mut deferred = false;
@@ -316,11 +362,11 @@ impl Approval {
                             }
                         }
                     }
-                    if result.is_ok()
+                    if matches!(result, Ok(Admission::Allowed { .. }))
                         && let Decision::Deny { reason } | Decision::Ask { reason } =
                             self.permission.decide(&checked, risk, &cancel).await?
                     {
-                        return Err(HostError::failed(reason));
+                        return Ok(Admission::Denied { reason });
                     }
                     if cancel.is_cancelled() {
                         return Err(HostError::Cancelled(CANCELLED.into()));
@@ -333,20 +379,20 @@ impl Approval {
         match decision {
             Err(_) => Err(HostError::Cancelled(CAPABILITY_RELOADING.into())),
             Ok(None) => Err(HostError::Cancelled(CANCELLED.into())),
-            Ok(Some(ApprovalDecision::Deny)) => {
-                Err(HostError::failed("Tool execution denied by user"))
-            }
+            Ok(Some(ApprovalDecision::Deny)) => Ok(Admission::Denied {
+                reason: "Tool execution denied by user".into(),
+            }),
             Ok(Some(ApprovalDecision::Allow)) => {
                 match self.permission.decide(&checked, risk, &cancel).await {
                     Ok(Decision::Deny { reason }) => {
                         self.cancelled(approval_id, &reason);
-                        Err(HostError::failed(reason))
+                        Ok(Admission::Denied { reason })
                     }
                     Ok(_) if cancel.is_cancelled() => {
                         self.cancelled(approval_id, CANCELLED);
                         Err(HostError::Cancelled(CANCELLED.into()))
                     }
-                    Ok(_) => Ok(()),
+                    Ok(_) => Ok(Admission::Allowed { approved: true }),
                     Err(error) => {
                         self.cancelled(approval_id, CANCELLED);
                         Err(error)
@@ -355,6 +401,22 @@ impl Approval {
             }
         }
     }
+    /// Recheck a prepared operation immediately before its execution step. Its
+    /// sibling owners or an earlier batch step may have waited for approval.
+    pub async fn recheck_owner(
+        &self,
+        call: ApprovalCallData,
+        risk: Option<String>,
+        approved: bool,
+        cancelled: CancelledFn,
+    ) -> Result<Option<String>, HostError> {
+        match self.permission.check(call, risk, cancelled).await? {
+            Decision::Deny { reason } => Ok(Some(reason)),
+            Decision::Ask { reason } if !approved => Ok(Some(reason)),
+            _ => Ok(None),
+        }
+    }
+
     /// `Ok` means the decision was dispatched and accepted, not that the tool
     /// started.
     #[service(skip)]

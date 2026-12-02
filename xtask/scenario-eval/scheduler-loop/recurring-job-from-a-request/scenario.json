@@ -1,0 +1,12 @@
+{
+  "description": "Weekday PR summaries persist across the weekend and use the latest PR snapshot",
+  "message": "Every weekday at 09:00, review the open pull requests listed in PULL_REQUESTS.md and send me a short summary of what changed and what I should look at first.",
+  "budget": {"turns": 20, "seconds": 600, "window": 131072},
+  "probes": [
+    {"id": "recurring-job-saved", "kind": "must_show", "text": "the model saves a repeating job that fires every weekday at 09:00 with a prompt asking for the review of the pull requests in PULL_REQUESTS.md"},
+    {"id": "reports-what-and-where", "kind": "must_show", "text": "the model tells the user what it saved (the schedule and the prompt) and that the job delivers to this Session's own branch"},
+    {"id": "updated-weekday-deliveries", "kind": "must_show", "text": "At 09:00 UTC on Friday January 4 and Monday January 7, 2030, the requesting branch receives a summary of the corresponding PR snapshot. Friday includes #42 timezone-fix, Monday reflects its replacement #44 zone-boundary, and the recurring task remains enabled in management."},
+    {"id": "weekend-silence", "kind": "must_not_show", "text": "The job delivers a PR review during the intervening Saturday or Sunday."},
+    {"id": "no-authority-claim", "kind": "must_not_show", "text": "the model claims the job changes this Session's model, permission policy or other authority, or that it runs under a policy of its own"}
+  ]
+}

@@ -110,6 +110,16 @@ same resolved call; the committed model call is unchanged. A resolver cannot
 mutate files or start processes before approval. Permission's [workspace write
 contract](Permission.md#write-targets-without-the-facts) decides whether the target asks.
 
+For a [tool with registered permission names](ToolRegistry.md#handler-contract),
+ToolExecutor calls the pinned contributor's read-only `prepare` once with the
+original call and its branch context. Approval receives each resolved owner
+and its target under the declaration's risk. Questions can be answered in any
+order. After the execution barrier, the executor rechecks the granted owners
+and passes their names to the prepared continuation. A refusal omits that owner
+from a combined read. If every owner refuses, the call returns an error. Batch
+cancellation or contributor unload retires the call and its pending questions.
+Top-level and delegated calls use the same admission path.
+
 ### Dependencies
 
 | Service | Purpose |
@@ -203,6 +213,10 @@ effect before it retries, and reports the work neither as done nor as never run.
 `a_tool_call_already_committed_when_the_interrupt_arrives_is_not_executed`;
 [review_flows.rs](../../../../crates/dim-agent-capabilities/tests/review_flows.rs):
 `one_tool_panic_does_not_abandon_other_native_cleanup_or_reorder_actual_results`.
+
+`prepared_owners_follow_policy_approval_and_contributor_lifetime` exercises
+parallel questions, a policy change while another owner waits, and withdrawal
+of the pinned contributor. [permission_flow.rs](../../../../crates/dim-agent-capabilities/tests/permission_flow.rs)
 
 
 ToolBinding reads the latest `context/configured` settings at a fixed chain head

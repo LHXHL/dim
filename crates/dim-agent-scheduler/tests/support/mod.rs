@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 #[derive(Default)]
 pub struct Script {
     batches: Mutex<VecDeque<Vec<ToolCall>>>,
-    requests: Mutex<Vec<Arc<ModelRequest>>>,
+    pub requests: Mutex<Vec<Arc<ModelRequest>>>,
     held: Mutex<Option<String>>,
     release: tokio::sync::Notify,
 }
@@ -233,7 +233,7 @@ pub async fn connect(server: &RunningServer) -> Client {
 pub fn call(id: &str, input: Value) -> ToolCall {
     ToolCall {
         id: id.into(),
-        name: "schedule".into(),
+        name: "loop".into(),
         input: input.as_object().unwrap().clone(),
     }
 }
@@ -248,12 +248,12 @@ pub async fn wait_for(description: &str, mut check: impl FnMut() -> bool) {
     .unwrap_or_else(|_| panic!("timed out waiting for {description}"));
 }
 
-/// An interactive leader Session that may call `schedule`.
+/// A Session with the unified `loop` tool mounted.
 pub async fn create_session(client: &mut Client, home: &Path, interactive: bool) -> String {
-    create_session_with(client, home, &["schedule"], interactive).await
+    create_session_with(client, home, &["loop"], interactive).await
 }
 
-/// A Session that may call `schedule` and the named tools.
+/// A Session with the named tools mounted.
 pub async fn create_session_with(
     client: &mut Client,
     home: &Path,
@@ -321,6 +321,17 @@ pub async fn settled(client: &mut Client, job_id: &str, run_id: &str) -> Value {
         run["state"] != json!("delivering")
     })
     .await
+}
+
+pub fn stored_job_document(home: &Path) -> (i64, String) {
+    rusqlite::Connection::open(home.join("dimcode.sqlite"))
+        .unwrap()
+        .query_row(
+            "SELECT version, document FROM settings_documents WHERE source = 'user/schedule'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
 }
 
 pub fn stored_runs(home: &Path) -> Vec<Value> {

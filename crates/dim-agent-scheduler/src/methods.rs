@@ -27,7 +27,7 @@ use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis_bridge::session::{
     Error as BridgeError, HostDispatch, Reference, Reply, Value as BridgeValue, host_key,
 };
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{collections::HashSet, sync::Arc};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -125,7 +125,7 @@ impl DynPlugin for SchedulerPlugin {
                 pruning: tokio::sync::Mutex::new(()),
                 settling: tokio::sync::Mutex::new(()),
                 loops: tokio::sync::Mutex::new(()),
-                live_loops: std::sync::atomic::AtomicBool::new(false),
+                loop_pass_after: std::sync::atomic::AtomicI64::new(i64::MAX),
                 loop_lookup: std::sync::atomic::AtomicBool::new(false),
                 stop: ctx.cancellation_token(),
                 tasks: TaskTracker::new(),
@@ -212,12 +212,13 @@ impl DynPlugin for SchedulerPlugin {
                 }
             }
             // An invalid loop file fails the row and leaves its bytes unchanged.
-            // A daemon whose file holds no live loop takes no loop work.
-            let looped = crate::loops::read(&shared.files).await.map_err(|error| {
-                rutis::Error::from(rutis::host::ErrorKind::PluginFailed(
-                    format!("scheduler loops: {error}").into(),
-                ))
-            })?;
+            let looped = crate::loops::read(&shared.files, shared.now())
+                .await
+                .map_err(|error| {
+                    rutis::Error::from(rutis::host::ErrorKind::PluginFailed(
+                        format!("scheduler loops: {error}").into(),
+                    ))
+                })?;
             loops.note_live(&looped);
             // A delivery still in flight when the previous process stopped
             // keeps its record; only a launch record this design wrote has a
@@ -338,10 +339,8 @@ pub(crate) struct Shared {
     /// Serializes lookup passes over `delivering` records (A.6).
     pub(crate) settling: tokio::sync::Mutex<()>,
     /// Serializes every read-modify-write of the loop records and every
-    /// refresh of `live_loops`: the timer pass, recovery, `start` and `change`
-    /// for `next` and `stop` hold it for the whole operation, so they are one
-    /// serial order at the record level (design §12.3), and the flag can only
-    /// ever store a snapshot no later write has superseded.
+    /// refresh of `loop_pass_after`. Mutations, recovery and the timer pass
+    /// hold it until they publish the deadline for the committed snapshot.
     ///
     /// A holder may await only these external calls, and none of them takes
     /// this lock: `inputQueue.pending` reads the branch's InputQueue,
@@ -352,10 +351,9 @@ pub(crate) struct Shared {
     /// that can take this lock; a new external call under it joins this list
     /// first.
     pub(crate) loops: tokio::sync::Mutex<()>,
-    /// Whether any live loop exists. A daemon with none does no loop work, so
-    /// the pass takes no process hold and reads no file (design 12.2). Every
-    /// write under `loops` recomputes it.
-    pub(crate) live_loops: std::sync::atomic::AtomicBool,
+    /// Earliest time the pass has delivery or retention work. An empty file
+    /// needs no pass. Every write under `loops` recomputes the deadline.
+    pub(crate) loop_pass_after: std::sync::atomic::AtomicI64,
     /// Whether the last loop lookup pass left a round whose answer says the
     /// service is not ready yet. While it holds, the timer runs the pass again
     /// on its next tick instead of a minute later (§12.1).
@@ -378,6 +376,24 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
+    /// Registers before testing unload, so every accepted operation is in the
+    /// generation's drain even if cleanup starts just after this check.
+    pub(crate) async fn handover<T: Send + 'static>(
+        &self,
+        operation: impl Future<Output = Result<T, SchedulerError>> + Send + 'static,
+    ) -> Result<T, SchedulerError> {
+        let task = self.tasks.track_future(operation);
+        if self.stop.is_cancelled() {
+            return Err(SchedulerError::new(
+                "service_reloading",
+                "Scheduler is unloading",
+            ));
+        }
+        tokio::spawn(task)
+            .await
+            .map_err(|error| SchedulerError::new("service_unavailable", error.to_string()))?
+    }
+
     /// Starts owned background work, unless the owner is unloading.
     pub(crate) fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
         if !self.stop.is_cancelled() {
@@ -527,17 +543,12 @@ fn read_failure(error: SettingsError) -> SchedulerError {
     }
 }
 
-/// A settings write failure: a stale document is `schedule_conflict`, and a
-/// rejected document is the request's own error.
+/// Settings rereads the stored document before comparing revisions. A failure
+/// to decode that snapshot has the same scope as a read failure.
 fn write_failure(error: SettingsError) -> SchedulerError {
     match error {
         SettingsError::Conflict => SchedulerError::new("schedule_conflict", error.to_string()),
-        SettingsError::Invalid(_)
-        | SettingsError::Document(_)
-        | SettingsError::DocumentShape { .. } => {
-            SchedulerError::new("schedule_invalid", error.to_string())
-        }
-        error => SchedulerError::new("service_unavailable", error.to_string()),
+        error => read_failure(error),
     }
 }
 
@@ -581,7 +592,8 @@ async fn dispatch(
         }
         "schedule.delete" => {
             let input: DeleteParams = params(value)?;
-            Ok(delete(shared, input, cancel).await?)
+            delete(shared, &input.job_id, None, cancel).await?;
+            Ok(json!({ "job_id": input.job_id }))
         }
         "schedule.set_enabled" => {
             let input: SetEnabledParams = params(value)?;
@@ -766,12 +778,6 @@ async fn list(shared: &Shared, cancel: &CancellationToken) -> Result<Value, Sche
         .jobs
         .iter()
         .map(|job| {
-            let mut own: Vec<&Delivery> = runs.iter().filter(|run| run.job_id == job.id).collect();
-            own.sort_by(|a, b| {
-                b.created_at
-                    .cmp(&a.created_at)
-                    .then(b.run_id.cmp(&a.run_id))
-            });
             let (next, issue) = match job.next_window(window_after(shared, job, &runs)) {
                 Ok(next) => (next.map(stamp), None),
                 Err(error) => (None, Some(error)),
@@ -781,14 +787,17 @@ async fn list(shared: &Shared, cancel: &CancellationToken) -> Result<Value, Sche
             if let Some(issue) = issue {
                 value["schedule_error"] = json!(issue);
             }
-            value["last_run"] = own
-                .first()
-                .map(|run| serde_json::to_value(run).expect("deliveries serialize"))
-                .unwrap_or(Value::Null);
+            value["last_run"] = json!(latest_run(&job.id, &runs));
             value
         })
         .collect::<Vec<_>>();
     Ok(json!({ "jobs": jobs }))
+}
+
+fn latest_run<'a>(id: &str, runs: &'a [Delivery]) -> Option<&'a Delivery> {
+    runs.iter()
+        .filter(|run| run.job_id == id)
+        .max_by_key(|run| (&run.created_at, &run.run_id))
 }
 
 /// Builds the job a save stores. The server sets the target, the origin and
@@ -880,22 +889,17 @@ async fn release_owned_runs(shared: &Shared, job: &Job) -> Result<(), SchedulerE
     Ok(())
 }
 
-/// Writes a job as one authorizing save. `admit` runs on the document the
-/// write is based on, so an admission bound and the write share one read.
-/// `make` builds the saved input from the job it replaces, if any. Returns
-/// the saved job and the one it replaced.
-async fn save_job(
+/// The writer checks scope, limits and edits on the document its CAS commits.
+/// The receipt describes that same snapshot and is returned after the commit.
+async fn save_job<R>(
     shared: &Shared,
     cancel: &CancellationToken,
     id: Option<&str>,
     expected: Option<u64>,
-    origin: Origin,
-    admit: impl FnOnce(&[Job]) -> Result<(), SchedulerError>,
-    make: impl FnOnce(Option<&Job>) -> Result<JobInput, SchedulerError>,
-) -> Result<(Job, Option<Job>), SchedulerError> {
+    make: impl FnOnce(Option<&Job>, &[Job], Timestamp) -> Result<(Job, R), SchedulerError>,
+) -> Result<R, SchedulerError> {
     let snapshot = read_document(shared, cancel).await?;
     let mut document = snapshot.document;
-    admit(&document.jobs)?;
     let position = id
         .map(|id| {
             document
@@ -913,19 +917,18 @@ async fn save_job(
             format!("job revision is {}", document.jobs[index].revision),
         ));
     }
-    let previous = position.map(|index| document.jobs[index].clone());
-    let input = make(previous.as_ref())?;
-    let job = build_job(input, previous.as_ref(), origin, shared.now())?;
+    let previous = position.map(|index| &document.jobs[index]);
+    let (job, receipt) = make(previous, &document.jobs, shared.now())?;
     match position {
-        Some(index) => document.jobs[index] = job.clone(),
-        None => document.jobs.push(job.clone()),
+        Some(index) => document.jobs[index] = job,
+        None => document.jobs.push(job),
     }
     shared
         .settings
         .update(SettingsScope::User, &snapshot.revision, document, cancel)
         .await
         .map_err(write_failure)?;
-    Ok((job, previous))
+    Ok(receipt)
 }
 
 async fn save(
@@ -938,14 +941,22 @@ async fn save(
         Some(target) => Some(target.clone().resolve(shared).await?),
         None => None,
     };
-    let (job, previous) = save_job(
+    let (job, release) = save_job(
         shared,
         cancel,
         id.as_deref(),
         input.revision,
-        Origin::User,
-        |_| Ok(()),
-        move |previous| merge(previous, input.job, target),
+        |previous, _, now| {
+            let job = build_job(
+                merge(previous, input.job, target)?,
+                previous,
+                Origin::User,
+                now,
+            )?;
+            let release = job.replaced_reuse_binding()
+                && previous.is_none_or(|before| before.target != job.target);
+            Ok((job.clone(), (job, release)))
+        },
     )
     .await?;
     // Only the save that replaced the binding releases it: a later save that
@@ -954,12 +965,7 @@ async fn save(
     // the replacing save still wakes a retention pass, which re-derives it
     // from the saved document. The settings write has committed, so the reply
     // reports that save even when the release fails.
-    if job.replaced_reuse_binding()
-        && previous
-            .as_ref()
-            .is_none_or(|before| before.target != job.target)
-        && let Err(error) = release_owned_runs(shared, &job).await
-    {
+    if release && let Err(error) = release_owned_runs(shared, &job).await {
         tracing::warn!(%error, "scheduler ownership release failed");
         shared.spawn(crate::engine::prune(shared.clone()));
     }
@@ -1013,17 +1019,21 @@ fn merge(
 /// before the last record naming it.
 async fn delete(
     shared: &Arc<Shared>,
-    input: DeleteParams,
+    id: &str,
+    target: Option<(&str, &str)>,
     cancel: &CancellationToken,
-) -> Result<Value, SchedulerError> {
+) -> Result<Job, SchedulerError> {
     let snapshot = read_document(shared, cancel).await?;
     let mut document = snapshot.document;
     let index = document
         .jobs
         .iter()
-        .position(|job| job.id == input.job_id)
-        .ok_or_else(|| not_found(&input.job_id))?;
-    let job = document.jobs[index].clone();
+        .position(|job| job.id == id)
+        .ok_or_else(|| not_found(id))?;
+    let job = document.jobs.remove(index);
+    if let Some((session_id, branch_id)) = target {
+        require_target(&job, session_id, branch_id)?;
+    }
     // A job whose target replaced its legacy reuse binding no longer owns
     // the Session that binding launched; releasing before the document goes
     // is correct even when this delete fails, since the target already
@@ -1031,14 +1041,20 @@ async fn delete(
     if job.replaced_reuse_binding() {
         release_owned_runs(shared, &job).await?;
     }
-    document.jobs.remove(index);
     shared
         .settings
         .update(SettingsScope::User, &snapshot.revision, document, cancel)
         .await
         .map_err(write_failure)?;
-    shared.spawn(crate::engine::prune(shared.clone()));
-    Ok(json!({ "job_id": input.job_id }))
+    // A committed delete owns its retention pass through a reload as well.
+    // Hand it off before the deleting call releases process admission.
+    let activity = shared.activity.take_hold();
+    let prune = crate::engine::prune(shared.clone());
+    shared.tasks.spawn(async move {
+        let _activity = activity;
+        prune.await;
+    });
+    Ok(job)
 }
 
 async fn set_enabled(
@@ -1226,6 +1242,156 @@ fn tool_merge(
     }
 }
 
+/// Tool creates, including the compatibility face, share one Session quota.
+fn tool_job(
+    previous: Option<&Job>,
+    jobs: &[Job],
+    patch: JobPatch,
+    caller: &Caller,
+    now: Timestamp,
+) -> Result<Job, SchedulerError> {
+    if previous.is_none() {
+        let own = jobs.iter().filter(|job| {
+            matches!(
+                &job.created_by,
+                Origin::Tool { session_id, .. } if session_id == &caller.session_id
+            )
+        });
+        if own.count() >= MAX_TOOL_JOBS_PER_SESSION {
+            return Err(invalid("a Session may save at most 16 jobs"));
+        }
+    }
+    let origin = Origin::Tool {
+        session_id: caller.session_id.clone(),
+        branch_id: caller.branch_id.clone(),
+    };
+    build_job(tool_merge(previous, patch, caller)?, previous, origin, now)
+}
+
+fn target_branch(job: &Job, session_id: &str) -> Option<String> {
+    match job.effective_target()? {
+        Target::Session {
+            session_id: target,
+            branch_id,
+            ..
+        } if target == session_id => Some(branch_id),
+        _ => None,
+    }
+}
+
+fn require_target(job: &Job, session_id: &str, branch_id: &str) -> Result<(), SchedulerError> {
+    if target_branch(job, session_id).as_deref() != Some(branch_id) {
+        return Err(not_found(&job.id));
+    }
+    Ok(())
+}
+
+/// Only newly supplied model deadlines must be in the future. A prompt-only
+/// edit of a paused one-shot keeps its original schedule.
+fn validate_model_edit(
+    schedule: Option<&Schedule>,
+    prompt: Option<&str>,
+    now: Timestamp,
+) -> Result<(), SchedulerError> {
+    if schedule.is_none() && prompt.is_none() {
+        return Err(invalid("update requires schedule or prompt"));
+    }
+    if matches!(schedule, Some(Schedule::At(at)) if at.at <= now) {
+        return Err(invalid("schedule.at must be a future instant"));
+    }
+    if prompt.is_some_and(|text| text.trim().is_empty()) {
+        return Err(invalid("prompt must not be empty"));
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+pub(crate) struct StoppedReceipt<'a, S> {
+    pub loop_id: &'a str,
+    pub branch_id: &'a str,
+    pub kind: &'static str,
+    pub state: S,
+    pub next_at: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct PersistentRow<'a> {
+    loop_id: &'a str,
+    kind: &'static str,
+    state: &'static str,
+    schedule: &'a Schedule,
+    next_at: Option<String>,
+}
+
+impl<'a> PersistentRow<'a> {
+    fn new(job: &'a Job, next: Option<Timestamp>) -> Self {
+        Self {
+            loop_id: &job.id,
+            kind: "persistent",
+            state: if job.enabled { "enabled" } else { "disabled" },
+            schedule: &job.schedule,
+            next_at: next.map(stamp),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ListedJob<'a> {
+    #[serde(flatten)]
+    row: PersistentRow<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    schedule_error: Option<&'a str>,
+    last_run: Option<ListedDelivery<'a>>,
+}
+
+#[derive(Serialize)]
+struct ListedDelivery<'a> {
+    run_id: &'a str,
+    window: &'a str,
+    state: DeliveryState,
+    created_at: &'a str,
+    ended_at: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct JobPreview<'a> {
+    name: &'a str,
+    prompt: &'a str,
+    prompt_truncated: bool,
+}
+
+impl<'a> JobPreview<'a> {
+    fn new(job: &'a Job) -> Self {
+        let prompt = truncate(&job.prompt, PROMPT_PREVIEW_BYTES);
+        Self {
+            name: truncate(&job.name, NAME_PREVIEW_BYTES),
+            prompt,
+            prompt_truncated: prompt.len() < job.prompt.len(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct JobReceipt<'a, T> {
+    #[serde(flatten)]
+    row: T,
+    #[serde(flatten)]
+    preview: Option<JobPreview<'a>>,
+}
+
+fn model_receipt(shared: &Shared, job: &Job, runs: &[Delivery]) -> Result<Value, SchedulerError> {
+    let next = job
+        .next_window(window_after(shared, job, runs))
+        .map_err(|error| invalid(&format!("schedule: {error}")))?;
+    Ok(serde_json::to_value(JobReceipt {
+        row: PersistentRow::new(job, next),
+        preview: Some(JobPreview::new(job)),
+    })
+    .expect("job receipts serialize"))
+}
+
 /// A delivery as the model reads it: the reason bounded (A.2).
 fn run_preview(run: &Value) -> Value {
     let mut run = run.clone();
@@ -1235,19 +1401,205 @@ fn run_preview(run: &Value) -> Value {
     run
 }
 
-/// A job as the model reads it: the name and prompt bounded, no legacy
-/// fields (A.2).
 fn job_preview(job: &Job) -> Value {
     let mut value = job.reported();
-    let prompt = truncate(&job.prompt, PROMPT_PREVIEW_BYTES);
-    value["prompt_truncated"] = json!(prompt.len() < job.prompt.len());
-    value["prompt"] = json!(prompt);
-    value["name"] = json!(truncate(&job.name, NAME_PREVIEW_BYTES));
+    let preview = JobPreview::new(job);
+    value["name"] = preview.name.into();
+    value["prompt"] = preview.prompt.into();
+    value["prompt_truncated"] = preview.prompt_truncated.into();
     value
 }
 
 impl ScheduleJobs {
-    /// Serves one tool call from the Session `caller` names.
+    pub(crate) async fn lookup_target(
+        &self,
+        session_id: &str,
+        id: &str,
+    ) -> Result<Option<String>, SchedulerError> {
+        let snapshot = read_document(&self.shared, &self.shared.stop).await?;
+        Ok(snapshot
+            .document
+            .jobs
+            .iter()
+            .find(|job| job.id == id)
+            .and_then(|job| target_branch(job, session_id)))
+    }
+
+    pub(crate) async fn model_list(&self, caller: &Caller) -> Result<Vec<Value>, SchedulerError> {
+        let document = read_document(&self.shared, &self.shared.stop)
+            .await?
+            .document;
+        let runs = runs::read(&self.shared.files).await?;
+        Ok(document
+            .jobs
+            .iter()
+            .filter(|job| {
+                target_branch(job, &caller.session_id).as_deref() == Some(&caller.branch_id)
+            })
+            .map(|job| {
+                let next = job.next_window(window_after(&self.shared, job, &runs));
+                let (next, schedule_error) = match &next {
+                    Ok(next) => (*next, None),
+                    Err(error) => (None, Some(truncate(error, DETAIL_PREVIEW_BYTES))),
+                };
+                let last_run = latest_run(&job.id, &runs).map(|run| {
+                    // A management save may have moved the job since this delivery.
+                    let same_target = run.session_id.as_deref() == Some(caller.session_id.as_str())
+                        && run.branch_id.as_deref() == Some(caller.branch_id.as_str());
+                    ListedDelivery {
+                        run_id: &run.run_id,
+                        window: &run.window,
+                        state: run.state,
+                        created_at: &run.created_at,
+                        ended_at: run.ended_at.as_deref(),
+                        detail: same_target.then(|| truncate(&run.detail, DETAIL_PREVIEW_BYTES)),
+                    }
+                });
+                serde_json::to_value(ListedJob {
+                    row: PersistentRow::new(job, next),
+                    schedule_error,
+                    last_run,
+                })
+                .expect("listed jobs serialize")
+            })
+            .collect())
+    }
+
+    /// Once handed over by the Session tool, even a dropped call completes
+    /// the Settings CAS and its retention work under the process owner.
+    async fn mutate<Fut>(
+        &self,
+        operation: impl FnOnce(Arc<Shared>) -> Fut,
+    ) -> Result<Value, SchedulerError>
+    where
+        Fut: Future<Output = Result<Value, SchedulerError>> + Send + 'static,
+    {
+        let activity = self.shared.activity.take_hold().ok_or_else(|| {
+            SchedulerError::new("service_reloading", "Process admission is paused")
+        })?;
+        let future = operation(self.shared.clone());
+        #[cfg(feature = "testing")]
+        let holds = self.shared.holds.clone();
+        self.shared
+            .handover(async move {
+                let _activity = activity;
+                #[cfg(feature = "testing")]
+                if let Some(holds) = holds {
+                    holds.job_write.notify_one();
+                }
+                future.await
+            })
+            .await
+    }
+
+    pub(crate) async fn model_start(
+        &self,
+        caller: Caller,
+        schedule: Schedule,
+        prompt: String,
+    ) -> Result<Value, SchedulerError> {
+        self.mutate(|shared| async move {
+            save_job(
+                &shared,
+                &CancellationToken::new(),
+                None,
+                None,
+                |previous, jobs, now| {
+                    validate_model_edit(Some(&schedule), Some(&prompt), now)?;
+                    let first_line = prompt.trim().lines().next().expect("non-empty prompt");
+                    let patch = JobPatch {
+                        name: Some(truncate(first_line, NAME_PREVIEW_BYTES).to_owned()),
+                        schedule: Some(schedule),
+                        prompt: Some(prompt),
+                        input_mode: Some(InputMode::Queue),
+                    };
+                    let job = tool_job(previous, jobs, patch, &caller, now)?;
+                    let receipt = model_receipt(&shared, &job, &[])?;
+                    Ok((job, receipt))
+                },
+            )
+            .await
+        })
+        .await
+    }
+
+    pub(crate) async fn model_update(
+        &self,
+        caller: &Caller,
+        id: &str,
+        schedule: Option<Schedule>,
+        prompt: Option<String>,
+    ) -> Result<Value, SchedulerError> {
+        let session_id = caller.session_id.clone();
+        let branch_id = caller.branch_id.clone();
+        let id = id.to_owned();
+        self.mutate(|shared| async move {
+            let runs = runs::read(&shared.files).await?;
+            save_job(
+                &shared,
+                &CancellationToken::new(),
+                Some(&id),
+                None,
+                |previous, _, now| {
+                    let before = previous.expect("an update has a stored job");
+                    require_target(before, &session_id, &branch_id)?;
+                    validate_model_edit(schedule.as_ref(), prompt.as_deref(), now)?;
+                    let mut job = before.clone();
+                    if let Some(schedule) = schedule {
+                        job.schedule = schedule;
+                    }
+                    if let Some(prompt) = prompt {
+                        job.prompt = prompt;
+                    }
+                    job.revision = job.revision.checked_add(1).ok_or_else(|| {
+                        SchedulerError::new("schedule_conflict", "job revision is exhausted")
+                    })?;
+                    job.validate().map_err(|error| {
+                        SchedulerError::new("schedule_invalid", error.to_string())
+                    })?;
+                    let receipt = model_receipt(&shared, &job, &runs)?;
+                    Ok((job, receipt))
+                },
+            )
+            .await
+        })
+        .await
+    }
+
+    pub(crate) async fn model_stop(
+        &self,
+        caller: &Caller,
+        id: &str,
+        target_branch: &str,
+    ) -> Result<Value, SchedulerError> {
+        let session_id = caller.session_id.clone();
+        let same_branch = target_branch == caller.branch_id;
+        let branch_id = target_branch.to_owned();
+        let id = id.to_owned();
+        self.mutate(|shared| async move {
+            let job = delete(
+                &shared,
+                &id,
+                Some((&session_id, &branch_id)),
+                &CancellationToken::new(),
+            )
+            .await?;
+            Ok(serde_json::to_value(JobReceipt {
+                row: StoppedReceipt {
+                    loop_id: &job.id,
+                    branch_id: &branch_id,
+                    kind: "persistent",
+                    state: "stopped",
+                    next_at: None,
+                },
+                preview: same_branch.then(|| JobPreview::new(&job)),
+            })
+            .expect("stop receipts serialize"))
+        })
+        .await
+    }
+
+    /// Serves a call on the `scheduleJobs.call` compatibility face.
     pub async fn call(
         &self,
         request: ToolRequest,
@@ -1270,43 +1622,21 @@ impl ScheduleJobs {
                     ),
                     _ => None,
                 };
-                let create = request.action == ToolAction::Create;
-                let origin = Origin::Tool {
-                    session_id: caller.session_id.clone(),
-                    branch_id: caller.branch_id.clone(),
-                };
-                let session_id = caller.session_id.clone();
-                let (job, _previous) = save_job(
+                save_job(
                     shared,
                     &cancel,
                     id.as_deref(),
                     None,
-                    origin,
-                    move |jobs| {
-                        if !create {
-                            return Ok(());
-                        }
-                        let own = jobs
-                            .iter()
-                            .filter(|job| {
-                                matches!(
-                                    &job.created_by,
-                                    Origin::Tool { session_id: saved, .. } if *saved == session_id
-                                )
-                            })
-                            .count();
-                        if own >= MAX_TOOL_JOBS_PER_SESSION {
-                            return Err(invalid("a Session may save at most 16 jobs"));
-                        }
-                        Ok(())
+                    |previous, jobs, now| {
+                        let job = tool_job(previous, jobs, patch, &caller, now)?;
+                        let reply = JobReply {
+                            content: json!({ "job": job_preview(&job) }).to_string(),
+                            records: json!({ "job": job.reported() }),
+                        };
+                        Ok((job, reply))
                     },
-                    move |previous| tool_merge(previous, patch, &caller),
                 )
-                .await?;
-                Ok(JobReply {
-                    content: json!({ "job": job_preview(&job) }).to_string(),
-                    records: json!({ "job": job.reported() }),
-                })
+                .await
             }
             ToolAction::Get => {
                 let job_id = request
@@ -1350,7 +1680,8 @@ impl ScheduleJobs {
                 let job_id = request
                     .job_id
                     .ok_or_else(|| invalid("job_id is required"))?;
-                let value = delete(&self.shared, DeleteParams { job_id }, &cancel).await?;
+                delete(&self.shared, &job_id, None, &cancel).await?;
+                let value = json!({ "job_id": job_id });
                 Ok(JobReply {
                     content: value.to_string(),
                     records: value,

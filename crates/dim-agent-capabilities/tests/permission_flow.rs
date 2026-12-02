@@ -13,7 +13,7 @@ use dim_agent_capabilities::{
     },
     prompt::InitialPromptConfiguration,
     session_grants::{ReadSessionGrants, SessionGrantsHost},
-    tool_registry::definition,
+    tool_registry::{PolicyToolHandler, PreparedToolCall, ToolRegistry, definition},
 };
 use dim_agent_runtime::testing::MinimalHost;
 use dim_agent_runtime::testing::{branch_events, chain_events};
@@ -213,6 +213,195 @@ async fn agent(tools: Arc<RiskTools>) -> MinimalHost {
     defaults::mock_model_hosts(&mut builder);
     defaults::tool_host(&mut builder, tools);
     MinimalHost::start(&builder).await.unwrap()
+}
+
+struct OwnerProbe(Arc<AtomicUsize>);
+
+impl PolicyToolHandler for OwnerProbe {
+    fn prepare(
+        &self,
+        call: ToolCall,
+        context: ToolExecutionContext,
+        _: CancellationToken,
+    ) -> HostFuture<'_, PreparedToolCall> {
+        let executions = self.0.clone();
+        Box::pin(async move {
+            let owners = match call.input.get("invalid") {
+                Some(_) => ["owners", "read"],
+                None => ["owners", "secondary"],
+            };
+            Ok(PreparedToolCall {
+                calls: owners
+                    .into_iter()
+                    .map(|name| ApprovalCallData {
+                        name: name.into(),
+                        input: JsonObject::from_iter([(
+                            "branch".into(),
+                            context.branch_id.clone().into(),
+                        )]),
+                    })
+                    .collect(),
+                execute: Box::new(move |granted, _| {
+                    Box::pin(async move {
+                        executions.fetch_add(1, Ordering::SeqCst);
+                        Ok(ToolResult::text(granted.join(",")))
+                    })
+                }),
+            })
+        })
+    }
+}
+
+struct OwnerProbePart(Arc<ToolRegistry>, Arc<OwnerProbe>);
+
+impl DynPlugin for OwnerProbePart {
+    fn name(&self) -> &str {
+        "OwnerProbe"
+    }
+    fn apply<'a>(&'a self, ctx: &'a rutis::Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        Box::pin(async move {
+            let definition = ToolDefinition {
+                risk: Some("persistent_configuration".into()),
+                ..definition(
+                    "owners",
+                    "Report admitted owners",
+                    serde_json::json!({"type":"object"}),
+                )
+            };
+            self.0
+                .register_policy_tool(ctx, definition.clone(), &["secondary"], self.1.clone())?;
+            // The second contribution cannot claim this owner's hidden identity.
+            let collision = ToolDefinition {
+                name: "secondary".into(),
+                ..definition
+            };
+            assert!(
+                self.0
+                    .register_policy_tool(ctx, collision, &[], self.1.clone())
+                    .is_err()
+            );
+            Ok(Effect::Done)
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepared_owners_follow_policy_approval_and_contributor_lifetime() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let agent = agent(Arc::new(RiskTools::default())).await;
+        let workspace_write = preset(PermissionPreset::WorkspaceWrite);
+        let session = agent
+            .create_session(
+                SessionConfig {
+                    tools: Some(vec!["owners".into()]),
+                    permission_policy: workspace_write.clone(),
+                    ..SessionConfig::default()
+                },
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        let registry = session.session_service::<ToolRegistry>().unwrap();
+        let executions = Arc::new(AtomicUsize::new(0));
+        let ctx = rutis::Ctx::root().unwrap();
+        let part = mount_active(
+            &ctx,
+            OwnerProbePart(registry.clone(), Arc::new(OwnerProbe(executions.clone()))),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            registry
+                .definitions()
+                .into_iter()
+                .map(|tool| tool.name)
+                .collect::<Vec<_>>(),
+            ["owners"]
+        );
+        let permission = session.service::<Permission>("main").unwrap();
+        let approval = session.service::<Approval>("main").unwrap();
+        let submit = || session.submit("tool:owners {}".into(), InputMode::Queue, "main");
+        let pending = async |count| {
+            loop {
+                let rows = approval.pending();
+                if rows.len() == count {
+                    return rows;
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+
+        submit().await.unwrap();
+        let rows = pending(2).await;
+        assert_eq!(rows[0].source, rows[1].source);
+        for row in rows {
+            assert_eq!(row.call.input["branch"], "main");
+            let decision = match row.call.name.as_str() {
+                "owners" => ApprovalDecision::Deny,
+                "secondary" => ApprovalDecision::Allow,
+                other => panic!("unexpected permission identity {other}"),
+            };
+            approval.respond(&row.approval_id, decision).await.unwrap();
+        }
+        session.idle("main").await.unwrap();
+        assert_eq!(text(&last_result(&session, "main").await), "secondary");
+
+        let version = permission
+            .update(
+                0,
+                PermissionPolicy {
+                    allowed_tools: vec!["owners".into()],
+                    ..workspace_write.clone()
+                },
+            )
+            .await
+            .unwrap();
+        submit().await.unwrap();
+        assert_eq!(pending(1).await[0].call.name, "secondary");
+        let version = permission
+            .update(
+                version,
+                PermissionPolicy {
+                    disallowed_tools: vec!["owners".into()],
+                    allowed_tools: vec!["secondary".into()],
+                    ..workspace_write.clone()
+                },
+            )
+            .await
+            .unwrap();
+        session.idle("main").await.unwrap();
+        assert_eq!(text(&last_result(&session, "main").await), "secondary");
+
+        session
+            .submit(
+                r#"tool:owners {"invalid":true}"#.into(),
+                InputMode::Queue,
+                "main",
+            )
+            .await
+            .unwrap();
+        session.idle("main").await.unwrap();
+        assert_eq!(last_result(&session, "main").await.is_error, Some(true));
+        permission.update(version, workspace_write).await.unwrap();
+        submit().await.unwrap();
+        let stale = pending(2).await;
+        part.dispose().await.unwrap();
+        session.idle("main").await.unwrap();
+        assert!(approval.pending().is_empty());
+        for row in stale {
+            assert!(
+                approval
+                    .respond(&row.approval_id, ApprovalDecision::Allow)
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(last_result(&session, "main").await.is_error, Some(true));
+        assert_eq!(executions.load(Ordering::SeqCst), 2);
+        agent.close().await.unwrap();
+    })
+    .await
+    .expect("owner admission flow completed");
 }
 
 #[tokio::test]

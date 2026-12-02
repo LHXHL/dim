@@ -233,7 +233,7 @@ async fn scheduler_faces_match_the_native_operations_over_a_bridge() {
 }
 
 /// The `loops` face answers the same records and errors as the native binding
-/// across a bridge: `start`, `list`, `next` and `stop` over one loop, and a
+/// across a bridge: `start`, `list`, `update` and `stop` over one loop, and a
 /// missing target as the owner's code.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn loops_face_matches_the_native_operations_over_a_bridge() {
@@ -267,12 +267,14 @@ async fn loops_face_matches_the_native_operations_over_a_bridge() {
     let armed = rig
         .call(
             "loops",
-            "next",
-            json!({"sessionId":"saved-session","loopId":loop_id,"delaySeconds":600}),
+            "update",
+            json!({"sessionId":"saved-session","branchId":"other","loopId":loop_id,"schedule":{"every_minutes":3}}),
         )
         .await;
-    assert_eq!(armed["state"], "running", "next: {armed}");
-    assert!(armed["nextAt"].is_string(), "{armed}");
+    assert_eq!(armed["state"], "running", "{armed}");
+    assert_ne!(armed["nextAt"], record["nextAt"]);
+    let sibling = rig.call("loops", "update", json!({"sessionId":"saved-session", "branchId":"main", "loopId":loop_id, "prompt":"wrong target"})).await;
+    assert_eq!(sibling["code"], "loop_not_found");
 
     let stopped = rig
         .call(
@@ -314,12 +316,12 @@ async fn loops_face_matches_the_native_operations_over_a_bridge() {
     rig.close().await;
 }
 
-/// Every `loops` reply carries the whole prompt, including one longer than a
-/// client's display bound: truncation belongs to the reader.
+/// Owner previews end at a UTF-8 boundary and stop receipts omit the prompt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_loops_face_carries_the_whole_prompt() {
+async fn the_loops_face_bounds_the_prompt_and_redacts_stop() {
     let rig = Rig::start().await;
-    let prompt = format!("first line\n{}", "p".repeat(8_000));
+    let preview = "p".repeat(4095);
+    let prompt = format!("{preview}界");
     let created = rig
         .call(
             "loops",
@@ -332,7 +334,8 @@ async fn the_loops_face_carries_the_whole_prompt() {
         )
         .await;
     let loop_id = created["loopId"].as_str().unwrap().to_owned();
-    assert_eq!(created["prompt"], json!(prompt), "{created}");
+    assert_eq!(created["prompt"], preview);
+    assert_eq!(created["prompt_truncated"], true);
 
     let listed = rig
         .call(
@@ -341,16 +344,16 @@ async fn the_loops_face_carries_the_whole_prompt() {
             json!({"sessionId":"saved-session","branchId":"other"}),
         )
         .await;
-    assert_eq!(listed["loops"][0]["prompt"], json!(prompt), "{listed}");
+    assert_eq!(listed["loops"][0]["prompt"], preview);
 
     let armed = rig
         .call(
             "loops",
-            "next",
-            json!({"sessionId":"saved-session","loopId":loop_id,"delaySeconds":600}),
+            "update",
+            json!({"sessionId":"saved-session","branchId":"other","loopId":loop_id,"schedule":{"every_minutes":3}}),
         )
         .await;
-    assert_eq!(armed["prompt"], json!(prompt), "{armed}");
+    assert_eq!(armed["prompt"], preview);
 
     let stopped = rig
         .call(
@@ -359,7 +362,8 @@ async fn the_loops_face_carries_the_whole_prompt() {
             json!({"sessionId":"saved-session","loopId":loop_id}),
         )
         .await;
-    assert_eq!(stopped["prompt"], json!(prompt), "{stopped}");
+    assert!(stopped.get("prompt").is_none());
+    assert!(stopped.get("prompt_truncated").is_none());
     rig.close().await;
 }
 
@@ -390,7 +394,11 @@ async fn malformed_loop_face_calls_return_the_documented_data_errors() {
         ("list", json!({"sessionId":""})),
         ("list", json!({"sessionId":"s","branchId":""})),
         ("stop", json!({"sessionId":"s","loopId":""})),
-        ("next", json!({"sessionId":"s","loopId":""})),
+        ("update", json!({"sessionId":"s","loopId":""})),
+        (
+            "start",
+            json!({"sessionId":"s","branchId":"main","prompt":"p","everySeconds":60,"schedule":{"every_minutes":2}}),
+        ),
     ] {
         assert_eq!(
             rig.call("loops", method, request).await["code"],
@@ -505,7 +513,7 @@ async fn loop_face_cancellation_stops_reads_and_keeps_committed_starts() {
     let cancel = tokio_util::sync::CancellationToken::new();
     let signal = cancel.clone();
     let args = Value::List(vec![
-        json!({"sessionId":"s","branchId":"main","prompt":"finish accepted"}).into(),
+        json!({"sessionId":"s","branchId":"main","prompt":"finish accepted","schedule":{"after_minutes":120}}).into(),
         Value::future(async move {
             signal.cancelled().await;
             Ok(json!(null).into())
@@ -527,6 +535,9 @@ async fn loop_face_cancellation_stops_reads_and_keeps_committed_starts() {
             .is_err(),
         "an accepted write settles before replying"
     );
+    let clock = dim_agent_scheduler::testing::clock(rig._home.path());
+    clock.advance(jiff::SignedDuration::from_secs(900));
+    let start_commit = clock.now();
     release.send(()).unwrap();
     held.await.unwrap();
     let reply = tokio::time::timeout(Duration::from_secs(5), call)
@@ -535,7 +546,37 @@ async fn loop_face_cancellation_stops_reads_and_keeps_committed_starts() {
         .unwrap()
         .json()
         .unwrap();
-    assert!(reply["loopId"].is_string(), "{reply}");
+    let id = reply["loopId"].as_str().unwrap();
+    let expiry: jiff::Timestamp = reply["expiresAt"].as_str().unwrap().parse().unwrap();
+    assert!(
+        expiry.as_millisecond()
+            >= (start_commit + jiff::SignedDuration::from_hours(168)).as_millisecond()
+    );
+
+    let owner = rig.server.service::<dim_agent_scheduler::Loops>().unwrap();
+    let schedule = serde_json::from_value(json!({"every_minutes":10})).unwrap();
+    let (release, held) = rig.hold_loops_file().await;
+    let mut update = Box::pin(owner.update("s", "main", id, Some(schedule), None));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut update)
+            .await
+            .is_err()
+    );
+    clock.advance(jiff::SignedDuration::from_secs(900));
+    let edit_commit = clock.now();
+    release.send(()).unwrap();
+    held.await.unwrap();
+    let updated = update.await.unwrap();
+    let next: jiff::Timestamp = updated.next_at.unwrap().parse().unwrap();
+    assert!(
+        next.as_millisecond()
+            >= (edit_commit + jiff::SignedDuration::from_secs(600)).as_millisecond()
+    );
+    assert!(
+        next.as_millisecond()
+            <= (clock.now() + jiff::SignedDuration::from_secs(600)).as_millisecond()
+    );
+    assert_eq!(updated.expires_at, reply["expiresAt"]);
     rig.close().await;
 }
 

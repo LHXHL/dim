@@ -48,6 +48,14 @@ process/network/unclassified risks, `workspace-write` allows workspace writes an
 asking for the rest, and `full-access` runs every call without asking. Tool lists refine that,
 one name at a time; they never lift an explicit deny, a file check or process isolation.
 
+For a tool with independently authorized operations, each selected permission
+name is evaluated under the declaration's risk. The registered contributor
+selects the name when it resolves the operation. Explicit rules apply to that
+name, including when the public tool has a different name. Each approval request
+records the resolved name, input and originating call. A user or advisor grant
+answers a question for that owner and that call only. A later explicit denial
+takes effect before the prepared operation starts. [ToolExecution](ToolExecution.md#toolexecutor)
+
 The type ignores keys it does not name. Policies written while ADR 017's `fileAccess` and
 `toolApproval` existed still load, with those keys dropped: nothing compares or migrates them, and
 a record that ran under a stricter override admits by its preset. Session configuration and
@@ -269,6 +277,7 @@ it waits decides the call. See [permission command rules](../../../design/appser
 
 [permission_flow.rs](../../../../crates/dim-agent-capabilities/tests/permission_flow.rs):
 `presets_decide_by_risk_and_denied_calls_do_not_run`,
+`prepared_owners_follow_policy_approval_and_contributor_lifetime`,
 `tool_lists_override_presets_and_disallowed_wins`,
 `updates_are_versioned_per_branch_take_effect_when_dispatched_and_survive_restore`,
 `allow_rules_answer_approval_only_for_simple_commands_within_the_preset`,
@@ -335,6 +344,10 @@ approval.pending() -> ApprovalRequestData[]
 approval.pendingSummary() -> {count, oldestAt?}
 approval.decide(requestId: string, decision: "allow" | "deny") -> {}
   -> error {code: "Unknown" | "Cancelled" | "Closed", message}
+approval.admitOwner({source, call}, risk: string | null, cancelled: () => Promise<void>)
+  -> {decision: "allowed", approved: boolean} | {decision: "denied", reason: string}
+approval.recheckOwner(call, risk: string | null, approved: boolean, cancelled: () => Promise<void>)
+  -> string | null
 ```
 
 `pending` lists the committed requests no answer or cancellation ended, in
@@ -344,9 +357,16 @@ awaiting a decision, in Unix milliseconds. When the set changes, Approval signal
 [control connection attention watch](../../../design/appserver/session-catalog.md#341-watching-attention-and-locating-branches). `decide` is
 [`Approval::respond`](../../../../crates/dim-agent-capabilities/src/approval.rs):
 it commits `approval/respond` and answers once the branch dispatched it, so an
-`Unknown` refusal means the request is absent or already resolved. `admit`
-stays typed: it carries the caller's batch token, and its request records the
-call's source.
+`Unknown` refusal means the request is absent or already resolved.
+
+`admitOwner` records `source` when the resolved `call` needs a user answer.
+An allowed result's `approved` flag records whether an advisor or user granted
+this particular operation. `recheckOwner` applies the current policy to the
+same call and returns the refusal reason, or `null` when the operation may
+proceed. ToolExecutor keeps each decision with the call that produced it and
+controls dispatch. Both methods propagate failures and cancellation as errors.
+The existing Rust `admit` binding uses the same admission logic for ordinary
+tools and returns refusals as errors.
 
 ### Events and lifetime
 

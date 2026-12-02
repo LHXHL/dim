@@ -7,13 +7,8 @@
 pub enum Request {
     /// Usage, then the loops of the shown branch.
     Show,
-    /// A loop whose prompt runs now: a fixed one when an interval is named,
-    /// self-paced otherwise.
-    Start {
-        prompt: String,
-        /// The interval in seconds; `None` is a self-paced loop.
-        every_seconds: Option<u64>,
-    },
+    /// A recurring loop whose first round is due now.
+    Start { prompt: String, every_seconds: u64 },
     /// Stop one loop; absent, the branch's only live one.
     Stop(Option<String>),
 }
@@ -66,28 +61,21 @@ pub fn request(words: &str) -> Option<Request> {
         {
             return Some(Request::Start {
                 prompt: rest.to_owned(),
-                every_seconds: Some(interval.0),
+                every_seconds: interval.0,
             });
         }
     }
     Some(Request::Start {
         prompt: words.to_owned(),
-        every_seconds: None,
+        every_seconds: 600,
     })
 }
 
-/// `every 5 minutes`, or `self-paced`, as a reply spells a loop's cadence.
-pub fn cadence_text(every_seconds: Option<u64>) -> String {
-    match every_seconds {
-        None => "self-paced".into(),
-        Some(seconds) if seconds % 86_400 == 0 => {
-            format!("every {} day(s)", seconds / 86_400)
-        }
-        Some(seconds) if seconds % 3_600 == 0 => {
-            format!("every {} hour(s)", seconds / 3_600)
-        }
-        Some(seconds) => format!("every {} minute(s)", seconds / 60),
-    }
+/// Scheduler rounds accepted intervals up to whole minutes.
+pub fn cadence_text(every_seconds: u64) -> String {
+    let minutes = every_seconds.div_ceil(60);
+    let unit = if minutes == 1 { "minute" } else { "minutes" };
+    format!("first round due now, then every {minutes} {unit}")
 }
 
 /// The words `/loop` prints for its forms.
@@ -170,7 +158,7 @@ mod tests {
             request("check the deploy"),
             Some(Request::Start {
                 prompt: "check the deploy".into(),
-                every_seconds: None,
+                every_seconds: 600,
             })
         );
 
@@ -180,28 +168,28 @@ mod tests {
             request("5m check the deploy"),
             Some(Request::Start {
                 prompt: "check the deploy".into(),
-                every_seconds: Some(300),
+                every_seconds: 300,
             })
         );
         assert_eq!(
             request("30s watch"),
             Some(Request::Start {
                 prompt: "watch".into(),
-                every_seconds: Some(30)
+                every_seconds: 30
             })
         );
         assert_eq!(
             request("2h triage"),
             Some(Request::Start {
                 prompt: "triage".into(),
-                every_seconds: Some(7_200)
+                every_seconds: 7_200
             })
         );
         assert_eq!(
             request("1d report"),
             Some(Request::Start {
                 prompt: "report".into(),
-                every_seconds: Some(86_400)
+                every_seconds: 86_400
             })
         );
 
@@ -218,7 +206,7 @@ mod tests {
                 request(words),
                 Some(Request::Start {
                     prompt: words.into(),
-                    every_seconds: None,
+                    every_seconds: 600,
                 }),
                 "{words} stays a prompt with no interval"
             );
@@ -235,7 +223,7 @@ mod tests {
                 request(words),
                 Some(Request::Start {
                     prompt: words.into(),
-                    every_seconds: None,
+                    every_seconds: 600,
                 }),
                 "{words} stays a prompt with no interval"
             );
@@ -244,7 +232,7 @@ mod tests {
             request("5m 检查"),
             Some(Request::Start {
                 prompt: "检查".into(),
-                every_seconds: Some(300),
+                every_seconds: 300,
             })
         );
     }

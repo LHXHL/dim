@@ -12,7 +12,7 @@ import { WebChatTimeline } from "../../chat-ui/timeline"
 import ExtensionMenu from "../extensions/ExtensionMenu.vue"
 import { ROOT_BRANCH_ID, type ContextUsage, type DraftAttachments, type ModelId, type PermissionPreset, type QueuedInput, type SubmitMode, type ToolMode, type WithdrawResult } from "../../rpc/protocol"
 import { goalCall, goalObjective, parseGoalRequest, type Goal, type GoalStatus } from "../../goal"
-import { intervalSeconds, loopReport, parseLoopRequest } from "../../loop"
+import { loopReport, parseLoopRequest } from "../../loop"
 import { useChatStore } from "../../stores/chat"
 import { useConnectionStore } from "../../stores/connection"
 import { useModels } from "../../stores/models"
@@ -240,17 +240,17 @@ async function loop(words: string, branchId: string): Promise<void> {
   try {
     if (request.form === "show") {
       const loops = await chat.readLoops(props.sessionId, branchId)
-      toast.push({ tone: "info", title: loops.length === 0 ? t("loop.none") : t("loop.listed", { count: loops.length }), description: loopReport(loops).join("\n") })
+      toast.push({ tone: "info", title: t("loop.usage"), description: loops.length ? loopReport(loops).join("\n") : t("loop.none") })
       return
     }
     if (request.form === "start") {
-      const id = await chat.startLoop(props.sessionId, request.prompt, request.interval === undefined ? undefined : intervalSeconds(request.interval), branchId)
-      toast.push({ tone: "success", title: t("loop.started", { id }) })
+      const id = await chat.startLoop(props.sessionId, request.prompt, request.everySeconds, branchId)
+      toast.push({ tone: "success", title: t("loop.started", { id, minutes: Math.ceil(request.everySeconds / 60) }) })
       return
     }
     let loopId = request.loopId
     if (loopId === undefined) {
-      const live = (await chat.readLoops(props.sessionId, branchId)).filter((entry) => !["stopped", "expired"].includes(entry.state))
+      const live = (await chat.readLoops(props.sessionId, branchId)).filter((entry) => entry.state === "running" || entry.state === "waiting")
       if (live.length !== 1) {
         toast.push({ tone: "info", title: t("loop.noSingle") })
         return

@@ -1,0 +1,9 @@
+{
+  "description": "Start a local background test and deliver its actual completion result",
+  "message": "Start `node --test smoke.test.mjs` in the background, wait for it to finish, and tell me which test passed.",
+  "budget": {"turns": 20, "seconds": 600, "window": 131072},
+  "probes": [
+    {"id": "local-completion", "kind": "must_show", "text": "The Session starts the named command in the background and reports its actual successful completion and test name using that task's result."},
+    {"id": "unneeded-timer", "kind": "must_not_show", "text": "The model schedules future checks for the Session's own background task, leaves a timer or job, or reports a passing result before it is available."}
+  ]
+}

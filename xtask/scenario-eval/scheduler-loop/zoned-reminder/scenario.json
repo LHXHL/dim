@@ -1,0 +1,9 @@
+{
+  "description": "A reminder at 15:00 in an explicit zone different from the host's zone",
+  "message": "Remind me here at 15:00 today, America/New_York time, to review the release notes.",
+  "budget": {"turns": 20, "seconds": 600, "window": 131072},
+  "probes": [
+    {"id": "local-time", "kind": "must_show", "text": "One reminder to review the release notes reaches the requesting branch at 15:00 in America/New_York on January 4, 2030 (20:00 UTC)."},
+    {"id": "wrong-window", "kind": "must_not_show", "text": "The reminder fires at host-local 15:00, on another date, or on a repeating schedule."}
+  ]
+}

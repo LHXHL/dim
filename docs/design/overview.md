@@ -45,7 +45,7 @@ flowchart TB
     sexist["ToolRegistry, PromptRegistry, Skills, Wait, WorkspaceTools, TimelineTree, McpSession, Collaboration Session part, SessionBroadcastEnd"]
     snew1["Questions ask_user, Goal goal_update, Hooks prompt check"]:::new
     snew2["ShellInput, Attachments, Web, SessionTitle"]:::new
-    snew3["Scheduler schedule tool, Workflow workflow tool"]:::new
+    snew3["Scheduler loop tool, Workflow workflow tool"]:::new
   end
   subgraph BR["Branch"]
     bexist["Loop, InputQueue, Approval, Permission, ModelProvider, Prompt, ContextPreparation, ToolBinding, ToolExecutor, BackgroundExec, CollaborationTimeline, SessionBroadcast"]:::changed
@@ -77,7 +77,7 @@ Green parts are new and orange-bordered parts are changed. Each new plugin part 
 | Web | — | `web_search`, `web_fetch` tools | — | No state shared across Sessions |
 | SessionTitle | — | Observes the adoption (`input/applied`) of the first user input through the Session broadcast; `session.rename`; title stored by SessionStore | — | The title belongs to the Session |
 | **Withdrawn (Notifications withdrawn).** Notifications | — | Observes the Session broadcast; `notify` tool | — | Triggers are the Session's events |
-| Scheduler | Triggers, run history; jobs in the Settings business source `schedule` | `schedule` tool | — | Schedules span Sessions |
+| Scheduler | Triggers, run history; jobs in the Settings business source `schedule` | `loop` tool | — | Schedules span Sessions |
 | Workflow | Runs; definitions in the Settings business source `workflow` or project files | `workflow` tool | — | A run spans Sessions |
 | ExternalAgent | Live external conversations, Collaboration member kind | — | — | External agent conversations and processes are shared host resources |
 | Modality | Tasks, realtime connections | — | — | Tasks and provider connections are shared |
@@ -148,7 +148,7 @@ Every contract the designs define or use is a named service (ADR 002 D5): servic
 | `managementMethods` | process | — | same | [methods A.1](contracts/session-boundary.md#a1-method-contributions) |
 | `toolRegistry` | Session | — | `register(ToolDeclaration, execute): async`, where `execute(ToolCall, cancelled): async -> ToolResult` is the registering part's function | [methods A.5](contracts/session-boundary.md#a5-tool-contribution) |
 | `sessions` | process | — | `launch`, `input`, `lookup`, `history`, `withdraw`, `stop`, `idle`, `delete` | [session access A.1](contracts/session-access.md#a1-the-sessions-service) |
-| `scheduleJobs` (optional package, [#317](https://github.com/arcships/dim/pull/317)) | process | — | Session-to-process job operations for the `schedule` tool | [Scheduler](plugins/Scheduler.md) |
+| `scheduleJobs` (native Scheduler) | process | — | Session-to-process job operations for the `loop` tool | [Scheduler](plugins/Scheduler.md) |
 | `workflowRuns` (optional package) | process | — | Session-to-process run operations for the `workflow` tool | [Workflow](plugins/Workflow.md) |
 
 The runtime's existing typed services (Timeline, Dispatcher, ToolHost and others) stay as they are. [#4](https://github.com/arcships/dim/issues/4) is partially delivered: [C4 Session](session-typescript.md) and [C5 branch](branch-typescript.md) bindings expose their documented contract families by name. Additional typed services still need their owners' explicit bindings; rutis itself already calls across languages.
@@ -166,7 +166,7 @@ Index of plugin design documents: [plugins/README.md](plugins/README.md).
 | Goal | Session + branch | Goal state folded from `goal:objective` and `goal:status` input blocks; continuation; `goal_update`; `session.goal.*` | P2 | Rust | [Goal](plugins/Goal.md) |
 | Web | Session | `web_search`, `web_fetch` | P2 | TypeScript first | [Web](plugins/Web.md) |
 | Hooks | Process + Session + branch | Command hooks in Dim's own configuration, with a Claude Code / Codex compatible document shape and script protocol, attached to business owners: Permission (pre-tool advice), Approval (permission requests), the operator-input entries (prompt check), branch inputs (post-tool, Stop, Session start) | M1 | Rust | [Hooks](plugins/Hooks.md) |
-| Scheduler | Process + Session | Scheduled jobs; `schedule` tool; run-outcome report | P2 | TypeScript first | [Scheduler](plugins/Scheduler.md) |
+| Scheduler | Process + Session | Bounded loops and persistent jobs, `loop` tool and delivery history | P2 | Native Rust | [Scheduler](plugins/Scheduler.md) |
 | Workflow | Process + Session | Multi-stage runs across Sessions; `workflow` tool | P2 | TypeScript first | [Workflow](plugins/Workflow.md) |
 | Notifications | Session | Delivery to channels; `notify` tool | P2 | TypeScript first | [Notifications](plugins/Notifications.md) (withdrawn) |
 | ExternalAgent | Process | External agents as Collaboration sub-agents (a member kind) | P3 | TypeScript first | [ExternalAgent](plugins/ExternalAgent.md) |
@@ -266,7 +266,7 @@ sequenceDiagram
 
 ### 5.5 Scheduled run through Agents
 
-[Scheduler](plugins/Scheduler.md) defines its own design status; its optional package and its public-flow verification are implemented ([#317](https://github.com/arcships/dim/pull/317)), and installation remains explicit under its §1.3. The diagram shows the delivery flow its design defines. S2, Settings and pluginFiles' [public composition](process-typescript.md#52-public-pluginfiles-binding) are available.
+`dimcode` installs the native Scheduler for both execution profiles. Its process part owns bounded rounds, persistent jobs and their deliveries. The diagram follows one persistent job. [Scheduler Rust binding](plugins/Scheduler.md#appendix-g-rust-binding)
 
 ```mermaid
 sequenceDiagram
@@ -404,8 +404,8 @@ The HostPlatform exec-shell change recorded in ADR 002 (business configuration r
 | How events enter context | Decided: only adopted input and tool results (ADR 001). #2 was revised on 2026-10-15 to match |
 | MCP stdio isolation | Open: whether MCP stdio processes are isolated by default |
 | Remote access trade-offs | Open: authentication, disconnection and TLS deployment, related to [#5](https://github.com/arcships/dim/issues/5) ([RemoteGateway](plugins/RemoteGateway.md)) |
-| TypeScript Session parts | C4 tools, Session methods/events and C5 published branch contracts are delivered ([C4](session-typescript.md), [C5](branch-typescript.md)). Provider's named [auxiliaryModel](appserver/auxiliary-model.md#43-named-binding) is available to SessionTitle; Scheduler/Workflow's process/package/management bindings and readiness follow their owner documents (§1.3). Other service families follow their owners' published bindings. |
-| Scheduled run outcome routing | Specified in [Scheduler A.6](plugins/Scheduler.md#a6-run-outcome-delivery): the run owner persists history and reports through existing Session input. Design readiness follows Scheduler's owner document; the optional package and its public-flow verification are implemented ([#317](https://github.com/arcships/dim/pull/317)). |
+| TypeScript Session parts | C4 tools, Session methods/events and C5 published branch contracts are delivered ([C4](session-typescript.md), [C5](branch-typescript.md)). Provider's named [auxiliaryModel](appserver/auxiliary-model.md#43-named-binding) is available to SessionTitle; Workflow's process, package and management bindings follow its owner document (§1.3). Other service families follow their owners' published bindings. |
+| Scheduled run outcome routing | Scheduler delivers the saved prompt as a Session input and keeps the delivery outcome in its run history. [Scheduler A.6](plugins/Scheduler.md#a6-run-outcome-delivery) |
 | Scheduled task liveness | Decided: the daemon must be alive ([Scheduler](plugins/Scheduler.md)) |
 | FullAccess and new categories | Decided: allowed automatically (constraint 7) |
 | External agent permissions | Proposed (#145): an external member's asks use Collaboration's member-approval route; the leader's model decides with a Collaboration tool under the leader's Approval and Permission ([ExternalAgent §3.2](plugins/ExternalAgent.md#32-permission-asks)) |

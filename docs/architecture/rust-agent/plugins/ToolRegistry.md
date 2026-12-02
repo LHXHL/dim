@@ -73,6 +73,16 @@ field of a model request's declaration nor a key of a persisted configuration.
 A host tool names its class per call through `ToolDriver::concurrency`, because
 one driver serves every host tool of a Session.
 
+A native part can register one model tool with independently authorized
+operations using `register_policy_tool(ctx, definition, additional_names, handler)`.
+The registration reserves its declared name and its additional permission names
+in the Session's tool namespace. Only the declared name is mountable or callable.
+`PolicyToolHandler::prepare` reads the records owned by the contributor and returns
+`PreparedToolCall` with one `ApprovalCallData` per owner and a single-use execution
+function. Each approval input identifies the operation and target being authorized.
+It is the contributor's responsibility to capture that resolved operation and
+atomically recheck its scope and record identity when it mutates the record.
+
 ## Read-only source observation
 
 The same owner publishes the `toolSourcesView` data face for status snapshots and
@@ -186,6 +196,10 @@ The real Node/Rpc flows in
 [session_typescript.rs](../../../../crates/dim-app-server/tests/transport_flow/session_typescript.rs)
 cover foreign registration, restore, Pending/disabled parts, a part that registers later, a refused declaration,
 malformed results, retained handlers of an unloaded row, and cancellation without cancelling sibling tools in the same batch.
+
+`prepared_owners_follow_policy_approval_and_contributor_lifetime` checks that
+additional permission names are reserved, that only the declared tool is
+visible, and that withdrawal retires pending approvals. [permission_flow.rs](../../../../crates/dim-agent-capabilities/tests/permission_flow.rs)
 
 ## Rule check
 

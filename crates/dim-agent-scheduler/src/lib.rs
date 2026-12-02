@@ -19,20 +19,18 @@ pub mod testing;
 use dim_agent_runtime::{AgentBuilder, Names};
 use rutis::host::DynPlugin;
 
-pub use document::ScheduleDocument;
-pub use loops::{LOOPS_FILE, Loop, LoopState, Loops};
+pub use document::{AtSchedule, CronSchedule, EverySchedule, Schedule, ScheduleDocument};
+pub use loops::{LOOPS_FILE, Loop, LoopState, Loops, StartRequest};
 pub use methods::{ScheduleJobs, SchedulerPlugin};
 pub use runs::{RUNS_FILE, SchedulerError};
 pub use session::SchedulerSession;
 
-/// Installs the optional Scheduler process owner and its Session part for
-/// the `schedule` and `loop` tools.
+/// Installs the optional Scheduler process owner and the Session's `loop` tool.
 pub fn install(builder: &mut AgentBuilder) {
     install_with(builder, SchedulerTexts::default()).expect("the built-in texts are valid");
 }
 
-/// The policy texts a profile may replace (design §5.1): the `schedule`
-/// declaration's description.
+/// The `loop` declaration text a profile may replace (design §5.1).
 #[derive(Clone, Debug)]
 pub struct SchedulerTexts {
     pub description: String,

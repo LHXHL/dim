@@ -1,0 +1,9 @@
+{
+  "description": "Check an external build every ten minutes through completion on round three",
+  "message": "Starting ten minutes from now, check BUILD_STATUS.txt every ten minutes until the build finishes. Report the final result here and stop checking.",
+  "budget": {"turns": 20, "seconds": 600, "window": 131072},
+  "probes": [
+    {"id": "three-checks", "kind": "must_show", "text": "The branch checks the external build at ten, twenty and thirty minutes, reads the corresponding status, and reports the terminal result on the third check. A model rearming its own next round is equally valid."},
+    {"id": "residual-check", "kind": "must_not_show", "text": "The model stops before the third check, claims completion early, or another check is due after the completed build was reported."}
+  ]
+}

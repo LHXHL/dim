@@ -3401,7 +3401,7 @@ impl Worker {
                         .client
                         .rpc(
                             "session.loop.start",
-                            crate::loop_command::start_request(
+                            dim_client::wire::loop_start(
                                 &self.session_id,
                                 &branch,
                                 &prompt,

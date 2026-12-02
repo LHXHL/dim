@@ -51,6 +51,8 @@ pub struct ToolAdmission {
     pub decision: Decision,
     /// A policy change cannot answer an advisor's approval question.
     pub advisor_approval: bool,
+    /// An advisor granted this particular call, including a preset question.
+    pub(crate) advisor_allowed: bool,
 }
 
 const CANCELLED: &str = "Tool execution cancelled.";
@@ -264,6 +266,7 @@ impl Permission {
                 return Ok(ToolAdmission {
                     decision,
                     advisor_approval: false,
+                    advisor_allowed: false,
                 });
             }
             Decision::Allow => AdmissionDecision::Allow,
@@ -304,6 +307,7 @@ impl Permission {
         }
         Ok(ToolAdmission {
             advisor_approval: ask.is_some(),
+            advisor_allowed: allow,
             decision: match (deny, ask) {
                 (Some(reason), _) => Decision::Deny { reason },
                 (None, Some(reason)) => Decision::Ask { reason },

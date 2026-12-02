@@ -29,6 +29,8 @@ pub struct Holds {
     lose_input_reply: AtomicBool,
     /// Notified after a loop start acquires process admission.
     pub loop_start: Notify,
+    /// Notified when the process owner takes over a persistent loop mutation.
+    pub job_write: Notify,
     /// Fails the armed number of `sessions.lookup` replies with a transient
     /// transport error, so a lookup pass can meet one that answers nothing.
     lookup_failures: AtomicUsize,

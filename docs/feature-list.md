@@ -129,11 +129,12 @@ The CLI owns terminal and command interactions; the App Server owns host configu
 - Command rules: configure allowed commands and the execution Shell.
 - `/compact`: manually compact the current Session context.
 - Automatic compaction: compact long context and continue the task.
-- `/scheduled`: view and manage scheduled tasks through the scrollback panel; alias `/schedule`.
+- `/loop PROMPT` starts a bounded check on the shown branch. Its first round is due immediately and repeats every ten minutes. `/loop INTERVAL PROMPT` selects the interval, `/loop` lists the branch's loops, and `/loop stop [ID]` ends one.
+- `/scheduled` (alias `/schedule`) opens scheduled task management.
 - Scheduled tasks: create, edit, pause, resume, delete, run immediately and view execution history.
   - Configure recurrence, prompt, working directory, model and whether to create or reuse a Session.
-  - Both fullscreen TUI and scrollback can manage tasks and drive scheduled execution through the `schedule` tool.
-  - Automatic triggering requires the interactive terminal process to remain alive; skip missed windows without catch-up runs.
+  - The model's `loop` tool schedules one check, recurring checks until completion, or persistent tasks. Operators manage persistent tasks through `schedule.*`.
+  - The daemon delivers due work while it is running. The terminal can detach.
 
 ## Extensions
 

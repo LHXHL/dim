@@ -1145,12 +1145,12 @@ export const useChatStore = defineStore("chat", () => {
   }
 
   /** Starts a loop on `branchId` and returns its id. */
-  async function startLoop(sessionId: string, prompt: string, everySeconds: number | undefined, branchId = defaultBranch(sessionId)): Promise<string> {
+  async function startLoop(sessionId: string, prompt: string, everySeconds: number, branchId = defaultBranch(sessionId)): Promise<string> {
     return await client().call("session.loop.start", {
       sessionId,
       branchId,
       prompt,
-      ...(everySeconds === undefined ? {} : { everySeconds }),
+      everySeconds,
     }, readStartedLoop)
   }
 

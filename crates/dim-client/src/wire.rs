@@ -616,6 +616,25 @@ pub struct BranchEntry {
     pub head: u64,
 }
 
+/// A slash command includes the cadence so older daemons start a fixed loop too.
+pub fn loop_start(session_id: &str, branch_id: &str, prompt: &str, every_seconds: u64) -> Value {
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Start<'a> {
+        session_id: &'a str,
+        branch_id: &'a str,
+        prompt: &'a str,
+        every_seconds: u64,
+    }
+    serde_json::to_value(Start {
+        session_id,
+        branch_id,
+        prompt,
+        every_seconds,
+    })
+    .expect("loop start strings and integer serialize")
+}
+
 #[derive(Deserialize)]
 pub struct MethodTable {
     pub methods: Vec<MethodDeclaration>,

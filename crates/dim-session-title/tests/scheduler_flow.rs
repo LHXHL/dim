@@ -29,7 +29,7 @@ async fn a_launch_target_fires_and_the_catalog_lists_its_session() {
         unix_path: Some(store.0.join("server.sock")),
         ..store.config()
     };
-    config.session_defaults.tools = Some(vec!["echo".into(), "schedule".into()]);
+    config.session_defaults.tools = Some(vec!["echo".into(), "loop".into()]);
     config.session_defaults.permission_policy.preset =
         dim_agent_types::PermissionPreset::FullAccess;
     let http = tokio::spawn(async {
@@ -192,7 +192,7 @@ async fn a_scheduled_delivery_does_not_replace_the_first_operator_input_for_titl
         unix_path: Some(store.0.join("server.sock")),
         ..store.config()
     };
-    config.session_defaults.tools = Some(vec!["echo".into(), "schedule".into()]);
+    config.session_defaults.tools = Some(vec!["echo".into(), "loop".into()]);
     config.session_defaults.permission_policy.preset =
         dim_agent_types::PermissionPreset::FullAccess;
     let (sent, mut requests) = tokio::sync::mpsc::unbounded_channel();
@@ -241,8 +241,8 @@ async fn a_scheduled_delivery_does_not_replace_the_first_operator_input_for_titl
         json!({"sessionId":id,"title":null}),
     )
     .await;
-    let arguments = json!({"action":"create","job":{"name":"title provenance","schedule":{"at":"2030-01-01T00:00:00Z"},"prompt":"Review the project"}});
-    let first = format!("tool:schedule {arguments}");
+    let arguments = json!({"action":"start","persist":true,"schedule":{"at":"2030-01-01T00:00:00Z"},"prompt":"Review the project"});
+    let first = format!("tool:loop {arguments}");
     client
         .rpc(
             "session.submit",
@@ -265,22 +265,21 @@ async fn a_scheduled_delivery_does_not_replace_the_first_operator_input_for_titl
         .expect("the operator saves a scheduled job");
     assert_ne!(result.is_error, Some(true), "{result:?}");
     let ToolContent::Text(text) = &result.content else {
-        panic!("schedule returns text")
+        panic!("loop returns text")
     };
     let saved: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(saved["loop"]["kind"], "persistent");
+    let job_id = saved["loop"]["loop_id"].as_str().unwrap();
     settings["enabled"] = json!(true);
     configure(&mut client, settings).await;
     let started = client
-        .rpc("schedule.run_now", json!({"job_id":saved["job"]["id"]}))
+        .rpc("schedule.run_now", json!({"job_id":job_id}))
         .await
         .unwrap();
     let run = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let history = client
-                .rpc(
-                    "schedule.history",
-                    json!({"job_id":saved["job"]["id"],"limit":50}),
-                )
+                .rpc("schedule.history", json!({"job_id":job_id,"limit":50}))
                 .await
                 .unwrap();
             if let Some(run) = history["runs"]

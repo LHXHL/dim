@@ -398,7 +398,7 @@ async fn pending_block_presence_distinguishes_a_delivery_without_changing_its_ex
     server.join().await.unwrap();
 }
 
-/// A reminder created through the `schedule` tool uses the normal job
+/// A persistent reminder created through `loop` uses the normal job
 /// permission and the normal 60-second grace, even on its own branch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_at_reminder_requires_approval_and_a_missed_window_writes_no_input() {
@@ -409,12 +409,17 @@ async fn an_at_reminder_requires_approval_and_a_missed_window_writes_no_input() 
     let clock = clock(home.path());
     let at = clock.now() + jiff::SignedDuration::from_hours(3);
     let stamp = at.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
-    for preset in ["read-only", "workspace-write"] {
+    for (preset, owner, cancel) in [
+        ("read-only", "schedule", false),
+        ("workspace-write", "loop", true),
+        ("workspace-write", "schedule", true),
+        ("workspace-write", "schedule", false),
+    ] {
         let session = client
             .rpc(
                 "session.create",
                 json!({
-                    "cwd": home.path(), "tools": ["schedule"], "interactive": true,
+                    "cwd": home.path(), "tools": ["loop"], "interactive": true,
                     "permissionPolicy": {"preset": preset}
                 }),
             )
@@ -423,9 +428,9 @@ async fn an_at_reminder_requires_approval_and_a_missed_window_writes_no_input() 
             .as_str()
             .unwrap()
             .to_owned();
-        let request = json!({"action":"create", "job":{
-            "name": "reminder", "schedule": {"at": stamp}, "prompt": "Check the build."
-        }});
+        let request = json!({"action":"start", "persist":owner == "schedule",
+            "schedule": {"at": stamp}, "prompt": "Check the build."
+        });
         client
             .rpc("session.attach", json!({"sessionId":session}))
             .await
@@ -456,17 +461,37 @@ async fn an_at_reminder_requires_approval_and_a_missed_window_writes_no_input() 
                     && method == "approval.request"
                     && params["sessionId"] == session
                 {
-                    assert_eq!(params["call"]["name"], "schedule");
+                    assert_eq!(params["call"]["name"], owner);
+                    assert_eq!(
+                        params["call"]["input"],
+                        json!({
+                            "action":"start", "session_id":session, "branch_id":"main"
+                        })
+                    );
                     break params["requestId"].clone();
                 }
             }
         })
         .await
-        .expect("the schedule create call asks for approval");
+        .expect("the loop start asks for approval");
         assert_eq!(
             client.rpc("schedule.list", json!({})).await.unwrap()["jobs"],
             json!([])
         );
+        let target = json!({"sessionId":session,"branchId":"main"});
+        if cancel {
+            client.rpc("session.stop", target.clone()).await.unwrap();
+            client.rpc("session.idle", target.clone()).await.unwrap();
+            assert_eq!(
+                client.rpc("session.loop.list", target).await.unwrap()["loops"],
+                json!([])
+            );
+            assert_eq!(
+                client.rpc("schedule.list", json!({})).await.unwrap()["jobs"],
+                json!([])
+            );
+            continue;
+        }
         client.rpc("approval.respond", json!({"sessionId":session,"branchId":"main","requestId":approval,"decision":"allow"})).await.unwrap();
         client
             .rpc(
@@ -2104,8 +2129,7 @@ async fn a_session_target_writes_a_non_main_branch() {
     let home = home();
     let server = start(home.path(), Arc::new(Script::default())).await;
     let mut client = support::connect(&server).await;
-    let session =
-        create_session_with(&mut client, home.path(), &["schedule", "branch"], true).await;
+    let session = create_session_with(&mut client, home.path(), &["loop", "branch"], true).await;
     let agent = server.agent().expect("the default Agent");
     let at = agent
         .get_session(&session)
@@ -2871,8 +2895,7 @@ async fn a_new_scheduled_job_records_the_default_branch_and_keeps_it_after_a_mov
     let home = home();
     let server = start(home.path(), Arc::new(Script::default())).await;
     let mut client = support::connect(&server).await;
-    let session =
-        create_session_with(&mut client, home.path(), &["schedule", "branch"], true).await;
+    let session = create_session_with(&mut client, home.path(), &["loop", "branch"], true).await;
     let agent = server.agent().expect("the default Agent");
     let at = agent
         .get_session(&session)

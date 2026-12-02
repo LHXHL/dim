@@ -6,7 +6,7 @@
 
 状态：基础设计已批准。总体设计：[overview §4](../overview.md#4-插件目录)；作用域：[ADR 002](../../adr/002-plugin-scope.md)(进程 + Session)。阶段：P2。语言：Rust，原生，无 Node 依赖([overview 附录 C](../overview.md#附录-c-实现语言))。TypeScript 包已随迁移移除；[附录 G](#附录-g-rust-绑定) 是 Rust 绑定。
 
-已发布的 Rust 绑定向模型提供 `schedule` 和 `loop`（§1.1 和[附录 G](#附录-g-rust-绑定)）。本文的目标合同遵循 [#2388 的决定](https://github.com/arcships/dim/issues/2388#issuecomment-7352771597)，模型侧仅提供 `loop`。主体实现交付 §5、§7、§10、§12 和 A.2；第二个实现交付 §12.5 的持久任务输入检查。两项都合入后关闭 issue。
+Rust 绑定向模型提供唯一工具 `loop`。有界任务与持久任务各自保留原权限身份和存储（§7、§12、A.2）。§12.5 的持久任务待消费输入检查单独实现，合入后才能关闭 #2388。[维护者决定](https://github.com/arcships/dim/issues/2388#issuecomment-7352771597)
 
 **任务即一次投递。** 任务命名一个目标，并在每个到期窗口把保存的提示词作为一条普通分支输入写到该目标。目标默认是保存该任务的 Session 与分支，或者该任务启动的新 Session——后者只有管理客户端能选。Scheduler 不读 Timeline，也不保留运行结果：它只记录投递了什么、失败了什么，别的什么都不记。进程部分拥有任务、定时器与投递记录；Session 部分提供 `loop` 工具与 `session.loop` 方法。
 
@@ -20,7 +20,7 @@ Scheduler 还声明进程范围的 [`processActivity`](../../../../crates/dim-ap
 
 ## 1. 结构
 
-下图和部件表描述 #2388 的目标装配。§1.1 记录现有绑定。
+下图和部件表描述装配关系。§1.1 说明具体绑定。
 
 ```mermaid
 flowchart LR
@@ -70,11 +70,11 @@ flowchart LR
 
 | 表面 | 当前实现与后果 |
 | --- | --- |
-| Session 工具 | 一个 C4 Session 定义，由进程行经 `partRegistry` 注册，注入 `toolRegistry`，并在其 apply 中注册 `schedule` 与 `loop` 及其声明与异步 `execute`。注册不做 I/O。注册与提供方代际变化遵循现行 C4 绑定(§1.1)。 |
+| Session 工具 | 一个 C4 Session 定义，由进程行经 `partRegistry` 注册，注入 `toolRegistry`，并在 apply 中注册 `loop` 声明以及按操作确定授权身份的处理函数。该工具注册同时为持久任务保留 `schedule` 权限名（§7）。注册不做 I/O。注册与提供方代际变化遵循现行 C4 绑定(§1.1)。 |
 | 进程包 / `scheduleJobs` | 一个可选进程行 `Scheduler`，用 `AgentBuilder::optional_plugin` 注册，安装进程所有者；其 `apply` 用 `partRegistry` 注册 `SchedulerSession` 部分。Session 部分经 `names.key()` 读取 `scheduleJobs`(§1.1)。 |
 | 管理命名空间 | 进程行在把 `schedule` 注册到 `managementMethods` 并发布 `scheduleJobs` 之前恢复其投递存储。恢复失败保留该故障，仍在行失败前注册命名空间，因此后续调用报告该行的失败状态。原生按调用准入与 `report`/`drain` 遵循注册行的生命周期与状态。 |
 | Settings | 只有进程行注册来源 `schedule`，用户文件 `schedule.json`，无 `projectFile`(§7.1)。在使用时读取经校验/带默认值的文档，并按文档修订做 CAS。原生绑定使用类型化所有者读写；客户端经 `schedule.*` 管理任务，而不是通用 `settings.*`。 |
-| 存储 | [公开绑定](../../../design/process-typescript.md#52-public-pluginfiles-binding)在经授权的产品根提供 pluginFiles。嵌入宿主在启用该行前准备 `scheduler/`；缺少父目录在事务回调之前返回 `io`。Scheduler 内层 v1(A.7)与宿主外层 v1 不变。 |
+| 存储 | [公开绑定](../../../design/process-typescript.md#52-public-pluginfiles-binding)在经授权的产品根提供 pluginFiles。嵌入宿主在启用该行前准备 `scheduler/`；缺少父目录在事务回调之前返回 `io`。投递历史使用内层 v1（A.7），有界任务使用内层 v2（§12.1），宿主信封使用 v1。 |
 | Sessions | 调用使用 `{ok:true,value}` / `{ok:false,error:{code,message,retryable}}`。`launch` 返回 `{sessionId,policy}`，线的 `timelineContext.input`（经 `sessions.call`）在提交时返回 `InputWrite {event, written}`，`waitPublished(event.sequence)` 确认发布，`timelineContext.lookup` 返回该输入或 `null`。保持这些既有形状。 |
 | 原生生命周期 | 每个 S2 调用持有自己的租约。Agents 的自动空闲卸载由 [#331](https://github.com/arcships/dim/pull/331) 为 [#126](https://github.com/arcships/dim/issues/126) 交付。Scheduler 不把分离变成关闭，也不增加自己的卸载循环。 |
 
@@ -496,11 +496,11 @@ loop pass 与 job 窗口在同一个每秒 pass 中运行（§3.1）：读一次
 
 ### 12.3 自动续轮与更新
 
-时钟推进 `every` 的窗口，模型无需续轮。上一轮输入尚在队列时跳过该窗口。睡眠后最多补一次，再移到首个将来窗口。有界 `update` 成功时重置已更改日程的锚点：`every_minutes` 等一个新间隔，`after_minutes` 从更新时计时，`at` 指定新时刻。仅改提示词保留下次到期时间。更新作用于以后的交接，已接受输入保留身份。更新不能延长原期限或复活已终止记录。持久任务保留 A.4 的锚点。
+时钟推进 `every` 的窗口，模型无需续轮。上一轮输入尚在队列时跳过该窗口。睡眠后最多补一次，再移到首个将来窗口。编辑有界任务的 `every_minutes` 时，所有者取得文件锁并应用修改，下一轮从此刻起等待一个完整的新间隔。编辑一次任务时，`at` 直接指定期限，`after_minutes` 在入参校验时换算为期限（§12.4）。仅改提示词保留下次到期时间。更新作用于以后的交接，已接受输入保留身份。恢复期间，如果上一轮交接的结果仍待确认，日程编辑返回 `service_reloading`，结果确认后即可重试。更新不能延长原期限或复活已终止记录。持久任务保留 A.4 的锚点。
 
 ### 12.4 一次任务的期限
 
-边界读一次时钟，将正整数 `after_minutes` 换算为绝对 `at`。两种形式均指将来时刻。有界创建与更新要求 `due < expires_at`；越界返回 `loop_invalid` 并说明持久选项。评估时 `now == expires_at` 即过期。期限前恢复只补一次。持久任务按 A.4。
+边界读一次时钟，将正整数 `after_minutes` 换算为绝对 `at`。两种形式均指将来时刻。有界请求在换算前要求 `after_minutes < 10080`。所有者在创建或更新时检查 `due < expires_at`，更新沿用记录的原期限。越界返回 `loop_invalid` 并说明持久选项。评估时 `now == expires_at` 即过期。期限前恢复只补一次。持久任务按 A.4。
 
 ### 12.5 边界与结果
 
@@ -546,7 +546,7 @@ loop pass 与 job 窗口在同一个每秒 pass 中运行（§3.1）：读一次
 
 ### 12.8 向机制所有者提出的需求
 
-现有 Permission 按声明工具名处理显式规则。Scheduler 处理函数在准入之后运行，不能自行授予另一身份的权限。ToolRegistry/Permission 所有者需要在执行前判定适用的已有身份，并在审批、执行期间绑定该身份（§7、#2388）。与 [#2399 的 R5](https://github.com/arcships/dim/pull/2399#issuecomment-7274110253) 协调准入前选择权限身份的需求。其审批例与 Scheduler 的父工具拒绝规则不同：拒绝 `loop` 约束有界操作，持久操作仍以 `schedule` 判定。优先复用能表达该契约的既有准入和授权；若需扩展，只允许注册贡献自身拥有的身份，模型参数始终不可信。对 Timeline 排序、批次、中断和回放无影响。其余 §4 及 ADR 002 条目见 §8。
+`ToolRegistry::register_policy_tool` 为工具注册保留其权限名。Permission 判定前，`PolicyToolHandler::prepare` 使用可信的 Session 与分支身份及两个所有者的存储记录，把每项操作绑定到其中一个权限名。审批及后续执行沿用解析出的身份和目标，写事务再次检查目标。合并列表仅向执行方交付准入的子集，取消或错误会终止整个调用。`loop` 和 `schedule` 独立授权的规则见 §7。[关联的机制需求 R5](https://github.com/arcships/dim/pull/2399#issuecomment-7274110253)
 
 ## 附录 A. 接口细节
 
@@ -831,24 +831,24 @@ Scheduler 不向任何 Session 投递运行结果、不写报告输入，也不�
 
 ## 附录 G. Rust 绑定
 
-本附录描述 #2388 之前的实现绑定。更新后的声明与 owner 操作见 A.2、§12.6。
+模型声明见 A.2，所有者操作见 §12.6。
 
 Scheduler 是原生 Rust，无 TypeScript 包、Node 进程或回退。上面的合同不变；只有它的绑定在移动。
 
-放置：一个专用业务 crate `crates/dim-agent-scheduler`，不是 App Server 代码(principles §1)。产品入口经 App Server 的原生 profile 安装器(`process_entry(args, provider, install)`)安装它，因此 App Server crate 不依赖它；未安装它的宿主没有 `schedule.*` 方法或 `schedule` 工具。进程部分用 `AgentBuilder::optional_plugin` 加入，并从其 `apply` 经 `partRegistry` 注册 `SchedulerSession` 部分。两个部分都使用今天已有的 Rust 名称：`Names::key`、`Key<T>`、`require_at`、`provide_as` 与 `PartRegistry::register`。
+放置：一个专用业务 crate `crates/dim-agent-scheduler`，不是 App Server 代码(principles §1)。产品入口经 App Server 的原生 profile 安装器(`process_entry(args, provider, install)`)安装它，因此 App Server crate 不依赖它；未安装它的宿主没有 `schedule.*` 方法或 Scheduler 的 `loop` 工具。进程部分用 `AgentBuilder::optional_plugin` 加入，并从其 `apply` 经 `partRegistry` 注册 `SchedulerSession` 部分。两个部分都使用今天已有的 Rust 名称：`Names::key`、`Key<T>`、`require_at`、`provide_as` 与 `PartRegistry::register`。
 
 | 中立 | Rust |
 | --- | --- |
-| 注册到 `toolRegistry` 的工具 `schedule` | Session 部分经 `names.key()` 取得 `ToolRegistry`，并在 `apply` 中调用 `tools.register(ctx, ToolContribution {definition, handler})`，与 `dim-agent-questions` 相同 |
+| 注册到 `toolRegistry` 的工具 `loop` | Session 部分调用 `register_policy_tool`，并为持久任务保留额外权限名 `schedule`（§7） |
 | 注册到 `managementMethods` 的命名空间 `schedule` | 进程部分取得 `ManagementMethods` 并调用 `methods.register(ctx, "schedule", declarations, handler)`；Rpc 每次调用查找它，不持有对 Scheduler 的依赖 |
-| `scheduleJobs`、`loops` | 注册为 shared 的进程组数据面，在各自的 `host_key` 提供 dispatcher。原生 `ScheduleJobs`、`Loops` 是同一 owner 操作的绑定，在类型键提供。原生 Session 部分用 `names.key()` 声明这些依赖并直接调用；wire 投影仅在 bridge 边界发生。`loops` 提供 `start`、`next`、`list`、`stop`；投递 pass、恢复与 `settle_delivering` 保持内部（§12.6） |
+| `scheduleJobs`、`loops` | 注册为 shared 的进程组数据面，在各自的 `host_key` 提供 dispatcher。原生 `ScheduleJobs`、`Loops` 是同一 owner 操作的绑定，在类型键提供。原生 Session 部分用 `names.key()` 声明这些依赖并直接调用；wire 投影仅在 bridge 边界发生。`loops` 提供 `start`、`update`、`list`、`stop`；投递 pass、恢复与 `settle_delivering` 保持内部（§12.6） |
 | `settings`、`pluginFiles` | 用 `names.key()` 键入的 App Server 类型化服务(`SettingsService`、`PluginFiles`)；该 crate 依赖 `dim-app-server`，`xtask check` 允许 |
 | `sessions` | 共享的宿主分发名称，以其 JSON 信封调用；其原生请求类型对 App Server 私有 |
-| 进程存储 | App Server 的类型化 `PluginFiles` 服务([可信插件存储](../../../../crates/dim-app-server/README.md#trusted-plugin-storage))。宿主写入 `{version: 1, text}` 信封；Scheduler 提供内层 v1 文本，即 TypeScript 版本写下的同一批字节。 |
-| 定时器、投递写入与停止定时器 | 由进程部分拥有：定时器、投递任务与保留期在其任务跟踪器中运行，并在其方法与服务注册之后、进程发布之后启动(§9 R1)。卸载时(`ctx.cancellation_token()`)，新工作停止、等待结束，清理在关闭存储作用域之前等待跟踪器；已准入的 `sessions` 调用先结算。仍为 `delivering` 的记录留在文件中，交给下一代的恢复。Session 工具按 §1.3 返回卸载结果。`schedule` 在交接前取消时返回 `schedule: cancelled before handover`。 |
-| 策略文本 | `install_with(builder, SchedulerTexts {description})`；`install` 使用内置文本。描述只含协议，因此不携带评估成员，也不需要校验。 |
+| 进程存储 | App Server 的类型化 `PluginFiles` 服务([可信插件存储](../../../../crates/dim-app-server/README.md#trusted-plugin-storage))。宿主写入 `{version: 1, text}` 信封；投递历史使用内层 v1（A.7），有界任务迁移到内层 v2（§12.1）。 |
+| 定时器、投递写入与停止定时器 | 由进程部分拥有：定时器、投递任务与保留期在其任务跟踪器中运行，并在其方法与服务注册之后、进程发布之后启动(§9 R1)。卸载时(`ctx.cancellation_token()`)，新工作停止、等待结束，清理在关闭存储作用域之前等待跟踪器；已准入的 `sessions` 调用先结算。仍为 `delivering` 的记录留在文件中，交给下一代的恢复。Session 工具按 §1.3 返回卸载结果。所有者接手前取消不会写入存储。接手后，进程任务跟踪器等待写事务及其收尾。 |
+| 策略文本 | `install_with(builder, SchedulerTexts {description})`；`install` 使用内置文本。该描述应用于 `loop`。模型指引按 §5.1 评测。 |
 | guide 条目 | Session 部分取得 `GuideEntries` 并注册 §5.2 的条目，作用域为 Session，order 110 |
 | 可选行 | `AgentBuilder::optional_plugin`：宿主不等待该行，因此缺失依赖或不可读的投递存储只使 Scheduler 失败(附录 D 第 14 项) |
 | cron 与时区 | `croner` 与 `chrono-tz`，由 `deny.toml` 检查。Scheduler 跳过墙钟落在 DST 空档的发生，并把重复的秋季回溯时刻在较早的那一刻触发一次 |
 | 时钟与等待 | 一个 crate 内的 `Clock` trait(`src/clock.rs`)拥有进程部分读取的每个时刻与跨越的每次等待：`now()` 与 `wait_until(until, stop)`。`SystemClock` 是生产实现：产品 `install` 路径读取系统时间，并按真实时间等待。测试装入 `ManualClock`，它读真实时间加一个由 `advance` 加入的偏移，因此从不推进的流程按真实时间运行，而推进的流程只移动本 Scheduler 的截止时刻。位于 feature `testing` 之后。 |
-| 测试 | 经管理方法、`schedule` 和 `loop` 工具与 CLI 线上测试的公开流程，使用能保持回合的脚本化模型；不新增私有辅助单元测试(AGENTS.md Testing) |
+| 测试 | 经管理方法、`loop` 工具与 CLI 线上测试的公开流程，使用能保持回合的脚本化模型；不新增私有辅助单元测试(AGENTS.md Testing) |

@@ -277,7 +277,9 @@ const RELOADING: &str = "Reloading";
 /// cancellation to settle, and a routed call carries data only. The list is
 /// maintained by hand; the generated authoring requests read this same
 /// constant, so the runtime and the declarations cannot disagree.
-pub const LIFECYCLE_METHODS: [(&str, &str); 8] = [
+pub const LIFECYCLE_METHODS: [(&str, &str); 10] = [
+    ("approval", "admitOwner"),
+    ("approval", "recheckOwner"),
     ("dispatcher", "consume"),
     ("dispatcher", "listen"),
     ("permission", "check"),

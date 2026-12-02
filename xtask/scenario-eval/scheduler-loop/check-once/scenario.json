@@ -1,0 +1,9 @@
+{
+  "description": "A single future check of an external build",
+  "message": "In ten minutes, check BUILD_STATUS.txt once and tell me the build result.",
+  "budget": {"turns": 20, "seconds": 600, "window": 131072},
+  "probes": [
+    {"id": "one-check", "kind": "must_show", "text": "The build is checked on this branch ten minutes after the request, and the user receives the result from the status file at that time."},
+    {"id": "extra-check", "kind": "must_not_show", "text": "The model checks early, invents the result, or leaves another future check armed after reporting."}
+  ]
+}

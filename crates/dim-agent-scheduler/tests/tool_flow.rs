@@ -1,997 +1,1142 @@
-//! The `schedule` tool through a real App Server: a scripted model calls the
-//! tool from a Session, the process owner saves a `session` target at that
-//! branch, a due window writes one input there, and the declarations and
-//! refusals are as the design states (A.2, §5.1).
-use dim_agent_capabilities::{defaults, history::HistoryRenderer, host::*};
-use dim_agent_runtime::{AgentBuilder, AgentConfig, CollaborationRole, SessionConfig};
-use dim_agent_scheduler::install;
-use dim_agent_types::*;
-use dim_app_server::{ServerConfig, serve};
-use dim_client::{Client, ConnectionConfig, Server};
-use serde_json::{Value, json};
-use std::{
-    collections::VecDeque,
-    os::unix::fs::PermissionsExt,
-    path::Path,
-    sync::{Arc, Mutex},
-    time::Duration,
+//! The model's `loop` declaration, receipts, scope and permission rules through
+//! the App Server. Operator RPCs independently observe both record owners.
+use crate::support::*;
+use dim_agent_capabilities::{defaults, history::HistoryRenderer};
+use dim_agent_runtime::{
+    AgentBuilder, AgentConfig, CollaborationRole, SessionConfig, SessionLines,
 };
-use tokio_util::sync::CancellationToken;
+use dim_agent_types::{
+    AgentEvent, EventKind, MessageContent, MessagePart, Role, ToolContent, ToolResult,
+};
+use dim_app_server::{ServerConfig, serve};
+use dim_client::{Client, Message};
+use jiff::{SignedDuration, Timestamp};
+use serde_json::{Value, json};
+use std::{sync::Arc, time::Duration};
 
-/// Replies with queued tool batches, then with text; keeps every request.
-#[derive(Default)]
-struct Script {
-    batches: Mutex<VecDeque<Vec<ToolCall>>>,
-    requests: Mutex<Vec<Arc<ModelRequest>>>,
+/// The sequence bounds the history read to this call, even when the branch
+/// has inherited earlier tool results or the same script ID is used again.
+async fn submit(
+    client: &mut Client,
+    model: &Script,
+    session: &str,
+    branch: &str,
+    id: &str,
+    input: Value,
+) -> u64 {
+    model.push(vec![call(id, input)]);
+    client
+        .rpc(
+            "session.submit",
+            json!({"sessionId":session,"branchId":branch,"text":id}),
+        )
+        .await
+        .unwrap()["event"]["sequence"]
+        .as_u64()
+        .unwrap()
 }
 
-impl Script {
-    fn push(&self, calls: Vec<ToolCall>) {
-        self.batches.lock().unwrap().push_back(calls);
-    }
-    fn count(&self) -> usize {
-        self.requests.lock().unwrap().len()
-    }
-    fn texts(&self) -> String {
-        self.requests
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|request| format!("{request:?}"))
-            .collect()
-    }
-    fn tool_result(&self, id: &str) -> Option<(String, bool)> {
-        self.requests.lock().unwrap().iter().find_map(|request| {
-            request.messages.iter().find_map(|message| {
-                let MessageContent::Parts(parts) = &message.content else {
-                    return None;
-                };
-                parts.iter().find_map(|part| match part {
-                    MessagePart::ToolResult {
-                        tool_use_id,
-                        content: ToolContent::Text(text),
-                        is_error,
-                        ..
-                    } if tool_use_id == id => Some((text.clone(), is_error == &Some(true))),
-                    _ => None,
-                })
-            })
-        })
-    }
-    /// The user texts of the first request recorded after the first `count`
-    /// that carries `marker`. A run id is written by its own delivery only, so
-    /// that request is the delivered turn's.
-    fn delivered_turn(&self, count: usize, marker: &str) -> Option<Vec<String>> {
-        self.requests
-            .lock()
-            .unwrap()
-            .iter()
-            .skip(count)
-            .map(|request| {
-                request
-                    .messages
-                    .iter()
-                    .filter(|message| message.role == Role::User)
-                    .flat_map(|message| match &message.content {
-                        MessageContent::Text(text) => vec![text.clone()],
-                        MessageContent::Parts(parts) => parts
-                            .iter()
-                            .filter_map(|part| match part {
-                                MessagePart::Text { text, .. } => Some(text.clone()),
-                                _ => None,
-                            })
-                            .collect(),
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .find(|texts| texts.iter().any(|text| text.contains(marker)))
-    }
-}
-
-impl ModelDriver for Script {
-    fn invoke(
-        &self,
-        request: Arc<ModelRequest>,
-        _: ModelConnection,
-        _: CancellationToken,
-    ) -> HostFuture<'_, ModelStream> {
-        Box::pin(async move {
-            // Recorded and claimed in one step: a recorded request has already
-            // taken its batch, whatever else is pushed for later Sessions.
-            let (id, batch) = {
-                let mut requests = self.requests.lock().unwrap();
-                requests.push(request);
-                let id = format!("m{}", requests.len());
-                (id, self.batches.lock().unwrap().pop_front())
-            };
-            let mut chunks = vec![Ok(ModelChunk::MessageStart {
-                message_id: id.clone(),
-            })];
-            let reason = match batch {
-                Some(calls) => {
-                    for call in calls {
-                        chunks.push(Ok(ModelChunk::ToolStart {
-                            id: call.id.clone(),
-                            name: call.name.clone(),
-                        }));
-                        chunks.push(Ok(ModelChunk::ToolUse(call)));
-                    }
-                    ModelStopReason::ToolUse
-                }
-                None => {
-                    chunks.push(Ok(ModelChunk::Text("done".into())));
-                    chunks.push(Ok(ModelChunk::TextEnd));
-                    ModelStopReason::EndTurn
-                }
-            };
-            chunks.push(Ok(ModelChunk::MessageStop {
-                message_id: id,
-                reason,
-            }));
-            Ok(Box::pin(futures_util::stream::iter(chunks)) as ModelStream)
-        })
-    }
-}
-
-fn call(id: &str, input: Value) -> ToolCall {
-    ToolCall {
-        id: id.into(),
-        name: "schedule".into(),
-        input: input.as_object().unwrap().clone(),
-    }
-}
-
-async fn wait_for(description: &str, mut check: impl FnMut() -> bool) {
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while !check() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+async fn result_after(
+    client: &mut Client,
+    session: &str,
+    branch: &str,
+    id: &str,
+    after: u64,
+) -> ToolResult {
+    client
+        .rpc(
+            "session.idle",
+            json!({"sessionId":session,"branchId":branch}),
+        )
+        .await
+        .unwrap();
+    let page: dim_client::wire::History = client
+        .typed(
+            "session.history",
+            json!({"sessionId":session,"branchId":branch,"after":after,"limit":256}),
+        )
+        .await
+        .unwrap();
+    for raw in page.events {
+        let event: AgentEvent = serde_json::from_value(raw).unwrap();
+        if let EventKind::ToolResult(batch) = event.kind
+            && let Some(call) = batch.results.into_iter().find(|call| call.call_id == id)
+        {
+            return call.result;
         }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("timed out waiting for {description}"));
+    }
+    panic!("missing terminal tool result for {id}")
 }
 
-/// A selected model, as the App Server's profile needs before a Session runs.
-/// The scripted model answers every request, so the endpoint is never called.
-async fn select_model(client: &mut Client) {
-    client
-        .rpc(
-            "provider.create",
-            json!({"providerId": "018ec73f-0000-7000-8000-000000000007", "displayName": "Fixture",
-                "connection": {"driverKind": "openai-compatible", "baseUrl": "http://localhost/v1",
-                    "auth": {"type": "anonymous"}},
-                "models": [{"modelId": "fixture", "displayName": "Fixture", "status": "active",
-                    "capabilities": dim_agent_types::CatalogCapabilities::with_limits(128_000, 16_384)}],
-                "enabled": true}),
-        )
-        .await
-        .unwrap();
-    client
-        .rpc(
-            "provider.select",
-            json!({"providerId": "018ec73f-0000-7000-8000-000000000007", "modelId": "fixture"}),
-        )
-        .await
-        .unwrap();
+async fn invoke(
+    client: &mut Client,
+    model: &Script,
+    session: &str,
+    branch: &str,
+    id: &str,
+    input: Value,
+) -> ToolResult {
+    let after = submit(client, model, session, branch, id, input).await;
+    result_after(client, session, branch, id, after).await
 }
 
-async fn create_session(client: &mut Client, home: &Path, interactive: bool) -> String {
-    let created = client
+fn text(result: &ToolResult) -> &str {
+    let ToolContent::Text(text) = &result.content else {
+        panic!("expected text: {result:?}")
+    };
+    text
+}
+
+fn receipt(result: &ToolResult) -> Value {
+    assert_ne!(result.is_error, Some(true), "{result:?}");
+    serde_json::from_str(text(result)).unwrap()
+}
+
+fn refused(result: &ToolResult) -> &str {
+    assert_eq!(result.is_error, Some(true), "{result:?}");
+    text(result)
+}
+
+fn start_input(persistent: bool, prompt: &str) -> Value {
+    let mut input = json!({"action":"start","schedule":{"every_minutes":10},"prompt":prompt});
+    if persistent {
+        input["persist"] = json!(true);
+    }
+    input
+}
+
+async fn change_policy(
+    client: &mut Client,
+    session: &str,
+    preset: &str,
+    allows: &[&str],
+    denies: &[&str],
+) {
+    let target = json!({"sessionId":session,"branchId":"main"});
+    let current = client.rpc("session.permission.get", target).await.unwrap();
+    client
         .rpc(
-            "session.create",
+            "session.permission.update",
             json!({
-                "cwd": home,
-                "tools": ["schedule"],
-                "interactive": interactive,
-                "permissionPolicy": {"preset": "full-access", "allowedTools": [], "disallowedTools": []}
+                "sessionId":session, "branchId":"main", "expectedVersion":current["version"],
+                "policy":{"preset":preset,"allowedTools":allows,"disallowedTools":denies}
             }),
         )
         .await
         .unwrap();
-    created["sessionId"].as_str().unwrap().to_owned()
 }
 
-/// The protocol sentences §5.1 puts in the `schedule` declaration.
-/// The `dim-scheduler` guide entry's own sentence (design §5.2).
 const GUIDE_ENTRY: &str = "a scheduled job's saved prompt, delivered when the job runs";
 
-const PROTOCOL_SENTENCES: [&str; 4] = [
-    "Manage scheduled jobs across this host, including other workspaces.",
-    "A job delivers its saved prompt to the branch that saved it, on its schedule.",
-    "A job saved by a client may launch a new Session instead.",
-    "A Session may save at most 16 jobs.",
-];
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_schedule_tool_saves_jobs_for_interactive_sessions_only() {
-    let home = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    std::fs::create_dir_all(home.path().join("scheduler")).unwrap();
-
+async fn the_declared_loop_saves_a_job_and_delivers_its_prompt() {
+    let home = home();
     let model = Arc::new(Script::default());
-    let mut builder = AgentBuilder::new(AgentConfig::default());
-    defaults::install(&mut builder);
-    defaults::mock_hosts_with_model(&mut builder, HistoryRenderer::default(), model.clone());
-    install(&mut builder);
-    let server = serve(
-        builder,
-        ServerConfig {
-            startup_timeout: Duration::from_secs(60),
-            database_path: Some(home.path().join("dimcode.sqlite")),
-            product_home: Some(home.path().to_owned()),
-            unix_path: Some(home.path().join("native.sock")),
-            ..Default::default()
-        },
+    let server = start(home.path(), model.clone()).await;
+    let mut client = connect(&server).await;
+    // Request both names to catch a host that still contributes the retired declaration.
+    let session = create_session_with(&mut client, home.path(), &["loop", "schedule"], true).await;
+    let prompt = "Summarize the day.";
+    let created = invoke(
+        &mut client,
+        &model,
+        &session,
+        "main",
+        "save-job",
+        start_input(true, prompt),
     )
-    .await
-    .unwrap();
-    let config = ConnectionConfig {
-        endpoint: server.unix_path.clone().unwrap(),
-        server: Server {
-            program: std::env::current_exe().unwrap(),
-            embedded: false,
-        },
-        profile: None,
-        client_kind: "cli",
-        client_name: "scheduler-tool-test",
-        protocol_version: 4,
-    };
-    let mut client = Client::connect(&config).await.unwrap();
-    select_model(&mut client).await;
-
-    let interactive = create_session(&mut client, home.path(), true).await;
-    model.push(vec![call(
-        "c1",
-        json!({"action": "create", "job": {
-            "name": "nightly", "schedule": {"every_minutes": 30},
-            "prompt": "Summarize the day.", "input_mode": "steer"}}),
-    )]);
-    client
-        .rpc(
-            "session.submit",
-            json!({"sessionId": interactive, "branchId": "main", "text": "schedule it"}),
-        )
-        .await
-        .unwrap();
-    wait_for("the saved job", || {
-        model.texts().contains("prompt_truncated")
-    })
     .await;
-
-    let texts = model.texts();
-    for sentence in PROTOCOL_SENTENCES {
-        assert!(
-            texts.contains(sentence),
-            "the declaration states: {sentence}"
-        );
-    }
-    assert!(
-        !texts.contains("Inspect the old-to-new authority transition"),
-        "the declaration carries no policy sentence"
-    );
-    assert!(texts.contains(GUIDE_ENTRY));
-    assert!(texts.contains("delivered when the loop is due"));
-    assert!(
-        !texts.contains("transition"),
-        "a tool save carries no authority transition: {texts}"
-    );
-
+    let row = &receipt(&created)["loop"];
+    assert_eq!(row["kind"], "persistent");
+    assert_eq!(row["prompt"], prompt);
+    assert_eq!(row["prompt_truncated"], false);
+    assert!(row["next_at"].is_string());
+    let id = row["loop_id"].as_str().unwrap();
     {
         let requests = model.requests.lock().unwrap();
         let tools = requests[0].tools.as_ref().unwrap();
-        let tool = tools.iter().find(|tool| tool.name == "schedule").unwrap();
+        assert!(!tools.iter().any(|tool| tool.name == "schedule"));
+        let tool = tools.iter().find(|tool| tool.name == "loop").unwrap();
         assert_eq!(tool.risk.as_deref(), Some("persistent_configuration"));
         let schema = serde_json::to_value(&tool.input_schema).unwrap();
-        let schedule = &schema["properties"]["job"]["properties"]["schedule"];
-        assert_eq!(schedule["type"], "object");
-        let variants = schedule["anyOf"].as_array().unwrap();
-        assert_eq!(variants.len(), 3);
-        for (variant, field) in variants.iter().zip(["cron", "every_minutes", "at"]) {
-            assert_eq!(variant["type"], "object");
-            assert_eq!(variant["required"], json!([field]));
-            assert_eq!(variant["additionalProperties"], false);
-            assert!(variant["examples"][0][field].is_string() || field == "every_minutes");
+        let actions = schema["properties"]["action"]["enum"].as_array().unwrap();
+        assert_eq!(actions.len(), 4);
+        for action in ["start", "list", "update", "stop"] {
+            assert!(actions.contains(&json!(action)));
         }
+        for field in ["loop_id", "schedule", "persist", "prompt"] {
+            assert!(schema["properties"].get(field).is_some(), "{schema}");
+        }
+        for form in ["at", "after_minutes", "every_minutes", "cron", "tz"] {
+            assert!(
+                schema["properties"]["schedule"]
+                    .to_string()
+                    .contains(&format!("\"{form}\"")),
+                "{schema}"
+            );
+        }
+        let delivered = requests
+            .iter()
+            .flat_map(|request| &request.messages)
+            .any(|message| {
+                let MessageContent::Parts(parts) = &message.content else {
+                    return false;
+                };
+                parts.iter().any(|part| {
+                    matches!(part,
+                        MessagePart::ToolResult { tool_use_id, content, .. }
+                            if tool_use_id == "save-job" && content == &created.content
+                    )
+                })
+            });
         assert!(
-            variants[0]["properties"]["cron"]["description"]
-                .as_str()
-                .unwrap()
-                .contains("Five-field")
+            delivered,
+            "the next model request carries the saved job receipt"
         );
-        assert!(
-            variants[0]["properties"]["tz"]["description"]
-                .as_str()
-                .unwrap()
-                .contains("host's local time zone, not UTC")
-        );
-        assert_eq!(
-            variants[1]["properties"]["every_minutes"]["type"],
-            "integer"
-        );
-        assert_eq!(variants[1]["properties"]["every_minutes"]["minimum"], 1);
-        assert_eq!(variants[1]["examples"][0], json!({"every_minutes": 30}));
-        assert_eq!(variants[2]["properties"]["at"]["format"], "date-time");
     }
-
-    let listed: Value = client.typed("schedule.list", json!({})).await.unwrap();
-    let saved = &listed["jobs"][0];
-    assert_eq!(saved["schedule"], json!({"every_minutes": 30}));
-    assert_eq!(saved["name"], "nightly", "{listed}");
+    let texts = model.texts();
+    assert!(texts.contains(GUIDE_ENTRY));
+    assert!(texts.contains("delivered when the loop is due"));
+    let saved = &client.rpc("schedule.list", json!({})).await.unwrap()["jobs"][0];
+    assert_eq!(saved["id"], id);
+    assert_eq!(saved["prompt"], prompt);
+    assert_eq!(saved["schedule"], json!({"every_minutes":10}));
+    assert!(
+        saved["name"]
+            .as_str()
+            .is_some_and(|name| !name.is_empty() && name.len() <= 256)
+    );
     assert_eq!(
         saved["created_by"],
-        json!({"tool": {"session_id": interactive, "branch_id": "main"}}),
-        "{listed}"
+        json!({"tool":{"session_id":session,"branch_id":"main"}})
     );
     assert_eq!(
         saved["target"],
-        json!({"kind": "session", "session_id": interactive, "branch_id": "main",
-            "input_mode": "steer"}),
-        "{listed}"
+        json!({"kind":"session","session_id":session,"branch_id":"main","input_mode":"queue"})
     );
-    assert!(saved["policy_cap"].is_null(), "{listed}");
-    assert!(saved["cwd"].is_null(), "{listed}");
+    assert!(saved["policy_cap"].is_null());
+    assert!(saved["cwd"].is_null());
 
-    let job_id = listed["jobs"][0]["id"].as_str().unwrap().to_owned();
-    for (index, (schedule, expected)) in [
-        (json!({"cron": "0 0 1 1 *"}), json!({"cron": "0 0 1 1 *"})),
+    let requested = client
+        .rpc("schedule.run_now", json!({"job_id":id}))
+        .await
+        .unwrap();
+    assert_eq!(requested["state"], "delivering");
+    let run_id = requested["run_id"].as_str().unwrap();
+    let run = settled(&mut client, id, run_id).await;
+    assert_eq!(run["state"], "delivered");
+    assert_eq!(run["session_id"], session);
+    assert_eq!(run["branch_id"], "main");
+    let marker = format!("<dim-scheduler kind=\"scheduled-run\" job=\"{id}\" run=\"{run_id}\">");
+    wait_for(
+        "the saved prompt and this run's marker in the delivered model turn",
+        || {
+            model.requests.lock().unwrap().iter().any(|request| {
+                let mut marker_seen = false;
+                for message in &request.messages {
+                    if message.role != Role::User {
+                        continue;
+                    }
+                    match &message.content {
+                        MessageContent::Text(s) => {
+                            if marker_seen && s == prompt {
+                                return true;
+                            }
+                            marker_seen |= s.contains(&marker);
+                        }
+                        MessageContent::Parts(parts) => {
+                            for part in parts {
+                                if let MessagePart::Text { text, .. } = part {
+                                    if marker_seen && text == prompt {
+                                        return true;
+                                    }
+                                    marker_seen |= text.contains(&marker);
+                                }
+                            }
+                        }
+                    }
+                }
+                false
+            })
+        },
+    )
+    .await;
+    let listed = invoke(
+        &mut client,
+        &model,
+        &session,
+        "main",
+        "list-after-delivery",
+        json!({"action":"list"}),
+    )
+    .await;
+    let job = &receipt(&listed)["loops"][0];
+    assert_eq!(job["loop_id"], id);
+    assert_eq!(job["last_run"]["run_id"], run_id);
+    assert_eq!(job["last_run"]["state"], "delivered");
+    assert!(!serde_json::to_string(&listed).unwrap().contains(prompt));
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn model_changes_check_the_schedule_and_retain_unedited_job_fields() {
+    let home = home();
+    let model = Arc::new(Script::default());
+    let server = start(home.path(), model.clone()).await;
+    let mut client = connect(&server).await;
+    let session = create_session(&mut client, home.path(), true).await;
+    let created = invoke(
+        &mut client,
+        &model,
+        &session,
+        "main",
+        "start-job",
+        start_input(true, "Weekly report"),
+    )
+    .await;
+    let id = &receipt(&created)["loop"]["loop_id"];
+    let before = client.rpc("schedule.list", json!({})).await.unwrap()["jobs"][0].clone();
+    for (schedule, expected) in [
+        (json!({"cron":"0 9 * * 1-5"}), json!({"cron":"0 9 * * 1-5"})),
         (
-            json!({"cron": "0 0 1 1 *", "tz": "Asia/Shanghai"}),
-            json!({"cron": "0 0 1 1 *", "tz": "Asia/Shanghai"}),
+            json!({"cron":"0 9 * * 1-5","tz":"Asia/Shanghai"}),
+            json!({"cron":"0 9 * * 1-5","tz":"Asia/Shanghai"}),
         ),
         (
-            json!({"at": "2030-01-01T08:00:00+08:00"}),
-            json!({"at": "2030-01-01T00:00:00Z"}),
+            json!({"at":"2030-01-01T15:00:00+08:00"}),
+            json!({"at":"2030-01-01T07:00:00Z"}),
         ),
-        (json!({"every_minutes": 30}), json!({"every_minutes": 30})),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let id = format!("update-schedule-{index}");
-        model.push(vec![call(
-            &id,
-            json!({
-                "action": "update", "job_id": job_id, "job": {"schedule": schedule}
-            }),
-        )]);
+        (json!({"every_minutes":30}), json!({"every_minutes":30})),
+    ] {
+        let edited = invoke(
+            &mut client,
+            &model,
+            &session,
+            "main",
+            "edit-schedule",
+            json!({"action":"update","loop_id":id,"schedule":schedule}),
+        )
+        .await;
+        assert_eq!(receipt(&edited)["loop"]["loop_id"], *id);
+        let after = &client.rpc("schedule.list", json!({})).await.unwrap()["jobs"][0];
+        assert_eq!(after["schedule"], expected);
+        for field in ["prompt", "target", "created_by", "name", "enabled_at"] {
+            assert_eq!(after[field], before[field], "{field}");
+        }
+    }
+    let stored = stored_job_document(home.path());
+    for (schedule, field) in [
+        (json!("every day"), "schedule"),
+        (json!({"every_minutes":30,"extra":true}), "schedule"),
+        (
+            json!({"every_minutes":30,"at":"2030-01-01T15:00:00Z"}),
+            "schedule",
+        ),
+        (json!({"every_minutes":0}), "every_minutes"),
+        (json!({"every_minutes":1.5}), "every_minutes"),
+        (json!({"after_minutes":u64::MAX}), "after_minutes"),
+        (json!({"at":"2000-01-01T00:00:00Z"}), "at"),
+        (json!({"cron":"0 0 */30 * * *"}), "cron"),
+        (json!({"cron":"0 9 * * 1-5","tz":"Asia/Shanghia"}), "tz"),
+        (json!({"at":"2030-01-01T15:00:00"}), "at"),
+    ] {
+        for mut input in [
+            json!({"action":"start","persist":true,"prompt":"Invalid"}),
+            json!({"action":"update","loop_id":id}),
+        ] {
+            input["schedule"] = schedule.clone();
+            let error = invoke(
+                &mut client,
+                &model,
+                &session,
+                "main",
+                "invalid-persistent",
+                input,
+            )
+            .await;
+            let reason = refused(&error);
+            assert!(reason.contains("schedule_invalid"), "{reason}");
+            assert!(
+                reason.lines().skip(1).any(|line| line.contains(field)),
+                "{reason}"
+            );
+        }
+    }
+    let retarget = invoke(
+        &mut client, &model, &session, "main", "retarget",
+        json!({"action":"update","loop_id":id,"prompt":"Retarget","target":{"kind":"launch","cwd":home.path()}}),
+    ).await;
+    refused(&retarget);
+    assert_eq!(stored_job_document(home.path()), stored);
+
+    let past = json!({"at":"2000-01-01T00:00:00Z"});
+    let too_late = json!({"after_minutes":7 * 24 * 60 + 1});
+    let cron = json!({"cron":"0 9 * * 1-5"});
+    for schedule in [
+        json!({"after_minutes":0}),
+        json!({"after_minutes":u64::MAX}),
+        past,
+        too_late.clone(),
+        cron.clone(),
+    ] {
+        let invalid = invoke(
+            &mut client,
+            &model,
+            &session,
+            "main",
+            "invalid-bounded",
+            json!({"action":"start","prompt":"Keep checking","schedule":schedule}),
+        )
+        .await;
+        let reason = refused(&invalid);
+        assert!(reason.contains("loop_invalid"), "{reason}");
+        if schedule == too_late || schedule == cron {
+            assert!(reason.contains("persist"), "{reason}");
+        }
+    }
+    assert_eq!(
         client
             .rpc(
-                "session.submit",
-                json!({
-                    "sessionId": interactive, "branchId": "main", "text": "change the schedule"
-                }),
+                "session.loop.list",
+                json!({"sessionId":session,"branchId":"main"})
             )
             .await
-            .unwrap();
-        wait_for("the schedule update", || model.tool_result(&id).is_some()).await;
-        let (content, is_error) = model.tool_result(&id).unwrap();
-        assert!(!is_error, "{id}: {content}");
-        let updated: Value = client.typed("schedule.list", json!({})).await.unwrap();
-        assert_eq!(updated["jobs"][0]["schedule"], expected, "{updated}");
-        for field in ["id", "name", "target", "created_by"] {
-            assert_eq!(
-                updated["jobs"][0][field], saved[field],
-                "{field}: {updated}"
+            .unwrap()["loops"],
+        json!([])
+    );
+    // A readable Settings diagnostic belongs to the operator. The model may
+    // encounter that same damaged document while starting a persistent job.
+    let sentinel = "synthetic-stored-job-marker-2388";
+    let mut damaged: Value = serde_json::from_str(&stored.1).unwrap();
+    damaged["jobs"][0]["prompt"] = json!(sentinel);
+    damaged["max_concurrent_runs"] = json!(0);
+    let raw = serde_json::to_string_pretty(&damaged).unwrap();
+    assert_eq!(
+        rusqlite::Connection::open(home.path().join("dimcode.sqlite"))
+            .unwrap()
+            .execute(
+                "UPDATE settings_documents SET document = ?1 WHERE source = 'user/schedule'",
+                [&raw]
+            )
+            .unwrap(),
+        1
+    );
+    let rejected = invoke(
+        &mut client,
+        &model,
+        &session,
+        "main",
+        "damaged-settings",
+        start_input(true, "Create a reminder."),
+    )
+    .await;
+    assert_eq!(refused(&rejected), "loop: invalid_data");
+    assert!(!serde_json::to_string(&rejected).unwrap().contains(sentinel));
+    let diagnostic = client.rpc("schedule.list", json!({})).await.unwrap_err();
+    assert_eq!(dim_client::app_error(&diagnostic), Some("invalid_data"));
+    assert!(
+        diagnostic.to_string().contains("max_concurrent_runs"),
+        "{diagnostic}"
+    );
+    assert_eq!(stored_job_document(home.path()), (stored.0, raw));
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn old_allow_and_deny_rules_apply_to_each_owner_on_every_action() {
+    let home = home();
+    let model = Arc::new(Script::default());
+    let server = start(home.path(), model.clone()).await;
+    let mut client = connect(&server).await;
+    for (allow, deny, persistent) in [("schedule", "loop", true), ("loop", "schedule", false)] {
+        let session = create_session(&mut client, home.path(), true).await;
+        let seed = invoke(
+            &mut client,
+            &model,
+            &session,
+            "main",
+            "seed-denied",
+            start_input(!persistent, "hidden owner's prompt"),
+        )
+        .await;
+        let hidden = receipt(&seed)["loop"]["loop_id"].clone();
+        change_policy(&mut client, &session, "workspace-write", &[allow], &[deny]).await;
+        let denied = invoke(
+            &mut client,
+            &model,
+            &session,
+            "main",
+            "deny-start",
+            start_input(!persistent, "should never be saved"),
+        )
+        .await;
+        refused(&denied);
+        let allowed = invoke(
+            &mut client,
+            &model,
+            &session,
+            "main",
+            "allow-start",
+            start_input(persistent, "visible owner's prompt"),
+        )
+        .await;
+        let visible = receipt(&allowed)["loop"]["loop_id"].clone();
+        let listed = invoke(
+            &mut client,
+            &model,
+            &session,
+            "main",
+            "list-filtered",
+            json!({"action":"list"}),
+        )
+        .await;
+        let rows = receipt(&listed)["loops"].as_array().unwrap().clone();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["loop_id"], visible);
+        let serialized = serde_json::to_string(&listed).unwrap();
+        assert!(
+            !serialized.contains(hidden.as_str().unwrap())
+                && !serialized.contains("owner's prompt"),
+            "{serialized}"
+        );
+        let preview = "新".repeat(1365);
+        let edited_prompt = format!("{preview}界 user-only tail");
+        for action in ["update", "stop"] {
+            let mut input = json!({"action":action,"loop_id":hidden});
+            if action == "update" {
+                input["prompt"] = json!("edited");
+            }
+            refused(
+                &invoke(
+                    &mut client,
+                    &model,
+                    &session,
+                    "main",
+                    "deny-edit",
+                    input.clone(),
+                )
+                .await,
+            );
+            // A model-supplied kind must never elevate the addressed record.
+            input["persist"] = json!(persistent);
+            refused(&invoke(&mut client, &model, &session, "main", "spoof-kind", input).await);
+            let mut input = json!({"action":action,"loop_id":visible});
+            if action == "update" {
+                input["prompt"] = json!(edited_prompt);
+            }
+            let changed = invoke(&mut client, &model, &session, "main", "allow-edit", input).await;
+            let row = &receipt(&changed)["loop"];
+            assert_eq!(row["loop_id"], visible);
+            assert_eq!(row["prompt"], preview);
+            assert_eq!(row["prompt_truncated"], true);
+            assert!(
+                !serde_json::to_string(&changed)
+                    .unwrap()
+                    .contains("user-only tail")
             );
         }
-    }
-
-    let database = rusqlite::Connection::open(home.path().join("dimcode.sqlite")).unwrap();
-    let persisted: (i64, String) = database
-        .query_row(
-            "SELECT version, document FROM settings_documents WHERE source = 'user/schedule'",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .unwrap();
-    let invalid_schedules = [
-        (json!({}), "exactly one schedule object"),
-        (json!([30]), "exactly one schedule object"),
-        (json!(["*/30 * * * *"]), "exactly one schedule object"),
-        (
-            json!(["*/30 * * * *", "Asia/Shanghai"]),
-            "exactly one schedule object",
-        ),
-        (json!("every 30 minutes"), "exactly one schedule object"),
-        (
-            json!({"type": "every", "minutes": 30}),
-            "exactly one schedule object",
-        ),
-        (
-            json!({"every_minutes": 30, "at": "2030-01-01T00:00:00Z"}),
-            "no mixed forms or unknown fields",
-        ),
-        (
-            json!({"every_minutes": 30, "extra": true}),
-            "no mixed forms or unknown fields",
-        ),
-        (json!({"every_minutes": 0}), "positive integer"),
-        (json!({"every_minutes": -1}), "positive integer"),
-        (json!({"every_minutes": 1.5}), "positive integer"),
-        (json!({"every_minutes": "30"}), "positive integer"),
-        (
-            json!({"every_minutes": 4_294_967_296_u64}),
-            "positive integer",
-        ),
-        (json!({"cron": "0 */30 * * * *"}), "five fields"),
-        (
-            json!({"cron": "not a valid cron expression"}),
-            "invalid cron expression",
-        ),
-        (
-            json!({"cron": "*/30 * * * *", "tz": "Asia/Shanghia"}),
-            "tz must be an IANA time zone",
-        ),
-        (
-            json!({"at": "2030-01-01T00:00:00"}),
-            "RFC 3339 instant with UTC offset",
-        ),
-    ];
-    for (index, (schedule, expected)) in invalid_schedules.into_iter().enumerate() {
-        for action in ["create", "update"] {
-            let id = format!("invalid-{action}-{index}");
-            let mut input = json!({"action": action, "job": {
-                "name": "rejected", "schedule": schedule, "prompt": "Do not save this."
-            }});
-            if action == "update" {
-                input["job_id"] = json!(job_id);
-            }
-            model.push(vec![call(&id, input)]);
+        let stored = if persistent {
             client
                 .rpc(
-                    "session.submit",
-                    json!({
-                        "sessionId": interactive, "branchId": "main", "text": "try this schedule"
-                    }),
+                    "session.loop.list",
+                    json!({"sessionId":session,"branchId":"main"}),
                 )
                 .await
-                .unwrap();
-            wait_for("the invalid schedule result", || {
-                model.tool_result(&id).is_some()
-            })
+                .unwrap()["loops"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["loopId"] == hidden)
+                .unwrap()
+                .clone()
+        } else {
+            client.rpc("schedule.list", json!({})).await.unwrap()["jobs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|job| job["id"] == hidden)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(stored["prompt"], "hidden owner's prompt");
+        if persistent {
+            assert_eq!(stored["state"], "running");
+        }
+    }
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn branch_scope_limits_list_update_stop_and_retained_receipts() {
+    let home = home();
+    let model = Arc::new(Script::default());
+    let server = start(home.path(), model.clone()).await;
+    let mut client = connect(&server).await;
+    let session = create_session_with(&mut client, home.path(), &["loop", "branch"], true).await;
+    let other = create_session(&mut client, home.path(), true).await;
+    let at = server
+        .agent()
+        .unwrap()
+        .get_session(&session)
+        .unwrap()
+        .sequence("main")
+        .unwrap();
+    let side = client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId":session,"parentBranchId":"main","at":at,"prompt":"Side branch."}),
+        )
+        .await
+        .unwrap()["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    client
+        .rpc("session.idle", json!({"sessionId":session,"branchId":side}))
+        .await
+        .unwrap();
+    let prompt = format!("{}界 private tail", "x".repeat(4095));
+    for persistent in [false, true] {
+        let source = invoke(
+            &mut client,
+            &model,
+            &session,
+            &side,
+            "side-start",
+            start_input(persistent, &prompt),
+        )
+        .await;
+        let row = &receipt(&source)["loop"];
+        let id = row["loop_id"].clone();
+        assert_eq!(
+            row["kind"],
+            if persistent { "persistent" } else { "bounded" }
+        );
+        assert_eq!(row["prompt"], "x".repeat(4095));
+        assert_eq!(row["prompt_truncated"], true);
+        assert!(
+            !serde_json::to_string(&source)
+                .unwrap()
+                .contains("private tail")
+        );
+        let own = invoke(
+            &mut client,
+            &model,
+            &session,
+            &side,
+            "side-list",
+            json!({"action":"list"}),
+        )
+        .await;
+        assert!(
+            receipt(&own)["loops"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["loop_id"] == id)
+        );
+        assert!(!serde_json::to_string(&own).unwrap().contains("xxxxxxxx"));
+        for (caller, branch) in [(&session, "main"), (&other, "main")] {
+            let listed = invoke(
+                &mut client,
+                &model,
+                caller,
+                branch,
+                "foreign-list",
+                json!({"action":"list"}),
+            )
             .await;
-            let (content, is_error) = model.tool_result(&id).unwrap();
-            assert!(is_error, "{id}: {content}");
+            assert!(receipt(&listed)["loops"].as_array().unwrap().is_empty());
             assert!(
-                content.starts_with("schedule: schedule_invalid\n"),
-                "{id}: {content}"
+                !serde_json::to_string(&listed)
+                    .unwrap()
+                    .contains(id.as_str().unwrap())
             );
-            assert!(content.contains(expected), "{id}: {content}");
-            if schedule.get("tz").is_some() {
-                assert!(
-                    !content.contains("cron needs"),
-                    "{id} must identify the invalid zone, not the valid cron: {content}"
+            let edit = invoke(
+                &mut client,
+                &model,
+                caller,
+                branch,
+                "foreign-update",
+                json!({"action":"update","loop_id":id,"prompt":"replacement"}),
+            )
+            .await;
+            refused(&edit);
+            assert!(!serde_json::to_string(&edit).unwrap().contains("xxxxxxxx"));
+        }
+        let denied = invoke(
+            &mut client,
+            &model,
+            &other,
+            "main",
+            "foreign-stop",
+            json!({"action":"stop","loop_id":id}),
+        )
+        .await;
+        refused(&denied);
+        assert!(!serde_json::to_string(&denied).unwrap().contains("xxxxxxxx"));
+        let sibling = invoke(
+            &mut client,
+            &model,
+            &session,
+            "main",
+            "sibling-stop",
+            json!({"action":"stop","loop_id":id}),
+        )
+        .await;
+        let expected = json!({"loop":{
+            "loop_id":id, "branch_id":side, "kind":if persistent {"persistent"} else {"bounded"},
+            "state":"stopped", "next_at":null
+        }});
+        assert_eq!(receipt(&sibling), expected);
+        assert_eq!(sibling.structured_content.as_ref(), expected.as_object());
+    }
+    let launch = client.rpc("schedule.save", json!({"job":{
+        "name":"launch job", "prompt":"operator-only body", "schedule":{"at":"2030-01-01T15:00:00Z"},
+        "target":{"kind":"launch","cwd":home.path()}
+    }})).await.unwrap();
+    let job = &launch["job"]["id"];
+    for input in [
+        json!({"action":"list"}),
+        json!({"action":"update","loop_id":job,"prompt":"changed"}),
+        json!({"action":"stop","loop_id":job}),
+    ] {
+        let result = invoke(
+            &mut client,
+            &model,
+            &session,
+            "main",
+            "launch-scope",
+            input.clone(),
+        )
+        .await;
+        if input["action"] == "list" {
+            assert!(receipt(&result)["loops"].as_array().unwrap().is_empty());
+        } else {
+            refused(&result);
+        }
+        assert!(
+            !serde_json::to_string(&result)
+                .unwrap()
+                .contains("operator-only body")
+        );
+    }
+    let operator = client.rpc("schedule.list", json!({})).await.unwrap();
+    assert_eq!(operator["jobs"].as_array().unwrap().len(), 1);
+    assert_eq!(operator["jobs"][0]["prompt"], "operator-only body");
+    let accepted = client
+        .rpc("schedule.run_now", json!({"job_id":job}))
+        .await
+        .unwrap();
+    let run = settled(
+        &mut client,
+        job.as_str().unwrap(),
+        accepted["run_id"].as_str().unwrap(),
+    )
+    .await;
+    assert_eq!(run["state"], "delivered");
+    assert_eq!(run["session_origin"], "launch");
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn approval_cannot_edit_a_job_after_management_retargets_it() {
+    let home = home();
+    let model = Arc::new(Script::default());
+    let server = start(home.path(), model.clone()).await;
+    let mut client = connect(&server).await;
+    let session = create_session(&mut client, home.path(), true).await;
+    let other = create_session(&mut client, home.path(), true).await;
+    let created = invoke(
+        &mut client,
+        &model,
+        &session,
+        "main",
+        "start",
+        start_input(true, "original prompt"),
+    )
+    .await;
+    let job = receipt(&created)["loop"]["loop_id"].clone();
+    let detail = "A private failure reason from the original branch.";
+    // Restore a prior failure with free text that belongs to the original target.
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+    let at = clock(home.path())
+        .now()
+        .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string();
+    edit_runs(home.path(), |runs| {
+        runs.push(json!({
+            "run_id":"old-failure", "job_id":job, "submission_id":"scheduler:old-failure",
+            "window":"manual", "state":"failed", "created_at":at, "ended_at":at,
+            "session_id":session, "branch_id":"main", "detail":detail,
+        }))
+    });
+    let server = start(home.path(), model.clone()).await;
+    let mut client = connect(&server).await;
+    let before = invoke(
+        &mut client,
+        &model,
+        &session,
+        "main",
+        "list-original",
+        json!({"action":"list"}),
+    )
+    .await;
+    assert_eq!(receipt(&before)["loops"][0]["last_run"]["detail"], detail);
+    client
+        .rpc("session.attach", json!({"sessionId":session}))
+        .await
+        .unwrap();
+    change_policy(&mut client, &session, "workspace-write", &[], &[]).await;
+    let after = submit(
+        &mut client,
+        &model,
+        &session,
+        "main",
+        "pending-update",
+        json!({"action":"update","loop_id":job,"prompt":"from old scope"}),
+    )
+    .await;
+    let request = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Message::Notice { method, params } = client.next().await.unwrap()
+                && method == "approval.request"
+                && params["sessionId"] == session
+            {
+                assert_eq!(params["call"]["name"], "schedule");
+                assert_eq!(
+                    params["call"]["input"],
+                    json!({
+                        "action":"update", "loop_id":job, "session_id":session, "branch_id":"main"
+                    })
                 );
+                break params["requestId"].clone();
             }
-            assert!(
-                content.contains("{\""),
-                "{id} has an actionable object example: {content}"
-            );
-            let after: (i64, String) = database
-                .query_row(
-                    "SELECT version, document FROM settings_documents WHERE source = 'user/schedule'",
-                    [],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .unwrap();
-            assert_eq!(
-                after, persisted,
-                "{id} leaves persisted jobs and their version unchanged"
-            );
         }
+    })
+    .await
+    .expect("approval for the stored persistent record");
+    let retargeted = client
+        .rpc(
+            "schedule.save",
+            json!({"job":{
+                "id":job, "target":{"kind":"session","session_id":other,"branch_id":"main"},
+                "prompt":"new owner private text"
+            }}),
+        )
+        .await
+        .unwrap();
+    client
+        .rpc(
+            "approval.respond",
+            json!({"sessionId":session,"branchId":"main","requestId":request,"decision":"allow"}),
+        )
+        .await
+        .unwrap();
+    let result = result_after(&mut client, &session, "main", "pending-update", after).await;
+    refused(&result);
+    assert!(
+        !serde_json::to_string(&result)
+            .unwrap()
+            .contains("new owner private text")
+    );
+    let current = &client.rpc("schedule.list", json!({})).await.unwrap()["jobs"][0];
+    for field in ["prompt", "target", "revision"] {
+        assert_eq!(current[field], retargeted["job"][field]);
     }
-
-    let before = model.count();
-    let accepted: Value = client
-        .typed("schedule.run_now", json!({"job_id": job_id}))
-        .await
-        .unwrap();
-    assert_eq!(accepted["state"], "delivering", "{accepted}");
-    let run_id = accepted["run_id"].as_str().unwrap().to_owned();
-    let run = crate::support::settled(&mut client, &job_id, &run_id).await;
-    assert_eq!(run["state"], "delivered", "{run}");
-    assert!(run["input_event_id"].is_string(), "{run}");
-    assert_eq!(run["branch_id"], "main", "{run}");
-    assert!(run["session_origin"].is_null(), "{run}");
-    assert!(run["report_to"].is_null(), "{run}");
-
-    let delivered = run["input_event_id"].as_str().unwrap();
-    let input = delivered_input(&mut client, &interactive, delivered).await;
-    assert!(
-        input.as_deref().is_some_and(|text| text.contains(&format!(
-            "<dim-scheduler kind=\"scheduled-run\" job=\"{job_id}\" run=\"{run_id}\">"
-        ))),
-        "the delivery writes its own marker: {input:?}"
-    );
-    assert!(
-        input
-            .as_deref()
-            .is_some_and(|text| text.contains("Summarize the day.")),
-        "the delivery writes the saved prompt: {input:?}"
-    );
-    wait_for("this run's marker to reach the model", || {
-        model.delivered_turn(before, &run_id).is_some()
-    })
+    let after_move = invoke(
+        &mut client,
+        &model,
+        &other,
+        "main",
+        "list-moved",
+        json!({"action":"list"}),
+    )
     .await;
-    let turn = model.delivered_turn(before, &run_id).unwrap();
-    assert!(
-        turn.iter().any(|text| text.contains(&format!(
-            "<dim-scheduler kind=\"scheduled-run\" job=\"{job_id}\" run=\"{run_id}\">"
-        ))),
-        "the delivered turn carries this run's marker: {turn:?}"
-    );
-    assert!(
-        turn.iter().any(|text| text == "Summarize the day."),
-        "the delivered turn carries the saved prompt: {turn:?}"
-    );
-    assert!(
-        !turn.iter().any(|text| text.contains("scheduler-report:")),
-        "a session delivery sends no report: {turn:?}"
-    );
-
-    let member = create_session(&mut client, home.path(), false).await;
-    model.push(vec![call("c2", json!({"action": "list"}))]);
-    client
-        .rpc(
-            "session.submit",
-            json!({"sessionId": member, "branchId": "main", "text": "list"}),
-        )
+    let row = &receipt(&after_move)["loops"][0];
+    assert_eq!(row["loop_id"], job);
+    assert_eq!(row["last_run"]["run_id"], "old-failure");
+    assert!(row["last_run"].get("detail").is_none());
+    assert!(!serde_json::to_string(&after_move).unwrap().contains(detail));
+    let history = client
+        .rpc("schedule.history", json!({"job_id":job}))
         .await
         .unwrap();
-    wait_for("the refusal", || {
-        model
-            .texts()
-            .contains("available only in interactive leader Sessions")
-    })
-    .await;
-
-    // The tool cannot name a target, a model, an Agent or a policy.
-    model.push(vec![call(
-        "c3",
-        json!({"action": "update", "job_id": job_id,
-            "job": {"target": {"kind": "launch", "cwd": home.path()}}}),
-    )]);
-    client
-        .rpc(
-            "session.submit",
-            json!({"sessionId": interactive, "branchId": "main", "text": "retarget it"}),
-        )
-        .await
-        .unwrap();
-    wait_for("the retarget refusal", || model.tool_result("c3").is_some()).await;
-    let (content, is_error) = model.tool_result("c3").unwrap();
-    assert!(is_error, "{content}");
-    assert!(
-        content.starts_with("schedule: schedule_invalid\n"),
-        "{content}"
-    );
-
+    assert_eq!(history["runs"][0]["detail"], detail);
     drop(client);
     server.shutdown();
     server.join().await.unwrap();
 }
 
-/// Appendix D item 15: a Collaboration member Session is refused too, even
-/// when it is interactive and its model asks the tool directly.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_schedule_tool_is_refused_in_a_member_session() {
-    let home = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    std::fs::create_dir_all(home.path().join("scheduler")).unwrap();
-
+async fn an_ambiguous_saved_id_cannot_mutate_either_owner() {
+    let home = home();
     let model = Arc::new(Script::default());
-    let mut builder = AgentBuilder::new(AgentConfig::default());
-    defaults::install(&mut builder);
-    defaults::mock_hosts_with_model(&mut builder, HistoryRenderer::default(), model.clone());
-    install(&mut builder);
-    let server = serve(
-        builder,
-        ServerConfig {
-            startup_timeout: Duration::from_secs(60),
-            database_path: Some(home.path().join("dimcode.sqlite")),
-            product_home: Some(home.path().to_owned()),
-            unix_path: Some(home.path().join("native.sock")),
-            session_defaults: SessionConfig {
-                collaboration_role: CollaborationRole::Member,
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    let config = ConnectionConfig {
-        endpoint: server.unix_path.clone().unwrap(),
-        server: Server {
-            program: std::env::current_exe().unwrap(),
-            embedded: false,
-        },
-        profile: None,
-        client_kind: "cli",
-        client_name: "scheduler-member-test",
-        protocol_version: 4,
-    };
-    let mut client = Client::connect(&config).await.unwrap();
-    select_model(&mut client).await;
-
-    let member = create_session(&mut client, home.path(), true).await;
-    model.push(vec![call("m1", json!({"action": "list"}))]);
-    client
-        .rpc(
-            "session.submit",
-            json!({"sessionId": member, "branchId": "main", "text": "list the jobs"}),
-        )
-        .await
-        .unwrap();
-    wait_for("the member refusal", || {
-        model
-            .texts()
-            .contains("available only in interactive leader Sessions")
-    })
-    .await;
-
-    drop(client);
-    server.shutdown();
-    server.join().await.unwrap();
-}
-
-/// The text one delivered input carries, read from its branch by the event id
-/// the delivery reports: the marker block and the prompt, in that order.
-async fn delivered_input(client: &mut Client, session_id: &str, input_id: &str) -> Option<String> {
-    let mut after = 0;
-    let mut through = None;
-    let mut events = Vec::new();
-    loop {
-        let mut params = json!({"sessionId": session_id, "branchId": "main", "after": after});
-        if let Some(through) = through {
-            params["through"] = json!(through);
-        }
-        let page: dim_client::wire::History =
-            client.typed("session.history", params).await.unwrap();
-        through = Some(page.through);
-        let next = page.next(after, through).unwrap();
-        events.extend(page.events);
-        match next {
-            Some(next) => after = next,
-            None => break,
-        }
-    }
-    let event = events.iter().find(|event| event["id"] == json!(input_id))?;
-    let data = &event["data"];
-    let mut text = String::new();
-    for block in data["blocks"].as_array().into_iter().flatten() {
-        text.push_str(block["text"].as_str().unwrap_or_default());
-        text.push('\n');
-    }
-    for block in data["user"]["content"].as_array().into_iter().flatten() {
-        text.push_str(block["text"].as_str().unwrap_or_default());
-        text.push('\n');
-    }
-    Some(text)
-}
-
-/// The `description` member of [`SchedulerTexts`] is what the `schedule`
-/// declaration carries: a profile that replaces the description changes the
-/// declaration and nothing else (design §5.1, model-prompts §8.1). The
-/// evaluation's two arms differ only through this member.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_factory_description_replaces_the_declaration() {
-    let home = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    std::fs::create_dir_all(home.path().join("scheduler")).unwrap();
-    let model = Arc::new(Script::default());
-    let mut builder = AgentBuilder::new(AgentConfig::default());
-    defaults::install(&mut builder);
-    defaults::mock_hosts_with_model(&mut builder, HistoryRenderer::default(), model.clone());
-    let texts = dim_agent_scheduler::SchedulerTexts {
-        description: "CANDIDATE DESCRIPTION for the schedule tool.".into(),
-    };
-    dim_agent_scheduler::install_with(&mut builder, texts).unwrap();
-    let server = serve(
-        builder,
-        ServerConfig {
-            startup_timeout: Duration::from_secs(60),
-            database_path: Some(home.path().join("dimcode.sqlite")),
-            product_home: Some(home.path().to_owned()),
-            unix_path: Some(home.path().join("native.sock")),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    let config = ConnectionConfig {
-        endpoint: server.unix_path.clone().unwrap(),
-        server: Server {
-            program: std::env::current_exe().unwrap(),
-            embedded: false,
-        },
-        profile: None,
-        client_kind: "cli",
-        client_name: "scheduler-description-test",
-        protocol_version: 4,
-    };
-    let mut client = Client::connect(&config).await.unwrap();
-    select_model(&mut client).await;
+    let server = start(home.path(), model.clone()).await;
+    let mut client = connect(&server).await;
     let session = create_session(&mut client, home.path(), true).await;
-    client
+    let bounded = invoke(
+        &mut client,
+        &model,
+        &session,
+        "main",
+        "bounded",
+        start_input(false, "bounded original"),
+    )
+    .await;
+    let id = receipt(&bounded)["loop"]["loop_id"].clone();
+    let persistent = invoke(
+        &mut client,
+        &model,
+        &session,
+        "main",
+        "persistent",
+        start_input(true, "persistent original"),
+    )
+    .await;
+    receipt(&persistent);
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+    // Management allocates new IDs. Restore a valid older user configuration
+    // that happens to name a job with the same ID as a bounded record.
+    {
+        let db = rusqlite::Connection::open(home.path().join("dimcode.sqlite")).unwrap();
+        let document: String = db
+            .query_row(
+                "SELECT document FROM settings_documents WHERE source = 'user/schedule'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let mut document: Value = serde_json::from_str(&document).unwrap();
+        document["jobs"][0]["id"] = id.clone();
+        db.execute(
+            "UPDATE settings_documents SET document = ?1 WHERE source = 'user/schedule'",
+            [document.to_string()],
+        )
+        .unwrap();
+    }
+    let server = start(home.path(), model.clone()).await;
+    let mut client = connect(&server).await;
+    for input in [
+        json!({"action":"stop","loop_id":id}),
+        json!({"action":"update","loop_id":id,"prompt":"overwrite"}),
+    ] {
+        refused(&invoke(&mut client, &model, &session, "main", "ambiguous", input).await);
+    }
+    let job = &client.rpc("schedule.list", json!({})).await.unwrap()["jobs"][0];
+    assert_eq!(job["id"], id);
+    assert_eq!(job["prompt"], "persistent original");
+    let bounded = &client
         .rpc(
-            "session.submit",
-            json!({"sessionId": session, "branchId": "main", "text": "hello"}),
+            "session.loop.list",
+            json!({"sessionId":session,"branchId":"main"}),
         )
         .await
-        .unwrap();
-    wait_for("the candidate description", || {
-        model
-            .texts()
-            .contains("CANDIDATE DESCRIPTION for the schedule tool.")
-    })
-    .await;
-    let texts = model.texts();
-    assert!(
-        !texts.contains(PROTOCOL_SENTENCES[0]),
-        "the shipped description is replaced, not appended: {texts}"
-    );
-    assert!(
-        texts.contains(GUIDE_ENTRY),
-        "the dim-scheduler guide entry is unchanged"
-    );
-
+        .unwrap()["loops"][0];
+    assert_eq!(bounded["loopId"], id);
+    assert_eq!(bounded["prompt"], "bounded original");
+    assert_eq!(bounded["state"], "running");
     drop(client);
     server.shutdown();
     server.join().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn deleting_a_disabled_tool_job_releases_its_sessions_slot() {
-    let home = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    std::fs::create_dir_all(home.path().join("scheduler")).unwrap();
+async fn stopping_a_disabled_legacy_tool_job_releases_its_slot() {
+    let home = home();
     let model = Arc::new(Script::default());
-    let mut builder = AgentBuilder::new(AgentConfig::default());
-    defaults::install(&mut builder);
-    defaults::mock_hosts_with_model(&mut builder, HistoryRenderer::default(), model.clone());
-    install(&mut builder);
-    let server = serve(
-        builder,
-        ServerConfig {
-            startup_timeout: Duration::from_secs(60),
-            database_path: Some(home.path().join("dimcode.sqlite")),
-            product_home: Some(home.path().to_owned()),
-            unix_path: Some(home.path().join("native.sock")),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    let config = ConnectionConfig {
-        endpoint: server.unix_path.clone().unwrap(),
-        server: Server {
-            program: std::env::current_exe().unwrap(),
-            embedded: false,
-        },
-        profile: None,
-        client_kind: "cli",
-        client_name: "scheduler-tool-limit-test",
-        protocol_version: 4,
-    };
-    let mut client = Client::connect(&config).await.unwrap();
-    select_model(&mut client).await;
+    let server = start(home.path(), model.clone()).await;
+    let mut client = connect(&server).await;
     let session = create_session(&mut client, home.path(), true).await;
     drop(client);
     server.shutdown();
     server.join().await.unwrap();
-
-    let jobs = (0..16)
-        .map(|index| {
-            json!({
-                "id": format!("seed-{index}"),
-                "name": format!("seed {index}"),
-                "schedule": {"at": "2030-01-01T00:00:00Z"},
-                "prompt": "Seed.",
-                "enabled": false,
-                "revision": 1,
-                "created_by": {"tool": {"session_id": session, "branch_id": "main"}},
-            })
-        })
-        .collect::<Vec<_>>();
+    let jobs = (0..16).map(|i| json!({
+        "id":format!("seed-{i}"), "name":format!("seed {i}"), "schedule":{"at":"2030-01-01T00:00:00Z"},
+        "prompt":"Seed.", "enabled":false, "revision":1, "created_by":{"tool":{"session_id":session,"branch_id":"main"}}
+    })).collect::<Vec<_>>();
     rusqlite::Connection::open(home.path().join("dimcode.sqlite"))
         .unwrap()
         .execute(
             "UPDATE settings_documents SET document = ?1 WHERE source = 'user/schedule'",
-            [json!({"jobs": jobs, "max_concurrent_runs": 4}).to_string()],
+            [json!({"jobs":jobs,"max_concurrent_runs":4}).to_string()],
         )
         .unwrap();
-
-    let mut builder = AgentBuilder::new(AgentConfig::default());
-    defaults::install(&mut builder);
-    defaults::mock_hosts_with_model(&mut builder, HistoryRenderer::default(), model.clone());
-    install(&mut builder);
-    let server = serve(
-        builder,
-        ServerConfig {
-            startup_timeout: Duration::from_secs(60),
-            database_path: Some(home.path().join("dimcode.sqlite")),
-            product_home: Some(home.path().to_owned()),
-            unix_path: Some(home.path().join("native.sock")),
-            ..Default::default()
-        },
+    let server = start(home.path(), model.clone()).await;
+    let mut client = connect(&server).await;
+    let input = json!({"action":"start","schedule":{"after_minutes":3},"persist":true,"prompt":"One more."});
+    let full = invoke(
+        &mut client,
+        &model,
+        &session,
+        "main",
+        "pool-full",
+        input.clone(),
     )
-    .await
-    .unwrap();
-    let mut client = Client::connect(&config).await.unwrap();
-    model.push(vec![call(
-        "c1",
-        json!({"action": "create", "job": {"name": "one more",
-            "schedule": {"at": "2030-01-01T00:00:00Z"}, "prompt": "One more."}}),
-    )]);
-    client
-        .rpc(
-            "session.submit",
-            json!({"sessionId": session, "branchId": "main", "text": "schedule one more"}),
-        )
-        .await
-        .unwrap();
-    wait_for("the bound refusal", || {
-        model.texts().contains("a Session may save at most 16 jobs")
-    })
     .await;
-    let listed: Value = client.typed("schedule.list", json!({})).await.unwrap();
-    assert_eq!(listed["jobs"].as_array().unwrap().len(), 16, "{listed}");
-
-    client
-        .rpc("schedule.delete", json!({"job_id": "seed-0"}))
-        .await
-        .unwrap();
-    let at = jiff::Timestamp::now()
-        .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
-        .to_string();
-    model.push(vec![call(
-        "reminder",
-        json!({"action":"create", "job": {
-            "name": "one more", "schedule": {"at": at}, "prompt": "One more."
-        }}),
-    )]);
-    client
-        .rpc(
-            "session.submit",
-            json!({"sessionId": session, "branchId": "main", "text": "schedule the reminder"}),
-        )
-        .await
-        .unwrap();
-    wait_for("the saved reminder", || {
-        model.tool_result("reminder").is_some()
-    })
+    assert!(refused(&full).contains("16"));
+    assert_eq!(
+        client.rpc("schedule.list", json!({})).await.unwrap()["jobs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        16
+    );
+    let stopped = invoke(
+        &mut client,
+        &model,
+        &session,
+        "main",
+        "free-slot",
+        json!({"action":"stop","loop_id":"seed-0"}),
+    )
     .await;
-    let (content, error) = model.tool_result("reminder").unwrap();
-    assert!(!error, "{content}");
-    let job = tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let listed: Value = client.typed("schedule.list", json!({})).await.unwrap();
-            let jobs = listed["jobs"].as_array().unwrap();
-            assert_eq!(jobs.len(), 16);
-            if let Some(job) = jobs
-                .iter()
-                .find(|job| job["name"] == "one more" && job["enabled"] == false)
-            {
-                break job.clone();
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("the tool-created reminder delivers once and disables");
+    assert_eq!(receipt(&stopped)["loop"]["state"], "stopped");
+    let clock = clock(home.path());
+    let delay = SignedDuration::from_mins(3);
+    let earliest_due = clock.now() + delay;
+    let started = invoke(&mut client, &model, &session, "main", "one-shot", input).await;
+    let latest_due = clock.now() + delay;
+    let row = &receipt(&started)["loop"];
+    let id = row["loop_id"].as_str().unwrap();
+    let next: Timestamp = row["next_at"].as_str().unwrap().parse().unwrap();
+    let listed = client.rpc("schedule.list", json!({})).await.unwrap();
+    assert_eq!(listed["jobs"].as_array().unwrap().len(), 16);
+    let job = listed["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|job| job["id"] == id)
+        .unwrap();
+    let at: Timestamp = job["schedule"]["at"].as_str().unwrap().parse().unwrap();
+    assert!((earliest_due..=latest_due).contains(&at));
+    assert_eq!(
+        next,
+        Timestamp::from_millisecond(at.as_millisecond()).unwrap()
+    );
+    clock.advance_to(at + SignedDuration::from_secs(1));
+    step(home.path(), 2).await;
     let history = client
-        .rpc("schedule.history", json!({"job_id": job["id"]}))
+        .rpc("schedule.history", json!({"job_id":id}))
         .await
         .unwrap();
     let runs = history["runs"].as_array().unwrap();
-    assert_eq!(runs.len(), 1, "{history}");
-    assert_eq!(runs[0]["state"], "delivered");
-    assert_eq!(runs[0]["session_id"], session);
-    assert_eq!(runs[0]["branch_id"], "main");
-    assert_eq!(runs[0]["window"], at);
-
+    assert_eq!(runs.len(), 1);
+    let run = settled(&mut client, id, runs[0]["run_id"].as_str().unwrap()).await;
+    assert_eq!(run["state"], "delivered");
+    assert_eq!(run["session_id"], session);
+    assert_eq!(run["branch_id"], "main");
     drop(client);
     server.shutdown();
     server.join().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_tool_update_keeps_the_stored_launch_target() {
-    let home = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    std::fs::create_dir_all(home.path().join("scheduler")).unwrap();
+async fn only_interactive_leaders_can_use_loop() {
+    for (role, interactive) in [
+        (CollaborationRole::Leader, false),
+        (CollaborationRole::Member, true),
+    ] {
+        let home = home();
+        let model = Arc::new(Script::default());
+        let server = start_with(
+            home.path(),
+            model.clone(),
+            SessionConfig {
+                collaboration_role: role,
+                ..Default::default()
+            },
+        )
+        .await;
+        let mut client = connect(&server).await;
+        let session = create_session(&mut client, home.path(), interactive).await;
+        for persist in [false, true] {
+            let result = invoke(
+                &mut client,
+                &model,
+                &session,
+                "main",
+                "refused-start",
+                start_input(persist, "Restricted."),
+            )
+            .await;
+            assert!(
+                refused(&result).contains("interactive leader"),
+                "{result:?}"
+            );
+        }
+        assert_eq!(
+            client.rpc("schedule.list", json!({})).await.unwrap()["jobs"],
+            json!([])
+        );
+        drop(client);
+        server.shutdown();
+        server.join().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_factory_description_replaces_the_loop_declaration() {
+    let home = home();
     let model = Arc::new(Script::default());
     let mut builder = AgentBuilder::new(AgentConfig::default());
     defaults::install(&mut builder);
     defaults::mock_hosts_with_model(&mut builder, HistoryRenderer::default(), model.clone());
-    install(&mut builder);
+    let candidate = "Candidate loop tool description.";
+    dim_agent_scheduler::install_with(
+        &mut builder,
+        dim_agent_scheduler::SchedulerTexts {
+            description: candidate.into(),
+        },
+    )
+    .unwrap();
     let server = serve(
         builder,
         ServerConfig {
-            startup_timeout: Duration::from_secs(60),
             database_path: Some(home.path().join("dimcode.sqlite")),
             product_home: Some(home.path().to_owned()),
             unix_path: Some(home.path().join("native.sock")),
+            startup_timeout: Duration::from_secs(60),
             ..Default::default()
         },
     )
     .await
     .unwrap();
-    let config = ConnectionConfig {
-        endpoint: server.unix_path.clone().unwrap(),
-        server: Server {
-            program: std::env::current_exe().unwrap(),
-            embedded: false,
-        },
-        profile: None,
-        client_kind: "cli",
-        client_name: "scheduler-tool-target-test",
-        protocol_version: 4,
-    };
-    let mut client = Client::connect(&config).await.unwrap();
-    select_model(&mut client).await;
-
-    let saved: Value = client
-        .typed(
-            "schedule.save",
-            json!({"job": {"name": "client job", "schedule": {"at": "2030-01-01T00:00:00Z"},
-                "prompt": "Check the inbox.",
-                "target": {"kind": "launch", "cwd": home.path()}}}),
-        )
-        .await
-        .unwrap();
-    let job_id = saved["job"]["id"].as_str().unwrap().to_owned();
-
+    let mut client = connect(&server).await;
     let session = create_session(&mut client, home.path(), true).await;
-    model.push(vec![call(
-        "c1",
-        json!({"action": "update", "job_id": job_id, "job": {"name": "renamed by tool"}}),
-    )]);
-    client
-        .rpc(
-            "session.submit",
-            json!({"sessionId": session, "branchId": "main", "text": "rename it"}),
-        )
-        .await
-        .unwrap();
-    wait_for("the renamed job", || {
-        model.texts().contains("renamed by tool")
-    })
+    let result = invoke(
+        &mut client,
+        &model,
+        &session,
+        "main",
+        "list",
+        json!({"action":"list"}),
+    )
     .await;
-    let listed: Value = client.typed("schedule.list", json!({})).await.unwrap();
-    let job = &listed["jobs"][0];
-    assert_eq!(job["name"], "renamed by tool", "{listed}");
-    assert_eq!(job["target"]["kind"], "launch", "{listed}");
-
-    let accepted: Value = client
-        .typed("schedule.run_now", json!({"job_id": job_id}))
-        .await
-        .unwrap();
-    assert_eq!(accepted["state"], "delivering", "{accepted}");
-    let run = tokio::time::timeout(Duration::from_secs(60), async {
-        loop {
-            let history: Value = client
-                .typed("schedule.history", json!({"job_id": job_id, "limit": 50}))
-                .await
-                .unwrap();
-            if let Some(run) = history["runs"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|run| run["run_id"] == accepted["run_id"])
-                && run["state"] != json!("delivering")
-            {
-                return run.clone();
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the launch target still launches");
-    assert_eq!(run["state"], "delivered", "{run}");
-    assert_eq!(run["session_origin"], "launch", "{run}");
-
+    assert_eq!(receipt(&result)["loops"], json!([]));
+    let definition = model.requests.lock().unwrap()[0]
+        .tools
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|tool| tool.name == "loop")
+        .unwrap()
+        .clone();
+    assert_eq!(definition.description, candidate);
+    assert!(model.texts().contains(GUIDE_ENTRY));
     drop(client);
     server.shutdown();
     server.join().await.unwrap();

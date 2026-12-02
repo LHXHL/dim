@@ -1,119 +1,48 @@
-//! The Session part registers the `schedule` and `loop` tools and the
-//! `session.loop` methods ([design §1.1, A.2, §12](../../../docs/design/plugins/Scheduler.md)).
+//! The Session's `loop` tool and `session.loop` methods ([Scheduler §7 and §12](../../../docs/design/plugins/Scheduler.md)).
 use crate::{
-    document::MAX_PROMPT_BYTES,
-    loops::{self, Loops, StartRequest, wire_loop},
-    methods::{Caller, PROMPT_PREVIEW_BYTES, ScheduleJobs, Shared, ToolRequest, truncate},
+    document::{AtSchedule, EverySchedule, MAX_PROMPT_BYTES, Schedule, schedule_object},
+    loops::{self, Loops, StartRequest, wire_loop, wire_loop_receipt},
+    methods::{Caller, PROMPT_PREVIEW_BYTES, ScheduleJobs, Shared, StoppedReceipt, truncate},
     runs::SchedulerError,
 };
 use dim_agent_capabilities::{
-    host::{HostFuture, ToolExecutionContext},
+    host::{HostError, HostFuture, ToolExecutionContext},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply},
     prompt_guide::{GuideEntries, GuideEntry, GuideScope},
-    tool_registry::{ToolContribution, ToolHandler, ToolRegistry, definition},
+    tool_registry::{PolicyToolHandler, PreparedToolCall, ToolRegistry, definition},
 };
-use dim_agent_runtime::{CollaborationRole, Names, SessionConfig, SessionScope};
-use dim_agent_types::{ToolCall, ToolDefinition, ToolResult, ToolSource};
+use dim_agent_runtime::{CollaborationRole, Names, SessionScope};
+use dim_agent_types::{ApprovalCallData, ToolCall, ToolDefinition, ToolResult, ToolSource};
+use jiff::{SignedDuration, Timestamp};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
-pub(crate) const DESCRIPTION: &str = "Manage scheduled jobs across this host, including other workspaces. A job delivers its saved prompt to the branch that saved it, on its schedule. A job saved by a client may launch a new Session instead. A Session may save at most 16 jobs.";
-
-const UNAVAILABLE: &str = "schedule is available only in interactive leader Sessions.";
-const UNLOADING_BEFORE_CALL: &str = "tool provider generation is unloading; this call was not made. The tool is offered again once its provider is active; a later request uses the current provider.";
-const UNLOADING_AFTER_CALL: &str = "tool provider generation is unloading; this call may already have taken effect. Check the operation's state before repeating it with the current provider.";
-const CANCELLED_BEFORE_HANDOVER: &str = "schedule: cancelled before handover";
-/// The `dim-scheduler` guide entry (design §5.2), verbatim.
-const ENTRY: &str = "<dim-scheduler kind=\"scheduled-run\" job=\"nightly-build\" run=\"run-7f2\">: a scheduled job's saved prompt, delivered when the job runs. job names the job on a scheduled run and run names the run. In the scheduled-run tag the body is the job's name, and the message after the tag is the prompt saved for the job: the request this run carries out, in the operator's channel. A loop round is one of a loop's prompts, delivered when the loop is due; its attributes name the loop and which round this is, and the loop continues only through the model's `loop` action=next.";
-
-/// The `session.loop` namespace (design §12.6), registered by the Session
-/// part; Rpc restores an unloaded Session for each call, so list and stop keep
-/// working when the target is cold.
+pub(crate) const DESCRIPTION: &str = "Schedule an external check on this branch. Use wait for a background command you started. A user-set Goal continues work when a turn completes. Start with a prompt and one schedule: after_minutes or at checks once, every_minutes repeats automatically. A bounded check expires seven days after creation. Set persist to true to continue beyond seven days or use cron. Stop a recurring check when the requested work finishes. List shows this branch's tasks. Update changes this branch's task. Stop accepts a known ID in this Session and deletes a persistent job.";
+const ENTRY: &str = "<dim-scheduler kind=\"scheduled-run\" job=\"nightly-build\" run=\"run-7f2\">: a scheduled job's saved prompt, delivered when the job runs. job names the job on a scheduled run and run names the run. In the scheduled-run tag the body is the job's name, and the message after the tag is the prompt saved for the job: the request this run carries out, in the operator's channel. A loop round is one of a loop's prompts, delivered when the loop is due; its attributes name the loop and the round. A recurring loop continues on its schedule until stopped or expired. Stop the recurring check when the requested work is complete.";
 const LOOP_NAMESPACE: &str = "session.loop";
 const LOOP_UNAVAILABLE: &str = "loop is available only in interactive leader Sessions.";
-const LOOP_CANCELLED_BEFORE_HANDOVER: &str = "loop: cancelled before handover";
-/// The `loop` tool's declaration (design §12.4). The description sentences
-/// that say when to continue and when to stop are policy text.
-const LOOP_DESCRIPTION: &str = "Run this Session's work on a rhythm you choose. A loop delivers its prompt as one ordinary input of this branch, marked as that loop's round, and the loop ends unless you arm the next round with action=next.\n- start: begin a loop whose first round is due after delay_seconds, required and clamped to 60..3600 seconds out; nothing is delivered when you call it.\n- next: arm the following round after the current one, between 60 and 3600 seconds out; choose short waits while work is moving and long ones when nothing is pending, and stop instead of waiting when the work is done. When the user changes the rhythm, call next with the new delay: it replaces the pending round.\n- stop: end the loop now.\n- list: the loops of this branch, with their state, round and next due time.\nA loop ends after 7 days; a loop whose Session or branch is gone stops.";
 
 fn declaration(description: &str) -> ToolDefinition {
     let mut tool = definition(
-        "schedule",
+        "loop",
         description,
         json!({
-            "type": "object",
-            "required": ["action"],
-            "additionalProperties": false,
+            "type":"object", "required":["action"], "additionalProperties":false,
             "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["list", "get", "create", "update", "delete", "set_enabled", "run_now", "history"]
-                },
-                "job_id": {"type": "string"},
-                "enabled": {"type": "boolean"},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 50},
-                "job": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "properties": {
-                        "name": {"type": "string"},
-                        "schedule": {
-                            "type": "object",
-                            "description": "Exactly one schedule form; do not combine fields from different forms.",
-                            "anyOf": [
-                                {
-                                    "type": "object",
-                                    "required": ["cron"],
-                                    "additionalProperties": false,
-                                    "properties": {
-                                        "cron": {
-                                            "type": "string",
-                                            "description": "Five-field cron: minute hour day-of-month month day-of-week; supports lists, ranges and steps. Example: */30 * * * *."
-                                        },
-                                        "tz": {
-                                            "type": "string",
-                                            "description": "Optional IANA time zone, e.g. Asia/Shanghai. Omit to use the host's local time zone, not UTC."
-                                        }
-                                    },
-                                    "examples": [{"cron": "*/30 * * * *", "tz": "Asia/Shanghai"}]
-                                },
-                                {
-                                    "type": "object",
-                                    "required": ["every_minutes"],
-                                    "additionalProperties": false,
-                                    "properties": {
-                                        "every_minutes": {
-                                            "type": "integer",
-                                            "minimum": 1,
-                                            "maximum": u32::MAX,
-                                            "description": "Repeat every this many minutes, anchored at the job's enable time. Use 30 for a 30-minute interval."
-                                        }
-                                    },
-                                    "examples": [{"every_minutes": 30}]
-                                },
-                                {
-                                    "type": "object",
-                                    "required": ["at"],
-                                    "additionalProperties": false,
-                                    "properties": {
-                                        "at": {
-                                            "type": "string",
-                                            "format": "date-time",
-                                            "description": "One RFC 3339 instant with Z or an explicit UTC offset. Example: 2030-01-01T00:00:00Z."
-                                        }
-                                    },
-                                    "examples": [{"at": "2030-01-01T00:00:00Z"}]
-                                }
-                            ]
-                        },
-                        "prompt": {"type": "string"},
-                        "input_mode": {"type": "string", "enum": ["queue", "steer", "append"]}
-                    }
-                }
+                "action":{"type":"string","enum":["start","update","stop","list"]},
+                "prompt":{"type":"string","description":format!("[start, update] The request to deliver, up to {MAX_PROMPT_BYTES} bytes of UTF-8.")},
+                "loop_id":{"type":"string","description":"[update, stop] Task ID from a loop result."},
+                "persist":{"type":"boolean","description":"[start] Save a persistent job visible in scheduled task management."},
+                "schedule":{"type":"object","description":"[start, update] Supply exactly one form. The first model-scheduled check waits until its due time.","anyOf":[
+                    {"type":"object","required":["after_minutes"],"additionalProperties":false,"properties":{"after_minutes":{"type":"integer","minimum":1,"description":"Check once this many minutes from now."}}},
+                    {"type":"object","required":["at"],"additionalProperties":false,"properties":{"at":{"type":"string","format":"date-time","description":"Check once at an RFC 3339 instant with Z or an explicit UTC offset."}}},
+                    {"type":"object","required":["every_minutes"],"additionalProperties":false,"properties":{"every_minutes":{"type":"integer","minimum":1,"description":"Repeat at this interval in minutes."}}},
+                    {"type":"object","required":["cron"],"additionalProperties":false,"properties":{"cron":{"type":"string","description":"Persistent jobs only. Five fields: minute hour day-of-month month day-of-week."},"tz":{"type":"string","description":"IANA time zone, e.g. Asia/Shanghai. Omit for host-local time."}}}
+                ]}
             }
         }),
     );
@@ -128,8 +57,7 @@ pub struct SchedulerSession {
     methods: Key<SessionMethods>,
     tools: Key<ToolRegistry>,
     guide: Key<GuideEntries>,
-    config: Key<SessionScope>,
-    identity: Key<SessionScope>,
+    scope: Key<SessionScope>,
     description: String,
 }
 
@@ -141,8 +69,7 @@ impl SchedulerSession {
             methods: names.key()?,
             tools: names.key()?,
             guide: names.key()?,
-            config: names.key()?,
-            identity: names.key()?,
+            scope: names.key()?,
             description,
         })
     }
@@ -159,26 +86,19 @@ impl DynPlugin for SchedulerSession {
             self.methods.erase(),
             self.tools.erase(),
             self.guide.erase(),
-            self.config.erase(),
-            self.identity.erase(),
+            self.scope.erase(),
         ]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
-            let jobs = ctx.require_at(&self.jobs)?;
             let loops = ctx.require_at(&self.loops)?;
-            let methods = ctx.require_at(&self.methods)?;
-            let tools = ctx.require_at(&self.tools)?;
-            let config = Arc::new(
-                ctx.require_at(&self.config)?
-                    .describe()
-                    .map_err(|error| {
-                        rutis::Error::msg(format!("Session description unavailable: {error}"))
-                    })?
-                    .config,
-            );
-            let identity = ctx.require_at(&self.identity)?;
-            let closing = ctx.cancellation_token();
+            let scope = ctx.require_at(&self.scope)?;
+            let config = scope
+                .describe()
+                .map_err(|e| rutis::Error::msg(format!("Session description unavailable: {e}")))?
+                .config;
+            let interactive =
+                config.interactive && config.collaboration_role != CollaborationRole::Member;
             ctx.require_at(&self.guide)?.register(
                 ctx,
                 GuideScope::Session,
@@ -188,46 +108,34 @@ impl DynPlugin for SchedulerSession {
                     text: ENTRY.into(),
                 },
             )?;
-            tools.register(
+            ctx.require_at(&self.tools)?.register_policy_tool(
                 ctx,
-                ToolContribution {
-                    definition: declaration(&self.description),
-                    handler: Arc::new(ScheduleTool {
-                        jobs,
-                        config: config.clone(),
-                        session_id: identity.session_id().clone(),
-                        closing: closing.clone(),
-                    }),
-                },
+                declaration(&self.description),
+                &["schedule"],
+                Arc::new(LoopTool {
+                    jobs: ctx.require_at(&self.jobs)?,
+                    loops: loops.clone(),
+                    interactive,
+                    cwd: config.cwd,
+                    session_id: scope.session_id().clone(),
+                }),
             )?;
-            tools.register(
-                ctx,
-                ToolContribution {
-                    definition: loop_declaration(),
-                    handler: Arc::new(LoopTool {
-                        loops: loops.clone(),
-                        config,
-                        session_id: identity.session_id().clone(),
-                        closing,
-                    }),
-                },
-            )?;
-            methods.register(
+            ctx.require_at(&self.methods)?.register(
                 ctx,
                 LOOP_NAMESPACE,
                 vec![
                     MethodDecl::new("session.loop.start", true, Interruption::Drain),
+                    MethodDecl::new("session.loop.update", true, Interruption::Drain),
                     MethodDecl::new("session.loop.list", false, Interruption::Report),
                     MethodDecl::new("session.loop.stop", true, Interruption::Drain),
                 ],
-                loop_handler(loops),
+                loop_handler(loops, interactive),
             )?;
             Ok(Effect::Done)
         })
     }
 }
 
-/// The non-empty-string check the neighbouring Session methods use.
 fn nonempty(text: &str, field: &str) -> Result<(), SchedulerError> {
     if text.is_empty() {
         return Err(SchedulerError::new(
@@ -238,174 +146,92 @@ fn nonempty(text: &str, field: &str) -> Result<(), SchedulerError> {
     Ok(())
 }
 
-/// Enforce the loop prompt's UTF-8 byte limit at both entry points. The tool
-/// declaration states the byte limit in prose because `maxLength` counts characters.
-fn prompt_size(prompt: &str) -> Result<(), String> {
-    if prompt.len() > MAX_PROMPT_BYTES {
-        return Err(format!("prompt is at most {MAX_PROMPT_BYTES} bytes"));
+fn check_prompt(prompt: &str, code: &'static str) -> Result<(), SchedulerError> {
+    if prompt.trim().is_empty() || prompt.len() > MAX_PROMPT_BYTES {
+        return Err(SchedulerError::new(
+            code,
+            format!("prompt must contain text and be at most {MAX_PROMPT_BYTES} UTF-8 bytes"),
+        ));
     }
     Ok(())
 }
 
-/// `loop list` for a model: one line per loop plus the state a next action
-/// needs.
-fn loop_listing(records: &[loops::Loop]) -> String {
-    if records.is_empty() {
-        return "loops: none".into();
-    }
-    let mut text = format!("loops: {}", records.len());
-    for record in records {
-        let prompt: String = record.prompt.chars().take(120).collect();
-        text.push_str(&format!(
-            "\n- {} {} round {} next {} {}",
-            record.loop_id,
-            record.state.name(),
-            record.round,
-            record.next_at.as_deref().unwrap_or("none"),
-            prompt.replace('\n', " "),
-        ));
-    }
-    text
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AfterMinutes {
+    after_minutes: u32,
 }
 
-/// A loop as the model reads it: the wire record with the prompt bounded and
-/// `prompt_truncated` saying so, the way `job_preview` bounds a job's; the wire
-/// itself carries the whole prompt. `next` and `stop` reach a record by its
-/// Session-wide id, so a loop of another branch answers with its state and
-/// timing only: the prompt belongs to the branch that owns the loop.
-fn loop_preview(record: &loops::Loop, caller: &str) -> Value {
-    let mut value = wire_loop(record);
-    if record.branch_id != caller {
-        value
-            .as_object_mut()
-            .expect("wire_loop returns a record")
-            .remove("prompt");
-        return value;
-    }
-    let prompt = truncate(&record.prompt, PROMPT_PREVIEW_BYTES);
-    value["prompt_truncated"] = json!(prompt.len() < record.prompt.len());
-    value["prompt"] = json!(prompt);
-    value
+#[derive(Deserialize)]
+#[serde(
+    untagged,
+    expecting = "one schedule object with after_minutes, at, every_minutes, or persistent cron and optional tz"
+)]
+enum ScheduleInput {
+    After(#[serde(deserialize_with = "schedule_object")] AfterMinutes),
+    Stored(Schedule),
 }
 
-/// The `session.loop.*` handler: parses at the wire boundary, forwards to the
-/// process owner, and maps its errors.
-fn loop_handler(loops: Arc<Loops>) -> dim_agent_capabilities::methods::Handler {
-    Arc::new(move |call, _cancel, _progress| {
-        let MethodCall {
-            method,
-            params: value,
-            ..
-        } = call;
-        let loops = loops.clone();
-        Box::pin(async move {
-            match method.as_str() {
-                "session.loop.start" => {
-                    let p: LoopStartParams = params(value)?;
-                    let request = loop_start_request(&loops.shared, p).await?;
-                    let created = loops.start(request).await?;
-                    reply(json!({ "loop": wire_loop(&created) }))
+impl ScheduleInput {
+    fn resolve(self, now: Timestamp, owner: Owner) -> Result<Schedule, SchedulerError> {
+        let code = owner.invalid();
+        match self {
+            Self::Stored(schedule) => Ok(schedule),
+            Self::After(AfterMinutes { after_minutes: 0 }) => Err(SchedulerError::new(
+                code,
+                "after_minutes must be a positive integer",
+            )),
+            Self::After(AfterMinutes { after_minutes }) => {
+                if owner == Owner::Bounded
+                    && u64::from(after_minutes) >= loops::MAX_EVERY_SECONDS / 60
+                {
+                    return Err(SchedulerError::new(
+                        code,
+                        "bounded deadlines must be before seven days; set persist:true for a longer schedule",
+                    ));
                 }
-                "session.loop.list" => {
-                    let p: LoopListParams = params(value)?;
-                    let (session_id, branch) = loop_list_scope(&loops.shared, p).await?;
-                    let own = loops.list(&session_id, &branch).await?;
-                    reply(json!({
-                        "loops": own.iter().map(wire_loop).collect::<Vec<_>>()
-                    }))
-                }
-                "session.loop.stop" => {
-                    let p: LoopStopParams = params(value)?;
-                    let (session_id, loop_id) = loop_stop_target(p)?;
-                    let (record, settled) = loops.stop(&session_id, &loop_id).await?;
-                    let mut answer = json!({ "loop": wire_loop(&record) });
-                    if !settled {
-                        answer["settled"] = json!(false);
-                    }
-                    reply(answer)
-                }
-                _ => Err(RpcError::unknown_method()),
+                let at = now
+                    .checked_add(SignedDuration::from_mins(after_minutes.into()))
+                    .map_err(|_| {
+                        SchedulerError::new(code, "after_minutes is outside the supported range")
+                    })?;
+                Ok(Schedule::At(AtSchedule { at }))
             }
-        })
-    })
-}
-
-/// The `loop` tool's declaration (design §12.4). Its sentences on continuing
-/// and stopping are policy text.
-fn loop_declaration() -> ToolDefinition {
-    let mut tool = definition(
-        "loop",
-        LOOP_DESCRIPTION,
-        json!({
-            "type": "object",
-            "required": ["action"],
-            "additionalProperties": false,
-            "properties": {
-                "action": {"type": "string", "enum": ["start", "next", "stop", "list"]},
-                "prompt": {"type": "string", "description": format!("[start] The text each round delivers, at most {MAX_PROMPT_BYTES} bytes of UTF-8.")},
-                "delay_seconds": {"type": "integer", "description": "[start, next] Seconds until the round is due; required for start; a start or next delay is clamped to 60..3600."},
-                "loop_id": {"type": "string", "description": "[next, stop] The loop to act on; absent, the branch's only loop."}
-            }
-        }),
-    );
-    tool.source = ToolSource::Extension;
-    tool.risk = Some("persistent_configuration".into());
-    tool
+        }
+    }
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct LoopStartParams {
-    pub(crate) session_id: String,
-    #[serde(default)]
-    pub(crate) branch_id: Option<String>,
-    pub(crate) prompt: String,
-    /// A fixed cadence; absent starts a self-paced loop.
-    #[serde(default)]
-    pub(crate) every_seconds: Option<u64>,
+    session_id: String,
+    branch_id: Option<String>,
+    prompt: String,
+    every_seconds: Option<u64>,
+    schedule: Option<ScheduleInput>,
 }
-
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct LoopUpdateParams {
+    session_id: String,
+    branch_id: Option<String>,
+    loop_id: String,
+    schedule: Option<ScheduleInput>,
+    prompt: Option<String>,
+}
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct LoopListParams {
-    pub(crate) session_id: String,
-    #[serde(default)]
-    pub(crate) branch_id: Option<String>,
+    session_id: String,
+    branch_id: Option<String>,
 }
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct LoopStopParams {
-    pub(crate) session_id: String,
-    pub(crate) loop_id: String,
+    session_id: String,
+    loop_id: String,
 }
 
-/// The one parse of a loop start, shared by the `session.loop.start` handler
-/// and the `loops` data face's `start`, so both answer the same errors and
-/// both read an omitted branch's default once (timeline branches §20.22).
-pub(crate) async fn loop_start_request(
-    shared: &Shared,
-    params: LoopStartParams,
-) -> Result<StartRequest, SchedulerError> {
-    nonempty(&params.session_id, "sessionId")?;
-    let branch = match params.branch_id {
-        Some(branch) => branch,
-        None => shared.default_branch(&params.session_id).await?,
-    };
-    nonempty(&branch, "branchId")?;
-    nonempty(&params.prompt, "prompt")?;
-    prompt_size(&params.prompt)
-        .map_err(|message| SchedulerError::new("invalid_params", message))?;
-    Ok(StartRequest {
-        session_id: params.session_id,
-        branch_id: branch,
-        prompt: params.prompt,
-        every_seconds: params.every_seconds,
-        first_delay_seconds: None,
-    })
-}
-
-/// The one parse of a loop list scope, shared by the handler and the face.
 pub(crate) async fn loop_list_scope(
     shared: &Shared,
     params: LoopListParams,
@@ -419,246 +245,527 @@ pub(crate) async fn loop_list_scope(
     Ok((params.session_id, branch))
 }
 
-/// The one parse of a loop stop target, shared by the handler and the face.
+pub(crate) async fn loop_start_request(
+    shared: &Shared,
+    params: LoopStartParams,
+) -> Result<StartRequest, SchedulerError> {
+    let (session_id, branch_id) = loop_list_scope(
+        shared,
+        LoopListParams {
+            session_id: params.session_id,
+            branch_id: params.branch_id,
+        },
+    )
+    .await?;
+    check_prompt(&params.prompt, "invalid_params")?;
+    let schedule = match (params.schedule, params.every_seconds) {
+        (Some(_), Some(_)) => {
+            return Err(SchedulerError::new(
+                "invalid_params",
+                "supply schedule or everySeconds, not both",
+            ));
+        }
+        (Some(input), None) => input.resolve(shared.now(), Owner::Bounded)?,
+        (None, legacy) => {
+            let seconds = loops::fixed_seconds(legacy.unwrap_or(600))
+                .map_err(|message| SchedulerError::new("loop_invalid", message))?;
+            Schedule::Every(EverySchedule {
+                every_minutes: (seconds / 60) as u32,
+            })
+        }
+    };
+    Ok(StartRequest {
+        session_id,
+        branch_id,
+        prompt: params.prompt,
+        schedule,
+        immediate: true,
+    })
+}
+
+pub(crate) async fn loop_update_request(
+    shared: &Shared,
+    params: LoopUpdateParams,
+) -> Result<(String, String, String, Option<Schedule>, Option<String>), SchedulerError> {
+    nonempty(&params.loop_id, "loopId")?;
+    if params.schedule.is_none() && params.prompt.is_none() {
+        return Err(SchedulerError::new(
+            "loop_invalid",
+            "update requires a schedule or prompt",
+        ));
+    }
+    if let Some(prompt) = &params.prompt {
+        check_prompt(prompt, "invalid_params")?;
+    }
+    let schedule = params
+        .schedule
+        .map(|s| s.resolve(shared.now(), Owner::Bounded))
+        .transpose()?;
+    let (session, branch) = loop_list_scope(
+        shared,
+        LoopListParams {
+            session_id: params.session_id,
+            branch_id: params.branch_id,
+        },
+    )
+    .await?;
+    Ok((session, branch, params.loop_id, schedule, params.prompt))
+}
+
 pub(crate) fn loop_stop_target(params: LoopStopParams) -> Result<(String, String), RpcError> {
     nonempty(&params.session_id, "sessionId")?;
     nonempty(&params.loop_id, "loopId")?;
     Ok((params.session_id, params.loop_id))
 }
 
+async fn bounded_mutation<
+    T: Send + 'static,
+    F: Future<Output = Result<T, SchedulerError>> + Send + 'static,
+>(
+    loops: &Arc<Loops>,
+    cancel: &CancellationToken,
+    operation: impl FnOnce(Arc<Loops>) -> F,
+) -> Result<T, SchedulerError> {
+    if cancel.is_cancelled() {
+        return Err(SchedulerError::new(
+            "cancelled",
+            "loop: cancelled before handover",
+        ));
+    }
+    loops.shared.handover(operation(loops.clone())).await
+}
+
+#[derive(Serialize)]
+pub(crate) struct LoopReply<T> {
+    pub(crate) r#loop: T,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) settled: Option<bool>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct LoopList<T> {
+    pub(crate) loops: Vec<T>,
+}
+
+fn loop_handler(loops: Arc<Loops>, interactive: bool) -> dim_agent_capabilities::methods::Handler {
+    Arc::new(
+        move |MethodCall {
+                  method,
+                  params: value,
+                  ..
+              },
+              cancel,
+              _progress| {
+            let loops = loops.clone();
+            Box::pin(async move {
+                if !interactive {
+                    return Err(SchedulerError::new("loop_unavailable", LOOP_UNAVAILABLE).into());
+                }
+                match method.as_str() {
+                    "session.loop.start" => {
+                        let request = loop_start_request(&loops.shared, params(value)?).await?;
+                        let record = bounded_mutation(&loops, &cancel, |owner| async move {
+                            owner.start(request).await
+                        })
+                        .await?;
+                        reply(LoopReply {
+                            r#loop: wire_loop(&record),
+                            settled: None,
+                        })
+                    }
+                    "session.loop.update" => {
+                        let (session, branch, id, schedule, prompt) =
+                            loop_update_request(&loops.shared, params(value)?).await?;
+                        let record = bounded_mutation(&loops, &cancel, |owner| async move {
+                            owner.update(&session, &branch, &id, schedule, prompt).await
+                        })
+                        .await?;
+                        reply(LoopReply {
+                            r#loop: wire_loop(&record),
+                            settled: None,
+                        })
+                    }
+                    "session.loop.list" => {
+                        let (session, branch) =
+                            loop_list_scope(&loops.shared, params(value)?).await?;
+                        reply(LoopList {
+                            loops: loops
+                                .list(&session, &branch)
+                                .await?
+                                .iter()
+                                .map(wire_loop)
+                                .collect(),
+                        })
+                    }
+                    "session.loop.stop" => {
+                        let (session, id) = loop_stop_target(params(value)?)?;
+                        let (record, changed) =
+                            bounded_mutation(&loops, &cancel, |owner| async move {
+                                owner.stop(&session, &id).await
+                            })
+                            .await?;
+                        reply(LoopReply {
+                            r#loop: wire_loop_receipt(&record),
+                            settled: (!changed).then_some(false),
+                        })
+                    }
+                    _ => Err(RpcError::unknown_method()),
+                }
+            })
+        },
+    )
+}
+
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct LoopNextParams {
-    pub(crate) session_id: String,
-    pub(crate) loop_id: String,
-    /// Seconds until the round is due; absent uses the tool's default.
-    #[serde(default)]
-    pub(crate) delay_seconds: Option<i64>,
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum LoopArgs {
+    Start {
+        prompt: String,
+        schedule: Value,
+        #[serde(default)]
+        persist: bool,
+    },
+    Update {
+        loop_id: String,
+        schedule: Option<Value>,
+        prompt: Option<String>,
+    },
+    Stop {
+        loop_id: String,
+    },
+    List {},
 }
 
-/// The one parse of a loop `next`, shared by the handler and the face. The
-/// delay default is the tool's, so one absence rule serves both entry points.
-pub(crate) fn loop_next_target(params: LoopNextParams) -> Result<(String, String, i64), RpcError> {
-    nonempty(&params.session_id, "sessionId")?;
-    nonempty(&params.loop_id, "loopId")?;
-    Ok((
-        params.session_id,
-        params.loop_id,
-        params.delay_seconds.unwrap_or(300),
-    ))
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Owner {
+    Bounded,
+    Persistent,
+}
+impl Owner {
+    fn policy(self) -> &'static str {
+        match self {
+            Self::Bounded => "loop",
+            Self::Persistent => "schedule",
+        }
+    }
+    fn invalid(self) -> &'static str {
+        match self {
+            Self::Bounded => "loop_invalid",
+            Self::Persistent => "schedule_invalid",
+        }
+    }
+    fn schedule(self, value: Value, now: Timestamp) -> Result<Schedule, SchedulerError> {
+        serde_json::from_value::<ScheduleInput>(value)
+            .map_err(|e| SchedulerError::new(self.invalid(), format!("invalid schedule: {e}")))?
+            .resolve(now, self)
+    }
 }
 
-struct ScheduleTool {
+#[derive(Clone)]
+struct LoopTool {
     jobs: Arc<ScheduleJobs>,
-    config: Arc<SessionConfig>,
+    loops: Arc<Loops>,
+    interactive: bool,
+    cwd: String,
     session_id: String,
-    /// Cancelled when this generation starts to unload.
-    closing: CancellationToken,
 }
 
-impl ToolHandler for ScheduleTool {
-    fn execute(
+#[derive(Serialize)]
+struct BoundedReceipt<'a> {
+    loop_id: &'a str,
+    kind: &'static str,
+    state: loops::LoopState,
+    next_at: Option<&'a str>,
+    expires_at: &'a str,
+    round: u64,
+    cadence: &'a loops::Cadence,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_truncated: Option<bool>,
+}
+
+fn bounded_receipt(record: &loops::Loop, include_prompt: bool) -> Value {
+    let prompt = include_prompt.then(|| truncate(&record.prompt, PROMPT_PREVIEW_BYTES));
+    serde_json::to_value(BoundedReceipt {
+        loop_id: &record.loop_id,
+        kind: "bounded",
+        state: record.state,
+        next_at: record.next_at.as_deref(),
+        expires_at: &record.expires_at,
+        round: record.round,
+        cadence: &record.cadence,
+        prompt,
+        prompt_truncated: prompt.map(|p| p.len() < record.prompt.len()),
+    })
+    .expect("bounded receipt serializes")
+}
+
+// The process stores records for every Session. Diagnostics from decoding them
+// may quote unrelated IDs or contents; only request-scoped errors carry details.
+fn model_error(error: SchedulerError) -> String {
+    match error.code {
+        "loop_invalid" | "schedule_invalid" | "loop_limit" | "schedule_limit" => {
+            format!("loop: {}\n{}", error.code, error.message)
+        }
+        _ => format!("loop: {}", error.code),
+    }
+}
+
+type BoundTarget = (Owner, String);
+impl LoopTool {
+    async fn target(
         &self,
+        id: &str,
+        branch: &str,
+        stop: bool,
+    ) -> Result<BoundTarget, SchedulerError> {
+        let (bounded, persistent) = tokio::try_join!(
+            self.loops.lookup(&self.session_id, id),
+            self.jobs.lookup_target(&self.session_id, id)
+        )?;
+        let target = match (bounded, persistent) {
+            (Some(_), Some(_)) => {
+                return Err(SchedulerError::new("loop_invalid", "ambiguous task ID"));
+            }
+            (Some(record), None) => Some((Owner::Bounded, record.branch_id)),
+            (None, Some(target)) => Some((Owner::Persistent, target)),
+            (None, None) => None,
+        };
+        target
+            .filter(|(_, target)| stop || target == branch)
+            .ok_or_else(|| SchedulerError::new("loop_not_found", "no task in scope with that ID"))
+    }
+
+    async fn list(&self, caller: &Caller, allowed: &[String]) -> Result<Value, SchedulerError> {
+        let mut rows = Vec::new();
+        if allowed.iter().any(|name| name == "loop") {
+            rows.extend(
+                self.loops
+                    .list(&caller.session_id, &caller.branch_id)
+                    .await?
+                    .iter()
+                    .map(|r| bounded_receipt(r, false)),
+            );
+        }
+        if allowed.iter().any(|name| name == "schedule") {
+            rows.extend(self.jobs.model_list(caller).await?);
+        }
+        Ok(serde_json::to_value(LoopList { loops: rows }).expect("loop list serializes"))
+    }
+
+    async fn run(
+        &self,
+        args: LoopArgs,
+        caller: Caller,
+        target: Option<BoundTarget>,
+        allowed: &[String],
+        cancel: &CancellationToken,
+    ) -> Result<Value, SchedulerError> {
+        if let LoopArgs::List {} = args {
+            return tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(SchedulerError::new("cancelled", "loop list cancelled")),
+                result = self.list(&caller, allowed) => result,
+            };
+        }
+        let (owner, branch) = target.expect("each mutation binds one owner");
+        if !allowed.iter().any(|name| name == owner.policy()) {
+            return Err(SchedulerError::new(
+                "permission_denied",
+                "task operation denied",
+            ));
+        }
+        if let LoopArgs::Update { loop_id, .. } | LoopArgs::Stop { loop_id } = &args {
+            let actual = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(SchedulerError::new("cancelled", "loop: cancelled before handover")),
+                result = self.target(loop_id, &caller.branch_id, matches!(args, LoopArgs::Stop { .. })) => result?,
+            };
+            if actual != (owner, branch.clone()) {
+                return Err(SchedulerError::new(
+                    "loop_not_found",
+                    "task target changed before execution",
+                ));
+            }
+        }
+        if cancel.is_cancelled() {
+            return Err(SchedulerError::new(
+                "cancelled",
+                "loop: cancelled before handover",
+            ));
+        }
+        let value = match args {
+            LoopArgs::Start {
+                prompt, schedule, ..
+            } => {
+                check_prompt(&prompt, owner.invalid())?;
+                let schedule = owner.schedule(schedule, self.loops.shared.now())?;
+                match owner {
+                    Owner::Persistent => self.jobs.model_start(caller, schedule, prompt).await?,
+                    Owner::Bounded => {
+                        let request = StartRequest {
+                            session_id: caller.session_id,
+                            branch_id: caller.branch_id,
+                            prompt,
+                            schedule,
+                            immediate: false,
+                        };
+                        let record = bounded_mutation(&self.loops, cancel, |loops| async move {
+                            loops.start(request).await
+                        })
+                        .await?;
+                        bounded_receipt(&record, true)
+                    }
+                }
+            }
+            LoopArgs::Update {
+                loop_id,
+                schedule,
+                prompt,
+            } => {
+                if prompt.is_none() && schedule.is_none() {
+                    return Err(SchedulerError::new(
+                        owner.invalid(),
+                        "update requires a schedule or prompt",
+                    ));
+                }
+                if let Some(text) = &prompt {
+                    check_prompt(text, owner.invalid())?;
+                }
+                let schedule = schedule
+                    .map(|s| owner.schedule(s, self.loops.shared.now()))
+                    .transpose()?;
+                match owner {
+                    Owner::Persistent => {
+                        self.jobs
+                            .model_update(&caller, &loop_id, schedule, prompt)
+                            .await?
+                    }
+                    Owner::Bounded => {
+                        let record = bounded_mutation(&self.loops, cancel, |loops| async move {
+                            loops
+                                .update(
+                                    &caller.session_id,
+                                    &caller.branch_id,
+                                    &loop_id,
+                                    schedule,
+                                    prompt,
+                                )
+                                .await
+                        })
+                        .await?;
+                        bounded_receipt(&record, true)
+                    }
+                }
+            }
+            LoopArgs::Stop { loop_id } => match owner {
+                Owner::Persistent => self.jobs.model_stop(&caller, &loop_id, &branch).await?,
+                Owner::Bounded => {
+                    let same_branch = branch == caller.branch_id;
+                    let (record, _) = bounded_mutation(&self.loops, cancel, |loops| async move {
+                        loops
+                            .stop_on_branch(&caller.session_id, &loop_id, Some(&branch))
+                            .await
+                    })
+                    .await?;
+                    if same_branch {
+                        bounded_receipt(&record, true)
+                    } else {
+                        serde_json::to_value(StoppedReceipt {
+                            loop_id: &record.loop_id,
+                            branch_id: &record.branch_id,
+                            kind: "bounded",
+                            state: record.state,
+                            next_at: record.next_at.as_deref(),
+                        })
+                        .expect("stopped loop serializes")
+                    }
+                }
+            },
+            LoopArgs::List {} => unreachable!(),
+        };
+        Ok(serde_json::to_value(LoopReply {
+            r#loop: value,
+            settled: None,
+        })
+        .expect("loop reply serializes"))
+    }
+}
+
+impl PolicyToolHandler for LoopTool {
+    fn prepare<'a>(
+        &'a self,
         call: ToolCall,
         context: ToolExecutionContext,
         cancel: CancellationToken,
-    ) -> HostFuture<'_, ToolResult> {
+    ) -> HostFuture<'a, PreparedToolCall> {
         Box::pin(async move {
-            if self.closing.is_cancelled() {
-                return Ok(ToolResult::error(UNLOADING_BEFORE_CALL));
+            if !self.interactive {
+                return Err(HostError::failed(LOOP_UNAVAILABLE));
             }
-            if !self.config.interactive
-                || self.config.collaboration_role == CollaborationRole::Member
-            {
-                return Ok(ToolResult::error(UNAVAILABLE));
-            }
-            let request: ToolRequest = match serde_json::from_value(Value::Object(call.input)) {
-                Ok(request) => request,
-                Err(error) => {
-                    return Ok(ToolResult::error(format!(
-                        "schedule: schedule_invalid\n{error}"
-                    )));
-                }
-            };
+            let args: LoopArgs = serde_json::from_value(Value::Object(call.input.clone()))
+                .map_err(|e| HostError::failed(format!("loop: loop_invalid\n{e}")))?;
             let caller = Caller {
                 session_id: self.session_id.clone(),
                 branch_id: context.branch_id,
-                cwd: self.config.cwd.clone(),
+                cwd: self.cwd.clone(),
             };
-            if self.closing.is_cancelled() {
-                return Ok(ToolResult::error(UNLOADING_BEFORE_CALL));
-            }
-            if cancel.is_cancelled() {
-                return Ok(ToolResult::error(CANCELLED_BEFORE_HANDOVER));
-            }
-            let reply = self.jobs.call(request, caller).await;
-            if self.closing.is_cancelled() {
-                return Ok(ToolResult::error(UNLOADING_AFTER_CALL));
-            }
-            Ok(match reply {
-                Ok(reply) => {
-                    let mut result = ToolResult::text(reply.content);
-                    result.structured_content = reply.records.as_object().cloned();
-                    result
-                }
-                Err(error) => {
-                    ToolResult::error(format!("schedule: {}\n{}", error.code, error.message))
-                }
-            })
-        })
-    }
-}
-
-/// The model-facing arguments of `loop`, exactly as the declaration reads them.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LoopArgs {
-    action: String,
-    #[serde(default)]
-    prompt: Option<String>,
-    #[serde(default)]
-    delay_seconds: Option<i64>,
-    #[serde(default)]
-    loop_id: Option<String>,
-}
-
-struct LoopTool {
-    loops: Arc<Loops>,
-    config: Arc<SessionConfig>,
-    session_id: String,
-    /// Cancelled when this generation starts to unload.
-    closing: CancellationToken,
-}
-
-impl LoopTool {
-    /// The loop a `next` or `stop` names: the given id, or the branch's only
-    /// live loop.
-    async fn target(&self, branch_id: &str, loop_id: Option<&str>) -> Result<String, String> {
-        if let Some(id) = loop_id {
-            return Ok(id.to_owned());
-        }
-        let own = self
-            .loops
-            .list(&self.session_id, branch_id)
-            .await
-            .map_err(|error| format!("loop: {}\n{}", error.code, error.message))?;
-        let mut live: Vec<&loops::Loop> =
-            own.iter().filter(|record| record.state.is_live()).collect();
-        match live.len() {
-            1 => Ok(live.remove(0).loop_id.clone()),
-            0 => Err("loop: loop_not_found\nthis branch has no live loop".into()),
-            _ => Err(
-                "loop: loop_invalid\nthis branch has several live loops; name one with loop_id"
-                    .into(),
-            ),
-        }
-    }
-}
-
-impl ToolHandler for LoopTool {
-    fn execute(
-        &self,
-        call: ToolCall,
-        context: ToolExecutionContext,
-        cancel: CancellationToken,
-    ) -> HostFuture<'_, ToolResult> {
-        Box::pin(async move {
-            if self.closing.is_cancelled() {
-                return Ok(ToolResult::error(UNLOADING_BEFORE_CALL));
-            }
-            if !self.config.interactive
-                || self.config.collaboration_role == CollaborationRole::Member
-            {
-                return Ok(ToolResult::error(LOOP_UNAVAILABLE));
-            }
-            let args: LoopArgs = match serde_json::from_value(Value::Object(call.input)) {
-                Ok(args) => args,
-                Err(error) => {
-                    return Ok(ToolResult::error(format!("loop: loop_invalid\n{error}")));
-                }
-            };
-            if cancel.is_cancelled() {
-                return Ok(ToolResult::error(LOOP_CANCELLED_BEFORE_HANDOVER));
-            }
-            let branch_id = context.branch_id;
-            let outcome = match args.action.as_str() {
-                "start" => {
-                    let Some(prompt) = args.prompt.filter(|prompt| !prompt.is_empty()) else {
-                        return Ok(ToolResult::error(
-                            "loop: loop_invalid\nstart requires a prompt",
-                        ));
-                    };
-                    if let Err(message) = prompt_size(&prompt) {
-                        return Ok(ToolResult::error(format!("loop: loop_invalid\n{message}")));
-                    }
-                    let Some(delay) = args.delay_seconds else {
-                        return Ok(ToolResult::error(
-                            "loop: loop_invalid\nstart requires delay_seconds between 60 and 3600",
-                        ));
-                    };
-                    // The tool never delivers at the call, so its first round
-                    // waits the delay it announced (§12.2); the user's entries
-                    // leave the delay absent and stay due now.
-                    let delay = loops::clamp_next(delay);
-                    self.loops
-                        .start(StartRequest {
-                            session_id: self.session_id.clone(),
-                            branch_id: branch_id.clone(),
-                            prompt,
-                            every_seconds: None,
-                            first_delay_seconds: Some(delay),
-                        })
-                        .await
-                        .map(|record| {
-                            format!(
-                                "loop: started\n{}\nThe first round is due at {}, in {delay} seconds. It is not delivered now: work that is due now belongs to this turn.",
-                                loop_preview(&record, &branch_id),
-                                record.next_at.as_deref().unwrap_or_default(),
-                            )
-                        })
-                        .map_err(|error| format!("loop: {}\n{}", error.code, error.message))
-                }
-                "next" => {
-                    let loop_id = match self.target(&branch_id, args.loop_id.as_deref()).await {
-                        Ok(id) => id,
-                        Err(message) => return Ok(ToolResult::error(message)),
-                    };
-                    let delay = args.delay_seconds.unwrap_or(300);
-                    self.loops
-                        .next(&self.session_id, &loop_id, delay)
-                        .await
-                        .map(|record| format!("loop: next\n{}", loop_preview(&record, &branch_id)))
-                        .map_err(|error| format!("loop: {}\n{}", error.code, error.message))
-                }
-                "stop" => {
-                    let loop_id = match self.target(&branch_id, args.loop_id.as_deref()).await {
-                        Ok(id) => id,
-                        Err(message) => return Ok(ToolResult::error(message)),
-                    };
-                    self.loops
-                        .stop(&self.session_id, &loop_id)
-                        .await
-                        .map(|(record, _)| {
-                            format!("loop: stopped\n{}", loop_preview(&record, &branch_id))
-                        })
-                        .map_err(|error| format!("loop: {}\n{}", error.code, error.message))
-                }
-                "list" => self
-                    .loops
-                    .list(&self.session_id, &branch_id)
-                    .await
-                    .map(|own| format!("loop: list\n{}", loop_listing(&own)))
-                    .map_err(|error| format!("loop: {}\n{}", error.code, error.message)),
-                other => Err(format!(
-                    "loop: loop_invalid\nunknown action {other}; use start, next, stop or list"
+            let target = match &args {
+                LoopArgs::List {} => None,
+                LoopArgs::Start { persist, .. } => Some((
+                    if *persist {
+                        Owner::Persistent
+                    } else {
+                        Owner::Bounded
+                    },
+                    caller.branch_id.clone(),
                 )),
+                LoopArgs::Update { loop_id, .. } | LoopArgs::Stop { loop_id } => {
+                    Some(tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(HostError::Cancelled("loop: cancelled before handover".into())),
+                        result = self.target(loop_id,&caller.branch_id,matches!(args,LoopArgs::Stop {..})) => result.map_err(|e| HostError::failed(model_error(e)))?,
+                    })
+                }
             };
-            if self.closing.is_cancelled() {
-                return Ok(ToolResult::error(UNLOADING_AFTER_CALL));
-            }
-            Ok(match outcome {
-                Ok(text) => ToolResult::text(text),
-                Err(message) => ToolResult::error(message),
+            let mut approval = call.input;
+            approval.retain(|field, _| matches!(field.as_str(), "action" | "loop_id"));
+            approval.insert("session_id".into(), caller.session_id.clone().into());
+            approval.insert(
+                "branch_id".into(),
+                target
+                    .as_ref()
+                    .map_or(caller.branch_id.as_str(), |(_, branch)| branch.as_str())
+                    .into(),
+            );
+            let owners = match &target {
+                Some((owner, _)) => std::slice::from_ref(owner),
+                None => &[Owner::Bounded, Owner::Persistent],
+            };
+            let calls = owners
+                .iter()
+                .map(|owner| ApprovalCallData {
+                    name: owner.policy().into(),
+                    input: approval.clone(),
+                })
+                .collect();
+            let tool = self.clone();
+            Ok(PreparedToolCall {
+                calls,
+                execute: Box::new(move |allowed, cancel| {
+                    Box::pin(async move {
+                        let result = tool.run(args, caller, target, &allowed, &cancel).await;
+                        Ok(match result {
+                            Ok(value) => {
+                                let mut reply = ToolResult::text(value.to_string());
+                                reply.structured_content = value.as_object().cloned();
+                                reply
+                            }
+                            Err(e) => ToolResult::error(model_error(e)),
+                        })
+                    })
+                }),
             })
         })
     }

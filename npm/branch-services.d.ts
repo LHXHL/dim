@@ -40,6 +40,17 @@ export type PendingRequestSummary = {
 
 export type ApprovalDecision = "allow" | "deny"
 
+export type AdmitCall = {
+  source: BranchSource
+  call: ApprovalCallData
+}
+
+/**
+ * A refusal can omit one owner of a combined read. An admission failure or
+ * cancellation always ends the whole call.
+ */
+export type Admission = { decision: "allowed"; approved: boolean } | { decision: "denied"; reason: string }
+
 export interface Approval {
   /**
    * The committed requests no answer or cancellation ended, in request
@@ -55,6 +66,18 @@ export interface Approval {
    * @throws {ApprovalRespondErrorThrown}
    */
   decide(requestId: string, decision: ApprovalDecision): Promise<void>
+  /**
+   * Admits one resolved owner operation, preserving the distinction between
+   * a refusal and an interrupted or failed admission.
+   * @throws {HostErrorThrown}
+   */
+  admitOwner(call: AdmitCall, risk: string | null, cancelled: () => void | Promise<void>): Promise<Admission>
+  /**
+   * Recheck a prepared operation immediately before its execution step. Its
+   * sibling owners or an earlier batch step may have waited for approval.
+   * @throws {HostErrorThrown}
+   */
+  recheckOwner(call: ApprovalCallData, risk: string | null, approved: boolean, cancelled: () => void | Promise<void>): Promise<string | null>
 }
 
 export type BaselineSource = "provider_baseline" | "full_estimate"
@@ -2582,7 +2605,7 @@ export interface Services {
 /** The data faces a line reaches. */
 export type LineFaces = {
   agentLoop: AgentLoop
-  approval: Approval
+  approval: Omit<Approval, 'admitOwner' | 'recheckOwner'>
   backgroundExec: BackgroundExec
   branchLine: BranchLine
   contextPreparation: ContextPreparation

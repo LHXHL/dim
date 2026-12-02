@@ -582,17 +582,23 @@ async fn routing_resolves_only_data_faces_of_the_scope_it_reaches() {
             "{service} is a lifecycle service"
         );
     }
-    assert_eq!(
-        scope
-            .line_call(LineCall::new("main", "wait", "wait", vec![]))
-            .await
-            .unwrap_err(),
-        RouteError::MethodNotRoutable {
-            service: "wait".into(),
-            method: "wait".into()
-        },
-        "an operation that needs a caller-side cancellation is not routed"
-    );
+    for (service, method) in [
+        ("wait", "wait"),
+        ("approval", "admitOwner"),
+        ("approval", "recheckOwner"),
+    ] {
+        assert_eq!(
+            scope
+                .line_call(LineCall::new("main", service, method, vec![]))
+                .await
+                .unwrap_err(),
+            RouteError::MethodNotRoutable {
+                service: service.into(),
+                method: method.into(),
+            },
+            "{service}.{method} requires caller-side cancellation"
+        );
+    }
     assert_eq!(
         scope
             .call(SessionCall::new("sessionScope", "lineCall", vec![]))

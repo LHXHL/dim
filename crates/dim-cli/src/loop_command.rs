@@ -41,7 +41,7 @@ pub async fn command(
                 let created = client
                     .rpc(
                         "session.loop.start",
-                        start_request(session_id, branch_id, &prompt, every_seconds),
+                        dim_client::wire::loop_start(session_id, branch_id, &prompt, every_seconds),
                     )
                     .await?;
                 Ok(Reply::Started(
@@ -96,25 +96,6 @@ enum Reply {
     NoSingleLoop,
 }
 
-/// The `session.loop.start` request: a named interval starts a fixed loop, and
-/// its absence a self-paced one.
-pub fn start_request(
-    session_id: &str,
-    branch_id: &str,
-    prompt: &str,
-    every_seconds: Option<u64>,
-) -> serde_json::Value {
-    let mut request = serde_json::json!({
-        "sessionId": session_id,
-        "branchId": branch_id,
-        "prompt": prompt,
-    });
-    if let Some(seconds) = every_seconds {
-        request["everySeconds"] = serde_json::json!(seconds);
-    }
-    request
-}
-
 /// The loops of the branch the client shows.
 pub(crate) async fn list(
     client: &mut Client,
@@ -147,7 +128,7 @@ pub(crate) async fn only_live(
     let live: Vec<loop_view::Loop> = list(client, session_id, branch_id)
         .await?
         .into_iter()
-        .filter(|record| !matches!(record.state.as_str(), "stopped" | "expired"))
+        .filter(|record| matches!(record.state.as_str(), "running" | "waiting"))
         .collect();
     Ok((live.len() == 1).then(|| live[0].loop_id.clone()))
 }
@@ -176,50 +157,30 @@ pub(crate) async fn available(client: &mut Client, session_id: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// The form a client sends: a named interval is a fixed loop, and its
-    /// absence is a self-paced one. `5m` reaches the owner as 300 seconds, so
-    /// `/loop 5m ...` never starts a self-paced loop.
     #[test]
-    fn a_start_request_carries_the_interval_only_when_one_is_named() {
-        let fixed = start_request("s1", "main", "check the deploy", Some(300));
-        assert_eq!(
-            fixed,
-            serde_json::json!({
-                "sessionId": "s1",
-                "branchId": "main",
-                "prompt": "check the deploy",
-                "everySeconds": 300,
-            })
-        );
-
-        let self_paced = start_request("s1", "main", "check the deploy", None);
-        assert_eq!(
-            self_paced,
-            serde_json::json!({
-                "sessionId": "s1",
-                "branchId": "main",
-                "prompt": "check the deploy",
-            })
-        );
-        assert!(
-            self_paced.get("everySeconds").is_none(),
-            "a self-paced start names no interval at all"
-        );
-    }
-
-    /// The interval a parsed request carries is the one the wire gets.
-    #[test]
-    fn the_parsed_interval_reaches_the_request() {
-        let Some(loop_view::Request::Start {
-            prompt,
-            every_seconds,
-        }) = loop_view::request("5m check the deploy")
-        else {
-            panic!("the interval form parses");
-        };
-        assert_eq!(
-            start_request("s1", "main", &prompt, every_seconds)["everySeconds"],
-            serde_json::json!(300)
-        );
+    fn slash_loop_sends_the_interval_and_reports_the_rounded_cadence() {
+        for (words, seconds, cadence) in [
+            ("check the deploy", 600, "10 minutes"),
+            ("30s check the deploy", 30, "1 minute"),
+            ("61s check the deploy", 61, "2 minutes"),
+        ] {
+            let Some(loop_view::Request::Start {
+                prompt,
+                every_seconds,
+            }) = loop_view::request(words)
+            else {
+                panic!("expected start for {words}");
+            };
+            assert_eq!(
+                dim_client::wire::loop_start("s1", "main", &prompt, every_seconds),
+                serde_json::json!({
+                    "sessionId": "s1", "branchId": "main", "prompt": "check the deploy", "everySeconds": seconds
+                })
+            );
+            assert_eq!(
+                loop_view::cadence_text(every_seconds),
+                format!("first round due now, then every {cadence}")
+            );
+        }
     }
 }

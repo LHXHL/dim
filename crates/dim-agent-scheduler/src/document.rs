@@ -17,7 +17,7 @@ use std::{collections::HashSet, marker::PhantomData, str::FromStr};
 pub const MAX_PROMPT_BYTES: usize = 32 * 1024;
 pub const DEFAULT_MAX_RUN_MINUTES: u32 = 60;
 pub const DEFAULT_MAX_CONCURRENT_RUNS: u32 = 4;
-/// The most jobs one Session may create through the `schedule` tool (A13).
+/// The most persistent jobs one Session may create through `loop` (A.13).
 pub const MAX_TOOL_JOBS_PER_SESSION: usize = 16;
 
 /// The `schedule` document. `Default` is what Settings uses when no file
@@ -174,7 +174,7 @@ pub enum Schedule {
     At(#[serde(deserialize_with = "schedule_object")] AtSchedule),
 }
 
-fn schedule_object<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+pub(crate) fn schedule_object<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,

@@ -2,6 +2,7 @@ import type { ToolCallRenderer, TimelineToolInlineParameter, TimelineToolDetailS
 import type { ChatUiToolRenderBlock } from './types'
 import { classifyTimelineToolCategory, getTimelineToolLabelKey } from '../tool-summary'
 import {
+  asRecord,
   highPriorityScalarKeys,
   readStructuredRecord,
   readParamsRecord,
@@ -33,6 +34,21 @@ export const genericRenderer: ToolCallRenderer = {
   getPrimaryParameter(block): TimelineToolInlineParameter | null {
     const rawName = block.toolName?.trim()
     if (!rawName) return null
+    if (rawName === 'loop' || rawName === 'schedule') {
+      const params = readParamsRecord(block)
+      const action = params?.action
+      const summary = [rawName]
+      if (typeof action === 'string') summary.push(action)
+      const schedule = rawName === 'loop' && asRecord(params?.schedule)
+      if (schedule) {
+        if (typeof schedule.after_minutes === 'number') summary.push(`once after ${schedule.after_minutes} min`)
+        else if (typeof schedule.at === 'string') summary.push(`once at ${schedule.at}`)
+        else if (typeof schedule.every_minutes === 'number') summary.push(`every ${schedule.every_minutes} min`)
+        else if (typeof schedule.cron === 'string') summary.push(`cron ${schedule.cron} ${schedule.tz ?? '(local)'}`)
+        if (action === 'start') summary.push(params?.persist === true ? 'persistent' : 'bounded')
+      }
+      return { kind: 'text', text: summary.join(' · ') }
+    }
     // A mapped or category-recognized tool already has a localized label.
     // Repeating its wire name next to that label reintroduces English; keep the
     // identifier only for tools that would otherwise render as a bare generic

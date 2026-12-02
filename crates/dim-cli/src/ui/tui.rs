@@ -21438,14 +21438,14 @@ mod tests {
                     "check the deploy",
                     crate::loop_view::Request::Start {
                         prompt: "check the deploy".into(),
-                        every_seconds: None,
+                        every_seconds: 600,
                     },
                 ),
                 (
                     "5m check the deploy",
                     crate::loop_view::Request::Start {
                         prompt: "check the deploy".into(),
-                        every_seconds: Some(300),
+                        every_seconds: 300,
                     },
                 ),
                 ("stop", crate::loop_view::Request::Stop(None)),

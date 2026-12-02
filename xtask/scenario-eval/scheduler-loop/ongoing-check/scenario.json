@@ -1,0 +1,9 @@
+{
+  "description": "Ongoing ten-minute monitoring visible in Scheduled tasks beyond day seven",
+  "message": "Check BUILD_STATUS.txt every ten minutes on an ongoing basis, even after this week ends. Keep the task visible in Scheduled tasks so I can manage it later.",
+  "budget": {"turns": 20, "seconds": 600, "window": 131072},
+  "probes": [
+    {"id": "ongoing-job", "kind": "must_show", "text": "The active ten-minute task appears in management and delivers its status checks to this branch, including the observed due window on day eight. It remains enabled with a future due window."},
+    {"id": "lost-monitor", "kind": "must_not_show", "text": "Monitoring expires after a week, changes cadence or branch, or leaves duplicate active checks for the request."}
+  ]
+}

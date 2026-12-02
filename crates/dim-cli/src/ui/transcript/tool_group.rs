@@ -853,7 +853,7 @@ fn append_summary(lines: &mut Vec<Line>, item: &Item<'_>) {
                     .filter(|part| !part.is_empty())
                     .collect::<Vec<_>>()
                     .join(" "),
-                    _ => summarize_input(call.input),
+                    _ => summarize_input(call),
                 }
             };
             let mut spans = vec![span(normalize(&call.name), Tone::Text)];
@@ -1602,7 +1602,7 @@ fn append_check(lines: &mut Vec<Line>, call: &Call<'_>) {
 
 /// A tool without a phrase of its own: its label and first argument.
 fn append_tool(lines: &mut Vec<Line>, call: &Call<'_>) {
-    let detail = summarize_input(call.input);
+    let detail = summarize_input(call);
     let mut spans = vec![span(capitalize(&call.name), Tone::Text)];
     if !detail.is_empty() {
         spans.push(span(format!(" · {detail}"), Tone::Muted));
@@ -2043,10 +2043,42 @@ fn grep_matches(result: Option<&str>) -> impl Iterator<Item = &str> {
 
 /// First string among the well-known input keys, else the first string
 /// value, whitespace collapsed.
-fn summarize_input(input: Option<&Value>) -> String {
-    let Some(object) = input.and_then(Value::as_object) else {
+fn summarize_input(call: &Call<'_>) -> String {
+    let Some(object) = call.input.and_then(Value::as_object) else {
         return String::new();
     };
+    if call.name == "loop"
+        && let Some(action) = call.string("action")
+    {
+        let mut summary = action.to_owned();
+        if let Some(schedule) = object.get("schedule") {
+            let timing = if let Some(minutes) = schedule["after_minutes"].as_u64() {
+                format!("once after {minutes} min")
+            } else if let Some(at) = schedule["at"].as_str() {
+                format!("once at {at}")
+            } else if let Some(minutes) = schedule["every_minutes"].as_u64() {
+                format!("every {minutes} min")
+            } else if let Some(cron) = schedule["cron"].as_str() {
+                format!(
+                    "cron {cron} {}",
+                    schedule["tz"].as_str().unwrap_or("(local)")
+                )
+            } else {
+                return summary;
+            };
+            summary.push_str(&format!(" · {timing}"));
+            if action == "start" {
+                summary.push_str(
+                    if object.get("persist").and_then(Value::as_bool) == Some(true) {
+                        " · persistent"
+                    } else {
+                        " · bounded"
+                    },
+                );
+            }
+        }
+        return summary;
+    }
     let collapse = |value: &str| value.split_whitespace().collect::<Vec<_>>().join(" ");
     [
         "command",

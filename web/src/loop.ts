@@ -1,15 +1,8 @@
 /** What `/loop` does with the words after it. */
 export type LoopRequest =
   | { form: "show" }
-  | { form: "start"; prompt: string; interval?: string }
+  | { form: "start"; prompt: string; everySeconds: number }
   | { form: "stop"; loopId?: string }
-
-/** An interval token: a number and one of `s`, `m`, `h`, `d`. */
-export function parseInterval(token: string): string | undefined {
-  const match = /^([0-9]+)([smhd])$/.exec(token)
-  if (match === null) return undefined
-  return Number(match[1]) > 0 ? token : undefined
-}
 
 /**
  * Reads `/loop`'s words the way the TUI does (cli-commands.md): the interval
@@ -21,23 +14,15 @@ export function parseLoopRequest(words: string): LoopRequest | undefined {
   if (trimmed === "") return { form: "show" }
 
   if (trimmed === "stop") return { form: "stop" }
-  if (trimmed.startsWith("stop ") || trimmed === "stop") {
-    const rest = trimmed.slice("stop ".length).trim()
-    if (rest === "") return { form: "stop" }
-    if (/\s/.test(rest)) return undefined
-    return { form: "stop", loopId: rest }
-  }
-
   const space = trimmed.search(/\s/)
   if (space !== -1) {
     const first = trimmed.slice(0, space)
     const rest = trimmed.slice(space).trim()
-    const interval = parseInterval(first)
-    if (interval !== undefined && rest !== "") {
-      return { form: "start", prompt: rest, interval }
-    }
+    if (first === "stop") return /\s/.test(rest) ? undefined : { form: "stop", loopId: rest }
+    const everySeconds = intervalSeconds(first)
+    if (everySeconds !== undefined) return { form: "start", prompt: rest, everySeconds }
   }
-  return { form: "start", prompt: trimmed }
+  return { form: "start", prompt: trimmed, everySeconds: 600 }
 }
 
 /** One loop as `session.loop.list` reports it. */
@@ -74,9 +59,8 @@ export function loopReport(loops: readonly Loop[]): readonly string[] {
 export function intervalSeconds(token: string): number | undefined {
   const match = /^([0-9]+)([smhd])$/.exec(token)
   if (match === null) return undefined
-  const value = Number(match[1])
-  if (value === 0) return undefined
-  return value * { s: 1, m: 60, h: 3600, d: 86400 }[match[2] as "s" | "m" | "h" | "d"]
+  const seconds = Number(match[1]) * { s: 1, m: 60, h: 3600, d: 86400 }[match[2] as "s" | "m" | "h" | "d"]
+  return Number.isSafeInteger(seconds) && seconds > 0 ? seconds : undefined
 }
 
 /** The `loopId` a `session.loop.start` reply names. */

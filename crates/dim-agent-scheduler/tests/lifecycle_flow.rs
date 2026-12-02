@@ -83,43 +83,24 @@ async fn concurrency_is_not_editable_and_job_mutations_preserve_the_legacy_docum
             "schedule.save",
             json!({"job": {"name": "legacy",
             "schedule": {"at": "2030-01-01T00:00:00Z"}, "prompt": "Check the inbox.",
-            "target": {"kind": "launch", "cwd": home.path()}}}),
+            "target": {"kind": "session", "session_id": saver, "branch_id": "main"}}}),
         )
         .await
         .unwrap();
     let job_id = saved["job"]["id"].as_str().unwrap().to_owned();
-    let stored = || {
-        rusqlite::Connection::open(home.path().join("dimcode.sqlite"))
-            .unwrap()
-            .query_row(
-                "SELECT version, document FROM settings_documents WHERE source = 'user/schedule'",
-                [],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
-            )
-            .unwrap()
-    };
+    let stored = || stored_job_document(home.path());
     let before = stored();
 
     for (id, input) in [
         (
-            "root-create",
-            json!({"action": "create", "max_concurrent_runs": 32,
-            "job": {"name": "bad", "schedule": {"at": "2030-01-01T00:00:00Z"}, "prompt": "p"}}),
+            "tool-start",
+            json!({"action": "start", "persist": true, "max_concurrent_runs": 32,
+            "schedule": {"at": "2030-01-01T00:00:00Z"}, "prompt": "p"}),
         ),
         (
-            "job-create",
-            json!({"action": "create", "job": {"name": "bad",
-            "schedule": {"at": "2030-01-01T00:00:00Z"}, "prompt": "p", "max_concurrent_runs": 32}}),
-        ),
-        (
-            "root-update",
-            json!({"action": "update", "job_id": job_id,
-            "max_concurrent_runs": 32, "job": {"name": "bad"}}),
-        ),
-        (
-            "job-update",
-            json!({"action": "update", "job_id": job_id,
-            "job": {"name": "bad", "max_concurrent_runs": 32}}),
+            "tool-update",
+            json!({"action": "update", "loop_id": job_id,
+            "max_concurrent_runs": 32, "prompt": "Changed."}),
         ),
     ] {
         model.push(vec![call(id, input)]);
@@ -162,7 +143,7 @@ async fn concurrency_is_not_editable_and_job_mutations_preserve_the_legacy_docum
         .collect();
     assert_eq!(
         results.len(),
-        4,
+        2,
         "all invalid calls produce a result: {results:?}"
     );
     assert!(
@@ -205,14 +186,13 @@ async fn concurrency_is_not_editable_and_job_mutations_preserve_the_legacy_docum
     }
 
     model.push(vec![call(
-        "rename",
-        json!({"action": "update", "job_id": job_id,
-        "job": {"name": "renamed"}}),
+        "edit-prompt",
+        json!({"action": "update", "loop_id": job_id, "prompt": "Revised prompt."}),
     )]);
     client
         .rpc(
             "session.submit",
-            json!({"sessionId": saver, "branchId": "main", "text": "rename"}),
+            json!({"sessionId": saver, "branchId": "main", "text": "edit the prompt"}),
         )
         .await
         .unwrap();
@@ -224,7 +204,7 @@ async fn concurrency_is_not_editable_and_job_mutations_preserve_the_legacy_docum
         .await
         .unwrap();
     let listed: Value = client.typed("schedule.list", json!({})).await.unwrap();
-    assert_eq!(listed["jobs"][0]["name"], "renamed", "{listed}");
+    assert_eq!(listed["jobs"][0]["prompt"], "Revised prompt.", "{listed}");
     for enabled in [false, true] {
         client
             .rpc(
@@ -241,8 +221,11 @@ async fn concurrency_is_not_editable_and_job_mutations_preserve_the_legacy_docum
     let run = settled(&mut client, &job_id, accepted["run_id"].as_str().unwrap()).await;
     assert_eq!(run["state"], "delivered", "{run}");
     let listed: Value = client.typed("schedule.list", json!({})).await.unwrap();
-    assert_eq!(listed["jobs"][0]["target"]["kind"], "launch", "{listed}");
-    assert!(listed["jobs"][0]["session_id"].is_null(), "{listed}");
+    assert_eq!(
+        listed["jobs"][0]["target"], saved["job"]["target"],
+        "{listed}"
+    );
+    assert_eq!(run["session_id"], saver);
     let document: Value = serde_json::from_str(&stored().1).unwrap();
     assert_eq!(document["max_concurrent_runs"], 17, "{document}");
     client
@@ -633,6 +616,112 @@ async fn hold_runs_file(
     });
     entered_rx.await.unwrap();
     (release, task)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_interrupted_model_update_commits_after_the_persistent_owner_accepts_it() {
+    use dim_agent_runtime::SessionLines;
+    use std::time::Duration;
+    let home = home();
+    let model = Arc::new(Script::default());
+    let server = start(home.path(), model.clone()).await;
+    let mut client = connect(&server).await;
+    let session = create_session(&mut client, home.path(), true).await;
+    let saved = client
+        .rpc(
+            "schedule.save",
+            json!({"job":{
+                "name":"Reminder", "schedule":{"every_minutes":60}, "prompt":"Original prompt.",
+                "target":{"kind":"session", "session_id":session, "branch_id":"main"}
+            }}),
+        )
+        .await
+        .unwrap();
+    let id = &saved["job"]["id"];
+    let prompt = "Send the updated reminder.";
+    let before = stored_job_document(home.path());
+    client
+        .rpc("session.attach", json!({"sessionId":session}))
+        .await
+        .unwrap();
+
+    // The owner reads the run history before saving its update. Hold that file
+    // so the Session can interrupt the call while the original Settings still stand.
+    let (release, held) = hold_runs_file(&server).await;
+    model.push(vec![call(
+        "update-job",
+        json!({"action":"update", "loop_id":id, "prompt":prompt}),
+    )]);
+    client
+        .rpc(
+            "session.submit",
+            json!({"sessionId":session,"branchId":"main","text":"Update the reminder."}),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        holds(home.path()).job_write.notified(),
+    )
+    .await
+    .expect("Scheduler accepted the update");
+    let stop = client
+        .send(
+            "session.stop",
+            json!({"sessionId":session,"branchId":"main","reason":"Interrupt the update"}),
+        )
+        .await
+        .unwrap();
+    let line = server
+        .agent()
+        .unwrap()
+        .get_session(&session)
+        .unwrap()
+        .line_of("main")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let dim_client::Message::Notice { method, params } = client.next().await.unwrap()
+                && method == "session.event"
+                && params["event"]["type"] == "stop"
+                && params["event"]["name"] == "interrupt"
+                && params["event"]["data"]["reason"] == "Interrupt the update"
+            {
+                let sequence = params["event"]["sequence"].as_u64().unwrap();
+                line.context().wait_dispatched(sequence).await.unwrap();
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the branch dispatched the interrupt before the write");
+    assert_eq!(stored_job_document(home.path()), before);
+    release.send(()).unwrap();
+    held.await.unwrap();
+    client.response(stop).await.unwrap();
+    wait_for("the accepted Settings update", || {
+        stored_job_document(home.path()).0 > before.0
+    })
+    .await;
+
+    let (version, raw) = stored_job_document(home.path());
+    assert_eq!(version, before.0 + 1);
+    let persisted: Value = serde_json::from_str(&raw).unwrap();
+    let listed = client.rpc("schedule.list", json!({})).await.unwrap();
+    for jobs in [&persisted["jobs"], &listed["jobs"]] {
+        let [job] = jobs.as_array().unwrap().as_slice() else {
+            panic!("expected one job: {jobs}")
+        };
+        assert_eq!(&job["id"], id);
+        assert_eq!(
+            job["revision"],
+            saved["job"]["revision"].as_u64().unwrap() + 1
+        );
+        assert_eq!(job["prompt"], prompt);
+    }
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
 }
 
 /// A launch's stop time is counted from the instant its record is written, not

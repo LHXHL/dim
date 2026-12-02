@@ -160,11 +160,16 @@ describe("WebChatTimeline", () => {
     expect(openLine).toHaveBeenCalledWith("b-7c0ffee1")
   })
 
-  it("renders a saved wakeup call, result and delivered reminder after retirement", async () => {
-    const marker = '<dim-scheduler kind="wakeup">w1</dim-scheduler>'
+  it.each([
+    ["wakeup", { at: "2020-01-01T12:00:00Z", prompt: "check the old build" }, "wakeup", '<dim-scheduler kind="wakeup">w1</dim-scheduler>'],
+    ["schedule", { action: "create", job: { name: "build", prompt: "check the old build", schedule: { every_minutes: 10 } } }, "schedule · create", '<dim-scheduler kind="scheduled-run" job="j1" run="r1">build</dim-scheduler>'],
+    ["loop", { action: "next", delay_seconds: 600 }, "loop · next", '<dim-scheduler kind="loop" loop="l1" round="2"></dim-scheduler>'],
+    ["loop", { action: "start", prompt: "check the old build", schedule: { after_minutes: 10 } }, "loop · start · once after 10 min · bounded", '<dim-scheduler kind="loop" loop="l1" round="1"></dim-scheduler>'],
+    ["loop", { action: "start", prompt: "check the old build", schedule: { every_minutes: 10 }, persist: true }, "loop · start · every 10 min · persistent", '<dim-scheduler kind="scheduled-run" job="j1" run="r1">build</dim-scheduler>'],
+  ] as const)("replays the scheduler call %s %j, its result and delivered prompt", async (name, input, summary, marker) => {
     const page = readHistory({ through: 3, nextAfter: 3, done: true, events: [
       { id: "call", sequence: 1, create_at: 1, type: "step", name: "tool-use", data: {
-        turn_id: "t1", request_id: "r1", call: { id: "w1", name: "wakeup", input: { at: "2020-01-01T12:00:00Z", prompt: "check the old build" } },
+        turn_id: "t1", request_id: "r1", call: { id: "w1", name, input },
       } },
       { id: "result", sequence: 2, create_at: 2, type: "step", name: "tool-result", data: {
         turn_id: "t1", request_id: "r1", results: [{ call_id: "w1", result: { content: "saved reminder id" } }],
@@ -180,7 +185,7 @@ describe("WebChatTimeline", () => {
     root.querySelector<HTMLButtonElement>("[data-testid='timeline-work-summary'] button")!.click()
     await settle()
     const tool = root.querySelector<HTMLElement>("[data-testid='timeline-tool-block']")!
-    expect(tool.textContent).toContain("wakeup")
+    expect(tool.textContent).toContain(summary)
     tool.querySelector<HTMLElement>("[role='button'], button")!.click()
     await settle()
     expect(tool.textContent).toContain("saved reminder id")
