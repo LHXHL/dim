@@ -431,28 +431,16 @@ impl rutis_bridge::session::HostDispatch for BasePromptSettingsHost {
 /// when the Session is created or restored.
 pub struct SessionLanguage {
     language: std::sync::Mutex<Option<ReplyLanguage>>,
-    /// Serializes the Session's reads and updates of the value and its
-    /// adopted entry with each branch's own check: an update writes the
-    /// record and the value and then has Prompt adopt it, and a check that
-    /// ran between those steps would adopt the value the update replaces.
-    gate: tokio::sync::Mutex<()>,
+    /// Bumped by each update, so a reader that loaded the value can tell an
+    /// update from the value it read apart and never adopts an older one.
+    version: std::sync::atomic::AtomicU64,
 }
 impl SessionLanguage {
     pub fn new(language: Option<ReplyLanguage>) -> Self {
         Self {
             language: std::sync::Mutex::new(language),
-            gate: tokio::sync::Mutex::new(()),
+            version: std::sync::atomic::AtomicU64::new(0),
         }
-    }
-    /// The Session's language gate: held across a value's whole update and
-    /// across a branch's whole check, so the two never interleave.
-    pub async fn gate(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.gate.lock().await
-    }
-    /// Replaces the value with `language`.
-    pub fn replace(&self, language: Option<ReplyLanguage>) -> Option<ReplyLanguage> {
-        *self.language.lock().expect("session language") = language;
-        language
     }
 }
 
@@ -467,24 +455,31 @@ pub struct SessionLanguageReply {
 #[rutis::service]
 impl SessionLanguage {
     /// The reply language the operator selected, as data. The App Server's
-    /// `session.language.get` answers the same value; its update also writes
-    /// the Session record and has Prompt adopt the source, so changing the
-    /// value is not this face's operation.
+    /// `session.language.get` answers the same value.
     pub fn get(&self) -> SessionLanguageReply {
         SessionLanguageReply {
             language: *self.language.lock().expect("session language"),
         }
     }
-}
 
-/// The Session's reply-language cell, reachable from its branches: the App
-/// Server's Session methods read and change it through `main`'s service.
-pub struct PromptSourcesBranch {
-    language: Arc<SessionLanguage>,
-}
-impl PromptSourcesBranch {
-    pub fn language(&self) -> Arc<SessionLanguage> {
-        self.language.clone()
+    /// Replaces the live value and answers the one applied. The App Server
+    /// writes the Session record first, then has each loaded line adopt the
+    /// source; a reader holding an older version tells the two apart through
+    /// [`Self::version`].
+    pub fn set(&self, language: Option<ReplyLanguage>) -> SessionLanguageReply {
+        let applied = {
+            let mut value = self.language.lock().expect("session language");
+            *value = language;
+            *value
+        };
+        self.version
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        SessionLanguageReply { language: applied }
+    }
+
+    /// The version of the live value: it changes with every update.
+    pub fn version(&self) -> u64 {
+        self.version.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -704,7 +699,6 @@ pub struct PromptSourcesBranchPlugin {
     configure: Key<Prompt>,
     prompts: Key<StateCell<PromptSnapshot>>,
     language: Key<SessionLanguage>,
-    service: Key<PromptSourcesBranch>,
     every: Duration,
 }
 impl DynPlugin for PromptSourcesBranchPlugin {
@@ -768,7 +762,7 @@ impl DynPlugin for PromptSourcesBranchPlugin {
                             Err(error) => tracing::warn!(%error, source = target.source, "prompt source was not checked"),
                         }
                     }
-                    let language_gate = checked_language.gate().await;
+                    let language_version = checked_language.version();
                     let target = targets([LANGUAGE]).pop().expect("language target");
                     let current = tokio::select! {
                         _ = lifecycle.cancelled() => return,
@@ -789,7 +783,12 @@ impl DynPlugin for PromptSourcesBranchPlugin {
                         Ok(_) => {}
                         Err(error) => tracing::warn!(%error, source = LANGUAGE, "prompt source was not checked"),
                     }
-                    let _language_gate = language_changed.then_some(language_gate);
+                    // An update that landed while the sources were read wins:
+                    // the next pass reads the new value instead of adopting an
+                    // older one.
+                    if language_changed && checked_language.version() != language_version {
+                        continue;
+                    }
                     if !changed.is_empty() {
                         tokio::select! {
                             _ = lifecycle.cancelled() => return,
@@ -804,7 +803,6 @@ impl DynPlugin for PromptSourcesBranchPlugin {
                             }
                         }
                     }
-                    drop(_language_gate);
                     tokio::select! {
                         _ = lifecycle.cancelled() => return,
                         _ = branch.closing() => return,
@@ -817,10 +815,6 @@ impl DynPlugin for PromptSourcesBranchPlugin {
                 tasks.wait().await;
                 Ok(())
             })?;
-            ctx.provide_at(
-                self.service.clone(),
-                Arc::new(PromptSourcesBranch { language }),
-            )?;
             Ok(Effect::Done)
         })
     }
