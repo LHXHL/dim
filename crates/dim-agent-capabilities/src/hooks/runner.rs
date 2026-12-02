@@ -1257,18 +1257,18 @@ impl Branch {
             return aliases.get(name).cloned();
         }
         self.registry
-            .fixed(name)
-            .or_else(|| self.registry.contributed(name))
+            .declarations()
+            .tools
+            .into_iter()
+            .find(|tool| tool.name == name)
             .and_then(|tool| {
                 alias(
-                    &tool.definition.name,
-                    tool.definition.risk.as_deref(),
-                    tool.definition
-                        .metadata
+                    &tool.name,
+                    tool.risk.as_deref(),
+                    tool.metadata
                         .as_ref()
                         .and_then(|m| m.mcp_server_id.as_deref()),
-                    tool.definition
-                        .metadata
+                    tool.metadata
                         .as_ref()
                         .and_then(|m| m.mcp_original_tool_name.as_deref()),
                 )

@@ -85,8 +85,8 @@ struct ModeValue {
 
 fn value(tools: &ToolRegistry) -> Value {
     serde_json::to_value(ModeValue {
-        mode: tools.tool_mode(),
-        effective: tools.effective_tool_mode(),
+        mode: tools.mode(),
+        effective: tools.effective_mode(),
     })
     .expect("the tool mode reply is valid JSON")
 }
@@ -107,13 +107,12 @@ async fn change(
         mode: ToolMode,
     }
     let Params { session_id, mode } = params(input)?;
-    let _gate = tools.lock_mode().await;
     if let Some(store) = store {
         store
             .set_session_tool_mode(&session_id, mode)
             .await
             .map_err(|error| RpcError::app(-32000, FAILED, error.to_string()))?;
     }
-    tools.set_tool_mode(mode);
+    tools.set_mode(mode);
     Ok(value(tools))
 }

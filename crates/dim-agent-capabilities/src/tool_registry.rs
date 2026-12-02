@@ -602,6 +602,35 @@ impl ToolRegistry {
         }
     }
 
+    /// The declarations the model request carries now, projected by the mode
+    /// in force.
+    pub fn visible_declarations(&self) -> Vec<ToolDefinition> {
+        self.visible_definitions()
+    }
+
+    /// The tool names a Code Mode program may call now; empty in the other
+    /// modes.
+    pub fn delegated_declarations(&self) -> Vec<ToolDefinition> {
+        self.delegated_definitions()
+    }
+
+    /// The operator's chosen mode.
+    pub fn mode(&self) -> ToolMode {
+        self.tool_mode()
+    }
+
+    /// The mode in force: the chosen one, or `normal` when its entry tool is
+    /// not mounted.
+    pub fn effective_mode(&self) -> ToolMode {
+        self.effective_tool_mode()
+    }
+
+    /// Replaces the live mode. It does not re-adopt a tool set: the next
+    /// request projects the same callable set under the new mode.
+    pub fn set_mode(&self, mode: ToolMode) {
+        self.set_tool_mode(mode)
+    }
+
     /// Fixes the generation a request prefix runs and keeps it until
     /// `release` or the calling row unloads.
     pub fn adopt(
@@ -824,31 +853,10 @@ impl ToolRegistry {
         }
         self.tools.register(ctx, name, Arc::new(tool)).map(|_| ())
     }
-    /// Registers a dynamic tool source under `name` on behalf of the part
-    /// that owns `ctx`, until that part unloads. Its keys are `<name>` or
-    /// `<name>:<instance>`; the name follows the tool name grammar, so they
-    /// never meet the registry's own `#contributed:<tool>` keys.
-    fn insert_source(
-        &self,
-        ctx: &Ctx,
-        name: impl Into<String>,
-        source: Arc<dyn ToolProvider>,
-    ) -> Result<(), Error> {
-        let name = name.into();
-        if !valid_tool_name(&name) {
-            return Err(invalid(format!(
-                "tool source name {name} must match [A-Za-z0-9_-]{{1,64}}"
-            )));
-        }
-        self.providers.register(ctx, name, source).map(|_| ())
-    }
     /// Every declaration, after taking in what is registered now (a
     /// request's read, as `snapshot`): the mounted host and registered tools
     /// (in mount list order, or the host's tools then the registered ones by
     /// name), then other source tools by key, in set order.
-    fn definitions(&self) -> Vec<ToolDefinition> {
-        self.snapshot().0
-    }
     fn declared(&self, sources: &Sources) -> Vec<ToolDefinition> {
         let mounted: Vec<Arc<ToolContribution>> = match &self.configured {
             Some(names) => names
@@ -926,16 +934,6 @@ impl ToolRegistry {
         let sources = self.sources.lock().unwrap();
         let set = sources.current.get(&format!("{CONTRIBUTED}:{name}"))?;
         set.tools.first().cloned()
-    }
-    /// The current sets, by key.
-    fn source_sets(&self) -> Vec<Arc<ToolSourceSet>> {
-        self.sources
-            .lock()
-            .unwrap()
-            .current
-            .values()
-            .cloned()
-            .collect()
     }
     /// The mode in force if `mode` were chosen now.
     fn effective_of_mode(&self, mode: ToolMode) -> ToolMode {
@@ -1646,7 +1644,7 @@ mod tests {
     #[test]
     fn an_excluded_tool_is_absent_from_the_all_tools_mount() {
         let registry = registry(None, vec!["codemode".into()]);
-        assert!(registry.definitions().is_empty());
+        assert!(registry.declarations().tools.is_empty());
         assert!(registry.fixed("codemode").is_none());
         assert!(registry.contributed("codemode").is_none());
     }
@@ -1654,7 +1652,7 @@ mod tests {
     #[test]
     fn an_excluded_tool_is_absent_from_an_explicit_mount() {
         let registry = registry(Some(vec!["codemode".into()]), vec!["codemode".into()]);
-        assert!(registry.definitions().is_empty());
+        assert!(registry.declarations().tools.is_empty());
     }
 
     #[test]

@@ -1141,9 +1141,10 @@ impl ContextUsage {
         model: &dyn ContextModel,
         through: u64,
     ) -> Result<DynamicFixed> {
-        let sources = self.registry.sources();
+        let declarations = self.registry.declarations();
         let versions = fingerprint(
-            &sources
+            &declarations
+                .sources
                 .iter()
                 .map(|source| (&source.key, &source.version))
                 .collect::<Vec<_>>(),
@@ -1151,7 +1152,7 @@ impl ContextUsage {
         let (identity, cached_tools) = match self.request_position(through).await? {
             Some(sequence) => (format!("request:{sequence}"), None),
             None => {
-                let tools = self.registry.visible_definitions();
+                let tools = self.registry.visible_declarations();
                 let identity = format!("live:{}", fingerprint(&tools)?);
                 (identity, Some(tools))
             }
