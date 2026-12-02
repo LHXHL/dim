@@ -12,7 +12,7 @@ Both skills live in this repository and travel with its release workflow. Use th
 
 | Request | Skill | Result |
 | --- | --- | --- |
-| Prepare the release PR for the next alpha | [dim-release](../../.agents/skills/dim-release/SKILL.md) | The catalog sync and the version commit on one PR into `main`; no merge/tag/build/publication |
+| Prepare the release PR for the next alpha | [dim-release](../../.agents/skills/dim-release/SKILL.md) | The version commit on one PR into `main`; no merge/tag/build/publication |
 | Dispatch a release from `main`, build its GitHub draft, or publish its npm packages | [dim-release](../../.agents/skills/dim-release/SKILL.md) | The authorized CI stage, using the version the merged PR committed and the original archives |
 | Choose the alpha route, or explicitly build/publish on a local Mac | [dim-alpha-release](../../skills/dim-alpha-release/SKILL.md) | CI by default; the local command only when that route is requested |
 
@@ -20,8 +20,8 @@ Example agent requests:
 
 ```text
 Use $dim-release to prepare the next alpha release PR. Select an unused version,
-sync the bundled catalog when it changed, commit the metadata, and run its
-consistency checks. Do not merge, dispatch a build, tag or publish.
+commit the metadata, and run its consistency checks. Do not sync the provider
+catalog, merge, dispatch a build, tag or publish.
 
 Use $dim-release to dispatch and build a GitHub prerelease draft from main at
 the version the merged release PR committed. Inspect the artifacts and stop
@@ -67,10 +67,7 @@ The npm alpha release starts from a release PR into `main` that commits the `X.Y
 
 For the next alpha, inspect registry versions across `dimcode-alpha`, `dimcode-web`, the six platform packages and legacy `dimcode`, plus reserved remote tags/GitHub Releases and open release PRs. Continue an existing PR for the same preparation task; otherwise increment the highest reserved alpha numerically. A partial publication reserves its version too. Do not infer availability from the checkout's version or a dist-tag alone. Reuse the matching release version and original archives for a CI retry instead of allocating another number. Keep the existing legacy-beta compatibility guard. Two concurrent release PRs can choose the same number: the first tag wins, and the second must be re-prepared to the next alpha.
 
-The release PR has one or two commits, in this order:
-
-1. The bundled-catalog sync commit when the [release skill's catalog sync checks](../../.agents/skills/dim-release/SKILL.md#verify-the-bundled-catalog-sync) accept a diff. The App Server embeds the catalog from the release commit.
-2. The version commit, which synchronizes:
+The release PR carries one commit, which synchronizes:
 
 | File | Fields |
 | --- | --- |
@@ -83,7 +80,7 @@ The release PR has one or two commits, in this order:
 Explicitly versioned crates such as `dim-agent-types` keep their own version. The npm source template keeps the name `dimcode` and the `dim`/`dimcode` bins: collection selects `dimcode-alpha`/`dima` for an alpha. Do not change Node/Rutis versions or unrelated dependencies as part of the product bump. Refresh `Cargo.lock` with `cargo metadata --format-version 1`, which resolves and rewrites the workspace versions; `--no-deps` skips resolution, leaves the lock stale, and then makes a `--locked` build fail. The skill provides executable consistency checks; metadata-only preparation needs no release build.
 
 ```text
-release PR (catalog sync + version commit) -> required CI -> merge into main
+release PR (version commit) -> required CI -> merge into main
            -> dispatch release.yml from main -> preflight compares the allocated version
               with the committed one -> build that main commit -> inspect GitHub draft
            -> authorized publication

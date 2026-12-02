@@ -1,10 +1,10 @@
 [workspace]
 resolver = "2"
-members = ["crates/dim-agent-types", "crates/dim-agent-runtime", "crates/dim-agent-capabilities", "crates/dim-agent-aimux", "crates/dim-agent-attachments", "crates/dim-agent-questions", "crates/dim-agent-scheduler", "crates/dim-event-hub", "crates/dim-app-server", "crates/dim-client", "crates/dim-terminal-transport", "crates/dim-acp", "crates/dim-cli", "crates/dim-oauth", "crates/dim-session-title", "crates/dim-goal", "crates/dim-report", "crates/dim-codemode", "crates/dim-modality", "crates/dim-image-understanding", "crates/dim-ocr", "crates/dim-modality-aimux", "crates/dimcode", "crates/dim-migration", "xtask", "xtask/check", "tests/extension-a", "tests/extension-b", "tests/integration"]
+members = ["crates/dim-agent-types", "crates/dim-agent-runtime", "crates/dim-agent-capabilities", "crates/dim-agent-aimux", "crates/dim-agent-attachments", "crates/dim-agent-questions", "crates/dim-agent-scheduler", "crates/dim-event-hub", "crates/dim-app-server", "crates/dim-client", "crates/dim-terminal-transport", "crates/dim-acp", "crates/dim-cli", "crates/dim-oauth", "crates/dim-session-title", "crates/dim-goal", "crates/dim-report", "crates/dim-codemode", "crates/dim-workflow", "crates/dim-modality", "crates/dim-image-understanding", "crates/dim-ocr", "crates/dim-modality-aimux", "crates/dimcode", "crates/dim-migration", "xtask", "xtask/check", "tests/extension-a", "tests/extension-b", "tests/integration"]
 exclude = ["vendor/grok-build"]
 
 [workspace.package]
-version = "0.1.0-alpha.30"
+version = "0.1.0-alpha.31"
 edition = "2024"
 license = "MIT"
 rust-version = "1.100"
@@ -43,7 +43,9 @@ dim-acp = { path = "crates/dim-acp" }
 tokio = { version = "1.53.3", features = ["rt-multi-thread", "sync", "macros", "time", "net", "process", "io-util", "signal", "fs"] }
 tokio-util = { version = "0.7.19", features = ["rt"] }
 serde = { version = "1.0", features = ["derive", "rc"] }
-serde_json = { version = "1.0", features = ["raw_value"] }
+serde_json = { version = "1.0", features = ["raw_value", "float_roundtrip"] }
+saphyr = "0.4.1"
+saphyr-parser = "0.4.1"
 thiserror = "2.0.20"
 futures-util = { version = "0.3", features = ["sink"] }
 uuid = { version = "1", features = ["v4"] }

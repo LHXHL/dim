@@ -460,5 +460,4 @@ it was. Review and commit the complete catalog after a sync. Model entries occup
 individual lines for review. Upstream responses and intermediate model lists stay in
 memory.
 
-For release preparation, follow the
-[release skill's catalog sync checks](../../.agents/skills/dim-release/SKILL.md#verify-the-bundled-catalog-sync).
+Provider catalog maintenance is independent of release preparation: sync it in its own change when the catalog needs refreshing. A release carries the catalog already committed on its source commit.

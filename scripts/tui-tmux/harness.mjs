@@ -29,7 +29,7 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function waitUntil(predicate, {timeout = DEFAULT_STEP_TIMEOUT_MS, interval = POLL_MS, describe = 'condition'} = {}) {
+export async function waitUntil(predicate, {timeout = DEFAULT_STEP_TIMEOUT_MS, interval = POLL_MS, describe = 'condition'} = {}) {
   const deadline = Date.now() + timeout;
   for (;;) {
     const value = await predicate();
@@ -382,6 +382,31 @@ export class Terminal {
       Buffer.from(text, 'utf8'),
       Buffer.from('\u001b[201~', 'utf8'),
     ]));
+  }
+
+  /// Attaches a real tmux client to the session on its own pseudo-terminal and
+  /// returns a handle that writes terminal input (mouse reports) to that
+  /// client, so tmux's own mouse handling runs instead of the pane receiving
+  /// the bytes. The client's output is discarded.
+  attachClient() {
+    const owner = this.owner;
+    const argv = [owner.tmux, '-S', owner.socket, ...(owner.configFile ? ['-f', owner.configFile] : []), 'attach-session', '-t', this.session];
+    const script = 'import pty, sys, json; pty.spawn(json.loads(sys.argv[1]))';
+    const {TMUX: _, ...env} = process.env;
+    const child = spawn('python3', ['-c', script, JSON.stringify(argv)], {
+      env: {...env, TERM: 'screen-256color'},
+      stdio: ['pipe', 'ignore', 'ignore'],
+    });
+    owner.log(`attach ${this.session} pid ${child.pid}`);
+    return {
+      write: (text) => {
+        owner.log(`client ${this.session} ${JSON.stringify(text)}`);
+        child.stdin.write(text);
+      },
+      close: () => {
+        child.kill();
+      },
+    };
   }
 
   resize(cols, rows) {

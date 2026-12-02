@@ -659,6 +659,23 @@ async fn binary_files_round_trip_and_stream_without_an_envelope() {
         files.read_bytes("media/text.json").await.unwrap().unwrap(),
         br#"{"version":1,"text":"inner"}"#
     );
+    let (first, second) = files
+        .with_lock_pair("media/text.json", "media/version", |first, second| {
+            (
+                Some("paired".to_owned()),
+                Some("token".to_owned()),
+                (first.map(str::to_owned), second.map(str::to_owned)),
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(first.as_deref(), Some("inner"));
+    assert_eq!(second, None);
+    assert_eq!(
+        files.read_bytes("media/version").await.unwrap().unwrap(),
+        br#"{"version":1,"text":"token"}"#
+    );
+
     assert_eq!(
         files
             .with_lock("media/blob.bin", |current| (

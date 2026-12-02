@@ -261,7 +261,7 @@ are its requirements; the ones marked missing are follow-up work, not part of th
   pixels it never read. Text blocks always become text, and anything else stays JSON text. The
   existing output bound applies. Missing.
 - **Async lifetime.** Work handed to its owner — a background `exec` or `execute` task, an `events`
-  subscription, a `schedule`/`wakeup`/`loop` timer, a branch line, a member — is not tied to the
+  subscription, a `schedule`/`loop` timer, a branch line, a member — is not tied to the
   child call or the program: cancelling the program does not cancel it, and its completion arrives
   as it does today. A call cancelled before it hands the work over does nothing. Mostly exists;
   verify and pin it.

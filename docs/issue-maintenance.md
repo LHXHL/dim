@@ -136,7 +136,7 @@ feature、design 和架构变更的产品定位与技术目标按 [PRODUCT.md](.
 - 发版 PR 链接优先级地图；release notes 列出实际发布的 PR，其中 planned 是版本承诺，未 planned 但已合入构建的 PR 单独列出并说明；
 - 只把地图中当前版本范围内的条目作为版本承诺；范围变化先更新地图，再开或改发版 PR；
 - release 构建的是选定 commit，milestone/地图不是源码过滤器；不应进入本次发布的实现不要在发布前合入，已合入的要先 revert；
-- 发布门禁按 `dim-release` skill 执行：catalog 同步、版本 PR、必需 CI、从 `main` dispatch、draft 检查；npm 和容器发布各自需要单独授权；
+- 发布门禁按 `dim-release` skill 执行：版本 PR、必需 CI、从 `main` dispatch、draft 检查；catalog 同步是独立维护，不是发布门禁；npm 和容器发布各自需要单独授权；
 - 发布后关闭旧 milestone，创建下一个 milestone，更新地图并重排优先级。
 
 ## 4. 评论与沟通

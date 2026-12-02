@@ -17,7 +17,7 @@ The human walkthrough is [Rust alpha release](../../docs/release/alpha.html); CI
 
 ## Local Mac command
 
-This route runs the same catalog step from `dim-release` first, on the same clean `main` checkout.
+Provider catalog maintenance is separate from releases: sync the catalog in its own change when it needs refreshing. Releases use the catalog committed on `main`.
 
 ```sh
 node scripts/publish-alpha.mjs                # build and publish next alpha

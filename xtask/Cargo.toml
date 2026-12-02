@@ -20,6 +20,7 @@ dim-agent-scheduler = { path = "../crates/dim-agent-scheduler" }
 dim-goal.workspace = true
 dim-report.workspace = true
 dim-event-hub.workspace = true
+dim-workflow = { path = "../crates/dim-workflow" }
 dim-modality.workspace = true
 dim-image-understanding.workspace = true
 dim-agent-types.workspace = true

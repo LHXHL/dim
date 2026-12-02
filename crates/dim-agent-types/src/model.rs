@@ -3,6 +3,19 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::Arc;
 
+/// Whether the model id names `word` as a whole word: case-insensitively, on
+/// the `.`, `/`, `_` and `-` boundaries the Provider layer recognizes. The
+/// operation recognizer and the adapter router read the same word families
+/// through this one predicate, so an id the recognizer serves and an id the
+/// router refuses cannot disagree about what a family is: `seedancechat`
+/// names no family, and `doubao-seedance` names `seedance`.
+pub fn in_word_family(model_id: &str, word: &str) -> bool {
+    model_id
+        .to_ascii_lowercase()
+        .split(['.', '/', '_', '-'])
+        .any(|part| part == word)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ModelProtocol {
     #[serde(rename = "openai-chat")]
@@ -357,13 +370,16 @@ impl ModelCapabilitySnapshot {
 
 /// One model Provider would select for a non-conversational use, with the
 /// `<category>.<operation>` ids its catalog entry declares (Modality §9.2).
-/// It carries no limits: such a use does not run a chat request.
+/// It carries no limits: such a use does not run a chat request. `protocol`
+/// is the model's route: the adapter row a provider resolves to is read from
+/// it when its catalog id names no row (Modality A.2).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ModalityModelSnapshot {
     pub target: ModelId,
     /// The declared operation ids, in the catalog's order.
     pub operations: Vec<String>,
+    pub protocol: ModelProtocol,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

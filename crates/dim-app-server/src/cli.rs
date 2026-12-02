@@ -431,6 +431,13 @@ pub fn run_with(
                     args.next().ok_or("--defaults requires a path")?,
                 )?)
             }
+            _ if arg.starts_with("--defaults=") => {
+                let path = arg
+                    .strip_prefix("--defaults=")
+                    .filter(|path| !path.is_empty())
+                    .ok_or("--defaults requires a path")?;
+                config.plugin_defaults = Some(std::fs::canonicalize(path)?);
+            }
             "--python" => {
                 python = Some(PathBuf::from(
                     args.next().ok_or("--python requires a path")?,
@@ -438,7 +445,7 @@ pub fn run_with(
             }
             "--help" => {
                 println!(
-                    "dim-app-server (--product-home PATH | --model-config PATH | --mock-model) [--unix PATH | --pipe NAME] [--ws HOST:PORT | --no-ws] [--threads COUNT] [--home PATH | --database PATH] [--defaults FILE] [--session-rows FILE] [--node PATH --js-runtime PATH] [--python PATH] [--web-assets PATH]\n\
+                    "dim-app-server (--product-home PATH | --model-config PATH | --mock-model) [--unix PATH | --pipe NAME] [--ws HOST:PORT | --no-ws] [--threads COUNT] [--home PATH | --database PATH] [--defaults FILE|--defaults=FILE] [--session-rows FILE] [--node PATH --js-runtime PATH] [--python PATH] [--web-assets PATH]\n\
                      dim-app-server --export-timeline SESSION_ID --database PATH\n\
                      dim-app-server --vacuum --database PATH\n\
                      dim-app-server --migrate-prompt-references --database PATH --session ID --branch NAME"
@@ -640,6 +647,7 @@ pub fn run_with(
             {
                 super::create_private_directory(&root.join("scheduler"))?;
                 super::create_private_directory(&root.join("eventhub"))?;
+                super::create_private_directory(&root.join("workflow"))?;
             }
             install(&mut builder);
         } else if mock_model {

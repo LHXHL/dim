@@ -314,6 +314,13 @@ const REGISTRATION_POINTS: [&str; 5] = [
 pub struct SessionScope {
     session: Weak<crate::assembly::SessionAssembly>,
     session_id: String,
+    instance: rutis::host::InstanceId,
+}
+
+impl Drop for SessionScope {
+    fn drop(&mut self) {
+        crate::scope::unregister_session_scope(self.instance);
+    }
 }
 
 /// How `line_id` resolves for `scope`'s Session, for a caller that names it:
@@ -341,10 +348,14 @@ pub fn line_selection(scope: &SessionScope, line_id: &str) -> LineSelection {
 
 impl SessionScope {
     /// The scope of the Session `session` is publishing.
-    pub(crate) fn new(session: &Arc<crate::assembly::SessionAssembly>) -> Self {
+    pub(crate) fn new(
+        session: &Arc<crate::assembly::SessionAssembly>,
+        instance: rutis::host::InstanceId,
+    ) -> Self {
         Self {
             session: Arc::downgrade(session),
             session_id: session.id.clone(),
+            instance,
         }
     }
 

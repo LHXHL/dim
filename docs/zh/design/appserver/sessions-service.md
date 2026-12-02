@@ -343,7 +343,7 @@ Agents 在该分支上用 `Session::service::<InputQueue>` 取得 S1 的 InputQu
 
 `{sessionId}` → `{defaultBranchId}`；错误 `rejected`、`session_closed`、`reloading`、`failed`。
 
-该读取回答该 Session 的对话所在的那条线：取得 Session 之后从其所有者读取 tree 当前的默认分支（`TimelineTree::default_branch`），因此与 §6.10 一样，为这次回答会恢复空闲卸载的 Session。它不读取历史页、不写事件。它服务于不命名任何线的请求侧默认值：管理端 `schedule.save` 为新任务记录默认分支（[Scheduler §2.1](plugins/Scheduler.md#21-两个目标)），以及 `loops`、`wakeups` 与 EventHub 数据面中省略分支的请求（[timeline branches §20](../timeline-branches.md#20-验收)）。调用方每个请求只解析一次。
+该读取回答该 Session 的对话所在的那条线：取得 Session 之后从其所有者读取 tree 当前的默认分支（`TimelineTree::default_branch`），因此与 §6.10 一样，为这次回答会恢复空闲卸载的 Session。它不读取历史页、不写事件。它服务于不命名任何线的请求侧默认值：管理端 `schedule.save` 为新任务记录默认分支（[Scheduler §2.1](../plugins/Scheduler.md#21-两种目标)），以及 `loops` 与 EventHub 数据面中省略分支的请求（[timeline branches §20](../timeline-branches.md#20-验收)）。调用方每个请求只解析一次。
 
 ## 7. 时序
 

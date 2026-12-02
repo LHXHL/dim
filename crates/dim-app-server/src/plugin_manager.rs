@@ -601,6 +601,35 @@ fn dir_of(record: &Record, defaults: &Defaults, name: &str, used: &Use) -> Optio
     }
 }
 
+/// Whether the plugin `name` would load from a package row at startup.
+///
+/// This reads the same inputs as [`State::read`]: the record under `home`
+/// and the optional defaults file. A name that only appears under
+/// `optional` has no row until an install names it in the record; a default
+/// or installed row without a readable code manifest has no row either.
+pub fn package_row_loads(home: &Path, defaults: Option<&Path>, name: &str) -> Result<bool, String> {
+    let record = Record::read(&home.join("plugins.json")).map_err(|error| error.to_string())?;
+    let mut defaults = match defaults {
+        Some(path) => Defaults::read(path)?,
+        None => Defaults::default(),
+    };
+    for (plugin, dir) in &mut defaults.plugins {
+        *dir = std::fs::canonicalize(&*dir)
+            .map_err(|error| format!("default plugin {plugin} at {}: {error}", dir.display()))?;
+    }
+    let builtins = BTreeSet::new();
+    let Some(used) = using(&record, &defaults, &builtins, name) else {
+        return Ok(false);
+    };
+    let Some(dir) = dir_of(&record, &defaults, name, &used) else {
+        return Ok(false);
+    };
+    Ok(matches!(
+        manifest_used(&record, &used, &dir),
+        Ok(Manifest { code: Some(_), .. })
+    ))
+}
+
 /// The name in the default configuration file's `optional` map that `used`
 /// was installed from, when it is an `{optional}` source.
 fn optional_source<'a>(record: &'a Record, used: &Use) -> Option<&'a str> {

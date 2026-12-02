@@ -1,6 +1,7 @@
 use crate::*;
 use rutis::Ctx;
 use rutis::host::{CtxHost, InstanceId, Key};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 /// Explicit opt-in for services that are safe to obtain from a public Session handle.
 ///
@@ -163,6 +164,44 @@ pub(crate) struct SessionScopeId {
 impl SessionScopeId {
     pub fn key<T: ?Sized + 'static>(&self) -> Key<T> {
         Key::of().instance(self.instance)
+    }
+}
+
+pub(crate) static SCOPES: OnceLock<
+    Mutex<std::collections::HashMap<rutis::host::InstanceId, Weak<SessionScope>>>,
+> = OnceLock::new();
+
+impl SessionScope {
+    /// Registers this Session scope for callers that hold only the calling
+    /// row's `Ctx`, such as a process data face serving a Session plugin.
+    pub(crate) fn register(scope: &Arc<Self>, instance: rutis::host::InstanceId) {
+        SCOPES
+            .get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+            .lock()
+            .expect("session scopes")
+            .insert(instance, Arc::downgrade(scope));
+    }
+
+    /// The Session scope owning `ctx`'s instance, if any.
+    pub fn from_ctx(ctx: &Ctx) -> Option<Arc<Self>> {
+        use rutis::host::CtxHost;
+        let instance = ctx.instance();
+        let mut scopes = SCOPES
+            .get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+            .lock()
+            .expect("session scopes");
+        let scope = scopes.get(&instance)?.upgrade();
+        if scope.is_none() {
+            scopes.remove(&instance);
+        }
+        scope
+    }
+}
+
+/// Removes the registry entry of a dropped Session scope.
+pub(crate) fn unregister_session_scope(instance: InstanceId) {
+    if let Some(scopes) = SCOPES.get() {
+        scopes.lock().expect("session scopes").remove(&instance);
     }
 }
 

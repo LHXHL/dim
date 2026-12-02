@@ -224,6 +224,7 @@ impl Root {
         }
     }
     /// Whether the root holds a descriptor for its path.
+    #[cfg(feature = "testing")]
     fn holds(&self) -> bool {
         matches!(
             self.slot,

@@ -4,9 +4,9 @@
 `sessions.call({ sessionId, lineId, service: "timelineContext", method, args })`
 ([ADR 027](../../adr/027-cross-scope-access-by-id.md)).
 
-Status: Optional package implemented. Overall design: [overview §4](../overview.md#4-plugin-catalog); scope: [ADR 002](../../adr/002-plugin-scope.md) (process + Session). Phase: P2. Language: TypeScript first ([overview Appendix C](../overview.md#appendix-c-implementation-language)). Native v2 (Rust + `rquickjs`) is a P3 proposal in [§10](#10-native-workflow-v2-proposal); it is not delivered and does not replace the package.
+Status: Native v2 implemented and installed by the product; the TypeScript package remains a compatibility owner. Overall design: [overview §4](../overview.md#4-plugin-catalog); scope: [ADR 002](../../adr/002-plugin-scope.md) (process + Session). Phase: P2/P3. Native v2 (Rust + `rquickjs`) is implemented in [§10](#10-native-workflow-v2); the product installs it by default.
 
-**Delivery boundary.** The optional [Workflow package](../../../runtime/plugins/workflow/README.md) implements definition sources, the run engine, Session tool and management methods through the existing public bindings. Its SDK and actual Node/App Server flows map to [Appendix D](../../../runtime/plugins/workflow/README.md#acceptance-coverage), including live admission authority, source trust, stop, retention and background report recovery. Native retention covers deletion/read/replace failures, protected references and minute retries without active runs. Installation is explicit under §1.3; Agents idle unloading (#126) remains required before shipping repeated stage creation. No core or rutis change is needed.
+**Delivery boundary.** The optional [Workflow package](../../../runtime/plugins/workflow/README.md) implements definition sources, the run engine, Session tool and management methods through the existing public bindings. Its SDK and actual Node/App Server flows map to [Appendix D](../../../runtime/plugins/workflow/README.md#acceptance-coverage), including live admission authority, source trust, stop, retention and background report recovery. Native retention covers deletion/read/replace failures, protected references and minute retries without active runs. Installation is explicit under §1.3; Agents idle unloading (#126) remains required before shipping repeated stage creation. The TypeScript package needs no core or rutis change. The native owner adds the Session scope caller binding described in §1.2; no loader, event format or rutis change.
 
 > **Offline resource nodes.** Rows about an offline resource node describe P3 multi-node behaviour. #5 is withdrawn (rutis is an external dependency, and it withdraws imported services when a link drops), so these rows are redesigned in P3 following overview §6.3: node services are looked up on each call by `resourceNode`. In P1/P2 every Session uses the control node.
 
@@ -91,7 +91,9 @@ A17 is confirmed: capture the cap at first stage admission. Permission changes b
 
 ### 1.2 Impact
 
-No runtime, facade, loader, event format or rutis change. New business behavior belongs to the Workflow package; source, tool and management namespace are consumed by Settings, ToolRegistry and operators. `workflowRuns` connects the feature's actual two scopes. No registry, readiness service, new context path or App Server business module is added.
+No loader, event format or rutis change. New business behavior belongs to the Workflow owner; source, tool and management namespace are consumed by Settings, ToolRegistry and operators. `workflowRuns` connects the feature's actual two scopes.
+
+The native v2 owner adds one runtime binding. Each Session publishes a `SessionScope` in its own instance, and the core runtime registers a weak entry for that instance. `WorkflowRuns::call` reads the calling row's `Ctx` instance, resolves the scope, and takes the trusted Session id from it; the caller's request cannot choose that id. The entry is removed when the Session scope drops, so a long-lived daemon retains no entry for a closed Session. This binding exists because a process data face serving a Session plugin has no Session id in `Ctx`. It is not a new context path or app-server business module, and the TypeScript package does not use it.
 
 ### 1.3 Concrete package row
 
@@ -422,9 +424,9 @@ Rules: [principles §1 and §4](../../architecture/rust-agent/principles.md), [A
 
 None. Use the delivered C3/C4, S2, Settings and pluginFiles contracts. Appendix F distinguishes verified bindings from package acceptance. A report-once requirement implies no idempotency extension, generation token or new registry. P3 resource-node behavior remains outside this implementation scope. The v2 proposal raises no local requirement (§10.11); its member target is #2382.
 
-## 10. Native Workflow v2 (proposal)
+## 10. Native Workflow v2
 
-Status: **Proposed; not implemented.** This section does not replace §1–§9 or Appendices A–D until §10.10 passes and the product selects one owner (§10.1). The optional TypeScript package remains the only implementation. Tracked in [#1588](https://github.com/arcships/dim/issues/1588). The proposal's scope is **local stage execution**; cross-App-Server delegation is a declared dependency on [#2382](https://github.com/arcships/dim/issues/2382), not delivered here.
+Status: **Implemented; product selects the native owner by default.** The TypeScript package remains selectable for compatibility through `DIM_WORKFLOW_OWNER=package`, and the two owners are never installed together (§10.1). Tracked in [#1588](https://github.com/arcships/dim/issues/1588). The scope is **local stage execution**; cross-App-Server delegation is a declared dependency on [#2382](https://github.com/arcships/dim/issues/2382), not delivered here.
 
 ### 10.1 What changes
 
@@ -440,7 +442,9 @@ Status: **Proposed; not implemented.** This section does not replace §1–§9 o
 
 Unchanged: ownership (process run engine, Session tool), definition sources and their trust rules, the `sessions` stage path, report-once, retention, the policy cap (A17), the markers and their guide entry.
 
-The product selects exactly one owner. The TypeScript package and the native owner are never installed together, and selecting the native owner withdraws the package's management namespace, Settings source and tool before the native one registers ([#1356](https://github.com/arcships/dim/issues/1356), [#1091](https://github.com/arcships/dim/issues/1091)).
+The native owner's caller binding is §1.2: a per-Session `SessionScope` weak entry, removed when the scope drops, because a process data face serving a Session plugin has no Session id in `Ctx`.
+
+The product selects exactly one owner before assembly from the same inputs PluginManager loads. An explicit `DIM_WORKFLOW_OWNER=package|native` wins; any other value fails startup. Otherwise a `workflow` row under the defaults file's `plugins` that loads, or an enabled installed `workflow` record, selects the TypeScript package and skips native installation. A `workflow` name only under `optional` selects the package only when the record holds an enabled install; otherwise it selects native. The product logs `workflow owner: package` or `workflow owner: native`. The two owners are never installed together, and the native owner owns the management namespace, Settings source and tool ([#1356](https://github.com/arcships/dim/issues/1356), [#1091](https://github.com/arcships/dim/issues/1091)).
 
 ### 10.2 Definition `dim.workflow/v2`
 
@@ -559,14 +563,14 @@ Rules not repeated here are unchanged from §8; each row below is the v2 answer.
 | §4.1 Command events for others' state | Stages still change only through `sessions`; the owner writes their results. |
 | §4.2 No take-back after hand-off | Stop uses §3.2's observed facts; a script interrupt does not retract an applied input. |
 | §4.3 Intervene only through before callbacks | No `before` callback; script execution and stage I/O stay outside the commit lock and run in the owner's tasks. |
-| §4.4 Core mechanisms carry no business meaning | No runtime, Timeline, Dispatcher or assembly special case; `workflow.stage` is Workflow's own host operation. |
+| §4.4 Core mechanisms carry no business meaning | No Timeline, Dispatcher or other assembly special case. The native caller binding is one runtime addition: a per-Session `SessionScope` weak entry, registered by assembly and removed when the scope drops; `workflow.stage` is Workflow's own host operation. |
 | §4.5 Read the whole batch before deciding | Stage completion keeps §3.2's fixed published cutoff; a script result is decided only from settled stage outcomes. |
 | §4.6 Model context holds only handed-over events | Stage prompts and reports enter context only as consumed inputs; script values and logs do not. |
 | §4.7 Only public events and services | Uses the declared data faces; no private Permission, AgentIndex or ToolExecutor internals. |
 | §4.8 Requirements to mechanism owners | None locally (§10.11); the member target is #2382 and is not a requirement on this design. |
 | §4.9 Only facts later decisions use enter the Timeline | Runs stay in process storage; Workflow writes no Timeline event, and only stage tasks and reports enter Timelines as inputs. |
 | ADR 002 D1 | Runs span Sessions and belong to the process; the tool belongs to the Session. |
-| ADR 002 D2 | No wiring plugin, extra registry or second execution owner; one Rust owner replaces the package when selected. |
+| ADR 002 D2 | No wiring plugin or second execution owner; one Rust owner replaces the package when selected. The `SessionScope` weak registry is the caller binding (§1.2), not another owner. |
 | ADR 002 D3 | Dependencies point from the optional feature to existing services; core does not depend on Workflow. |
 | ADR 002 D4 | Definitions, scripts and run quotas are business data read at use; only enablement and owner selection are structural. |
 | ADR 002 D5 | Contracts remain named operations and data; the Rust and JavaScript forms are bindings. |

@@ -190,10 +190,10 @@ pub async fn serve_home(
     observe: impl FnOnce(&mut AgentBuilder),
 ) -> Result<RunningServer> {
     let home = home.to_path_buf();
-    // The product CLI creates `<root>/scheduler` and `<root>/eventhub` for the
-    // authorized file transactions (`crates/dim-app-server/src/cli.rs`); a
-    // served profile creates them too.
-    for name in ["scheduler", "eventhub"] {
+    // The product CLI creates `<root>/scheduler`, `<root>/eventhub` and
+    // `<root>/workflow` for the authorized file transactions
+    // (`crates/dim-app-server/src/cli.rs`); a served profile creates them too.
+    for name in ["scheduler", "eventhub", "workflow"] {
         let mut directory = std::fs::DirBuilder::new();
         directory.recursive(true);
         #[cfg(unix)]
@@ -318,6 +318,10 @@ pub async fn serve_home(
         scheduler.description = description.to_string();
     }
     dim_agent_scheduler::install_with(&mut builder, scheduler)?;
+    // The product installs the native Workflow owner by default, so the
+    // served profile does too; its `workflow` tool and management namespace
+    // belong to the plugin graph and documentation checks.
+    dim_workflow::install(&mut builder);
     // The product installs EventHub (`crates/dimcode/src/main.rs`), so the
     // served profile installs it too; its entry text comes from the factory
     // configuration the product leaves at the shipped text (EventHub A.6).

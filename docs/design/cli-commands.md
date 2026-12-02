@@ -450,7 +450,7 @@ in both modes: one task per row, not a horizontal list of labels.
 
 Queue is the operator's message-management surface, not the branch's internal
 input queue. It includes only held inputs with user content and no source raw
-blocks. Automation inputs, including scheduled jobs, wakeups and loop rounds,
+blocks. Automation inputs, including scheduled jobs and loop rounds,
 remain internally pending but are absent from the strip, `/queue`, their counts
 and their empty-state decisions. User text is never parsed to classify its source;
 pasting a scheduler marker remains a user message. Hook and Skill context appended
@@ -532,11 +532,11 @@ The strip shows at most five messages and keeps the height it reached while the
 user queue drains. Hidden automation inputs reserve no rows and add no count.
 
 ```text
-Internal pending: [scheduled delivery, user message, wakeup]
+Internal pending: [scheduled delivery, user message, loop round]
 ┌─ Queue (1) ────────────────────────────────┐
 │ › Held · user message                     │
 └───────────────────────────────────────────┘
-Internal pending: [scheduled delivery, wakeup]
+Internal pending: [scheduled delivery, loop round]
                   (no Queue strip)
 ```
 

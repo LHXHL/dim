@@ -98,7 +98,7 @@ GuideRecord {
 }
 ```
 
-- **存储。** `pluginFiles`，文件 `eventhub/subscriptions.json`，在宿主的 `{ version, text }` 信封内放一个内部 JSON 文档 `{ "version": 1, "subscriptions": [Subscription], "guides": [GuideRecord] }`，使用与 Scheduler 一次性唤醒相同的加锁与替换事务写出，见 `crates/dim-agent-scheduler/src/wakeups.rs:1-6,150-170` 与 [Scheduler §10.1](Scheduler.md#101-所有者与记录)。部件在 `apply` 时读取该文件一次，把集合留在内存里。每次变更在锁内写出文件，然后替换内存中的集合：`subscribe`、`unsubscribe`、移除 (`gone`、删除通知或 3.4 的对账)、`lastFailure` 变更以及指南刷新带来的 digest 变更。发布按发布开始时的内存集合匹配，不读任何文件，见 `crates/dim-agent-scheduler/src/runs.rs:221` 与 [Scheduler A.7](Scheduler.md#a7-运行存储与保留期)。版本保持 1：这个文件尚未发布，没有旧文档需要迁移。
+- **存储。** `pluginFiles`，文件 `eventhub/subscriptions.json`，在宿主的 `{ version, text }` 信封内放一个内部 JSON 文档 `{ "version": 1, "subscriptions": [Subscription], "guides": [GuideRecord] }`，使用与 Scheduler 投递记录相同的加锁与替换事务写出，见 [Scheduler A.7](Scheduler.md#a7-运行存储与保留期)。部件在 `apply` 时读取该文件一次，把集合留在内存里。每次变更在锁内写出文件，然后替换内存中的集合：`subscribe`、`unsubscribe`、移除 (`gone`、删除通知或 3.4 的对账)、`lastFailure` 变更以及指南刷新带来的 digest 变更。发布按发布开始时的内存集合匹配，不读任何文件，见 `crates/dim-agent-scheduler/src/runs.rs:221` 与 [Scheduler A.7](Scheduler.md#a7-运行存储与保留期)。版本保持 1：这个文件尚未发布，没有旧文档需要迁移。
 - **指南记录。** 每条分支、每个来源一条 `GuideRecord`：该分支上最后写出的指南的 digest，投递在写出事件之前用它对比当前的声明，见 3.3、A.5。`subscribe` 为它写出的每个来源设置它；该分支上该来源的最后一次撤回删除它；移除最后一条命名该来源的订阅时同样删除它。
 - 时间戳使用规范 UTC 形式 `YYYY-MM-DDTHH:mm:ss.sssZ`，固定三位小数，见 `crates/dim-agent-scheduler/src/document.rs:137-148`。
 - **上限。** 每个 Session 至多 32 条订阅，整机至多 1024 条；超过任一条，创建返回 `limit_reached`。
@@ -438,7 +438,7 @@ eventhub/subscriptions.json   位于宿主的 {version, text} 信封内
   "guides": [ GuideRecord ] }
 ```
 
-文件不存在即为没有订阅，也没有指南记录。无法读取、格式错误或不自洽的文档，即未知版本、重复 id、目标缺 Session、同一分支同一来源出现两条记录，会使 EventHub 的部件失败并保持原字节，与失效的一次性唤醒文件使 Scheduler 部件失败相同，见 [Scheduler §10.1](Scheduler.md#101-所有者与记录)。已存储的订阅不按目录重新校验。`GuideRecord` 是该分支上该来源最后写出的指南的 digest；某来源的记录若该分支上已没有已存储订阅命名它，会由那次变更删除，所以文件里每条被订阅的分支与来源各一条记录。
+文件不存在即为没有订阅，也没有指南记录。无法读取、格式错误或不自洽的文档，即未知版本、重复 id、目标缺 Session、同一分支同一来源出现两条记录，会使 EventHub 的部件失败并保持原字节，与损坏的投递记录文件使 Scheduler 部件失败相同，见 [Scheduler A.7](Scheduler.md#a7-运行存储与保留期)。已存储的订阅不按目录重新校验。`GuideRecord` 是该分支上该来源最后写出的指南的 digest；某来源的记录若该分支上已没有已存储订阅命名它，会由那次变更删除，所以文件里每条被订阅的分支与来源各一条记录。
 
 ### A.6 指南条目与面向模型的文字
 
@@ -579,7 +579,7 @@ Session 部件为标记 `dim-event` 与 `dim-event-guide` 在 Session 作用域�
 | A1 | 只要分支上还有订阅命名某来源，该来源的指南块就保持生效，空指南将其撤回 | Goal 的带键块与 retire 约定 | 订阅在压缩后丢失手册，或已撤回的手册仍然留着 |
 | A2 | 订阅在创建之后无论生产方怎样都被保留 | 2.2 中已存储订阅保留的规则 | 生产方一次重载就会静默丢掉订阅 |
 | A3 | 订阅会恢复未加载的目标 Session，因为指南输入先写 | `timelineContext.input` 会取得并恢复 | 需要另做存在性检查，而且对冷 Session 的订阅投不进手册 |
-| 待定 | 客户端是否应不必轮询就能知道订阅变化 | 本设计没有客户端 UI | 会像 Scheduler 为一次性唤醒那样增加 Session 通知 |
+| 待定 | 客户端是否应不必轮询就能知道订阅变化 | 本设计没有客户端 UI | 客户端需要这类更新时增加 Session 通知 |
 | 待定 | 订阅是否应带按来源的速率或数量上限 | 今天由生产方决定自己的速率 | 生产方可能淹没已订阅的分支；出现真实案例之前，生产方自己的限制就是答案 |
 
 ## 附录 F. Rust 绑定

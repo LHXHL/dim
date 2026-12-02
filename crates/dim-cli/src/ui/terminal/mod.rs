@@ -416,12 +416,6 @@ impl Terminal {
         self.writer.pending.load(Ordering::SeqCst) > 0
     }
 
-    /// Drops mouse reports already read against a superseded scrollback frame.
-    pub fn discard_queued_mouse(&mut self) {
-        self.queue
-            .retain(|event| !matches!(event, InputEvent::Mouse(_)));
-    }
-
     /// True once a background write failed (terminal gone).
     pub fn write_failed(&self) -> bool {
         self.writer.lost.load(Ordering::SeqCst)

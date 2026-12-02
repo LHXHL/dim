@@ -651,14 +651,28 @@ ModelCapabilities, reasoning?, serviceTier?}`——不是新的模型类型：�
 **第二个操作：`selectableForModality`。** 同一端口还提供一次面向非对话用途的进程读取
 （Modality §9.2）：操作 `selectableForModality`，异步，请求 `{}`，回复
 `{models: ModalityModelSnapshot[]}`，元素为
-`{target: {providerId, modelId}, operations: string[]}`。`operations` 是该模型目录条目声明的
+`{target: {providerId, modelId}, operations: string[], protocol: ModelProtocol}`。`protocol`
+是该模型的路由：消费方按它解析没有厂商行对应的提供方的适配器绑定（Modality A.2）。
+`operations` 是该模型目录条目声明的
 `<category>.<operation>` id，按条目中的顺序；未声明任何操作的模型被省略。条目在
 `metadata.raw.modalityCapabilities` 中声明操作，显式列表（包括空列表）就是全部答案。没有列表的
-条目会被识别为图像模型，因为中转与账号目录列出这类模型时不带媒体元数据：其 id 是已知图像模型之一
-（`arcship-image`、`gpt-image-2` 和 `grok-imagine-image` 系列中的已知 ID）或包含 `seedream`；或其 `type`
-为 `image`/`image-generation` 且输出包含图像或未说明；或 `imageGeneration` 为 true；或其唯一输出是
-`image`。这样的模型声明 `image.generate`，当它也读取图像或是已知模型时还声明 `image.edit`；`type`
-为 `image-edit` 时只声明 `image.edit`，`imageGeneration: false` 不识别任何操作。下面的连接规则读取
+条目按类型、输出或 id 分别识别各个操作，因为中转与账号目录列出这类模型时不带媒体元数据。类型的读法与目录读每个
+`type` 相同——小写、`_` 读作 `-`、`model` 与空值视为未指定——因此等价写法得到同样的答案。类型为
+`video` 或 `video-generation` 时声明 `video.generate`，为 `speech`、`speech-synthesis` 或 `tts` 时声明
+`speech.synthesize`，为 `transcription`、`speech-transcription` 或 `stt` 时声明 `speech.transcribe`，为
+`image` 或 `image-generation` 且输出包含图像或未说明时声明图像操作，为 `image-edit` 时只声明 `image.edit`。
+`imageGeneration: false` 是退出图像生成的声明，压住一切推断出的图像操作，已声明的图像类型也包括在内，所以
+携带它的 `image-edit` 条目不提供任何操作；它只否定图像操作，不否定视频、语音与转写。显式声明的类型只按
+它自己的规则回答，任何输出、id 或 `imageGeneration` 标记都不会为它加上与之矛盾的用途：带着陈旧图像标记的
+转写条目只做转写，类型为 `image-generation` 而输出为视频的网关条目在其声明修正之前不提供任何操作。只有
+会话型或未指定的类型（`chat`、`other` 或无 `type`）对生成用途是中性的，输出与 id 只在那里说话：唯一输出为
+`video`、或 id 属于 `seedance` 词族、或同时带有 `minimax` 与 `h3` 两个整词而不带 `image`——这套整词识别只服务于识别
+自己，不与适配器路由共用族表，两层可以不一致，被识别的 seedance 视频在路由一侧仍然被拒绝；`seedancechat`
+不属于任何词族，`minimax-h3-image` 是图像模型——时声明
+`video.generate`；唯一输出为 `audio` 时声明 `speech.synthesize`。中性类型下，id 是已知图像模型之一
+（`arcship-image`、`gpt-image-2` 和 `grok-imagine-image` 系列中的已知 ID）或包含 `seedream`、或 `imageGeneration`
+为 true、或唯一输出为 `image` 的条目被识别为图像模型，始终以退出声明为准。这样的模型声明
+`image.generate`，当它也读取图像或是已知模型时还声明 `image.edit`。下面的连接规则读取
 同一份声明。本次读取应用与 `selectableModels` 相同的 provider、账号、模型、
 路由、凭据与状态规则，但去掉其 text modality、chat 类型与已声明文本上限三项要求：没有
 `text` modality 的模型、非 chat 模型与 `limits_undeclared` 的模型只要声明了 modality 操作

@@ -569,6 +569,66 @@ impl PluginFiles {
 }
 
 impl FileScope {
+    /// Runs `change` on two text records under both file locks, acquiring
+    /// them in the given order. Used by an owner whose second record is the
+    /// change token for the first.
+    pub async fn with_lock_pair<R: Send + 'static>(
+        &self,
+        first: &str,
+        second: &str,
+        change: impl FnOnce(Option<&str>, Option<&str>) -> (Option<String>, Option<String>, R)
+        + Send
+        + 'static,
+    ) -> Result<R, PluginFileError> {
+        let files = &self.files;
+        let first_path = files
+            .storage
+            .path(files.root, first)
+            .map_err(|_| PluginFileError::InvalidPath)?;
+        let second_path = files
+            .storage
+            .path(files.root, second)
+            .map_err(|_| PluginFileError::InvalidPath)?;
+        let admission = files.admission.lock().unwrap();
+        if self.stopping.is_cancelled() {
+            return Err(PluginFileError::Closed);
+        }
+        let stopping = self.stopping.child_token();
+        let storage = files.storage.clone();
+        let owner = files.tasks.token();
+        let task = self.tasks.spawn(async move {
+            let _owner = owner;
+            let mut first_lease = acquire(&storage, &first_path, &stopping)
+                .await
+                .map_err(file_error)?;
+            let first_text = read_text(&mut first_lease, &stopping)
+                .await
+                .map_err(file_error)?;
+            let mut second_lease = acquire(&storage, &second_path, &stopping)
+                .await
+                .map_err(file_error)?;
+            let second_text = read_text(&mut second_lease, &stopping)
+                .await
+                .map_err(file_error)?;
+            let (first_next, second_next, result) =
+                change(first_text.as_deref(), second_text.as_deref());
+            if let Some(text) = first_next {
+                replace_text(&mut first_lease, text, &stopping)
+                    .await
+                    .map_err(file_error)?;
+            }
+            if let Some(text) = second_next {
+                replace_text(&mut second_lease, text, &stopping)
+                    .await
+                    .map_err(file_error)?;
+            }
+            Ok(result)
+        });
+        drop(admission);
+        task.await
+            .unwrap_or_else(|error| Err(PluginFileError::Io(error.to_string())))
+    }
+
     /// Runs `change` on the inner text of `name` under its file lock. `change`
     /// receives `None` for a missing file. It returns the replacement text
     /// (`None` keeps the file as it is) and its own result, which the
