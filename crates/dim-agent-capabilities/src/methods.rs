@@ -407,7 +407,13 @@ struct CallerIndex {
 /// happens under this index's lock: `notify` looks up and clones the target
 /// connection and lets go of the lock before it encodes or sends anything.
 #[derive(Default)]
-pub struct Callers(Mutex<CallerIndex>);
+pub struct Callers(Arc<Mutex<CallerIndex>>);
+
+impl Clone for Callers {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
 
 /// One foreign call's record in [`Callers`]: its entry exists exactly while
 /// its sink holds frames, and [`finish`](Self::finish) removes it after the
@@ -1144,6 +1150,103 @@ impl HostDispatch for ForeignMethods {
             .map_err(|error| BridgeError::value(error.to_string()));
         Ok(BridgeValue::future(async move { registered }))
     }
+}
+
+/// The process service `callChannel` (methods contract A.2): the
+/// notifications a row sends to a connection that called one of its
+/// namespaces, and the wait for that connection to close. Its calls end in
+/// the same `Caller` a Rust provider sends through.
+impl HostDispatch for Callers {
+    fn methods(&self) -> Option<Value> {
+        Some(json!({ "notify": "async", "closed": "async" }))
+    }
+    fn invoke(&self, method: &str, args: BridgeValue) -> BridgeReply {
+        // Read the caller inside `invoke`: a future returned here runs later
+        // and no longer sees it.
+        let row = caller_row().ok_or_else(|| {
+            BridgeError::value(
+                "callChannel needs the calling row's context: only a row of a language runtime can call it",
+            )
+        })?;
+        let instance = row.instance();
+        match method {
+            "notify" => {
+                let NotifyRequest {
+                    connection_id,
+                    call_id,
+                    method,
+                    params,
+                } = request(args)?;
+                let callers = self.clone();
+                Ok(BridgeValue::future(async move {
+                    callers
+                        .notify(instance, &connection_id, &call_id, &method, params)
+                        .map(|()| serde_json::json!({}).into())
+                        .map_err(|error| failure(&method, &connection_id, error))
+                }))
+            }
+            "closed" => {
+                let ClosedRequest { connection_id } = request(args)?;
+                let closed = self
+                    .closed(instance, &connection_id)
+                    .map_err(|error| failure("closed", &connection_id, error))?;
+                Ok(BridgeValue::future(async move {
+                    closed.await;
+                    Ok(BridgeValue::Undefined)
+                }))
+            }
+            _ => Err(BridgeError::no_method(
+                "callChannel",
+                method,
+                vec!["notify", "closed"],
+            )),
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NotifyRequest {
+    connection_id: String,
+    call_id: String,
+    method: String,
+    #[serde(default)]
+    params: serde_json::Map<String, Value>,
+}
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ClosedRequest {
+    connection_id: String,
+}
+
+/// One request object; anything else is the caller's programming error.
+fn request<T: DeserializeOwned>(args: BridgeValue) -> Result<T, BridgeError> {
+    let invalid = |detail: String| {
+        BridgeError::value(format!("expected one callChannel request object: {detail}"))
+    };
+    let Value::Array(args) = args.json()? else {
+        return Err(invalid("not an argument list".into()));
+    };
+    let [request] = <[Value; 1]>::try_from(args)
+        .map_err(|args| invalid(format!("{} arguments", args.len())))?;
+    serde_json::from_value(request).map_err(|error| invalid(error.to_string()))
+}
+
+/// The service error a caller reads, carrying the contract's code.
+fn failure(method: &str, connection: &str, error: NotifyError) -> BridgeError {
+    BridgeError::binding(
+        error.code(),
+        match error {
+            NotifyError::Undeclared => format!(
+                "notification {method} is not declared by a namespace the calling row registered"
+            ),
+            NotifyError::Gone => {
+                format!("connection {connection} is closed or was not served by this row")
+            }
+            NotifyError::TooLarge => format!("notification {method} exceeds the frame limit"),
+        },
+        None,
+    )
 }
 
 /// One declared method as the reservation question reads it: the name, whether

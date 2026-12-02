@@ -70,7 +70,7 @@ ClientPresence {
   label: Option<String>,
 }
 
-sessionClientsHost.presences {sessionId} -> {presences: [ClientPresence]}
+connection.presences {sessionId} -> {presences: [ClientPresence]}
 ```
 
 A UI leaf takes the label of the connection that hosts it; without one, only the channel is present.
@@ -203,7 +203,7 @@ The in-memory presence read is infallible; it returns an empty list for an unkno
 | `Timeline` | Append the snapshot |
 | Process bus (`ClientsChanged`) | Wake on a connection change |
 
-The process `sessionClientsHost` is a data face with the request and reply defined in [service faces §4.9](../service-faces.md#49-旧主机端口credentialvariableshost-等六个). `sessionScope`, `timeline` and `branchLifecycle` are also data faces. This Rust projection still uses owner methods outside the dispatched operations and is not a leaf-ready foreign part.
+The process `connection` is a data face with the request and reply defined in [service faces §4.9](../service-faces.md#49-旧主机端口credentialvariableshost-等六个). `sessionScope`, `timeline` and `branchLifecycle` are also data faces. This Rust projection still uses owner methods outside the dispatched operations and is not a leaf-ready foreign part.
 
 No Prompt registry, no configure control, no version.
 

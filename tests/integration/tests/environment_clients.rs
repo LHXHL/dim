@@ -1,6 +1,6 @@
 use crate::local_support;
 
-use dim_agent_capabilities::environment_clients::SessionClientsHost;
+use dim_agent_capabilities::environment_clients::Connection;
 use dim_agent_capabilities::environment_clients::{BRANCH_PART, CLIENTS};
 use dim_agent_capabilities::environment_clients::{
     ClientChannel, ClientPresence, ClientsChanged, SessionPresences, clients_changes,
@@ -554,7 +554,7 @@ async fn env_with_store(
         .require_part(SESSION_PART);
     MinimalHost::start_with(&builder, move |root, _| {
         root.provide_as::<HostPlatform>(Arc::new(platform))?;
-        root.provide_as::<SessionClientsHost>(Arc::new(SessionClientsHost::new(presence)))?;
+        root.provide_as::<Connection>(Arc::new(Connection::new(presence)))?;
         root.provide_as::<ExecutionSettingsHost>(execution)?;
         Ok(())
     })

@@ -26,9 +26,7 @@ mod ui_extensions;
 mod upload_staging;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
-use rutis_bridge::session::{
-    Error as BridgeError, HostDispatch, Reply as BridgeReply, Value as BridgeValue, caller_row,
-};
+use rutis_bridge::session::HostDispatch;
 use serde::de::DeserializeOwned;
 use serde_json::Map;
 use serde_json::Value;
@@ -2721,7 +2719,7 @@ pub(crate) struct ConnectionPlugin {
     config: Arc<ServerConfig>,
     control: Key<ServerControl>,
     ui: Key<crate::ui_host::UiHost>,
-    clients: Key<dim_agent_capabilities::environment_clients::SessionClientsHost>,
+    clients: Key<dim_agent_capabilities::environment_clients::Connection>,
     parts: Key<dim_agent_runtime::PartRegistry>,
 }
 impl ConnectionPlugin {
@@ -2736,11 +2734,9 @@ impl ConnectionPlugin {
     }
 }
 /// The presence host over the connection and UI registries.
-fn hub_clients(
-    hub: Arc<ConnectionHub>,
-) -> dim_agent_capabilities::environment_clients::SessionClientsHost {
-    use dim_agent_capabilities::environment_clients::SessionClientsHost;
-    SessionClientsHost::new(Arc::new(move |session_id| hub.client_presences(session_id)))
+fn hub_clients(hub: Arc<ConnectionHub>) -> dim_agent_capabilities::environment_clients::Connection {
+    use dim_agent_capabilities::environment_clients::Connection;
+    Connection::new(Arc::new(move |session_id| hub.client_presences(session_id)))
 }
 impl DynPlugin for ConnectionPlugin {
     fn name(&self) -> &str {
@@ -3100,117 +3096,12 @@ impl DynPlugin for CallChannelPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let callers = Arc::new(Callers::default());
-            ctx.provide_at(
+            ctx.provide_at::<dyn HostDispatch>(
                 rutis_bridge::session::host_key("callChannel"),
-                Arc::new(ForeignCallChannel {
-                    callers: callers.clone(),
-                }),
+                callers.clone(),
             )?;
             ctx.provide_as::<Callers>(callers)?;
             Ok(Effect::Done)
         })
     }
-}
-
-/// The process service `callChannel` (methods contract A.2): the
-/// notifications a row sends to a connection that called one of its
-/// namespaces, and the wait for that connection to close. Its calls end in
-/// the same `Caller` a Rust provider sends through.
-pub(crate) struct ForeignCallChannel {
-    pub callers: Arc<Callers>,
-}
-impl HostDispatch for ForeignCallChannel {
-    fn methods(&self) -> Option<Value> {
-        Some(serde_json::json!({ "notify": "async", "closed": "async" }))
-    }
-    fn invoke(&self, method: &str, args: BridgeValue) -> BridgeReply {
-        // Read the caller inside `invoke`: a future returned here runs later
-        // and no longer sees it.
-        let row = caller_row().ok_or_else(|| {
-            BridgeError::value(
-                "callChannel needs the calling row's context: only a row of a language runtime can call it",
-            )
-        })?;
-        let instance = row.instance();
-        match method {
-            "notify" => {
-                let NotifyRequest {
-                    connection_id,
-                    call_id,
-                    method,
-                    params,
-                } = request(args)?;
-                let callers = self.callers.clone();
-                Ok(BridgeValue::future(async move {
-                    callers
-                        .notify(instance, &connection_id, &call_id, &method, params)
-                        .map(|()| serde_json::json!({}).into())
-                        .map_err(|error| failure(&method, &connection_id, error))
-                }))
-            }
-            "closed" => {
-                let ClosedRequest { connection_id } = request(args)?;
-                let closed = self
-                    .callers
-                    .closed(instance, &connection_id)
-                    .map_err(|error| failure("closed", &connection_id, error))?;
-                Ok(BridgeValue::future(async move {
-                    closed.await;
-                    Ok(BridgeValue::Undefined)
-                }))
-            }
-            _ => Err(BridgeError::no_method(
-                "callChannel",
-                method,
-                vec!["notify", "closed"],
-            )),
-        }
-    }
-}
-
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct NotifyRequest {
-    connection_id: String,
-    call_id: String,
-    method: String,
-    #[serde(default)]
-    params: Map<String, Value>,
-}
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ClosedRequest {
-    connection_id: String,
-}
-
-/// One request object; anything else is the caller's programming error.
-fn request<T: DeserializeOwned>(args: BridgeValue) -> Result<T, BridgeError> {
-    let invalid = |detail: String| {
-        BridgeError::value(format!("expected one callChannel request object: {detail}"))
-    };
-    let Value::Array(args) = args.json()? else {
-        return Err(invalid("not an argument list".into()));
-    };
-    let [request] = <[Value; 1]>::try_from(args)
-        .map_err(|args| invalid(format!("{} arguments", args.len())))?;
-    serde_json::from_value(request).map_err(|error| invalid(error.to_string()))
-}
-
-/// The service error a caller reads, carrying the contract's code.
-fn failure(method: &str, connection: &str, error: NotifyError) -> BridgeError {
-    BridgeError::binding(
-        error.code(),
-        match error {
-            NotifyError::Undeclared => format!(
-                "notification {method} is not declared by a namespace the calling row registered"
-            ),
-            // The index cannot tell a closed connection from one the row
-            // never received a call from: both leave no entry.
-            NotifyError::Gone => {
-                format!("connection {connection} is closed or was not served by this row")
-            }
-            NotifyError::TooLarge => format!("notification {method} exceeds the frame limit"),
-        },
-        None,
-    )
 }

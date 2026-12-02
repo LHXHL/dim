@@ -316,7 +316,7 @@ store.associateWorktree {sessionId, repository, root, subtree} -> {}
 ```text
 credentialVariablesHost.variables() -> {variables: [string]}
   -- 只给变量名，永不给凭据值
-sessionClientsHost.presences {sessionId} -> {presences: [{channel, label?}]}
+connection.presences {sessionId} -> {presences: [{channel, label?}]}
   -- channel 是 tui/cli/web/acp/remote/desktop/unknown；label 是 hello.clientName，不是身份
 listenAddresses.read() -> {unixPath?, pipeName?, websocketAddress?}
   -> error {code: invalid_path, message}

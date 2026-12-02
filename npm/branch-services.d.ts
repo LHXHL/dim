@@ -119,12 +119,12 @@ export type SessionPresencesReply = {
 }
 
 /**
- * The `sessionClientsHost` face: the connections attached to each Session,
+ * The `connection` face: the connections attached to each Session,
  * as data. The App Server binds its connection and UI registries; a Rust
  * reader calls [`Self::presences`] directly and a part of another language
  * calls the same operation by name.
  */
-export interface SessionClientsHost {
+export interface Connection {
   /** The connections attached to `request.session_id` now. */
   presences(request: SessionPresenceRequest): Promise<SessionPresencesReply>
 }
@@ -2540,7 +2540,7 @@ export interface Services {
   agentLoop: AgentLoop
   approval: Approval
   contextPreparation: ContextPreparation
-  sessionClientsHost: SessionClientsHost
+  connection: Connection
   worktreeAssociations: WorktreeAssociations
   credentialVariablesHost: CredentialVariablesHost
   toolHost: ToolHost

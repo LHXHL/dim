@@ -174,11 +174,12 @@ async fn unix_bind(
     Ok((listener, owned))
 }
 
-/// Addresses actually bound by the transport plugin.
+/// Addresses actually bound by the transport plugin. The one public form is
+/// [`ListenAddresses::read`]'s reply.
 pub struct ListenAddresses {
-    pub unix_path: Option<PathBuf>,
-    pub pipe_name: Option<String>,
-    pub websocket_address: Option<SocketAddr>,
+    unix_path: Option<PathBuf>,
+    pipe_name: Option<String>,
+    websocket_address: Option<SocketAddr>,
 }
 
 /// The `read` reply: the addresses as UTF-8 text, as every path that crosses

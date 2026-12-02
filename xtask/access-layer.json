@@ -401,11 +401,6 @@
       "item": "CollaborationSession"
     },
     {
-      "kind": "host-dispatch",
-      "file": "crates/dim-app-server/src/connection.rs",
-      "item": "ForeignCallChannel"
-    },
-    {
       "kind": "service-skip",
       "file": "crates/dim-app-server/src/control.rs",
       "item": "ProcessActivity::pause"
@@ -464,21 +459,6 @@
       "kind": "host-dispatch",
       "file": "crates/dim-app-server/src/storage/sqlite.rs",
       "item": "SqliteDispatch"
-    },
-    {
-      "kind": "rust-only-field",
-      "file": "crates/dim-app-server/src/transport.rs",
-      "item": "ListenAddresses::pipe_name"
-    },
-    {
-      "kind": "rust-only-field",
-      "file": "crates/dim-app-server/src/transport.rs",
-      "item": "ListenAddresses::unix_path"
-    },
-    {
-      "kind": "rust-only-field",
-      "file": "crates/dim-app-server/src/transport.rs",
-      "item": "ListenAddresses::websocket_address"
     },
     {
       "kind": "rust-only-method",
