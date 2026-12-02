@@ -5,7 +5,7 @@
 //! the background is handed to this branch's `BackgroundExec`.
 use super::{
     WorkspaceTools,
-    background::{BackgroundExec, StartError, StartRequest},
+    background::{AdoptError, AdoptRequest, BackgroundExec},
 };
 use crate::{
     host::{HostError, ToolExecutionContext},
@@ -2216,7 +2216,7 @@ async fn hand_off(
         return Ok((cancelled_result(), None));
     }
     let started = background
-        .start(StartRequest {
+        .adopt(AdoptRequest {
             turn_id: context.turn_id.clone(),
             request_id: context.request_id.clone(),
             call_id: call.id.clone(),
@@ -2236,11 +2236,11 @@ async fn hand_off(
         .await;
     let task_id = match started {
         Ok(task_id) => task_id,
-        Err(StartError::Closing) => {
+        Err(AdoptError::Closing) => {
             return Ok((start_failed("the branch is closing"), None));
         }
-        Err(StartError::Timeline(error)) => {
-            return Ok((start_failed(&error.to_string()), None));
+        Err(AdoptError::Timeline { reason }) => {
+            return Ok((start_failed(&reason), None));
         }
     };
     let preview = match platform

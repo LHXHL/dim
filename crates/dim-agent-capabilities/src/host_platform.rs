@@ -40,6 +40,8 @@ pub mod testing;
 pub use output::{Decoder, OutputPage, OutputPageError, truncate_preview};
 pub(crate) use task::{OutputRecord, TaskKind, TaskRecord, TaskStatus, Terminal};
 
+#[cfg(feature = "testing")]
+pub use confined::confined_for_test;
 pub use confined::{
     ConfinedError, ConfinedOutput, ConfinedSpec, ConfinedStream, Confinement, SystemServices,
 };

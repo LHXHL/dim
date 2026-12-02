@@ -178,7 +178,7 @@ impl HostPlatform {
     /// must not rely on the directory being quiescent on macOS or unconfined
     /// Linux: a process that left the group may still write to the `write`
     /// directories after `Ok`.
-    pub async fn spawn_confined_process(
+    pub(super) async fn spawn_confined_process(
         &self,
         spec: ConfinedSpec,
         confinement: Confinement,
@@ -480,4 +480,19 @@ async fn collect(
             };
         }
     }
+}
+
+/// One confined run for the flow tests to drive directly: a fixture binding,
+/// not an owner operation. Every other caller uses the `hostPlatform` face's
+/// `spawnConfined`, which answers the same result as data.
+#[cfg(feature = "testing")]
+pub async fn confined_for_test(
+    platform: &HostPlatform,
+    spec: ConfinedSpec,
+    confinement: Confinement,
+    cancel: CancellationToken,
+) -> Result<ConfinedOutput, ConfinedError> {
+    platform
+        .spawn_confined_process(spec, confinement, cancel)
+        .await
 }

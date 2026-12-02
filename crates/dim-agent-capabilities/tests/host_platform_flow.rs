@@ -600,24 +600,24 @@ async fn confined(
     write: &std::path::Path,
     timeout: Duration,
 ) -> Result<ConfinedOutput, ConfinedError> {
-    platform
-        .spawn_confined_process(
-            ConfinedSpec {
-                executable: "/bin/sh".into(),
-                args: vec!["-c".into(), script.into()],
-                env: vec![],
-            },
-            Confinement {
-                read: vec![],
-                write: vec![write.to_owned()],
-                timeout,
-                stdout_limit: 64 * 1024,
-                stderr_limit: 64 * 1024,
-                services: SystemServices::None,
-            },
-            CancellationToken::new(),
-        )
-        .await
+    confined_for_test(
+        platform,
+        ConfinedSpec {
+            executable: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+            env: vec![],
+        },
+        Confinement {
+            read: vec![],
+            write: vec![write.to_owned()],
+            timeout,
+            stdout_limit: 64 * 1024,
+            stderr_limit: 64 * 1024,
+            services: SystemServices::None,
+        },
+        CancellationToken::new(),
+    )
+    .await
 }
 
 #[tokio::test]
@@ -680,25 +680,25 @@ async fn a_confined_helper_reads_its_grants_and_writes_only_its_directory() {
     std::fs::remove_file(&temp_escape).unwrap();
     std::fs::remove_file(read.join("escape.txt")).unwrap();
 
-    let output = platform
-        .spawn_confined_process(
-            ConfinedSpec {
-                executable: "/bin/sh".into(),
-                args: vec!["-c".into(), script.into()],
-                env: vec![],
-            },
-            Confinement {
-                read: vec![input.clone()],
-                write: vec![write.clone()],
-                timeout: Duration::from_secs(30),
-                stdout_limit: 64 * 1024,
-                stderr_limit: 64 * 1024,
-                services: SystemServices::None,
-            },
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    let output = confined_for_test(
+        &platform,
+        ConfinedSpec {
+            executable: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+            env: vec![],
+        },
+        Confinement {
+            read: vec![input.clone()],
+            write: vec![write.clone()],
+            timeout: Duration::from_secs(30),
+            stdout_limit: 64 * 1024,
+            stderr_limit: 64 * 1024,
+            services: SystemServices::None,
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     assert!(output.confined, "the helper must report its confinement");
     assert!(
         output.status.success(),
@@ -752,25 +752,25 @@ async fn a_confined_helper_reads_its_grants_and_writes_only_its_directory() {
         control_output.contains("tcp=yes"),
         "the unconfined control did not reach the listener: {control_output}"
     );
-    let output = platform
-        .spawn_confined_process(
-            ConfinedSpec {
-                executable: bash,
-                args: vec!["-c".into(), probe.into()],
-                env: vec![],
-            },
-            Confinement {
-                read: vec![],
-                write: vec![write.clone()],
-                timeout: Duration::from_secs(30),
-                stdout_limit: 64 * 1024,
-                stderr_limit: 64 * 1024,
-                services: SystemServices::None,
-            },
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    let output = confined_for_test(
+        &platform,
+        ConfinedSpec {
+            executable: bash,
+            args: vec!["-c".into(), probe.into()],
+            env: vec![],
+        },
+        Confinement {
+            read: vec![],
+            write: vec![write.clone()],
+            timeout: Duration::from_secs(30),
+            stdout_limit: 64 * 1024,
+            stderr_limit: 64 * 1024,
+            services: SystemServices::None,
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     assert!(output.confined, "the helper must report its confinement");
     assert!(output.status.success());
     let output = String::from_utf8(output.stdout).unwrap();
@@ -813,24 +813,24 @@ async fn a_confined_helper_stdout_cap_kills_the_tree() {
         quote(health.path())
     );
     let platform = confined_platform(switch_off());
-    let result = platform
-        .spawn_confined_process(
-            ConfinedSpec {
-                executable: "/bin/sh".into(),
-                args: vec!["-c".into(), script.into()],
-                env: vec![],
-            },
-            Confinement {
-                read: vec![],
-                write: vec![write.clone()],
-                timeout: Duration::from_secs(30),
-                stdout_limit: 1024,
-                stderr_limit: 64 * 1024,
-                services: SystemServices::None,
-            },
-            CancellationToken::new(),
-        )
-        .await;
+    let result = confined_for_test(
+        &platform,
+        ConfinedSpec {
+            executable: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+            env: vec![],
+        },
+        Confinement {
+            read: vec![],
+            write: vec![write.clone()],
+            timeout: Duration::from_secs(30),
+            stdout_limit: 1024,
+            stderr_limit: 64 * 1024,
+            services: SystemServices::None,
+        },
+        CancellationToken::new(),
+    )
+    .await;
     assert!(
         matches!(
             result,
@@ -858,7 +858,8 @@ async fn a_confined_helper_cancel_kills_the_tree() {
     let platform = confined_platform(switch_off());
     let cancel = CancellationToken::new();
     let (result, cancelled_at) = tokio::join!(
-        platform.spawn_confined_process(
+        confined_for_test(
+            &platform,
             ConfinedSpec {
                 executable: "/bin/sh".into(),
                 args: vec!["-c".into(), script.into()],
@@ -930,17 +931,17 @@ async fn a_confined_helper_refuses_relative_and_missing_paths() {
         },
     ];
     for confinement in cases {
-        let result = platform
-            .spawn_confined_process(
-                ConfinedSpec {
-                    executable: "/bin/sh".into(),
-                    args: vec!["-c".into(), "true".into()],
-                    env: vec![],
-                },
-                confinement,
-                CancellationToken::new(),
-            )
-            .await;
+        let result = confined_for_test(
+            &platform,
+            ConfinedSpec {
+                executable: "/bin/sh".into(),
+                args: vec!["-c".into(), "true".into()],
+                env: vec![],
+            },
+            confinement,
+            CancellationToken::new(),
+        )
+        .await;
         assert!(
             matches!(result, Err(ConfinedError::InvalidPath { .. })),
             "{:?}",
@@ -961,25 +962,25 @@ async fn a_host_without_bubblewrap_runs_the_confined_helper_unconfined() {
     let mut facts = confined_facts(switch_off());
     facts.env = env(&[("PATH", bin.to_str().unwrap())]);
     let platform = testing::platform_with(facts);
-    let output = platform
-        .spawn_confined_process(
-            ConfinedSpec {
-                executable: "/bin/sh".into(),
-                args: vec!["-c".into(), "echo artifact > artifact.txt".into()],
-                env: vec![],
-            },
-            Confinement {
-                read: vec![],
-                write: vec![write.clone()],
-                timeout: Duration::from_secs(30),
-                stdout_limit: 64 * 1024,
-                stderr_limit: 64 * 1024,
-                services: SystemServices::None,
-            },
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    let output = confined_for_test(
+        &platform,
+        ConfinedSpec {
+            executable: "/bin/sh".into(),
+            args: vec!["-c".into(), "echo artifact > artifact.txt".into()],
+            env: vec![],
+        },
+        Confinement {
+            read: vec![],
+            write: vec![write.clone()],
+            timeout: Duration::from_secs(30),
+            stdout_limit: 64 * 1024,
+            stderr_limit: 64 * 1024,
+            services: SystemServices::None,
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     assert!(output.status.success());
     assert!(!output.confined, "a host without bubblewrap cannot confine");
     assert_eq!(
@@ -1014,25 +1015,25 @@ async fn the_isolation_switch_does_not_change_a_confined_helper() {
     let script = format!(
         "if exec 3<>/dev/tcp/127.0.0.1/{port} 2>/dev/null; then echo tcp=yes; else echo tcp=no; fi\n"
     );
-    let output = platform
-        .spawn_confined_process(
-            ConfinedSpec {
-                executable: bash,
-                args: vec!["-c".into(), script.into()],
-                env: vec![],
-            },
-            Confinement {
-                read: vec![],
-                write: vec![write.clone()],
-                timeout: Duration::from_secs(30),
-                stdout_limit: 64 * 1024,
-                stderr_limit: 64 * 1024,
-                services: SystemServices::None,
-            },
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    let output = confined_for_test(
+        &platform,
+        ConfinedSpec {
+            executable: bash,
+            args: vec!["-c".into(), script.into()],
+            env: vec![],
+        },
+        Confinement {
+            read: vec![],
+            write: vec![write.clone()],
+            timeout: Duration::from_secs(30),
+            stdout_limit: 64 * 1024,
+            stderr_limit: 64 * 1024,
+            services: SystemServices::None,
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     assert!(output.confined);
     let output = String::from_utf8(output.stdout).unwrap();
     assert!(
@@ -1181,24 +1182,24 @@ async fn a_confined_helper_stderr_cap_kills_the_tree() {
         quote(health.path())
     );
     let platform = confined_platform(switch_off());
-    let result = platform
-        .spawn_confined_process(
-            ConfinedSpec {
-                executable: "/bin/sh".into(),
-                args: vec!["-c".into(), script.into()],
-                env: vec![],
-            },
-            Confinement {
-                read: vec![],
-                write: vec![write.clone()],
-                timeout: Duration::from_secs(30),
-                stdout_limit: 64 * 1024,
-                stderr_limit: 1024,
-                services: SystemServices::None,
-            },
-            CancellationToken::new(),
-        )
-        .await;
+    let result = confined_for_test(
+        &platform,
+        ConfinedSpec {
+            executable: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+            env: vec![],
+        },
+        Confinement {
+            read: vec![],
+            write: vec![write.clone()],
+            timeout: Duration::from_secs(30),
+            stdout_limit: 64 * 1024,
+            stderr_limit: 1024,
+            services: SystemServices::None,
+        },
+        CancellationToken::new(),
+    )
+    .await;
     assert!(
         matches!(
             result,
@@ -1233,29 +1234,29 @@ async fn a_confined_helper_gets_the_allowlist_plus_its_own_environment() {
         "env\nmktemp \"$TMPDIR/dim-helper.XXXXXX\" > {}\n",
         quote(&mktemp)
     );
-    let output = platform
-        .spawn_confined_process(
-            ConfinedSpec {
-                executable: "/bin/sh".into(),
-                args: vec!["-c".into(), script.into()],
-                env: env(&[
-                    ("HELPER_ONLY", "1"),
-                    ("HOME", write.to_str().unwrap()),
-                    ("TMPDIR", temporary.to_str().unwrap()),
-                ]),
-            },
-            Confinement {
-                read: vec![],
-                write: vec![write.clone()],
-                timeout: Duration::from_secs(30),
-                stdout_limit: 64 * 1024,
-                stderr_limit: 64 * 1024,
-                services: SystemServices::None,
-            },
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    let output = confined_for_test(
+        &platform,
+        ConfinedSpec {
+            executable: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+            env: env(&[
+                ("HELPER_ONLY", "1"),
+                ("HOME", write.to_str().unwrap()),
+                ("TMPDIR", temporary.to_str().unwrap()),
+            ]),
+        },
+        Confinement {
+            read: vec![],
+            write: vec![write.clone()],
+            timeout: Duration::from_secs(30),
+            stdout_limit: 64 * 1024,
+            stderr_limit: 64 * 1024,
+            services: SystemServices::None,
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     assert!(
         output.status.success(),
         "{:?}",
