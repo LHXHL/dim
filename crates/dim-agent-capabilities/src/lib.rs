@@ -96,6 +96,7 @@ fn register_names_in(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     register::<host::CompactionStrategyHost>(catalog, session);
     catalog.register_shared_instance("promptHost", SESSION_GROUP);
     register::<host::ToolHost>(catalog, session);
+    catalog.register_shared_instance("toolHost", SESSION_GROUP);
     catalog.register_shared_instance("commandRules", SESSION_GROUP);
     register::<hooks::HookSourcesHost>(catalog, session);
     register::<hooks::HooksRuntime>(catalog, session);

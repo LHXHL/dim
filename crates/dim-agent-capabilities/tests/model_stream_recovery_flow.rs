@@ -25,7 +25,7 @@ fn builder(model: Arc<dyn ModelDriver>, tools: Arc<dyn ToolDriver>) -> AgentBuil
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
         .process_value(Arc::new(ModelHost(model)))
-        .session_value(Arc::new(ToolHost(tools)))
+        .session_value(Arc::new(ToolHost::new(tools)))
         .session_value(Arc::new(
             dim_agent_capabilities::history::HistoryRenderer::default(),
         ))
@@ -1475,7 +1475,7 @@ async fn a_credential_refresh_clears_the_attempt_only_once_it_succeeds() {
         let refresh = CredentialRefresh::new();
         let mut builder = AgentBuilder::new(AgentConfig::default());
         builder
-            .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+            .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
             .session_value(Arc::new(
                 dim_agent_capabilities::history::HistoryRenderer::default(),
             ))

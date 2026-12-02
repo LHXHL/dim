@@ -120,7 +120,7 @@ fn configured(model: Arc<dyn ModelDriver>, context: Context) -> AgentBuilder {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
         .process_value(Arc::new(ModelHost(model)))
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(HistoryRenderer::default()))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(Some(Arc::new(context)))))

@@ -627,7 +627,7 @@ impl DynPlugin for WorkspaceToolsPlugin {
                     })
                 }),
             )?;
-            ctx.provide_at(self.host.clone(), Arc::new(ToolHost(tools)))?;
+            ctx.provide_at(self.host.clone(), Arc::new(ToolHost::new(tools)))?;
             Ok(Effect::Done)
         })
     }

@@ -1238,7 +1238,15 @@ pub trait ToolDriver: Send + Sync + 'static {
         cancel: CancellationToken,
     ) -> HostFuture<'_, ToolResult>;
 }
-pub struct ToolHost(pub Arc<dyn ToolDriver>);
+pub struct ToolHost(Arc<dyn ToolDriver>);
+
+impl ToolHost {
+    /// Binds `driver` as the face's implementation: the assembly's own
+    /// constructor, not an operation.
+    pub fn new(driver: Arc<dyn ToolDriver>) -> Self {
+        Self(driver)
+    }
+}
 
 #[rutis::service]
 impl ToolHost {
@@ -1265,6 +1273,47 @@ impl ToolHost {
         )
         .await
     }
+
+    /// The host's tool declarations, as the request prefix adopts them.
+    pub fn declarations(&self) -> Vec<dim_agent_types::ToolDefinition> {
+        self.0.definitions()
+    }
+
+    /// Resolves a call's write target without effects, for the caller to
+    /// admit.
+    pub async fn resolve_write(
+        &self,
+        call: ToolCall,
+        cancelled: CancelledFn,
+    ) -> Result<ToolCall, HostError> {
+        let cancel = CancellationToken::new();
+        let _dropped = cancel.clone().drop_guard();
+        call_until_cancelled(
+            cancelled,
+            cancel.clone(),
+            self.0.resolve_write(call, cancel),
+        )
+        .await
+    }
+
+    /// The ordering class of one call: whether it may run beside the other
+    /// calls of its batch.
+    pub fn ordering(&self, call: ToolCall) -> crate::tool_registry::ToolConcurrency {
+        self.0.concurrency(&call)
+    }
+}
+
+/// A cancellation token as the function a data method takes it in: the
+/// future completes once the token fires.
+pub fn cancelled_fn(cancel: CancellationToken) -> CancelledFn {
+    let _finish = cancel.drop_guard();
+    Arc::new(move || {
+        let cancel = cancel.clone();
+        Box::pin(async move {
+            cancel.cancelled().await;
+            Ok(())
+        })
+    })
 }
 
 /// What ContextPolicy hands a strategy: the entries from the previous cut

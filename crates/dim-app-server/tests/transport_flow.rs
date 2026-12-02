@@ -573,7 +573,7 @@ impl Plugin for ToolHostPlugin {
         }
         ctx.provide_at(
             self.0.clone(),
-            Arc::new(dim_agent_capabilities::host::ToolHost(self.1.clone())),
+            Arc::new(dim_agent_capabilities::host::ToolHost::new(self.1.clone())),
         )?;
         Ok(())
     }

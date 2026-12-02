@@ -277,7 +277,7 @@ const RELOADING: &str = "Reloading";
 /// cancellation to settle, and a routed call carries data only. The list is
 /// maintained by hand; the generated authoring requests read this same
 /// constant, so the runtime and the declarations cannot disagree.
-pub const LIFECYCLE_METHODS: [(&str, &str); 8] = [
+pub const LIFECYCLE_METHODS: [(&str, &str); 7] = [
     ("dispatcher", "consume"),
     ("dispatcher", "listen"),
     ("permission", "check"),
@@ -285,7 +285,6 @@ pub const LIFECYCLE_METHODS: [(&str, &str); 8] = [
     ("timelineTree", "create"),
     ("uiResources", "publishFile"),
     ("uiResources", "withdraw"),
-    ("wait", "wait"),
 ];
 
 /// The Session's own scope resolves a line and the Session's faces; it is not

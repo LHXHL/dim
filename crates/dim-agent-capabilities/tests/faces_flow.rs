@@ -70,7 +70,7 @@ async fn fixture(tools: Arc<dyn ToolDriver>) -> Fixture {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
         .process_value(Arc::new(ModelHost(Arc::new(EchoModel))))
-        .session_value(Arc::new(ToolHost(tools)))
+        .session_value(Arc::new(ToolHost::new(tools)))
         .session_value(Arc::new(
             dim_agent_capabilities::history::HistoryRenderer::default(),
         ))
@@ -537,7 +537,7 @@ async fn tool_host_executes_as_the_typed_port_does() {
         request_id: "request-1".into(),
         branch_id: "main".into(),
     };
-    let typed = ToolHost(tools)
+    let typed = ToolHost::new(tools)
         .execute(call_data.clone(), context.clone(), never_cancelled())
         .await
         .unwrap();

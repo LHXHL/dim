@@ -237,7 +237,7 @@ async fn interrupt_reaches_every_capability_before_native_cleanup_and_stop_waits
                 barrier: native.clone(),
                 calls: model_calls.clone(),
             }))))
-            .session_value(Arc::new(ToolHost(Arc::new(Tools {
+            .session_value(Arc::new(ToolHost::new(Arc::new(Tools {
                 stage,
                 barrier: native.clone(),
                 calls: tool_calls.clone(),
@@ -619,7 +619,9 @@ async fn a_tool_call_already_committed_when_the_interrupt_arrives_is_not_execute
     builder
         .session_value(Arc::new(HistoryRenderer::default()))
         .process_value(Arc::new(ModelHost(Arc::new(ProposesTool))))
-        .session_value(Arc::new(ToolHost(Arc::new(CountedTools(executed.clone())))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(CountedTools(
+            executed.clone(),
+        )))))
         .session_value(Arc::new(PrepareContextHost(Arc::new(Prepare {
             stage: Stage::Model,
             barrier: Arc::new(Barrier::default()),
@@ -691,7 +693,7 @@ async fn stop_waits_for_an_interrupted_turn_whose_start_is_not_yet_dispatched() 
             barrier: next_model.clone(),
             calls: Arc::new(AtomicUsize::new(0)),
         }))))
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(None)))
         .session_value(Arc::new(CompactionStrategyHost(None)))
@@ -1838,7 +1840,7 @@ async fn an_interrupt_while_a_later_segment_waits_cancels_those_calls() {
         )))
         .session_value(Arc::new(HistoryRenderer::default()))
         .process_value(Arc::new(ModelHost(Arc::new(BatchModel))))
-        .session_value(Arc::new(ToolHost(tools)))
+        .session_value(Arc::new(ToolHost::new(tools)))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(None)))
         .session_value(Arc::new(CompactionStrategyHost(None)))

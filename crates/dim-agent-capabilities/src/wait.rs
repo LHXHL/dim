@@ -10,7 +10,7 @@
 //! opened the turn is released before `turn/start`, so it never ends a wait,
 //! as TS only commits inputs of a running turn.
 use crate::{
-    host::{CancelledFn, HostError, HostFuture, ToolExecutionContext, call_until_cancelled},
+    host::{HostError, HostFuture, ToolExecutionContext},
     tool_registry::{ToolConcurrency, ToolContribution, ToolHandler, ToolRegistry, definition},
     workspace_tools::background::{WAKE_TASK_TAG, tagged},
 };
@@ -84,7 +84,10 @@ pub enum WaitResult {
 }
 
 /// Why a wait call cannot complete on this service generation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error,
+)]
+#[serde(tag = "code", rename_all = "camelCase")]
 pub enum WaitCallError {
     #[error("wait is already running in this session.")]
     AlreadyWaiting,
@@ -146,41 +149,18 @@ impl Wait {
     /// Waits for the next matching arrival, the timeout or the caller's
     /// cancellation, as the `wait` tool's call does.
     ///
-    /// The caller cancels the call with `cancelled`; the wait then ends as
-    /// [`WaitResult::Interrupted`] and that answer stands. A caller that
-    /// drops the native Rust future releases the single-wait slot. A bridge
-    /// caller must signal `cancelled` before abandoning its reply. An ended
-    /// service generation refuses new calls and ends active calls with
-    /// [`WaitCallError::Reloading`].
-    /// [`Self::wait`] for a caller that reaches this line by id: the same wait,
-    /// cancelled when the caller drops the call rather than by a callback.
-    pub async fn wait_for(&self, request: WaitRequest) -> Result<WaitResult, WaitCallError> {
+    /// The caller cancels the call by dropping it; the wait then ends as
+    /// [`WaitResult::Interrupted`] and that answer stands, releasing the
+    /// single-wait slot. An ended service generation refuses new calls and
+    /// ends active calls with [`WaitCallError::Reloading`]; a second wait that
+    /// finds the slot taken answers [`WaitCallError::AlreadyWaiting`].
+    pub async fn wait(&self, request: WaitRequest) -> Result<WaitResult, WaitCallError> {
         let cancel = CancellationToken::new();
         let _dropped = cancel.clone().drop_guard();
         self.arrival(
             request.task_id.as_deref(),
             Duration::from_millis(request.timeout_ms),
             cancel,
-        )
-        .await
-    }
-
-    pub async fn wait(
-        &self,
-        task_id: Option<String>,
-        timeout_ms: u64,
-        cancelled: CancelledFn,
-    ) -> Result<WaitResult, WaitCallError> {
-        let cancel = CancellationToken::new();
-        let _dropped = cancel.clone().drop_guard();
-        call_until_cancelled(
-            cancelled,
-            cancel.clone(),
-            self.arrival(
-                task_id.as_deref(),
-                Duration::from_millis(timeout_ms),
-                cancel,
-            ),
         )
         .await
     }
@@ -372,16 +352,14 @@ impl Wait {
 }
 
 #[cfg(feature = "testing")]
-impl Wait {
-    /// Arms the readiness signal of the next wait. A wait that ends on its
-    /// first take never signals; the next call arms again. A signal still
-    /// armed but unused is replaced by the next arm: its sender is dropped,
-    /// so `subscribed()` on it returns at once instead of waiting.
-    pub fn subscription(&self) -> testing::Subscription {
-        let (signal, subscribed) = tokio::sync::mpsc::unbounded_channel();
-        *self.subscribed.lock().unwrap() = Some(signal);
-        testing::Subscription { signal: subscribed }
-    }
+/// Arms the readiness signal of the next wait. A wait that ends on its first
+/// take never signals; the next call arms again. A signal still armed but
+/// unused is replaced by the next arm: its sender is dropped, so `subscribed()`
+/// on it returns at once instead of waiting.
+pub fn subscribe(wait: &Wait) -> testing::Subscription {
+    let (signal, subscribed) = tokio::sync::mpsc::unbounded_channel();
+    *wait.subscribed.lock().unwrap() = Some(signal);
+    testing::Subscription { signal: subscribed }
 }
 
 fn wait_definition() -> ToolDefinition {
@@ -450,7 +428,7 @@ impl WaitTool {
         let call = self.scope.line_call(LineCall::new(
             context.branch_id.clone(),
             "wait",
-            "waitFor",
+            "wait",
             vec![serde_json::to_value(&request).expect("a wait request is data")],
         ));
         let started = std::time::Instant::now();
@@ -458,6 +436,18 @@ impl WaitTool {
             reply = call => match reply {
                 Ok(reply) => serde_json::from_value::<WaitResult>(reply.unwrap_or_default())
                     .map_err(|error| HostError::failed(error.to_string())),
+                // The owner's refusal keeps its kind through the route, so the
+                // tool reads the code rather than the message.
+                Err(dim_agent_runtime::RouteError::Owner {
+                    code: Some(code),
+                    message,
+                    ..
+                }) if code == "alreadyWaiting" => Err(HostError::failed(message)),
+                Err(dim_agent_runtime::RouteError::Owner {
+                    code: Some(code),
+                    message,
+                    ..
+                }) if code == "reloading" => Err(HostError::Cancelled(message)),
                 Err(error) => Err(HostError::failed(error.to_string())),
             },
             // A cancelled wait answers the same result a stopped one does, so a
@@ -467,11 +457,13 @@ impl WaitTool {
             }),
         } {
             Ok(result) => result,
-            Err(error) if error.to_string() == WaitCallError::AlreadyWaiting.to_string() => {
-                return Ok(ToolResult::error(WaitCallError::AlreadyWaiting.to_string()));
-            }
-            Err(error) if error.to_string() == WaitCallError::Reloading.to_string() => {
+            Err(HostError::Cancelled(_)) => {
                 return Err(HostError::Cancelled(CAPABILITY_RELOADING.into()));
+            }
+            Err(HostError::Failed { message, .. })
+                if message == WaitCallError::AlreadyWaiting.to_string() =>
+            {
+                return Ok(ToolResult::error(message));
             }
             Err(error) => return Err(error),
         };

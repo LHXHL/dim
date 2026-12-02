@@ -358,7 +358,7 @@ impl ToolDriver for NoTools {
 /// Installs `driver` as the Session `ToolHost`.
 pub fn tool_host(builder: &mut AgentBuilder, driver: Arc<dyn ToolDriver>) {
     crate::register_names(builder);
-    builder.session_value(Arc::new(ToolHost(driver)));
+    builder.session_value(Arc::new(ToolHost::new(driver)));
 }
 
 /// Use this with a custom `ToolHost` binding, e.g. [`tool_host`].

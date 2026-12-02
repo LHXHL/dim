@@ -6504,7 +6504,7 @@ async fn a_nested_line_is_told_its_own_parent_at_open() {
         )))
         .session_value(Arc::new(HistoryRenderer::default()))
         .process_value(Arc::new(ModelHost(Arc::new(EchoModel))))
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(Some(Arc::new(Compact)))))
         .session_value(Arc::new(CompactionStrategyHost(Some(Arc::new(Compact)))))
@@ -6672,7 +6672,7 @@ async fn a_nested_line_whose_opening_read_fails_is_a_failed_create() {
         .timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()))
         .session_value(Arc::new(HistoryRenderer::default()))
         .process_value(Arc::new(ModelHost(Arc::new(FlowModel))))
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(Some(Arc::new(Compact)))))
         .session_value(Arc::new(CompactionStrategyHost(Some(Arc::new(Compact)))))
@@ -7037,7 +7037,7 @@ async fn the_parent_block_replays_after_a_compaction() {
         )))
         .session_value(Arc::new(HistoryRenderer::default()))
         .process_value(Arc::new(ModelHost(Arc::new(FlowModel))))
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(Some(Arc::new(Compact)))))
         .session_value(Arc::new(CompactionStrategyHost(Some(Arc::new(Compact)))))
@@ -8439,7 +8439,8 @@ async fn an_idle_line_wakes_the_wait_of_the_main_that_opened_it() {
         .await
         .unwrap();
     patient(gates.line_entered.notified()).await;
-    let mut subscribed = session.service::<Wait>("main").unwrap().subscription();
+    let mut subscribed =
+        dim_agent_capabilities::wait::subscribe(&session.service::<Wait>("main").unwrap());
     let (call, at) = start_wait(&session).await;
     patient(subscribed.subscribed()).await;
     gates.line_release.notify_one();
@@ -8465,7 +8466,8 @@ async fn an_ended_line_wakes_the_wait_of_the_main_that_opened_it() {
         .unwrap();
     let child = open_line(&session, "watch the tests").await;
     soon(session.idle("main")).await.unwrap();
-    let mut subscribed = session.service::<Wait>("main").unwrap().subscription();
+    let mut subscribed =
+        dim_agent_capabilities::wait::subscribe(&session.service::<Wait>("main").unwrap());
     let (call, at) = start_wait(&session).await;
     soon(subscribed.subscribed()).await;
     soon(session.end_branch(
@@ -8496,7 +8498,8 @@ async fn a_steer_message_from_a_line_wakes_the_wait_of_the_main_that_opened_it()
         .unwrap();
     let child = open_line(&session, "watch the tests").await;
     soon(session.idle("main")).await.unwrap();
-    let mut subscribed = session.service::<Wait>("main").unwrap().subscription();
+    let mut subscribed =
+        dim_agent_capabilities::wait::subscribe(&session.service::<Wait>("main").unwrap());
     let (call, at) = start_wait(&session).await;
     soon(subscribed.subscribed()).await;
     let sent = tool_call(
@@ -8610,7 +8613,7 @@ async fn a_roster_and_an_identity_replay_separately_after_a_compaction() {
         )))
         .session_value(Arc::new(HistoryRenderer::default()))
         .process_value(Arc::new(ModelHost(Arc::new(FlowModel))))
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(Some(Arc::new(Compact)))))
         .session_value(Arc::new(CompactionStrategyHost(Some(Arc::new(Compact)))))
@@ -8721,7 +8724,7 @@ async fn a_manual_compaction_replays_a_lines_identity() {
         )))
         .session_value(Arc::new(HistoryRenderer::default()))
         .process_value(Arc::new(ModelHost(Arc::new(FlowModel))))
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(Some(Arc::new(Roomy)))))
         .session_value(Arc::new(CompactionStrategyHost(Some(Arc::new(Roomy)))))
@@ -10845,7 +10848,7 @@ async fn a_switched_line_keeps_its_identity_after_a_compaction() {
         )))
         .session_value(Arc::new(HistoryRenderer::default()))
         .process_value(Arc::new(ModelHost(Arc::new(FlowModel))))
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(Some(Arc::new(Compact)))))
         .session_value(Arc::new(CompactionStrategyHost(Some(Arc::new(Compact)))))
@@ -10995,7 +10998,7 @@ async fn a_multi_paragraph_purpose_survives_a_move_and_a_compaction() {
         )))
         .session_value(Arc::new(HistoryRenderer::default()))
         .process_value(Arc::new(ModelHost(Arc::new(FlowModel))))
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(Some(Arc::new(Compact)))))
         .session_value(Arc::new(CompactionStrategyHost(Some(Arc::new(Compact)))))
@@ -12527,7 +12530,7 @@ fn compacting_builder(store: Arc<dyn TimelineStore>) -> AgentBuilder {
         .timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store))
         .session_value(Arc::new(HistoryRenderer::default()))
         .process_value(Arc::new(ModelHost(Arc::new(FlowModel))))
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(Some(Arc::new(Compact)))))
         .session_value(Arc::new(CompactionStrategyHost(Some(Arc::new(Compact)))))

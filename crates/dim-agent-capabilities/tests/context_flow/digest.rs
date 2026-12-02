@@ -124,7 +124,7 @@ async fn effects_session(
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
         .process_value(Arc::new(ModelHost(script)))
-        .session_value(Arc::new(ToolHost(Arc::new(Effects))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(Effects))))
         .session_value(Arc::new(HistoryRenderer::default()))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(Some(Arc::new(context)))))

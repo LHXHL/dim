@@ -15,32 +15,104 @@
       "new": "TimelineLifecycle",
       "note": "the control trait is the assembly-internal lifecycle"
     },
-    { "old": "TimelineTree::input", "new": "timelineContext.input" },
-    { "old": "TimelineTree::inputs", "new": "timelineContext.inputs" },
-    { "old": "TimelineTree::input_if_head", "new": "timelineContext.inputIfHead" },
-    { "old": "TimelineTree::query", "new": "timelineTree.read" },
-    { "old": "TimelineTree::page", "new": "timelineTree.pageEnd" },
-    { "old": "TimelineTree::page_end", "new": "timelineTree.pageEnd" },
-    { "old": "TimelineTree::get", "new": "timelineTree.line" },
-    { "old": "TimelineTree::list", "new": "timelineTree.directory" },
-    { "old": "TimelineTree::info", "new": "timelineTree.line" },
+    {
+      "old": "TimelineTree::input",
+      "new": "timelineContext.input"
+    },
+    {
+      "old": "TimelineTree::inputs",
+      "new": "timelineContext.inputs"
+    },
+    {
+      "old": "TimelineTree::input_if_head",
+      "new": "timelineContext.inputIfHead"
+    },
+    {
+      "old": "TimelineTree::query",
+      "new": "timelineTree.read"
+    },
+    {
+      "old": "TimelineTree::page",
+      "new": "timelineTree.pageEnd"
+    },
+    {
+      "old": "TimelineTree::page_end",
+      "new": "timelineTree.pageEnd"
+    },
+    {
+      "old": "TimelineTree::get",
+      "new": "timelineTree.line"
+    },
+    {
+      "old": "TimelineTree::list",
+      "new": "timelineTree.directory"
+    },
+    {
+      "old": "TimelineTree::info",
+      "new": "timelineTree.line"
+    },
     {
       "old": "withdraw_checked",
       "new": "withdraw",
       "note": "the queue runs the checks itself"
     },
-    { "old": "withdrawChecked", "new": "withdraw" },
-    { "old": "sessions.pending", "new": "inputQueue.pending" },
-    { "old": "sessions.withdraw", "new": "inputQueue.withdraw" },
-    { "old": "Session::branches", "new": "timelineTree.directory" },
-    { "old": "Session::directory", "new": "timelineTree.directory" },
-    { "old": "Session::end_branch", "new": "timelineTree.end" },
-    { "old": "Session::default_branch", "new": "timelineTree.directory" },
-    { "old": "Session::set_default_branch", "new": "timelineTree.setDefault" },
+    {
+      "old": "withdrawChecked",
+      "new": "withdraw"
+    },
+    {
+      "old": "sessions.pending",
+      "new": "inputQueue.pending"
+    },
+    {
+      "old": "sessions.withdraw",
+      "new": "inputQueue.withdraw"
+    },
+    {
+      "old": "Session::branches",
+      "new": "timelineTree.directory"
+    },
+    {
+      "old": "Session::directory",
+      "new": "timelineTree.directory"
+    },
+    {
+      "old": "Session::end_branch",
+      "new": "timelineTree.end"
+    },
+    {
+      "old": "Session::default_branch",
+      "new": "timelineTree.directory"
+    },
+    {
+      "old": "Session::set_default_branch",
+      "new": "timelineTree.setDefault"
+    },
     {
       "old": "session_line_face",
       "new": "SessionScope::lineCall",
       "note": "a line's face is reached by name"
+    },
+    {
+      "old": "wait_for",
+      "new": "wait",
+      "note": "a line's wait is cancelled by dropping the call"
+    },
+    {
+      "old": "waitFor",
+      "new": "wait"
+    },
+    {
+      "old": "Wait::subscription",
+      "new": "wait::subscribe"
+    },
+    {
+      "old": "HostPlatform::start_shell",
+      "new": "testing::start_shell"
+    },
+    {
+      "old": "ToolHost::0",
+      "new": "ToolHost::new"
     }
   ]
 }

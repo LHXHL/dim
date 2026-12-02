@@ -1654,19 +1654,19 @@ impl HostPlatform {
         tokio::fs::create_dir_all(&output_dir)
             .await
             .map_err(|error| HostPlatformError::Io(error.to_string()))?;
-        let (shell, _) = self
-            .start_shell(
-                &request.task_id,
-                &cwd,
-                &roots,
-                &output_dir,
-                PtySize {
-                    cols: request.cols,
-                    rows: request.rows,
-                },
-            )
-            .await
-            .map_err(Self::process_error)?;
+        let (shell, _) = start_shell(
+            self,
+            &request.task_id,
+            &cwd,
+            &roots,
+            &output_dir,
+            PtySize {
+                cols: request.cols,
+                rows: request.rows,
+            },
+        )
+        .await
+        .map_err(Self::process_error)?;
         Ok(SpawnReply {
             task_id: request.task_id,
             output_path: Some(shell.output_path().to_string_lossy().into_owned()),
@@ -4748,254 +4748,251 @@ pub(crate) mod shell {
         }
     }
 
-    impl HostPlatform {
-        pub(crate) async fn start_shell(
-            &self,
-            id: &str,
-            cwd: &Path,
-            roots: &[PathBuf],
-            directory: &Path,
-            size: PtySize,
-        ) -> Result<(Arc<ShellTask>, ExecShellRuntime), ProcessSpecError> {
-            if !tokio::fs::metadata(cwd)
-                .await
-                .is_ok_and(|metadata| metadata.is_dir())
-            {
+    /// Starts the shell a testing spawn runs in.
+    pub(crate) async fn start_shell(
+        platform: &HostPlatform,
+        id: &str,
+        cwd: &Path,
+        roots: &[PathBuf],
+        directory: &Path,
+        size: PtySize,
+    ) -> Result<(Arc<ShellTask>, ExecShellRuntime), ProcessSpecError> {
+        if !tokio::fs::metadata(cwd)
+            .await
+            .is_ok_and(|metadata| metadata.is_dir())
+        {
+            return Err(ProcessSpecError {
+                code: "cwd_not_found",
+                reason: format!("Working directory not found: {}", cwd.display()),
+            });
+        }
+        let runtime = match platform.persistent_shell().await {
+            ShellStatus::Available(shell) => shell,
+            ShellStatus::Unavailable { code, reason } => {
+                return Err(ProcessSpecError { code, reason });
+            }
+        };
+        let args: &[&str] = match runtime.edition {
+            ShellEdition::Pwsh | ShellEdition::WindowsPowershell => {
+                &["-NoLogo", "-NoProfile", "-Command"]
+            }
+            _ => &["-i"],
+        };
+        let spec = ProcessSpec {
+            executable: PathBuf::from(&runtime.executable_path),
+            args: args.iter().map(|s| (*s).into()).collect(),
+            cwd: cwd.into(),
+            env: self
+                .env
+                .iter()
+                .cloned()
+                .chain([
+                    ("GIT_PAGER".into(), "cat".into()),
+                    ("NO_COLOR".into(), "1".into()),
+                    ("TERM".into(), "dumb".into()),
+                    ("PAGER".into(), "cat".into()),
+                ])
+                .collect(),
+        };
+        let (spec, temporary, _) = self
+            .prepare_isolated_process(spec, roots, Some(directory))
+            .await?;
+        let (shell, record, mut file) = {
+            let mut commands = platform.commands.lock().unwrap();
+            if platform.command_shutdown.is_cancelled() {
                 return Err(ProcessSpecError {
-                    code: "cwd_not_found",
-                    reason: format!("Working directory not found: {}", cwd.display()),
+                    code: "cancelled",
+                    reason: "Execution host closed".into(),
                 });
             }
-            let runtime = match self.persistent_shell().await {
-                ShellStatus::Available(shell) => shell,
-                ShellStatus::Unavailable { code, reason } => {
-                    return Err(ProcessSpecError { code, reason });
-                }
-            };
-            let args: &[&str] = match runtime.edition {
-                ShellEdition::Pwsh | ShellEdition::WindowsPowershell => {
-                    &["-NoLogo", "-NoProfile", "-Command"]
-                }
-                _ => &["-i"],
-            };
-            let spec = ProcessSpec {
-                executable: PathBuf::from(&runtime.executable_path),
-                args: args.iter().map(|s| (*s).into()).collect(),
-                cwd: cwd.into(),
-                env: self
-                    .env
-                    .iter()
-                    .cloned()
-                    .chain([
-                        ("GIT_PAGER".into(), "cat".into()),
-                        ("NO_COLOR".into(), "1".into()),
-                        ("TERM".into(), "dumb".into()),
-                        ("PAGER".into(), "cat".into()),
-                    ])
-                    .collect(),
-            };
-            let (spec, temporary, _) = self
-                .prepare_isolated_process(spec, roots, Some(directory))
-                .await?;
-            let (shell, record, mut file) = {
-                let mut commands = self.commands.lock().unwrap();
-                if self.command_shutdown.is_cancelled() {
-                    return Err(ProcessSpecError {
-                        code: "cancelled",
-                        reason: "Execution host closed".into(),
-                    });
-                }
-                if commands.contains_key(id) {
-                    return Err(ProcessSpecError {
-                        code: "task_exists",
-                        reason: "Execution task already exists".into(),
-                    });
-                }
-                std::fs::create_dir_all(directory).map_err(|error| ProcessSpecError {
-                    code: "io",
-                    reason: error.to_string(),
-                })?;
-                let path = directory.join(format!("{id}.log"));
-                let mut options = std::fs::OpenOptions::new();
-                options.create_new(true).append(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    options.mode(0o600);
-                }
-                let file = options.open(&path).map_err(|error| ProcessSpecError {
-                    code: if error.kind() == io::ErrorKind::AlreadyExists {
-                        "task_exists"
-                    } else {
-                        "io"
-                    },
-                    reason: error.to_string(),
-                })?;
-                let shell = Arc::new(ShellTask {
-                    pty: AsyncMutex::new(None),
-                    capture: Mutex::default(),
-                    active_command: Mutex::new(None),
-                    children: Mutex::new(Vec::new()),
-                    kill: CancellationToken::new(),
-                    path,
-                    edition: runtime.edition,
+            if commands.contains_key(id) {
+                return Err(ProcessSpecError {
+                    code: "task_exists",
+                    reason: "Execution task already exists".into(),
                 });
-                let record = TaskRecord::new(id.to_owned(), TaskKind::Shell(shell.clone()));
-                commands.insert(id.to_owned(), record.clone());
-                (shell, record, file)
-            };
-            let mut pty = match self.spawn_pty(spec, size) {
-                Ok(pty) => pty,
-                Err(error) => {
-                    let _ = std::fs::remove_file(&shell.path);
-                    self.commands.lock().unwrap().remove(id);
-                    return Err(ProcessSpecError {
-                        code: "failed",
-                        reason: error.to_string(),
-                    });
+            }
+            std::fs::create_dir_all(directory).map_err(|error| ProcessSpecError {
+                code: "io",
+                reason: error.to_string(),
+            })?;
+            let path = directory.join(format!("{id}.log"));
+            let mut options = std::fs::OpenOptions::new();
+            options.create_new(true).append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let file = options.open(&path).map_err(|error| ProcessSpecError {
+                code: if error.kind() == io::ErrorKind::AlreadyExists {
+                    "task_exists"
+                } else {
+                    "io"
+                },
+                reason: error.to_string(),
+            })?;
+            let shell = Arc::new(ShellTask {
+                pty: AsyncMutex::new(None),
+                capture: Mutex::default(),
+                active_command: Mutex::new(None),
+                children: Mutex::new(Vec::new()),
+                kill: CancellationToken::new(),
+                path,
+                edition: runtime.edition,
+            });
+            let record = TaskRecord::new(id.to_owned(), TaskKind::Shell(shell.clone()));
+            commands.insert(id.to_owned(), record.clone());
+            (shell, record, file)
+        };
+        let mut pty = match platform.spawn_pty(spec, size) {
+            Ok(pty) => pty,
+            Err(error) => {
+                let _ = std::fs::remove_file(&shell.path);
+                platform.commands.lock().unwrap().remove(id);
+                return Err(ProcessSpecError {
+                    code: "failed",
+                    reason: error.to_string(),
+                });
+            }
+        };
+        pty.hold(temporary);
+        let mut reader = pty.take_reader();
+        *shell.pty.lock().await = Some(pty);
+        record.start();
+        let jobs = platform.commands.clone();
+        let shell_record = record.clone();
+        let pump = Arc::downgrade(&shell);
+        let (drained, reader_finished) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let mut bytes = [0; 4096];
+            let mut filter = OutputFilter::new();
+            let mut written = 0usize;
+            let mut splitter = LineSplitter::default();
+            while let Ok(n) = reader.read(&mut bytes) {
+                if n == 0 {
+                    break;
                 }
-            };
-            pty.hold(temporary);
-            let mut reader = pty.take_reader();
-            *shell.pty.lock().await = Some(pty);
-            record.start();
-            let jobs = self.commands.clone();
-            let shell_record = record.clone();
-            let pump = Arc::downgrade(&shell);
-            let (drained, reader_finished) = tokio::sync::oneshot::channel();
-            std::thread::spawn(move || {
-                let mut bytes = [0; 4096];
-                let mut filter = OutputFilter::new();
-                let mut written = 0usize;
-                let mut splitter = LineSplitter::default();
-                while let Ok(n) = reader.read(&mut bytes) {
-                    if n == 0 {
-                        break;
-                    }
-                    let Some(pump) = pump.upgrade() else {
-                        break;
-                    };
-                    let (raw, chunk) = filter.push(&bytes[..n]);
-                    for line in splitter.push(&raw) {
-                        classify_line(&line, &pump, &jobs);
-                    }
-                    let mut capture = pump.capture.lock().unwrap();
-                    if shell_record.is_terminal() {
-                        break;
-                    }
-                    capture.total += chunk.len() as u64;
-                    capture.text.push_str(&chunk);
-                    if capture.text.len() > RETAINED {
-                        let dropped =
-                            capture.text.len() - tail_bytes(&capture.text, RETAINED).len();
-                        capture.text.drain(..dropped);
-                    }
-                    let room = (crate::host_platform::output::OUTPUT_FILE_BYTE_LIMIT as usize)
-                        .saturating_sub(written);
-                    if room > 0 {
-                        let take = chunk.len().min(room);
-                        if file.write_all(&chunk.as_bytes()[..take]).is_ok() {
-                            written += take;
-                        }
-                    }
-                    drop(capture);
-                }
-                let (raw_tail, tail) = filter.finish();
-                if !raw_tail.is_empty() {
-                    for line in splitter.push(&raw_tail) {
-                        if let Some(pump) = pump.upgrade() {
-                            classify_line(&line, &pump, &jobs);
-                        }
-                    }
-                }
-                if !tail.is_empty()
-                    && let Some(pump) = pump.upgrade()
-                {
-                    let mut capture = pump.capture.lock().unwrap();
-                    capture.total += tail.len() as u64;
-                    capture.text.push_str(&tail);
-                    if capture.text.len() > RETAINED {
-                        let dropped =
-                            capture.text.len() - tail_bytes(&capture.text, RETAINED).len();
-                        capture.text.drain(..dropped);
-                    }
-                    let room = (crate::host_platform::output::OUTPUT_FILE_BYTE_LIMIT as usize)
-                        .saturating_sub(written);
-                    if room > 0 {
-                        let take = tail.len().min(room);
-                        let _ = file.write_all(&tail.as_bytes()[..take]);
-                    }
-                    drop(capture);
-                }
-                if let Some(pump) = pump.upgrade()
-                    && let Some(line) = splitter.finish()
-                {
+                let Some(pump) = pump.upgrade() else {
+                    break;
+                };
+                let (raw, chunk) = filter.push(&bytes[..n]);
+                for line in splitter.push(&raw) {
                     classify_line(&line, &pump, &jobs);
                 }
-                let _ = drained.send(());
-            });
-            let worker = shell.clone();
-            let worker_record = record.clone();
-            let shutdown = self.command_shutdown.clone();
-            self.command_workers.spawn(async move {
-                let mut poll = tokio::time::interval(Duration::from_millis(100));
-                let (exit, status, error) = loop {
-                    let stop = tokio::select! {
-                        biased;
-                        _=poll.tick()=>None,
-                        _=worker.kill.cancelled()=>Some("cancelled"),
-                        _=shutdown.cancelled()=>Some("unloaded"),
-                    };
-                    let mut guard = worker.pty.lock().await;
-                    let tree = guard.as_mut().expect("shell worker owns the process");
-                    if let Some(status) = stop {
-                        match tree.terminate().await {
-                            Ok(()) => break (None, status, None),
-                            Err(e) => break (None, "failed", Some(e.to_string())),
-                        }
-                    }
-                    match tree.try_wait() {
-                        Ok(Some(exit)) => {
-                            let status = if exit.signal().is_some() {
-                                "signaled"
-                            } else {
-                                "exited"
-                            };
-                            break (Some(exit), status, None);
-                        }
-                        Ok(None) => {}
-                        Err(e) => {
-                            let _ = tree.terminate().await;
-                            break (None, "failed", Some(e.to_string()));
-                        }
-                    }
-                };
-                worker.pty.lock().await.take();
-                let _ = tokio::time::timeout(
-                    crate::host_platform::output::EXIT_STDIO_GRACE,
-                    reader_finished,
-                )
-                .await;
-                // A job outlives its shell only until it is released: confirm
-                // that before the shell's terminal sweeps it to its own.
-                for child in worker.children_list() {
-                    if child.is_terminal() {
-                        continue;
-                    }
-                    let pid = match &child.kind {
-                        TaskKind::Job(job) => *job.pid.borrow(),
-                        _ => None,
-                    };
-                    if let Some(pid) = pid {
-                        let _ = kill_job(pid, job_tree(pid)).await;
+                let mut capture = pump.capture.lock().unwrap();
+                if shell_record.is_terminal() {
+                    break;
+                }
+                capture.total += chunk.len() as u64;
+                capture.text.push_str(&chunk);
+                if capture.text.len() > RETAINED {
+                    let dropped = capture.text.len() - tail_bytes(&capture.text, RETAINED).len();
+                    capture.text.drain(..dropped);
+                }
+                let room = (crate::host_platform::output::OUTPUT_FILE_BYTE_LIMIT as usize)
+                    .saturating_sub(written);
+                if room > 0 {
+                    let take = chunk.len().min(room);
+                    if file.write_all(&chunk.as_bytes()[..take]).is_ok() {
+                        written += take;
                     }
                 }
-                let terminal =
-                    shell_terminal(&worker_record, worker.output_record(), exit, status, error);
-                worker_record.finish(terminal);
-            });
-            Ok((shell, runtime))
-        }
+                drop(capture);
+            }
+            let (raw_tail, tail) = filter.finish();
+            if !raw_tail.is_empty() {
+                for line in splitter.push(&raw_tail) {
+                    if let Some(pump) = pump.upgrade() {
+                        classify_line(&line, &pump, &jobs);
+                    }
+                }
+            }
+            if !tail.is_empty()
+                && let Some(pump) = pump.upgrade()
+            {
+                let mut capture = pump.capture.lock().unwrap();
+                capture.total += tail.len() as u64;
+                capture.text.push_str(&tail);
+                if capture.text.len() > RETAINED {
+                    let dropped = capture.text.len() - tail_bytes(&capture.text, RETAINED).len();
+                    capture.text.drain(..dropped);
+                }
+                let room = (crate::host_platform::output::OUTPUT_FILE_BYTE_LIMIT as usize)
+                    .saturating_sub(written);
+                if room > 0 {
+                    let take = tail.len().min(room);
+                    let _ = file.write_all(&tail.as_bytes()[..take]);
+                }
+                drop(capture);
+            }
+            if let Some(pump) = pump.upgrade()
+                && let Some(line) = splitter.finish()
+            {
+                classify_line(&line, &pump, &jobs);
+            }
+            let _ = drained.send(());
+        });
+        let worker = shell.clone();
+        let worker_record = record.clone();
+        let shutdown = platform.command_shutdown.clone();
+        platform.command_workers.spawn(async move {
+            let mut poll = tokio::time::interval(Duration::from_millis(100));
+            let (exit, status, error) = loop {
+                let stop = tokio::select! {
+                    biased;
+                    _=poll.tick()=>None,
+                    _=worker.kill.cancelled()=>Some("cancelled"),
+                    _=shutdown.cancelled()=>Some("unloaded"),
+                };
+                let mut guard = worker.pty.lock().await;
+                let tree = guard.as_mut().expect("shell worker owns the process");
+                if let Some(status) = stop {
+                    match tree.terminate().await {
+                        Ok(()) => break (None, status, None),
+                        Err(e) => break (None, "failed", Some(e.to_string())),
+                    }
+                }
+                match tree.try_wait() {
+                    Ok(Some(exit)) => {
+                        let status = if exit.signal().is_some() {
+                            "signaled"
+                        } else {
+                            "exited"
+                        };
+                        break (Some(exit), status, None);
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        let _ = tree.terminate().await;
+                        break (None, "failed", Some(e.to_string()));
+                    }
+                }
+            };
+            worker.pty.lock().await.take();
+            let _ = tokio::time::timeout(
+                crate::host_platform::output::EXIT_STDIO_GRACE,
+                reader_finished,
+            )
+            .await;
+            // A job outlives its shell only until it is released: confirm
+            // that before the shell's terminal sweeps it to its own.
+            for child in worker.children_list() {
+                if child.is_terminal() {
+                    continue;
+                }
+                let pid = match &child.kind {
+                    TaskKind::Job(job) => *job.pid.borrow(),
+                    _ => None,
+                };
+                if let Some(pid) = pid {
+                    let _ = kill_job(pid, job_tree(pid)).await;
+                }
+            }
+            let terminal =
+                shell_terminal(&worker_record, worker.output_record(), exit, status, error);
+            worker_record.finish(terminal);
+        });
+        Ok((shell, runtime))
     }
 
     impl ShellTask {

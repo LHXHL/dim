@@ -37,7 +37,7 @@ fn builder(model: Arc<dyn ModelDriver>, tools: Arc<dyn ToolDriver>) -> AgentBuil
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
         .process_value(Arc::new(ModelHost(model)))
-        .session_value(Arc::new(ToolHost(tools)))
+        .session_value(Arc::new(ToolHost::new(tools)))
         .session_value(Arc::new(
             dim_agent_capabilities::history::HistoryRenderer::default(),
         ))
@@ -620,7 +620,7 @@ async fn run_announcing_failure(
     };
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(
             dim_agent_capabilities::history::HistoryRenderer::default(),
         ))
@@ -825,7 +825,7 @@ async fn a_continuation_spends_the_rest_of_the_failed_request_chain() {
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(
             dim_agent_capabilities::history::HistoryRenderer::default(),
         ))
@@ -893,7 +893,7 @@ async fn a_compaction_step_before_the_continuation_keeps_its_chain() {
     let release = Arc::new(Notify::new());
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(
             dim_agent_capabilities::history::HistoryRenderer::default(),
         ))
@@ -1953,7 +1953,7 @@ async fn recovery_agent_with(
     };
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(
             dim_agent_capabilities::history::HistoryRenderer::default(),
         ))
@@ -2220,7 +2220,7 @@ async fn process_model_recovery_respects_output_cleanup_and_cancellation() {
             };
             let mut builder = AgentBuilder::new(AgentConfig::default());
             builder
-                .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+                .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
                 .session_value(Arc::new(
                     dim_agent_capabilities::history::HistoryRenderer::default(),
                 ))
@@ -2324,7 +2324,7 @@ async fn transient_retries_are_bounded_and_stop_after_irreversible_output() {
             };
             let mut builder = AgentBuilder::new(AgentConfig::default());
             builder
-                .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+                .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
                 .session_value(Arc::new(
                     dim_agent_capabilities::history::HistoryRenderer::default(),
                 ))
@@ -2447,7 +2447,7 @@ async fn waiting_to_retry_obeys_stop_steer_and_provider_reload() {
             };
             let mut builder = AgentBuilder::new(AgentConfig::default());
             builder
-                .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+                .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
                 .session_value(Arc::new(
                     dim_agent_capabilities::history::HistoryRenderer::default(),
                 ))
@@ -4836,7 +4836,7 @@ async fn a_gemini_request_does_not_charge_a_gif_against_the_encoded_image_budget
     let requests = Arc::new(Mutex::new(Vec::new()));
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(
             dim_agent_capabilities::history::HistoryRenderer::default(),
         ))
@@ -4974,7 +4974,7 @@ async fn a_native_xai_request_turns_an_unsupported_image_into_its_reference() {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let mut builder = AgentBuilder::new(AgentConfig::default());
         builder
-            .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+            .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
             .session_value(Arc::new(
                 dim_agent_capabilities::history::HistoryRenderer::default(),
             ))
@@ -5118,7 +5118,7 @@ async fn a_compatible_xai_request_turns_an_unsupported_image_into_its_reference(
     let requests = Arc::new(Mutex::new(Vec::new()));
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(
             dim_agent_capabilities::history::HistoryRenderer::default(),
         ))
@@ -6035,11 +6035,13 @@ impl ResolveModelConnection for NoConnection {
 async fn tool_result_estimates(with_image: bool) -> Vec<f64> {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
-        .session_value(Arc::new(ToolHost(Arc::new(Screenshot(if with_image {
-            vec![image("image/png", Some(TOOL_IMAGE), None)]
-        } else {
-            vec![]
-        })))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(Screenshot(
+            if with_image {
+                vec![image("image/png", Some(TOOL_IMAGE), None)]
+            } else {
+                vec![]
+            },
+        )))))
         .session_value(Arc::new(
             dim_agent_capabilities::history::HistoryRenderer::default(),
         ))
