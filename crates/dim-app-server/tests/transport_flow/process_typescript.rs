@@ -2582,7 +2582,7 @@ async fn node_fs_readers_share_pinned_files_and_release_with_the_caller() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_mcp_registration_uses_the_native_content_owner() {
-    use dim_app_server::mcp::{McpService, McpServiceBinding};
+    use dim_app_server::mcp::{McpService, PluginRequest as McpPluginRequest};
     let home = home();
     let mut parts = session_typescript::fixture();
     parts.rows = vec![json!({
@@ -2595,8 +2595,7 @@ async fn node_mcp_registration_uses_the_native_content_owner() {
         files_available(&mut client, "mcpprobe.read", json!({})).await,
         json!({"plugins":[], "refusal":null})
     );
-    assert!(server.service::<McpService>().is_none());
-    let mcp = server.service::<McpServiceBinding>().unwrap();
+    let mcp = server.service::<McpService>().unwrap();
     for method in ["resolved", "server", "catalog", "editable"] {
         assert!(
             rutis_bridge::session::HostDispatch::invoke(
@@ -2609,11 +2608,11 @@ async fn node_mcp_registration_uses_the_native_content_owner() {
     }
     let malformed = rutis_bridge::session::HostDispatch::invoke(
         mcp.as_ref(),
-        "plugins",
+        "refusal",
         rutis_bridge::session::Value::List(vec![json!({"extra":true}).into()]),
     )
     .unwrap_err();
-    assert_eq!(malformed.code(), Some("invalid_request"));
+    assert!(malformed.to_string().contains("plugin"), "{malformed}");
     let document = json!({"mcpServers":{"fixture":{"command":"fixture-command"}}});
     let registered = client
         .rpc(
@@ -2624,7 +2623,7 @@ async fn node_mcp_registration_uses_the_native_content_owner() {
     assert_ok(&registered);
     assert_eq!(
         registered["result"]["plugins"],
-        json!(mcp.plugins(&CancellationToken::new()).await.unwrap())
+        json!(mcp.plugins().await.unwrap())
     );
     let refused = client
         .rpc(
@@ -2639,15 +2638,19 @@ async fn node_mcp_registration_uses_the_native_content_owner() {
     let read = files_available(&mut client, "mcpprobe.read", json!({})).await;
     assert_eq!(
         read,
-        json!({"plugins":[], "refusal":mcp.plugin_refusal("foreign-kit")})
+        json!({"plugins":[], "refusal":mcp.refusal(McpPluginRequest { plugin: "foreign-kit".into() })})
     );
-    assert!(mcp.plugin_refusal("foreign-kit").is_some());
-    mcp.register_plugin(
-        "foreign-kit".into(),
-        home.clone(),
+    assert!(
+        mcp.refusal(McpPluginRequest {
+            plugin: "foreign-kit".into()
+        })
+        .is_some()
+    );
+    mcp.register(dim_app_server::mcp::RegisterPlugin {
+        plugin: "foreign-kit".into(),
+        dir: home.to_string_lossy().into_owned(),
         document,
-        &CancellationToken::new(),
-    )
+    })
     .await
     .unwrap();
     assert_eq!(
@@ -2660,17 +2663,12 @@ async fn node_mcp_registration_uses_the_native_content_owner() {
         json!({"plugins":["foreign-kit"], "refusal":null})
     );
     assert!(matches!(
-        mcp.plugins(&CancellationToken::new()).await,
+        mcp.plugins().await,
         Err(dim_app_server::mcp::McpError::Closed)
     ));
-    let mcp = server.service::<McpServiceBinding>().unwrap();
+    let mcp = server.service::<McpService>().unwrap();
     assert_ok(&client.rpc("mcpprobe.withdraw", json!({})).await);
-    assert!(
-        mcp.plugins(&CancellationToken::new())
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(mcp.plugins().await.unwrap().is_empty());
     drop(client);
     server.shutdown();
     server.join().await.unwrap();

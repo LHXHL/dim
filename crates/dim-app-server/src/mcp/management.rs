@@ -5,7 +5,7 @@ use super::config::{
 };
 use super::discovery::{self, StoreId};
 use super::import::{self, ImportResolution};
-use super::{McpChange, McpError, McpService, McpSource};
+use super::{McpChange, McpError, McpOperations, McpSource};
 use crate::{
     methods::{ManagementMethods, SelectionScope},
     protocol::{canonical_cwd, optional_non_null},
@@ -661,7 +661,7 @@ fn writable_scope(scope: WritableScope, project: Option<usize>) -> Result<Settin
 pub(super) fn provide(
     ctx: &Ctx,
     methods: &ManagementMethods,
-    directory: Arc<McpService>,
+    directory: Arc<McpOperations>,
     settings: Arc<SettingsService>,
     auth: Arc<McpAuth>,
 ) -> Result<(), Error> {

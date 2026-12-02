@@ -3,7 +3,7 @@ use dim_agent_runtime::Names;
 use dim_agent_runtime::wait_active;
 use dim_app_server::{
     mcp::{
-        McpChange, McpError, McpPlugin, McpService, McpSource,
+        McpChange, McpError, McpOperations, McpPlugin, McpService, McpSource,
         config::{
             McpPluginServers, McpProjectEnablement, McpSecrets, McpServerSettings, McpSettings,
             RemoteTransport,
@@ -28,10 +28,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::mcp_host;
 
-type Services = (Arc<McpService>, Arc<SettingsService>, Arc<FileStorage>);
+type Services = (Arc<McpOperations>, Arc<SettingsService>, Arc<FileStorage>);
 struct Capture {
     services: Arc<OnceLock<Services>>,
-    mcp: Key<McpService>,
+    mcp: Key<McpOperations>,
     settings: Key<SettingsService>,
     files: Key<FileStorage>,
 }
@@ -39,7 +39,7 @@ impl Capture {
     fn new(names: &Names<'_>, services: Arc<OnceLock<Services>>) -> rutis::Result<Self> {
         Ok(Self {
             services,
-            mcp: dim_app_server::mcp::owner_key(),
+            mcp: dim_app_server::mcp::management_key(),
             settings: names.key()?,
             files: names.key()?,
         })
@@ -618,7 +618,7 @@ async fn settled_at(
 }
 
 async fn set_project(
-    mcp: &McpService,
+    mcp: &McpOperations,
     root: usize,
     enabled: bool,
     cancel: &CancellationToken,
@@ -925,7 +925,7 @@ async fn framework_precancellation_closes_admission_before_dependent_cleanup_fin
         release: Arc<tokio::sync::Notify>,
     }
     impl Plugin for SlowConsumer {
-        type Deps = Arc<dim_app_server::mcp::McpServiceBinding>;
+        type Deps = Arc<dim_app_server::mcp::McpService>;
         fn name(&self) -> &str {
             "SlowMcpConsumer"
         }

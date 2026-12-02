@@ -12,7 +12,7 @@ use dim_agent_runtime::wait_active;
 use dim_agent_types::{ContentBlock, ToolContent};
 use dim_app_server::{
     mcp::{
-        McpChange, McpError, McpPlugin, McpService,
+        McpChange, McpError, McpOperations, McpPlugin, McpService,
         config::McpServerSettings,
         server::{McpServerError, McpServerState},
     },
@@ -48,8 +48,8 @@ async fn settled<T>(what: &str, fact: impl Future<Output = T>) -> T {
 }
 
 struct Capture {
-    service: Arc<OnceLock<Arc<McpService>>>,
-    mcp: Key<McpService>,
+    service: Arc<OnceLock<Arc<McpOperations>>>,
+    mcp: Key<McpOperations>,
 }
 impl DynPlugin for Capture {
     fn name(&self) -> &str {
@@ -127,7 +127,7 @@ impl Fixture {
             root.plugin(McpPlugin::new(&names, 0).unwrap()),
             root.plugin(Capture {
                 service: capture.clone(),
-                mcp: dim_app_server::mcp::owner_key(),
+                mcp: dim_app_server::mcp::management_key(),
             }),
         ];
         wait_active(&root, &views, FLOW_GUARD, &CancellationToken::new())

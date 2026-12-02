@@ -1388,13 +1388,16 @@ Failures retain the existing MCP management application code and message, includ
 `mcp_unavailable`; worker failures retain their existing sanitized message. This data face adds
 no management authorization or client RPC entry. Secret overlays, resolved server configuration,
 credential state, connection handles and application watches are not operations of this face.
+`mcpSession` offers `state`, `refresh`, `widget` and `call`; a Rust caller that needs to follow a
+change reads `state`, and the Session keeps no Rust-only watch on its public face.
 MCP's Session parts reach those internal resources through their declared owner-private binding.
 
-Rust parts resolve `McpServiceBinding` under `mcpService`. Its only owner operations are the
-four above, and it has no dereference or owner accessor. The native key and dispatcher hold the
-same binding, which directly calls the existing owner. The exported `McpService` owner type
-remains available for MCP's own embedding code at its private key; the public name does not
-provide that raw type. PluginManager depends on the public binding.
+`McpService` is the owner type and carries the `#[rutis::service]` block: the four operations
+above and nothing else, with no forwarding binding type and no hand-written dispatch. Its other
+operations — catalog, entries, overlays, connection generations, imports, auth and diagnostics —
+are reached through `McpOperations` at the private key `dim/mcp/management`, which MCP's Session
+parts, the `mcp.*` management methods and embedding hosts read. PluginManager depends on the
+public face.
 
 Native and wire operations use the same owner state, admission gate, task set and publication
 coordinator. Native callers retain the existing explicit cancellation-token checks. The wire

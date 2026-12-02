@@ -412,16 +412,6 @@
     },
     {
       "kind": "host-dispatch",
-      "file": "crates/dim-app-server/src/mcp/face.rs",
-      "item": "McpService"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-app-server/src/mcp/session.rs",
-      "item": "McpSession::subscribe"
-    },
-    {
-      "kind": "host-dispatch",
       "file": "crates/dim-app-server/src/plugin_files.rs",
       "item": "PluginFiles"
     },

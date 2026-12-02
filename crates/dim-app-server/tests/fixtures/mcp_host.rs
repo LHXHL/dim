@@ -1,6 +1,8 @@
 use dim_agent_runtime::Modules;
 use dim_agent_runtime::wait_active;
-use dim_app_server::mcp::{McpConnection, McpOwner, McpPublication, McpService, Result};
+use dim_app_server::mcp::{
+    McpConnection, McpOperations, McpOwner, McpPublication, McpService, Result,
+};
 use rutis::Ctx;
 use rutis_loader::{Layer, Loader, LoaderPlugin, Patch};
 use serde_json::json;
@@ -9,13 +11,13 @@ use tokio_util::sync::CancellationToken;
 
 #[derive(Clone)]
 pub struct Directory {
-    service: std::sync::Arc<McpService>,
+    service: std::sync::Arc<McpOperations>,
     owner: McpOwner,
 }
 impl Directory {
     pub fn new(service: std::sync::Arc<McpService>, root: &Ctx, loader: Loader) -> Self {
         Self {
-            service,
+            service: std::sync::Arc::new(McpOperations::new(service)),
             owner: McpOwner::new(root.clone(), loader),
         }
     }
@@ -31,7 +33,7 @@ impl Directory {
     }
 }
 impl std::ops::Deref for Directory {
-    type Target = std::sync::Arc<McpService>;
+    type Target = std::sync::Arc<McpOperations>;
     fn deref(&self) -> &Self::Target {
         &self.service
     }

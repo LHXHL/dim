@@ -1,6 +1,6 @@
 //! Session visibility and versioned MCP contributions. No registry or prompt ownership.
 use super::{
-    McpConnection, McpError, McpServerEntry, McpService,
+    McpConnection, McpError, McpServerEntry,
     server::{APP_MEDIA_TYPE, McpServerError, McpServerState, McpTool, ToolScope, ViewFailure},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -230,11 +230,6 @@ impl McpSession {
     pub fn state(&self) -> McpSessionState {
         self.state.get()
     }
-    /// The state watch Rust callers read beside the face's snapshot.
-    #[service(skip)]
-    pub fn subscribe(&self) -> watch::Receiver<McpSessionState> {
-        self.state.subscribe()
-    }
     /// Requests rediscovery, including external file edits and failed connections.
     /// Completion is reflected in state and B's ToolSourcesView, not this return.
     pub fn refresh(&self) -> Result<(), McpError> {
@@ -438,7 +433,7 @@ pub struct McpSessionPlugin {
     identity: Key<dim_agent_runtime::SessionScope>,
     session: InstanceId,
     mcp: Key<McpSession>,
-    directory: Key<McpService>,
+    directory: Key<super::McpOperations>,
     config: Key<SessionScope>,
     loader: Key<SessionLoader>,
     lifecycle: Key<SessionLifecycle>,
@@ -451,7 +446,7 @@ impl McpSessionPlugin {
             identity: names.key()?,
             session: names.instance(SESSION_GROUP)?,
             mcp: names.key()?,
-            directory: super::owner_key(),
+            directory: super::management_key(),
             config: names.key()?,
             loader: names.key()?,
             lifecycle: names.key()?,
@@ -487,9 +482,9 @@ impl DynPlugin for McpSessionPlugin {
             let loader = ctx.require_at(&self.loader)?;
             let session = ctx.require_at(&self.lifecycle)?;
             let tools = ctx.require_at(&self.tools)?;
-            let project = directory.settings.project_root(Path::new(&config.cwd));
+            let project = directory.project_root(Path::new(&config.cwd));
             let settings = super::config::settings_changes(ctx)?;
-            let applied = directory.publication.applied();
+            let applied = directory.applied();
             let stopped = ctx.cancellation_token();
             let owner = Arc::new(McpSession {
                 files: ctx.get_at(&self.files),
@@ -512,7 +507,7 @@ impl DynPlugin for McpSessionPlugin {
             let tasks = TaskTracker::new();
             let cleanup = owner.clone();
             let drain = tasks.clone();
-            let publication = directory.publication.clone();
+            let publication = directory.clone();
             ctx.effect(move || async move {
                 drain.close();
                 drain.wait().await;
@@ -582,7 +577,7 @@ impl Lease {
 /// Publishes the entry as `Connecting` and runs one discovery for it with
 /// `cancel` and `lease`.
 fn start_discovery(
-    directory: &Arc<McpService>,
+    directory: &Arc<super::McpOperations>,
     owner: &Arc<McpSession>,
     project: Option<usize>,
     id: &str,
@@ -606,7 +601,7 @@ fn start_discovery(
 }
 
 async fn reconcile(
-    directory: Arc<McpService>,
+    directory: Arc<super::McpOperations>,
     owner: Arc<McpSession>,
     project: Option<usize>,
     session: &SessionLifecycle,
@@ -703,7 +698,7 @@ async fn reconcile(
 }
 
 async fn discover(
-    directory: Arc<McpService>,
+    directory: Arc<super::McpOperations>,
     owner: Arc<McpSession>,
     project: Option<usize>,
     id: String,

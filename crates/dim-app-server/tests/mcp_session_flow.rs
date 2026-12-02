@@ -21,8 +21,8 @@ use dim_agent_runtime::{testing::MinimalHost, *};
 use dim_agent_types::*;
 use dim_app_server::{
     mcp::{
-        self, McpAppError, McpChange, McpPlugin, McpPublication, McpService, McpSession, McpSource,
-        McpSourceState,
+        self, McpAppError, McpChange, McpOperations, McpPlugin, McpPublication, McpService,
+        McpSession, McpSessionState, McpSource, McpSourceState,
     },
     settings::{SettingsPlugin, SettingsScope, SettingsService},
 };
@@ -496,7 +496,7 @@ struct Env {
     home: PathBuf,
     agent: MinimalHost,
     model: Arc<Model>,
-    directory: Arc<McpService>,
+    directory: Arc<McpOperations>,
     remote: Arc<Remote>,
     url: String,
     stop: CancellationToken,
@@ -681,7 +681,7 @@ impl Env {
         .await
         .unwrap();
         authorize_project(&agent, &home).await;
-        let directory = agent.root().get_at(&mcp::owner_key()).unwrap();
+        let directory = agent.root().get_at(&mcp::management_key()).unwrap();
         Self {
             home,
             agent,
@@ -784,17 +784,27 @@ impl DynPlugin for FailAfterMcp {
 fn configuration(url: &str, generation: &str) -> Value {
     json!({"type":"http","url":url,"headers":{"X-Generation":generation}})
 }
+/// Waits until the `docs` source reports `done`, reading the Session's
+/// published state; the face has no watch to subscribe to.
+async fn until(session: &Session, mut done: impl FnMut(&McpSessionState) -> bool) {
+    let mcp = session.session_service::<McpSession>().unwrap();
+    tokio::time::timeout(FLOW_GUARD, async {
+        while !done(&mcp.state()) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
 async fn ready(session: &Session) -> String {
     let mcp = session.session_service::<McpSession>().unwrap();
-    let mut changed = mcp.subscribe();
     let version = tokio::time::timeout(FLOW_GUARD, async {
         loop {
-            if let Some(McpSourceState::Ready { version }) =
-                changed.borrow_and_update().servers.get("docs")
-            {
+            if let Some(McpSourceState::Ready { version }) = mcp.state().servers.get("docs") {
                 return version.clone();
             }
-            changed.changed().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
     .await
@@ -853,15 +863,12 @@ async fn results(session: &Session) -> Vec<String> {
 /// The failure message the Session reports for the `docs` source.
 async fn failure(session: &Session) -> String {
     let mcp = session.session_service::<McpSession>().unwrap();
-    let mut changed = mcp.subscribe();
     tokio::time::timeout(FLOW_GUARD, async {
         loop {
-            if let Some(McpSourceState::Failed { message }) =
-                changed.borrow_and_update().servers.get("docs")
-            {
+            if let Some(McpSourceState::Failed { message }) = mcp.state().servers.get("docs") {
                 return message.clone();
             }
-            changed.changed().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
     .await
@@ -871,15 +878,13 @@ async fn failure(session: &Session) -> String {
 /// The reason the Session reports for a closed `docs` transport.
 async fn disconnected(session: &Session) -> String {
     let mcp = session.session_service::<McpSession>().unwrap();
-    let mut changed = mcp.subscribe();
     tokio::time::timeout(FLOW_GUARD, async {
         loop {
-            if let Some(McpSourceState::Disconnected { message }) =
-                changed.borrow_and_update().servers.get("docs")
+            if let Some(McpSourceState::Disconnected { message }) = mcp.state().servers.get("docs")
             {
                 return message.clone();
             }
-            changed.changed().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
     .await
@@ -1242,10 +1247,10 @@ async fn an_unhinted_mcp_tool_orders_its_calls_beside_the_hinted_ones() {
 }
 
 async fn state(session: &Session, expected: McpSourceState) {
-    let mut state = session.session_service::<McpSession>().unwrap().subscribe();
+    let mcp = session.session_service::<McpSession>().unwrap();
     tokio::time::timeout(FLOW_GUARD, async {
-        while state.borrow_and_update().servers.get("docs") != Some(&expected) {
-            state.changed().await.unwrap();
+        while mcp.state().servers.get("docs") != Some(&expected) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
     .await
@@ -1289,16 +1294,10 @@ async fn project_discovery_does_not_connect_until_the_user_enables_it() {
         McpChange::Put(serde_json::from_value(configuration(&env.url, "edited")).unwrap()),
     )
     .await;
-    let mcp = session.session_service::<McpSession>().unwrap();
-    let mut state = mcp.subscribe();
-    tokio::time::timeout(FLOW_GUARD, async {
-        loop {
-            if matches!(state.borrow_and_update().servers.get("docs"), Some(McpSourceState::Ready { version }) if version != &enabled) { break; }
-            state.changed().await.unwrap();
-        }
+    until(&session, |state| {
+        matches!(state.servers.get("docs"), Some(McpSourceState::Ready { version }) if version != &enabled)
     })
-    .await
-    .unwrap();
+    .await;
     assert_eq!(env.remote.initializes.load(Ordering::SeqCst), 2);
     env.close().await;
 }
@@ -1675,14 +1674,10 @@ async fn bound_model_request_keeps_old_connection_while_next_request_uses_replac
         McpChange::Put(serde_json::from_value(configuration(&env.url, "two")).unwrap()),
     )
     .await;
-    let mcp = session.session_service::<McpSession>().unwrap();
-    let mut state = mcp.subscribe();
-    tokio::time::timeout(FLOW_GUARD, async {
-        loop {
-            if matches!(state.borrow_and_update().servers.get("docs"), Some(McpSourceState::Ready { version }) if version != &v1) { break; }
-            state.changed().await.unwrap();
-        }
-    }).await.unwrap();
+    until(&session, |state| {
+        matches!(state.servers.get("docs"), Some(McpSourceState::Ready { version }) if version != &v1)
+    })
+    .await;
     ready(&session).await;
     assert_eq!(
         env.remote.deletes.load(Ordering::SeqCst),
@@ -3109,7 +3104,6 @@ async fn an_expired_session_is_a_new_generation_with_a_new_tool_list() {
     let session = env.session(true, PermissionPreset::FullAccess).await;
     let before = ready(&session).await;
     let mcp = session.session_service::<McpSession>().unwrap();
-    let mut changed = mcp.subscribe();
     env.remote.session_check.store(true, Ordering::SeqCst);
     env.remote.grown.store(true, Ordering::SeqCst);
     env.remote.expire_once.store(true, Ordering::SeqCst);
@@ -3124,13 +3118,12 @@ async fn an_expired_session_is_a_new_generation_with_a_new_tool_list() {
     assert!(results(&session).await.last().unwrap().contains("one:8"));
     let after = tokio::time::timeout(FLOW_GUARD, async {
         loop {
-            if let Some(McpSourceState::Ready { version }) =
-                changed.borrow_and_update().servers.get("docs")
+            if let Some(McpSourceState::Ready { version }) = mcp.state().servers.get("docs")
                 && version != &before
             {
                 return version.clone();
             }
-            changed.changed().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
     .await
@@ -3518,15 +3511,12 @@ async fn an_unset_reference_keeps_its_text_and_the_catalog_names_it() {
 
     let session = env.session(false, PermissionPreset::FullAccess).await;
     let mcp = session.session_service::<McpSession>().unwrap();
-    let mut changed = mcp.subscribe();
     tokio::time::timeout(FLOW_GUARD, async {
         loop {
-            if let Some(McpSourceState::Failed { .. }) =
-                changed.borrow_and_update().servers.get("unset")
-            {
+            if let Some(McpSourceState::Failed { .. }) = mcp.state().servers.get("unset") {
                 return;
             }
-            changed.changed().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
     .await
@@ -3937,17 +3927,16 @@ async fn a_stdio_entry_starts_a_command_the_toolchain_source_provides() {
     let env = Env::with_stdio_toolchain(bin.clone(), archive.clone()).await;
     let session = env.session(false, PermissionPreset::FullAccess).await;
     let mcp = session.session_service::<McpSession>().unwrap();
-    let mut changed = mcp.subscribe();
     let version = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            match changed.borrow_and_update().servers.get("docs") {
+            match mcp.state().servers.get("docs") {
                 Some(McpSourceState::Ready { version }) => return version.clone(),
                 Some(McpSourceState::Failed { message }) => {
                     panic!("the entry did not start: {message}")
                 }
                 _ => {}
             }
-            changed.changed().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
     .await

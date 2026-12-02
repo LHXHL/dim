@@ -9,7 +9,7 @@ mod record;
 mod tools;
 
 use crate::hooks_settings::HooksService;
-use crate::mcp::{McpError, McpServiceBinding};
+use crate::mcp::{McpError, McpService};
 use crate::methods::ManagementMethods;
 use crate::settings::{
     Settings, SettingsError, SettingsScope, SourceDeclaration, holds_write_only, without_write_only,
@@ -858,7 +858,7 @@ impl PluginOperations {
 pub(crate) struct Owners {
     ctx: Ctx,
     skills: Key<SkillsCatalog>,
-    mcp: Key<McpServiceBinding>,
+    mcp: Key<McpService>,
     hooks: Key<HooksService>,
     ui: Key<UiExtensions>,
     /// Content refusals PluginManager made itself, by plugin id and kind
@@ -988,7 +988,7 @@ impl Owners {
         if kinds.contains(&Kind::Mcp)
             && let Some(mcp) = self.ctx.get_at(&self.mcp)
         {
-            match mcp.plugins(&self.ctx.cancellation_token()).await {
+            match mcp.plugins().await {
                 Ok(plugins) => held.extend(plugins),
                 Err(error) => tracing::warn!(%error, "MCP plugin documents unreadable"),
             }
@@ -1090,13 +1090,22 @@ impl Owners {
                         }
                     }
                     Err(error) => {
-                        let _ = mcp.withdraw_plugin(plugin.into(), &cancel).await;
+                        let _ = mcp
+                            .withdraw(crate::mcp::PluginRequest {
+                                plugin: plugin.into(),
+                            })
+                            .await;
                         self.keep_refusal(plugin, Kind::Mcp, &error);
                         outcome.refused.push(refused_content(Kind::Mcp, &error));
                     }
                 },
                 (Some(mcp), None) => {
-                    if let Err(error) = mcp.withdraw_plugin(plugin.into(), &cancel).await {
+                    if let Err(error) = mcp
+                        .withdraw(crate::mcp::PluginRequest {
+                            plugin: plugin.into(),
+                        })
+                        .await
+                    {
                         tracing::warn!(%plugin, %error, "MCP withdrawal refused");
                     }
                 }
@@ -1173,7 +1182,11 @@ impl Owners {
         }
         if kinds.contains(&Kind::Mcp)
             && let Some(mcp) = self.ctx.get_at(&self.mcp)
-            && let Err(error) = mcp.withdraw_plugin(plugin.into(), &cancel).await
+            && let Err(error) = mcp
+                .withdraw(crate::mcp::PluginRequest {
+                    plugin: plugin.into(),
+                })
+                .await
         {
             tracing::warn!(%plugin, %error, "MCP withdrawal refused");
         }
@@ -1243,7 +1256,9 @@ impl Owners {
             match own {
                 Some((detail, reason)) => found.push((Kind::Mcp, detail, Some(reason))),
                 None => {
-                    if let Some((error, reason)) = mcp.plugin_refusal(plugin) {
+                    if let Some((error, reason)) = mcp.refusal(crate::mcp::PluginRequest {
+                        plugin: plugin.into(),
+                    }) {
                         found.push((Kind::Mcp, error, reason));
                     }
                 }
@@ -2540,7 +2555,7 @@ pub(crate) struct PluginManagerPlugin {
     methods: Key<ManagementMethods>,
     parts: Key<PartRegistry>,
     skills: Key<SkillsCatalog>,
-    mcp: Key<McpServiceBinding>,
+    mcp: Key<McpService>,
     hooks: Key<HooksService>,
     ui: Key<UiExtensions>,
     runtimes: Key<crate::runtime_manager::RuntimeService>,
