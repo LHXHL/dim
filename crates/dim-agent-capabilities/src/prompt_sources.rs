@@ -894,11 +894,7 @@ impl DynPlugin for PromptSourcesPlugin {
             for name in SOURCES {
                 prompt_sources.register(ctx, name.to_owned(), source_callback(sources.clone()))?;
             }
-            ctx.provide_at(
-                rutis::host::Key::<PromptSources>::of()
-                    .instance(rutis::host::CtxHost::instance(ctx)),
-                prompt_sources.clone(),
-            )?;
+            // The instance key the exposer serves as `promptSources`.
             ctx.provide_at(self.sources.clone(), prompt_sources)?;
             ctx.provide_at(self.language.clone(), language)?;
             Ok(Effect::Done)
