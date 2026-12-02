@@ -164,8 +164,8 @@ The frontend directory is fixed when the daemon starts (§2.4); a daemon started
 
 For a Scheduler tool call, the transcript summary identifies the recorded action and schedule form. A `loop start` shows one-shot or recurring timing and whether the task is persistent. Preserve the recorded `schedule`, `wakeup` and `loop next` names and results in historical rows. The Scheduled tasks page uses the operator methods. [Scheduler tool contract](plugins/Scheduler.md#a2-tool-loop)
 
-Completed Mermaid fences in assistant Markdown render as non-interactive diagrams.
-An unfinished fence or a diagram that cannot be rendered remains visible as source.
+Completed Mermaid fences in assistant Markdown fit the chat width and follow the workspace theme. The inline diagram offers only an enlarge action; the full-screen view supports zoom, pan and reset, and Escape returns to the chat.
+An unfinished fence or a diagram that cannot be rendered remains visible as source. Diagram SVG stays in the browser's image context in both views.
 
 Command rows prefer the task title when supplied and otherwise show the command.
 Expanded rows separate command and output, each with its own copy action. Output

@@ -1,5 +1,5 @@
 import { Button, Dropdown, Popover } from "@heroui/react"
-import { Archive, ArrowDownUp, ChevronRight, Ellipsis, Folder, GitBranch, GitFork, MessageSquare, Plus, Search, Settings, X } from "lucide-react"
+import { Archive, ArrowDownUp, ChevronRight, Ellipsis, Folder, Plus, Search, Settings, X } from "lucide-react"
 import { useCallback, useId, useRef, useState, type KeyboardEvent } from "react"
 import { sortKey } from "../components/sidebar-sort"
 import { ROOT_BRANCH_ID, type SessionSummary } from "../rpc/protocol"
@@ -188,7 +188,6 @@ function SessionGroup({ workspace, rows, active, filtered, phase, expandedSessio
             <div className="rw-directory-row-main">
               <button className="rw-directory-session" type="button" aria-label={title} aria-description={session.running ? "Running" : undefined}
                 aria-current={active === sessionId && activeBranch === undefined ? "page" : undefined} onClick={() => select(sessionId)}>
-                <MessageSquare className="rw-session-icon" size={14} aria-hidden="true" />
                 <span className="rw-session-copy"><span>{title}</span>{preview && <small>{preview}</small>}</span>
                 {session.running && <span className="rw-live" aria-hidden="true" />}
               </button>
@@ -219,7 +218,6 @@ function SessionGroup({ workspace, rows, active, filtered, phase, expandedSessio
                   <button type="button" className="rw-directory-session rw-directory-member" aria-label={name}
                     aria-current={active === sessionId && activeBranch === line.id ? "page" : undefined}
                     disabled={line.state.kind === "creation-failed"} onClick={() => openBranch(sessionId, line.id)}>
-                    <GitBranch size={14} aria-hidden="true" />
                     <span className="rw-session-copy"><span>{name}</span>{!isRoot && <small>{line.id === directory.defaultBranchId ? "Current conversation" : branchStates[line.state.kind]}</small>}</span>
                     {line.state.kind === "working" && <span className="rw-live" aria-hidden="true" />}
                   </button>
@@ -236,7 +234,6 @@ function SessionGroup({ workspace, rows, active, filtered, phase, expandedSessio
                 return <li key={member.sessionId}>
                   <button type="button" className="rw-directory-session rw-directory-member rw-native-member" aria-current={active === member.sessionId ? "page" : undefined}
                     aria-label={memberTitle} aria-description={member.running ? "Running" : undefined} onClick={() => openMember(member)}>
-                    <GitFork size={14} aria-hidden="true" />
                     <span className="rw-session-copy"><span>{memberTitle}</span>{member.preview && member.preview !== memberTitle && <small>{member.preview}</small>}</span>
                     {member.running && <span className="rw-live" aria-hidden="true" />}
                   </button>

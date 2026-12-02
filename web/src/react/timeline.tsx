@@ -465,7 +465,7 @@ const MermaidDiagram = lazy(() => import("./mermaid-diagram"))
 function MermaidFence({ code, language, isIncomplete }: CustomRendererProps) {
   const source = <CodeBlock code={code} language={language} isIncomplete={isIncomplete} />
   return isIncomplete ? source : <Suspense fallback={source}>
-    <MermaidDiagram code={code} fallback={source} />
+    <MermaidDiagram code={code} />
   </Suspense>
 }
 
