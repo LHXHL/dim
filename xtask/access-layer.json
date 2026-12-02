@@ -493,6 +493,9 @@
   ],
   "removed": [
     "agentConfig",
+    "auxiliaryModel",
+    "modelSelectionHost",
+    "selectableModelsHost",
     "sessionConfig",
     "sessionIdentity",
     "timelineIdentity",
