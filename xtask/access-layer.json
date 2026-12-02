@@ -17,11 +17,6 @@
     },
     {
       "kind": "host-dispatch",
-      "file": "crates/dim-agent-capabilities/src/auxiliary_model.rs",
-      "item": "AuxiliaryModel"
-    },
-    {
-      "kind": "host-dispatch",
       "file": "crates/dim-agent-capabilities/src/execution_settings.rs",
       "item": "ExecutionSettingsHost"
     },
@@ -33,17 +28,7 @@
     {
       "kind": "host-dispatch",
       "file": "crates/dim-agent-capabilities/src/host.rs",
-      "item": "ModelSelectionHost"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-agent-capabilities/src/host.rs",
       "item": "PromptHost"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-agent-capabilities/src/host.rs",
-      "item": "SelectableModelsHost"
     },
     {
       "kind": "rust-only-field",

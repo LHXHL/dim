@@ -8,11 +8,11 @@ use axum::{
 use dim_agent_capabilities::{
     file_storage::FileStoragePlugin,
     host::{
-        AuxiliaryErrorCode, AuxiliaryModel, AuxiliaryRequest, AwsCredentials, BedrockAuth,
+        AuxiliaryErrorCode, AuxiliaryReply, AuxiliaryRequest, AwsCredentials, BedrockAuth,
         HostError, ModalityConnectionHost, ModalityTarget, ModelChunk, ModelConnection, ModelHost,
         ModelPortError, ModelProtocol, ModelStopReason, ProviderConnectionResolver,
-        SelectableModelsHost,
     },
+    provider_service::{ProviderService as ProviderFace, SelectableRequest},
 };
 use dim_agent_runtime::{Names, names::ServiceCatalog};
 use dim_agent_types::{Message, ModelId, ModelRequest, Role};
@@ -355,7 +355,7 @@ async fn a_provider_records_own_identity_headers_win_over_dims() {
     tokio::time::timeout(std::time::Duration::from_secs(30), active(&view))
         .await
         .unwrap();
-    let provider = root.get::<ProviderService>().unwrap();
+    let provider = root.get::<ProviderFace>().unwrap();
     let resolver = root.get::<ProviderConnectionResolver>().unwrap();
     let host = root.get::<ModelHost>().unwrap();
     let cancel = CancellationToken::new();
@@ -513,7 +513,7 @@ async fn provider_network_is_request_local_and_covers_catalogs_and_stream_bodies
         root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
         active(&root.plugin(dim_agent_aimux::AimuxPlugin::default())).await;
         active(&root.plugin(provider_part(ProviderPlugin::new))).await;
-        let provider = root.get::<ProviderService>().unwrap();
+        let provider = root.get::<ProviderFace>().unwrap();
         let resolver = root.get::<ProviderConnectionResolver>().unwrap();
         let host = root.get::<ModelHost>().unwrap();
         let mut config = input(
@@ -895,7 +895,7 @@ async fn external_secrets_are_request_local_and_follow_plugin_lifetime() {
     active(&root.plugin(dim_agent_aimux::AimuxPlugin::default())).await;
     let plain = root.plugin(provider_part(ProviderPlugin::new));
     active(&plain).await;
-    let provider = root.get::<ProviderService>().unwrap();
+    let provider = root.get::<ProviderFace>().unwrap();
     let cancel = CancellationToken::new();
     let mut config = input(EXTERNAL, &base, StaticAuth::Bearer, None, "secrets", 43);
     config.connection.credential = Some(CredentialUpdate::SetRef {
@@ -985,14 +985,14 @@ async fn external_secrets_are_request_local_and_follow_plugin_lifetime() {
             .await
             .is_err()
     );
-    assert!(root.get::<ProviderService>().is_none());
+    assert!(root.get::<ProviderFace>().is_none());
     let (send, mut lookups) = mpsc::channel::<Lookup>(8);
     let secrets = root.plugin(Secrets(send));
     active(&secrets).await;
     tokio::time::timeout(std::time::Duration::from_secs(30), active(&view))
         .await
         .unwrap();
-    let provider = root.get::<ProviderService>().unwrap();
+    let provider = root.get::<ProviderFace>().unwrap();
     let resolver = root.get::<ProviderConnectionResolver>().unwrap();
     let host = root.get::<ModelHost>().unwrap();
     let probe_id = "018ec73f-4d19-7f61-bc79-7130618bb452";
@@ -1192,7 +1192,7 @@ async fn an_undeclared_model_limit_is_refused_until_a_source_declares_it() {
     tokio::time::timeout(std::time::Duration::from_secs(30), active(&view))
         .await
         .unwrap();
-    let provider = root.get::<ProviderService>().unwrap();
+    let provider = root.get::<ProviderFace>().unwrap();
     let cancel = CancellationToken::new();
     const NARROW: &str = "00000000-0000-4000-8000-000000000021";
     let config = input(
@@ -1448,7 +1448,7 @@ impl ServedListing {
         tokio::time::timeout(std::time::Duration::from_secs(30), active(&view))
             .await
             .unwrap();
-        let provider = root.get::<ProviderService>().unwrap();
+        let provider = root.get::<ProviderFace>().unwrap();
         let cancel = CancellationToken::new();
         provider
             .create(
@@ -2214,7 +2214,7 @@ async fn a_declared_output_limit_at_or_above_the_window_adopts_a_derived_allowan
     tokio::time::timeout(std::time::Duration::from_secs(30), active(&view))
         .await
         .unwrap();
-    let provider = root.get::<ProviderService>().unwrap();
+    let provider = root.get::<ProviderFace>().unwrap();
     let cancel = CancellationToken::new();
     const PROVIDER: &str = "00000000-0000-4000-8000-000000000022";
     let created = provider
@@ -2314,8 +2314,8 @@ async fn selectable_models_match_execution_and_hide_unavailable_models() {
     tokio::time::timeout(std::time::Duration::from_secs(30), active(&view))
         .await
         .unwrap();
-    let provider = root.get::<ProviderService>().unwrap();
-    let selectable = root.get::<SelectableModelsHost>().unwrap();
+    let provider = root.get::<ProviderFace>().unwrap();
+    let selectable = root.get::<ProviderFace>().unwrap();
     let cancel = CancellationToken::new();
     let bundled = BundledCatalog::load().unwrap();
     const MINE: &str = "00000000-0000-4000-8000-000000000030";
@@ -2396,7 +2396,7 @@ async fn selectable_models_match_execution_and_hide_unavailable_models() {
     provider.create(route, &cancel).await.unwrap();
 
     let first = selectable
-        .selectable_models(cancel.clone())
+        .selectable(SelectableRequest {})
         .await
         .unwrap()
         .models;
@@ -2589,7 +2589,7 @@ async fn selectable_models_match_execution_and_hide_unavailable_models() {
     // disables the served model and nothing else.
     assert_eq!(enabled_text.disabled_model_ids, ["served"]);
     let second = selectable
-        .selectable_models(cancel.clone())
+        .selectable(SelectableRequest {})
         .await
         .unwrap()
         .models;
@@ -2600,15 +2600,9 @@ async fn selectable_models_match_execution_and_hide_unavailable_models() {
         .collect();
     assert_eq!(second_ids, ["text"]);
     assert_eq!(ids, ["served"], "the earlier reply must not change");
-    let cancelled = CancellationToken::new();
-    cancelled.cancel();
-    assert!(matches!(
-        selectable.selectable_models(cancelled).await,
-        Err(ModelPortError::Cancelled { .. })
-    ));
     root.shutdown().await.unwrap();
     let error = selectable
-        .selectable_models(cancel.clone())
+        .selectable(SelectableRequest {})
         .await
         .err()
         .unwrap();
@@ -2648,8 +2642,8 @@ async fn bundled_chat_unavailability_marks_the_route_without_ruling_out_another_
     tokio::time::timeout(std::time::Duration::from_secs(30), active(&view))
         .await
         .unwrap();
-    let provider = root.get::<ProviderService>().unwrap();
-    let selectable = root.get::<SelectableModelsHost>().unwrap();
+    let provider = root.get::<ProviderFace>().unwrap();
+    let selectable = root.get::<ProviderFace>().unwrap();
     let resolver = root.get::<ProviderConnectionResolver>().unwrap();
     let cancel = CancellationToken::new();
     let bundled = BundledCatalog::load().unwrap();
@@ -2697,7 +2691,7 @@ async fn bundled_chat_unavailability_marks_the_route_without_ruling_out_another_
         ),
     ];
     let listed = selectable
-        .selectable_models(cancel.clone())
+        .selectable(SelectableRequest {})
         .await
         .unwrap()
         .models;
@@ -2815,7 +2809,7 @@ async fn bundled_chat_unavailability_marks_the_route_without_ruling_out_another_
     .to_vec();
     provider.create(dedicated, &cancel).await.unwrap();
     let listed = selectable
-        .selectable_models(cancel.clone())
+        .selectable(SelectableRequest {})
         .await
         .unwrap()
         .models;
@@ -2917,7 +2911,7 @@ async fn bundled_chat_unavailability_marks_the_route_without_ruling_out_another_
         .unwrap();
     assert!(entry.unavailable_reason.is_none());
     let listed = selectable
-        .selectable_models(cancel.clone())
+        .selectable(SelectableRequest {})
         .await
         .unwrap()
         .models;
@@ -3047,8 +3041,8 @@ async fn selectable_modality_models_carry_declared_operations_without_chat_rules
     tokio::time::timeout(std::time::Duration::from_secs(30), active(&view))
         .await
         .unwrap();
-    let provider = root.get::<ProviderService>().unwrap();
-    let selectable = root.get::<SelectableModelsHost>().unwrap();
+    let provider = root.get::<ProviderFace>().unwrap();
+    let selectable = root.get::<ProviderFace>().unwrap();
     let cancel = CancellationToken::new();
     const MINE: &str = "00000000-0000-4000-8000-000000000040";
     const OFF: &str = "00000000-0000-4000-8000-000000000041";
@@ -3144,10 +3138,10 @@ async fn selectable_modality_models_carry_declared_operations_without_chat_rules
     .unwrap();
 
     let modality = selectable
-        .selectable_for_modality(cancel.clone())
+        .selectable(SelectableRequest {})
         .await
         .unwrap()
-        .models;
+        .modality;
     let listed: Vec<(String, Vec<String>)> = modality
         .iter()
         .filter(|model| model.target.provider_id == MINE)
@@ -3226,7 +3220,7 @@ async fn selectable_modality_models_carry_declared_operations_without_chat_rules
     let modality_face: Vec<dim_agent_types::ModalityModelSnapshot> =
         serde_json::from_value(listed["models"].clone()).unwrap();
     let chat = selectable
-        .selectable_models(cancel.clone())
+        .selectable(SelectableRequest {})
         .await
         .unwrap()
         .models;
@@ -3234,10 +3228,10 @@ async fn selectable_modality_models_carry_declared_operations_without_chat_rules
     assert_eq!(
         modality_face,
         selectable
-            .selectable_for_modality(cancel.clone())
+            .selectable(SelectableRequest {})
             .await
             .unwrap()
-            .models
+            .modality
     );
     let resolved = face_call(
         &root,
@@ -3280,10 +3274,10 @@ async fn selectable_modality_models_carry_declared_operations_without_chat_rules
     );
     assert!(
         selectable
-            .selectable_for_modality(CancellationToken::new())
+            .selectable(SelectableRequest {})
             .await
             .unwrap()
-            .models
+            .modality
             .iter()
             .any(|model| model.target.model_id == "modality-media"),
         "its conversational reason does not exclude the model from modality"
@@ -3299,10 +3293,10 @@ async fn selectable_modality_models_carry_declared_operations_without_chat_rules
         .await
         .unwrap();
     let modality = selectable
-        .selectable_for_modality(cancel.clone())
+        .selectable(SelectableRequest {})
         .await
         .unwrap()
-        .models;
+        .modality;
     let listed: Vec<&str> = modality
         .iter()
         .filter(|model| model.target.provider_id == MINE)
@@ -3313,15 +3307,9 @@ async fn selectable_modality_models_carry_declared_operations_without_chat_rules
         ["modality-media", "arcship-image", "modality-inferred"],
         "a disabled model leaves the modality options"
     );
-    let cancelled = CancellationToken::new();
-    cancelled.cancel();
-    assert!(matches!(
-        selectable.selectable_for_modality(cancelled).await,
-        Err(ModelPortError::Cancelled { .. })
-    ));
     root.shutdown().await.unwrap();
     let error = selectable
-        .selectable_for_modality(cancel.clone())
+        .selectable(SelectableRequest {})
         .await
         .err()
         .unwrap();
@@ -3364,8 +3352,8 @@ async fn selectable_modality_models_recognize_video_speech_and_transcription() {
     tokio::time::timeout(std::time::Duration::from_secs(30), active(&view))
         .await
         .unwrap();
-    let provider = root.get::<ProviderService>().unwrap();
-    let selectable = root.get::<SelectableModelsHost>().unwrap();
+    let provider = root.get::<ProviderFace>().unwrap();
+    let selectable = root.get::<ProviderFace>().unwrap();
     let cancel = CancellationToken::new();
     const MINE: &str = "00000000-0000-4000-8000-000000000045";
     let undeclared = |id: &str, raw: Value| -> ModelEntry {
@@ -3551,10 +3539,10 @@ async fn selectable_modality_models_recognize_video_speech_and_transcription() {
     provider.create(mine, &cancel).await.unwrap();
 
     let modality = selectable
-        .selectable_for_modality(cancel.clone())
+        .selectable(SelectableRequest {})
         .await
         .unwrap()
-        .models;
+        .modality;
     let operations_of = |id: &str| -> Option<Vec<String>> {
         modality
             .iter()
@@ -3655,13 +3643,13 @@ async fn modality_connection_resolution_reaches_the_stub_and_refuses_unselectabl
     tokio::time::timeout(std::time::Duration::from_secs(30), active(&view))
         .await
         .unwrap();
-    let provider = root.get::<ProviderService>().unwrap();
+    let provider = root.get::<ProviderFace>().unwrap();
     assert!(
         !names().registered::<ModalityConnectionHost>(),
         "the credential-bearing connection is a private typed binding, not a catalog service"
     );
     let modality = root.get::<ModalityConnectionHost>().unwrap();
-    let selectable = root.get::<SelectableModelsHost>().unwrap();
+    let selectable = root.get::<ProviderFace>().unwrap();
     let cancel = CancellationToken::new();
     const MINE: &str = "00000000-0000-4000-8000-000000000050";
     const UNKNOWN: &str = "00000000-0000-4000-8000-000000000051";
@@ -3750,10 +3738,10 @@ async fn modality_connection_resolution_reaches_the_stub_and_refuses_unselectabl
         operation: operation.into(),
     };
     let listed = selectable
-        .selectable_for_modality(cancel.clone())
+        .selectable(SelectableRequest {})
         .await
         .unwrap()
-        .models;
+        .modality;
     assert!(
         listed.iter().any(|model| model.target.provider_id == MINE
             && model.target.model_id == "media"
@@ -3937,7 +3925,7 @@ async fn remote_catalog_refresh_preserves_edits_and_rejects_stale_or_partial_res
     tokio::time::timeout(std::time::Duration::from_secs(30), active(&view))
         .await
         .unwrap();
-    let provider = root.get::<ProviderService>().unwrap();
+    let provider = root.get::<ProviderFace>().unwrap();
     let cancel = CancellationToken::new();
     let probe_id = "018ec73f-4d19-7f61-bc79-7130618bb451";
     let connection = json!({"driverKind":"openai-compatible","auth":{"type":"bearer"},"baseUrl":format!("{base}/draft/v1"),"credential":{"action":"set","value":"probe-secret"}});
@@ -4682,7 +4670,7 @@ async fn remote_catalog_refresh_preserves_edits_and_rejects_stale_or_partial_res
     )
     .await
     .unwrap();
-    let reopened = root.get::<ProviderService>().unwrap();
+    let reopened = root.get::<ProviderFace>().unwrap();
     let upgraded = reopened
         .catalog_for("openai".into(), &cancel)
         .await
@@ -4793,7 +4781,7 @@ async fn connection_updates_list_the_new_endpoint_and_keep_bundled_models() {
     tokio::time::timeout(std::time::Duration::from_secs(30), active(&view))
         .await
         .unwrap();
-    let provider = root.get::<ProviderService>().unwrap();
+    let provider = root.get::<ProviderFace>().unwrap();
     let cancel = CancellationToken::new();
 
     let custom = input(
@@ -5427,7 +5415,7 @@ async fn a_listing_that_collides_with_a_user_model_names_it_and_writes_nothing()
     tokio::time::timeout(std::time::Duration::from_secs(30), active(&view))
         .await
         .unwrap();
-    let provider = root.get::<ProviderService>().unwrap();
+    let provider = root.get::<ProviderFace>().unwrap();
     let cancel = CancellationToken::new();
 
     provider
@@ -5688,7 +5676,7 @@ async fn a_disabled_provider_can_refresh_its_catalog_after_a_connection_change()
     tokio::time::timeout(std::time::Duration::from_secs(30), active(&view))
         .await
         .unwrap();
-    let provider = root.get::<ProviderService>().unwrap();
+    let provider = root.get::<ProviderFace>().unwrap();
     let cancel = CancellationToken::new();
 
     let mut create = input(
@@ -5964,7 +5952,7 @@ async fn object_kind_listings_classify_their_models_as_chat() {
     tokio::time::timeout(std::time::Duration::from_secs(30), active(&view))
         .await
         .unwrap();
-    let provider = root.get::<ProviderService>().unwrap();
+    let provider = root.get::<ProviderFace>().unwrap();
     let cancel = CancellationToken::new();
     let mut config = input(
         REMOTE_KIND,
@@ -6118,7 +6106,7 @@ async fn vendor_routes_agree_across_selection_and_actual_http_execution() {
     root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
     active(&root.plugin(dim_agent_aimux::AimuxPlugin::default())).await;
     active(&root.plugin(provider_part(ProviderPlugin::new))).await;
-    let provider = root.get::<ProviderService>().unwrap();
+    let provider = root.get::<ProviderFace>().unwrap();
     let resolver = root.get::<ProviderConnectionResolver>().unwrap();
     let host = root.get::<ModelHost>().unwrap();
     let cancel = CancellationToken::new();
@@ -6609,7 +6597,9 @@ async fn the_builtin_xai_route_takes_only_the_native_xai_image_formats() {
     let (root, provider) = provider_root(&home).await;
     let resolver = root.get::<ProviderConnectionResolver>().unwrap();
     let host = root.get::<ModelHost>().unwrap();
-    let auxiliary = root.get::<AuxiliaryModel>().unwrap();
+    let auxiliary = root
+        .get::<dim_agent_capabilities::provider_service::ProviderService>()
+        .unwrap();
     let cancel = CancellationToken::new();
     let base = format!("http://{address}");
     let view = provider
@@ -6769,7 +6759,7 @@ async fn new_api_metadata_routes_and_builtin_routes_survive_restart() {
         root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
         active(&root.plugin(dim_agent_aimux::AimuxPlugin::default())).await;
         active(&root.plugin(provider_part(ProviderPlugin::new))).await;
-        let provider = root.get::<ProviderService>().unwrap();
+        let provider = root.get::<ProviderFace>().unwrap();
         let resolver = root.get::<ProviderConnectionResolver>().unwrap();
         let host = root.get::<ModelHost>().unwrap();
         let cancel = CancellationToken::new();
@@ -8652,7 +8642,7 @@ async fn legacy_import_preserves_sources_model_origins_and_scoped_choices() {
     for plugin in &plugins {
         active(plugin).await;
     }
-    let provider = root.get::<ProviderService>().unwrap();
+    let provider = root.get::<ProviderFace>().unwrap();
     let cancel = CancellationToken::new();
     let result = serde_json::to_value(
         provider
@@ -8883,7 +8873,7 @@ async fn legacy_import_declares_only_the_limits_the_source_does() {
     for plugin in &plugins {
         active(plugin).await;
     }
-    let provider = root.get::<ProviderService>().unwrap();
+    let provider = root.get::<ProviderFace>().unwrap();
     let cancel = CancellationToken::new();
     let stored = |id: &str| -> Value {
         let native = rusqlite::Connection::open(home.join("native.sqlite")).unwrap();
@@ -9225,7 +9215,7 @@ async fn legacy_import_applies_one_frozen_rule_to_omitted_fields_builtins_and_sc
     for plugin in &plugins {
         active(plugin).await;
     }
-    let provider = root.get::<ProviderService>().unwrap();
+    let provider = root.get::<ProviderFace>().unwrap();
     let cancel = CancellationToken::new();
     let result = serde_json::to_value(
         provider
@@ -9702,8 +9692,10 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
     active(&root.plugin(dim_agent_aimux::AimuxPlugin::default())).await;
     let view = root.plugin(provider_part(ProviderPlugin::new));
     active(&view).await;
-    let provider = root.get::<ProviderService>().unwrap();
-    let auxiliary = root.get::<AuxiliaryModel>().unwrap();
+    let provider = root.get::<ProviderFace>().unwrap();
+    let auxiliary = root
+        .get::<dim_agent_capabilities::provider_service::ProviderService>()
+        .unwrap();
     let cancel = CancellationToken::new();
     let mut spec = input(
         AUX,
@@ -10270,7 +10262,7 @@ async fn legacy_import_keeps_the_builtin_seed_through_a_restart() {
     native
         .execute("DELETE FROM providers WHERE provider_id='deepseek'", [])
         .unwrap();
-    let provider = root.get::<ProviderService>().unwrap();
+    let provider = root.get::<ProviderFace>().unwrap();
     let cancel = CancellationToken::new();
     let result = serde_json::to_value(
         provider
@@ -10375,7 +10367,7 @@ async fn a_bundled_entry_without_limits_takes_the_identified_numbers_or_reports_
     for plugin in &plugins {
         active(plugin).await;
     }
-    let provider = root.get::<ProviderService>().unwrap();
+    let provider = root.get::<ProviderFace>().unwrap();
     let cancel = CancellationToken::new();
     let view = provider
         .management("siliconflow".into(), None, &cancel)
@@ -10543,7 +10535,7 @@ async fn a_refused_ambiguity_names_the_rows_that_disagree() {
     for plugin in &plugins {
         active(plugin).await;
     }
-    let provider = root.get::<ProviderService>().unwrap();
+    let provider = root.get::<ProviderFace>().unwrap();
     let cancel = CancellationToken::new();
     const RELAY: &str = "00000000-0000-4000-8000-000000000041";
     const AMBIGUOUS: &str = "ark-code-latest";
@@ -10644,7 +10636,7 @@ async fn a_provider_states_the_prefix_its_ids_carry_and_that_statement_resolves_
     for plugin in &plugins {
         active(plugin).await;
     }
-    let provider = root.get::<ProviderService>().unwrap();
+    let provider = root.get::<ProviderFace>().unwrap();
     let cancel = CancellationToken::new();
     const PREFIXED: &str = "00000000-0000-4000-8000-000000000051";
     const PREFIXED_ID: &str = "auto-kimi-k3";
@@ -10790,7 +10782,7 @@ async fn a_created_provider_states_the_prefix_its_ids_carry() {
     for plugin in &plugins {
         active(plugin).await;
     }
-    let provider = root.get::<ProviderService>().unwrap();
+    let provider = root.get::<ProviderFace>().unwrap();
     let cancel = CancellationToken::new();
     const CREATED: &str = "00000000-0000-4000-8000-000000000052";
     const CREATED_ID: &str = "auto-kimi-k3";
@@ -10944,7 +10936,7 @@ async fn a_model_edit_sets_an_alias_on_the_record_and_creates_no_override() {
     for plugin in &plugins {
         active(plugin).await;
     }
-    let provider = root.get::<ProviderService>().unwrap();
+    let provider = root.get::<ProviderFace>().unwrap();
     let cancel = CancellationToken::new();
     const ALIASED: &str = "00000000-0000-4000-8000-000000000061";
     const ALIASED_ID: &str = "ark-code-latest";
@@ -11201,7 +11193,7 @@ async fn a_v25_seed_upgrades_to_the_fresh_bundle_record() {
         1,
         "migration preserves the admitted version"
     );
-    root.get::<ProviderService>()
+    root.get::<ProviderFace>()
         .unwrap()
         .catalog_for("openai".into(), &CancellationToken::new())
         .await
@@ -11263,7 +11255,7 @@ async fn a_reseed_does_not_pin_the_bundles_own_capability_changes() {
     for plugin in &plugins {
         active(plugin).await;
     }
-    let provider = root.get::<ProviderService>().unwrap();
+    let provider = root.get::<ProviderFace>().unwrap();
     let catalog = provider
         .catalog_for("openai".into(), &cancel)
         .await
@@ -11323,7 +11315,7 @@ async fn a_reseed_does_not_pin_the_bundles_own_capability_changes() {
     for plugin in &plugins {
         active(plugin).await;
     }
-    let reopened = root.get::<ProviderService>().unwrap();
+    let reopened = root.get::<ProviderFace>().unwrap();
     let upgraded = reopened
         .catalog_for("openai".into(), &cancel)
         .await
@@ -11404,7 +11396,7 @@ async fn a_static_edit_marks_every_pin_before_declaring_the_set_complete() {
     for plugin in &plugins {
         active(plugin).await;
     }
-    let provider = root.get::<ProviderService>().unwrap();
+    let provider = root.get::<ProviderFace>().unwrap();
     let catalog = provider
         .catalog_for("openai".into(), &cancel)
         .await
@@ -11541,7 +11533,7 @@ async fn an_unreadable_recorded_protocol_rejects_a_preference_update() {
     root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
     active(&root.plugin(dim_agent_aimux::AimuxPlugin::default())).await;
     active(&root.plugin(provider_part(ProviderPlugin::new))).await;
-    let provider = root.get::<ProviderService>().unwrap();
+    let provider = root.get::<ProviderFace>().unwrap();
     let cancel = CancellationToken::new();
     let id = "00000000-0000-4000-9000-000000000901";
     let mut entry = model("same", 1357);
@@ -11632,7 +11624,7 @@ async fn an_edited_merged_limit_stays_edited() {
     for plugin in &plugins {
         active(plugin).await;
     }
-    let provider = root.get::<ProviderService>().unwrap();
+    let provider = root.get::<ProviderFace>().unwrap();
     let cancel = CancellationToken::new();
     let mut relay = input(
         RELAY,
@@ -11807,7 +11799,7 @@ async fn provider_root(home: &Path) -> (Ctx, Arc<ProviderService>) {
     tokio::time::timeout(std::time::Duration::from_secs(30), active(&view))
         .await
         .unwrap();
-    let provider = root.get::<ProviderService>().unwrap();
+    let provider = root.get::<ProviderFace>().unwrap();
     (root, provider)
 }
 
@@ -13045,3 +13037,49 @@ mod indexed;
 
 #[path = "provider_flow/identity.rs"]
 mod identity;
+
+async fn invoke_auxiliary(
+    provider: &dim_agent_capabilities::provider_service::ProviderService,
+    model: ModelId,
+    request: AuxiliaryRequest,
+    cancel: CancellationToken,
+) -> Result<
+    dim_agent_capabilities::host::AuxiliaryReply,
+    dim_agent_capabilities::host::AuxiliaryError,
+> {
+    let mut model_request = ModelRequest::new(model.provider_id, model.model_id, request.messages);
+    model_request.system = request
+        .system
+        .map(|text| Arc::new(dim_agent_types::SystemPrompt::Text(text)));
+    if let Some(max) = request.max_output_tokens {
+        model_request.config = Some(dim_agent_types::ModelConfig {
+            max_tokens: Some(f64::from(max)),
+            ..Default::default()
+        });
+    }
+    let reply = provider
+        .invoke(
+            dim_agent_capabilities::provider_service::InvokeRequest {
+                request: model_request,
+                mode: dim_agent_capabilities::provider_service::InvokeMode::Once,
+            },
+            dim_agent_capabilities::provider_service::cancelled_by(cancel),
+        )
+        .await
+        .map_err(|error| dim_agent_capabilities::host::AuxiliaryError {
+            code: match error {
+                ModelPortError::Cancelled { .. } | ModelPortError::OwnerClosed { .. } => {
+                    AuxiliaryErrorCode::Cancelled
+                }
+                ModelPortError::ModelUnavailable { .. } => AuxiliaryErrorCode::ModelUnavailable,
+                ModelPortError::InvalidRequest { .. } => AuxiliaryErrorCode::InvalidRequest,
+                ModelPortError::Failed { .. } => AuxiliaryErrorCode::Failed,
+            },
+            message: error.to_string(),
+        })?;
+    Ok(dim_agent_capabilities::host::AuxiliaryReply {
+        text: reply.text,
+        stop_reason: reply.stop_reason,
+        usage: reply.usage,
+    })
+}

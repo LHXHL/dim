@@ -36,6 +36,7 @@ pub mod prompt_registry;
 pub mod prompt_sources;
 pub mod prompt_state;
 pub mod prompt_suggestion;
+pub mod provider_service;
 pub mod recall;
 pub mod session_broadcast;
 pub mod session_grants;
@@ -144,7 +145,8 @@ fn register_names_in(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     catalog.register_shared("fsHost");
     register::<host::ModelHost>(catalog, None);
     register::<host::ProviderConnectionResolver>(catalog, None);
-    catalog.register_shared(name_of::<host::ModelSelectionHost>());
+    register::<provider_service::ProviderService>(catalog, None);
+    catalog.register_shared("providerService");
     catalog.register_shared(name_of::<host::CredentialVariablesHost>());
     catalog.register_shared("sessionFiles");
     register::<workspace_tools::mentions::MentionIndex>(catalog, None);

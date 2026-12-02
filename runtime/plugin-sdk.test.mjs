@@ -59,7 +59,7 @@ test('packed plugin service types compile the author guide and enforce the publi
     .replaceAll("'../../npm/plugin.js'", "'dimcode/plugin'"));
   const calls = path.join(directory, 'calls.mts');
   writeFileSync(calls, `
-import type { Settings, SettingsResult, Sessions, WorkflowFiles, WorkflowFileEntry, WorkflowFilesErrorThrown, SessionPermissions, PermissionState, PermissionPolicy, SessionsErrorThrown, SessionMetadata, SessionMetadataResult, AuxiliaryModel, AuxiliaryReply, FileScope, FileResult, ToolRegistry, ToolExecute, ToolResult, SessionMethods, SessionMethodHandler, ManagementMethods, MethodHandler, MethodDeclaration, SessionConfig, SessionBroadcast, BranchEvent, Services, AgentErrorThrown, MethodReply, CallChannel, CallChannelError, EventHub, EventHubDeclaration, EventHubDelivery, EventHubErrorThrown, EventHubPublishReply } from 'dimcode/plugin';
+import type { Settings, SettingsResult, Sessions, WorkflowFiles, WorkflowFileEntry, WorkflowFilesErrorThrown, SessionPermissions, PermissionState, PermissionPolicy, SessionsErrorThrown, SessionMetadata, SessionMetadataResult, ProviderService, ProviderInvokeReply, FileScope, FileResult, ToolRegistry, ToolExecute, ToolResult, SessionMethods, SessionMethodHandler, ManagementMethods, MethodHandler, MethodDeclaration, SessionConfig, SessionBroadcast, BranchEvent, Services, AgentErrorThrown, MethodReply, CallChannel, CallChannelError, EventHub, EventHubDeclaration, EventHubDelivery, EventHubErrorThrown, EventHubPublishReply } from 'dimcode/plugin';
 import type { BridgeJsonValue, JsonValue, PromptEntry } from 'dimcode/plugin';
 import type { ConfigureUpdate, InitialPromptConfiguration } from 'dimcode/branch-services.js';
 declare const initial: InitialPromptConfiguration;
@@ -81,7 +81,7 @@ declare const sessions: Sessions;
 declare const permissions: SessionPermissions;
 declare const workflowFiles: WorkflowFiles;
 declare const metadata: SessionMetadata;
-declare const auxiliary: AuxiliaryModel;
+declare const provider: ProviderService;
 declare const files: FileScope;
 declare const tools: ToolRegistry;
 declare const execute: ToolExecute;
@@ -206,9 +206,9 @@ const titled: Promise<SessionMetadataResult<{ revision: number }>> = metadata.se
   sessionId: at.sessionId, expectedRevision: 0, title: { text: 'Notebook', source: 'manual' } });
 void titled;
 void metadata.setTitle({ sessionId: at.sessionId, expectedRevision: 1, title: null });
-const titleReply: Promise<AuxiliaryReply> = auxiliary.complete({
-  model: { providerId: 'provider', modelId: 'title' },
-  request: { messages: [{ role: 'user', content: 'hello' }], maxOutputTokens: 32 },
+const titleReply: Promise<ProviderInvokeReply> = provider.invoke({
+  request: { providerId: 'provider', modelId: 'title', messages: [{ role: 'user', content: 'hello' }] },
+  mode: 'once',
 });
 void titleReply;
 void titleReply.then(({ usage }) => {
@@ -217,14 +217,13 @@ void titleReply.then(({ usage }) => {
   ];
   void extra;
 });
-void auxiliary.complete({ model: { providerId: 'provider', modelId: 'title' },
-  request: { messages: [] } }, () => Promise.resolve());
-// @ts-expect-error cancellation uses a function reference, as C5 does.
-void auxiliary.complete({ model: { providerId: 'provider', modelId: 'title' }, request: { messages: [] } }, new AbortController().signal);
+void provider.invoke({ request: { providerId: 'provider', modelId: 'title', messages: [] }, mode: 'dialogue' }, () => Promise.resolve());
+// @ts-expect-error the mode is once or dialogue.
+void provider.invoke({ request: { providerId: 'provider', modelId: 'title', messages: [] }, mode: 'retry' });
 // @ts-expect-error the caller selects the model explicitly.
-void auxiliary.complete({ request: { messages: [] } });
+void provider.invoke({ request: { messages: [] }, mode: 'once' });
 // @ts-expect-error the binding accepts one call object, not positional arguments.
-void auxiliary.complete({ providerId: 'provider', modelId: 'title' }, { messages: [] });
+void provider.invoke({ providerId: 'provider', modelId: 'title' }, { });
 // @ts-expect-error an omitted title is not a clear.
 void metadata.setTitle({ sessionId: at.sessionId, expectedRevision: 1 });
 // @ts-expect-error a title's source is auto or manual.

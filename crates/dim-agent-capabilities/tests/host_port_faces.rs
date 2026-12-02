@@ -10,13 +10,13 @@ use dim_agent_capabilities::execution_settings::{
     ExecutionSettings, ExecutionSettingsError, ExecutionSettingsHost,
 };
 use dim_agent_capabilities::file_storage::{FileStorage, FileStoragePlugin};
-use dim_agent_capabilities::host::{
-    HostError, ModalityModelsReply, ModelPortError, ModelSelectionHost, ModelSelectionRequest,
-    SelectableModelsHost, SelectableModelsReply,
-};
+use dim_agent_capabilities::host::{HostError, HostErrorKind, HostFuture, ModelPortError};
 use dim_agent_capabilities::host_platform::ExecShellSettingsHost;
 use dim_agent_capabilities::prompt_suggestion::{
     PromptSuggestionSettings, PromptSuggestionSettingsError, PromptSuggestionSettingsHost,
+};
+use dim_agent_capabilities::provider_service::{
+    ProviderOperations, ProviderService, ResolveRequest, SelectableReply, SelectableRequest,
 };
 use dim_agent_capabilities::toolchain::{
     InstalledToolchain, ToolchainSourceHost, ToolchainSourceReply, ToolchainView,
@@ -222,56 +222,91 @@ async fn the_prompt_suggestion_document_answers_the_same_through_the_binding_and
     );
 }
 
-#[tokio::test]
-async fn the_selectable_models_answer_their_documented_empty_request() {
-    let root = Ctx::root().unwrap();
-    let declared = || ModalityModelSnapshot {
-        target: ModelId {
+struct SelectableOwner;
+
+impl ProviderOperations for SelectableOwner {
+    fn resolve(
+        &self,
+        request: ResolveRequest,
+        _cancel: CancellationToken,
+    ) -> HostFuture<'_, ModelSelection> {
+        let id = request.explicit.unwrap_or(ModelId {
             provider_id: "provider".into(),
-            model_id: "media".into(),
-        },
-        operations: vec!["image.generate".into()],
-        protocol: ModelProtocol::OpenaiCompatible,
-    };
-    let selectable = SelectableModelsHost::new(
-        Arc::new(|_| Box::pin(async { Ok(Vec::new()) })),
-        Arc::new(move |_| Box::pin(async move { Ok(vec![declared()]) })),
-    );
-    dim_agent_capabilities::host::provide_selectable_models(&root, &selectable).unwrap();
-    let binding = root.get::<SelectableModelsHost>().unwrap();
-    let empty =
-        wire::<SelectableModelsReply>(&root, "selectableModelsHost", "selectableModels").await;
+            model_id: "default".into(),
+        });
+        Box::pin(async move {
+            Ok(ModelSelection {
+                provider_id: id.provider_id,
+                model_id: id.model_id,
+                capability_snapshot: None,
+                config: None,
+                metadata: None,
+            })
+        })
+    }
+
+    fn preferences(
+        &self,
+        _request: dim_agent_capabilities::provider_service::PreferencesRequest,
+        _cancel: CancellationToken,
+    ) -> HostFuture<'_, ModelSelection> {
+        Box::pin(async { Err(HostError::failed("not offered")) })
+    }
+
+    fn selectable(
+        &self,
+        _request: SelectableRequest,
+        _cancel: CancellationToken,
+    ) -> HostFuture<'_, SelectableReply> {
+        Box::pin(async {
+            Ok(SelectableReply {
+                models: Vec::new(),
+                default: None,
+                modality: vec![ModalityModelSnapshot {
+                    target: ModelId {
+                        provider_id: "provider".into(),
+                        model_id: "media".into(),
+                    },
+                    operations: vec!["image.generate".into()],
+                    protocol: ModelProtocol::OpenaiCompatible,
+                }],
+            })
+        })
+    }
+
+    fn invoke(
+        &self,
+        _request: dim_agent_capabilities::provider_service::InvokeRequest,
+        _cancel: CancellationToken,
+    ) -> HostFuture<'_, dim_agent_capabilities::provider_service::InvokeReply> {
+        Box::pin(async { Err(HostError::failed("not offered")) })
+    }
+}
+
+#[tokio::test]
+async fn the_provider_snapshot_answers_its_documented_request() {
+    let root = Ctx::root().unwrap();
+    root.provide(ProviderService::new(Arc::new(SelectableOwner)))
+        .unwrap();
+    let binding = root.get::<ProviderService>().unwrap();
+    let empty = wire::<SelectableReply>(&root, "providerService", "selectable").await;
     assert!(empty.models.is_empty());
     assert_eq!(
         binding
-            .selectable_models(CancellationToken::new())
+            .selectable(SelectableRequest {})
             .now_or_never()
             .expect("a ready native read needs no bridge task")
             .unwrap(),
         empty
     );
-    let modality =
-        wire::<ModalityModelsReply>(&root, "selectableModelsHost", "selectableForModality").await;
-    assert_eq!(
-        binding
-            .selectable_for_modality(CancellationToken::new())
-            .now_or_never()
-            .expect("a ready native read needs no bridge task")
-            .unwrap(),
-        modality
-    );
-    assert_eq!(modality.models, vec![declared()]);
-    let refused = call(
-        &face(&root, "selectableModelsHost"),
-        "selectableModels",
-        json!([]),
-    )
-    .await
-    .expect_err("a positional array is not the documented request object");
+    assert_eq!(empty.modality.len(), 1);
+    let refused = call(&face(&root, "providerService"), "selectable", json!([]))
+        .await
+        .expect_err("a positional array is not the documented request object");
     assert_eq!(refused.code(), Some("invalid_request"));
     let refused = call(
-        &face(&root, "selectableModelsHost"),
-        "selectableModels",
+        &face(&root, "providerService"),
+        "selectable",
         json!({"unexpected": true}),
     )
     .await
@@ -282,33 +317,18 @@ async fn the_selectable_models_answer_their_documented_empty_request() {
 #[tokio::test]
 async fn the_model_selection_answers_the_same_through_the_binding_and_the_face() {
     let root = Ctx::root().unwrap();
-    let selection = ModelSelectionHost::new(Arc::new(|explicit, _, _| {
-        Box::pin(async move {
-            let id = explicit.unwrap_or(ModelId {
-                provider_id: "provider".into(),
-                model_id: "default".into(),
-            });
-            Ok(ModelSelection {
-                provider_id: id.provider_id,
-                model_id: id.model_id,
-                capability_snapshot: None,
-                config: None,
-                metadata: None,
-            })
-        })
-    }));
-    dim_agent_capabilities::host::provide_model_selection(&root, &selection).unwrap();
-    let binding = root.get::<ModelSelectionHost>().unwrap();
-    let request = ModelSelectionRequest::at(
-        Some(ModelId {
+    root.provide(ProviderService::new(Arc::new(SelectableOwner)))
+        .unwrap();
+    let binding = root.get::<ProviderService>().unwrap();
+    let request = ResolveRequest {
+        explicit: Some(ModelId {
             provider_id: "provider".into(),
             model_id: "chosen".into(),
         }),
-        Some(std::path::Path::new("/work")),
-    )
-    .unwrap();
+        cwd: Some("/work".into()),
+    };
     let reply = call(
-        &face(&root, "modelSelectionHost"),
+        &face(&root, "providerService"),
         "resolve",
         serde_json::to_value(&request).unwrap(),
     )
@@ -317,7 +337,7 @@ async fn the_model_selection_answers_the_same_through_the_binding_and_the_face()
     let selected: ModelSelection = serde_json::from_value(reply).unwrap();
     assert_eq!(
         binding
-            .resolve(request, CancellationToken::new())
+            .resolve(request)
             .now_or_never()
             .expect("a ready native read needs no bridge task")
             .unwrap(),
@@ -326,39 +346,62 @@ async fn the_model_selection_answers_the_same_through_the_binding_and_the_face()
     assert_eq!(selected.model_id, "chosen");
 }
 
+struct FailingOwner;
+
+impl ProviderOperations for FailingOwner {
+    fn resolve(
+        &self,
+        _request: ResolveRequest,
+        _cancel: CancellationToken,
+    ) -> HostFuture<'_, ModelSelection> {
+        Box::pin(async { Err(HostError::Cancelled("the owner closed".into())) })
+    }
+
+    fn preferences(
+        &self,
+        _request: dim_agent_capabilities::provider_service::PreferencesRequest,
+        _cancel: CancellationToken,
+    ) -> HostFuture<'_, ModelSelection> {
+        Box::pin(async { Err(HostError::failed("not offered")) })
+    }
+
+    fn selectable(
+        &self,
+        _request: SelectableRequest,
+        _cancel: CancellationToken,
+    ) -> HostFuture<'_, SelectableReply> {
+        Box::pin(async { Err(HostError::classified(HostErrorKind::Other, "storage")) })
+    }
+
+    fn invoke(
+        &self,
+        _request: dim_agent_capabilities::provider_service::InvokeRequest,
+        _cancel: CancellationToken,
+    ) -> HostFuture<'_, dim_agent_capabilities::provider_service::InvokeReply> {
+        Box::pin(async { Err(HostError::failed("not offered")) })
+    }
+}
+
 #[tokio::test]
 async fn a_host_failure_keeps_the_code_its_caller_acts_on() {
     let root = Ctx::root().unwrap();
-    let selectable = SelectableModelsHost::new(
-        Arc::new(|_| Box::pin(async { Err(HostError::Cancelled("the owner closed".into())) })),
-        Arc::new(|_| Box::pin(async { Err(HostError::failed("storage")) })),
-    );
-    dim_agent_capabilities::host::provide_selectable_models(&root, &selectable).unwrap();
-    let cancelled = call(
-        &face(&root, "selectableModelsHost"),
-        "selectableModels",
-        json!({}),
-    )
-    .await
-    .expect_err("the owner fails");
+    root.provide(ProviderService::new(Arc::new(FailingOwner)))
+        .unwrap();
+    let cancelled = call(&face(&root, "providerService"), "resolve", json!({}))
+        .await
+        .expect_err("the owner fails");
     assert_eq!(cancelled.code(), Some("cancelled"));
-    let failed = call(
-        &face(&root, "selectableModelsHost"),
-        "selectableForModality",
-        json!({}),
-    )
-    .await
-    .expect_err("the owner fails");
+    let failed = call(&face(&root, "providerService"), "selectable", json!({}))
+        .await
+        .expect_err("the owner fails");
     assert_eq!(failed.code(), Some("failed"));
-    let binding = root.get::<SelectableModelsHost>().unwrap();
-    let cancelled = binding.selectable_models(CancellationToken::new()).await;
+    let binding = root.get::<ProviderService>().unwrap();
+    let cancelled = binding.resolve(ResolveRequest::default()).await;
     assert!(
         matches!(cancelled, Err(ModelPortError::Cancelled { .. })),
         "{cancelled:?}"
     );
-    let failed = binding
-        .selectable_for_modality(CancellationToken::new())
-        .await;
+    let failed = binding.selectable(SelectableRequest {}).await;
     assert!(
         matches!(failed, Err(ModelPortError::Failed { .. })),
         "{failed:?}"

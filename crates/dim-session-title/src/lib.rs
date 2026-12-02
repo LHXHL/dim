@@ -1,6 +1,6 @@
 use dim_agent_capabilities::{
-    host::{AuxiliaryModel, AuxiliaryRequest},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, reply},
+    provider_service::{InvokeMode, InvokeRequest, ProviderService, cancelled_by},
     session_broadcast::{SessionBroadcast, SessionBroadcastEvent, session_channel},
     timeline_tree::TimelineTree,
 };
@@ -10,8 +10,8 @@ use dim_agent_runtime::{
     SessionScope, TimelineQuery, TimelineQueryScope,
 };
 use dim_agent_types::{
-    ContentBlock, EventKind, InputBlock, Message, ModelId, ROOT_BRANCH_ID, Role, UserInput,
-    markup::runtime_context,
+    ContentBlock, EventKind, InputBlock, Message, ModelId, ModelRequest, ROOT_BRANCH_ID, Role,
+    SystemPrompt, UserInput, markup::runtime_context,
 };
 use dim_app_server::{
     settings::{Settings, SettingsScope, SourceDeclaration},
@@ -140,7 +140,7 @@ struct SessionTitle {
     settings: Key<Settings>,
     tree: Key<TimelineTree>,
     store: Key<SessionMetadataService>,
-    auxiliary: Key<AuxiliaryModel>,
+    provider: Key<ProviderService>,
     identity: Key<SessionScope>,
     config: Key<SessionScope>,
     lifecycle: Key<SessionLifecycle>,
@@ -152,7 +152,7 @@ impl SessionTitle {
             settings: names.key()?,
             tree: names.key()?,
             store: names.key()?,
-            auxiliary: names.key()?,
+            provider: names.key()?,
             identity: names.key()?,
             config: names.key()?,
             lifecycle: names.key()?,
@@ -169,7 +169,7 @@ impl DynPlugin for SessionTitle {
             self.settings.erase(),
             self.tree.erase(),
             self.store.erase(),
-            self.auxiliary.erase(),
+            self.provider.erase(),
             self.identity.erase(),
             self.config.erase(),
             self.lifecycle.erase(),
@@ -194,7 +194,7 @@ impl DynPlugin for SessionTitle {
                 settings: ctx.require_at(&self.settings)?,
                 tree: ctx.require_at(&self.tree)?,
                 store: ctx.require_at(&self.store)?,
-                auxiliary: ctx.require_at(&self.auxiliary)?,
+                provider: ctx.require_at(&self.provider)?,
                 state: Mutex::new(State::default()),
                 stop: CancellationToken::new(),
                 tasks: TaskTracker::new(),
@@ -295,7 +295,7 @@ struct Owner {
     settings: Arc<Settings>,
     tree: Arc<TimelineTree>,
     store: Arc<SessionMetadataService>,
-    auxiliary: Arc<AuxiliaryModel>,
+    provider: Arc<ProviderService>,
     state: Mutex<State>,
     stop: CancellationToken,
     tasks: TaskTracker,
@@ -670,17 +670,20 @@ impl Owner {
             return Err(());
         }
         if let Some(model) = explicit.or(adopted) {
+            let mut request = ModelRequest::new(
+                model.provider_id.clone(),
+                model.model_id.clone(),
+                vec![Message::text(Role::User, text)],
+            );
+            request.system = Some(Arc::new(SystemPrompt::Text(SYSTEM.into())));
             let reply = self
-                .auxiliary
-                .0
-                .complete(
-                    model,
-                    AuxiliaryRequest {
-                        system: Some(SYSTEM.into()),
-                        messages: vec![Message::text(Role::User, text)],
-                        max_output_tokens: None,
+                .provider
+                .invoke(
+                    InvokeRequest {
+                        request,
+                        mode: InvokeMode::Once,
                     },
-                    cancel.clone(),
+                    cancelled_by(cancel.clone()),
                 )
                 .await;
             if cancel.is_cancelled() {

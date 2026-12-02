@@ -40,11 +40,9 @@ pub use adapter::{
     RemoteCancel, Submitted,
 };
 use dim_agent_capabilities::{
-    host::{
-        HostError, HostErrorKind, ModelPortError, ModelSelectionHost, ModelSelectionRequest,
-        SelectableModelsHost,
-    },
+    host::{HostError, HostErrorKind, ModelPortError},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, params, reply},
+    provider_service::{ProviderService, ResolveRequest, SelectableRequest},
 };
 use dim_agent_runtime::{AgentBuilder, Names};
 use dim_agent_types::{ModalityModelSnapshot, ModelCapabilitySnapshot, ModelId, ModelProtocol};
@@ -1077,8 +1075,7 @@ pub(crate) enum OcrLookup {
 
 pub(crate) async fn evaluate(
     settings: &SettingsService,
-    selectable: &SelectableModelsHost,
-    selection: &ModelSelectionHost,
+    model: &ProviderService,
     ctx: &Ctx,
     ocr_helper: Option<&std::path::Path>,
     cancel: &CancellationToken,
@@ -1088,21 +1085,12 @@ pub(crate) async fn evaluate(
         .read::<ModalitySettings>(SettingsScope::User, cancel)
         .await
         .map_err(settings_error)?;
-    let selectable_models = selectable
-        .selectable_models(cancel.clone())
+    let selectable = model
+        .selectable(SelectableRequest {})
         .await
-        .map_err(port_error)?
-        .models;
-    let declared = selectable
-        .selectable_for_modality(cancel.clone())
-        .await
-        .map_err(port_error)?
-        .models;
-    let global = selection
-        .resolve(
-            ModelSelectionRequest::at(None, None).map_err(port_error)?,
-            cancel.clone(),
-        )
+        .map_err(port_error)?;
+    let global = model
+        .resolve(ResolveRequest::default())
         .await
         .ok()
         .map(|selection| ModelId {
@@ -1113,8 +1101,8 @@ pub(crate) async fn evaluate(
         snapshot.revision,
         Evaluation {
             defaults: snapshot.document.defaults,
-            selectable: selectable_models,
-            declared,
+            selectable: selectable.models,
+            declared: selectable.modality,
             global,
             ctx: ctx.clone(),
             has_resolved_adapter: OnceLock::new(),
@@ -1229,8 +1217,7 @@ fn selection_refusal(
 pub struct ModalityPlugin {
     settings: Key<SettingsService>,
     methods: Key<ManagementMethods>,
-    selection: Key<ModelSelectionHost>,
-    selectable: Key<SelectableModelsHost>,
+    model: Key<ProviderService>,
     files: Key<dim_app_server::plugin_files::PluginFiles>,
     fs: Key<dim_agent_capabilities::file_storage::FsHost>,
     options: InstallOptions,
@@ -1240,8 +1227,7 @@ impl ModalityPlugin {
         Ok(Self {
             settings: names.key()?,
             methods: names.key()?,
-            selection: names.key()?,
-            selectable: names.key()?,
+            model: names.key()?,
             files: names.key()?,
             fs: names.key()?,
             options,
@@ -1256,8 +1242,7 @@ impl DynPlugin for ModalityPlugin {
         vec![
             self.settings.erase(),
             self.methods.erase(),
-            self.selection.erase(),
-            self.selectable.erase(),
+            self.model.erase(),
             self.files.erase(),
             self.fs.erase(),
         ]
@@ -1266,8 +1251,7 @@ impl DynPlugin for ModalityPlugin {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
             let methods = ctx.require_at(&self.methods)?;
-            let selection = ctx.require_at(&self.selection)?;
-            let selectable = ctx.require_at(&self.selectable)?;
+            let model = ctx.require_at(&self.model)?;
             let files = ctx.require_at(&self.files)?.open(ctx)?;
             settings.register::<ModalitySettings>(ctx)?;
             // The task layer: one state for the methods, the scheduler and
@@ -1276,8 +1260,7 @@ impl DynPlugin for ModalityPlugin {
                 files,
                 ctx.require_at(&self.fs)?,
                 settings.clone(),
-                selection.clone(),
-                selectable.clone(),
+                model.clone(),
                 ctx.clone(),
                 self.options.clock.clone(),
                 self.options.ocr_helper.clone(),
@@ -1340,8 +1323,7 @@ impl DynPlugin for ModalityPlugin {
                         origin,
                     } = call;
                     let settings = settings.clone();
-                    let selection = selection.clone();
-                    let selectable = selectable.clone();
+                    let model = model.clone();
                     let context = context.clone();
                     let tasks = task_handle.clone();
                     let ocr_helper = ocr_helper.clone();
@@ -1352,8 +1334,7 @@ impl DynPlugin for ModalityPlugin {
                                 let _: Empty = params(value)?;
                                 let (revision, evaluation) = evaluate(
                                     &settings,
-                                    &selectable,
-                                    &selection,
+                                    &model,
                                     &context,
                                     ocr_helper.as_deref(),
                                     &stopping,
@@ -1374,8 +1355,7 @@ impl DynPlugin for ModalityPlugin {
                                 };
                                 let (_, mut evaluation) = evaluate(
                                     &settings,
-                                    &selectable,
-                                    &selection,
+                                    &model,
                                     &context,
                                     ocr_helper.as_deref(),
                                     &stopping,

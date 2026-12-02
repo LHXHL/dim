@@ -13,8 +13,9 @@ use dim_agent_capabilities::{
     host::{
         HostError, HostFuture, ModalityConnectionHost, ModalityTarget, ModelConnection,
         ModelDriver, ModelHost, ModelProtocol, ModelStream, ProviderConnectionResolver,
-        SelectableModelsHost,
+        ProviderService as ProviderFace,
     },
+    provider_service::SelectableRequest,
 };
 use dim_agent_runtime::{AgentBuilder, AgentConfig, Names};
 use dim_agent_types::{
@@ -2709,12 +2710,12 @@ async fn managed_media_model_leases_for_modality_and_chat_refuses_it() {
         .await
         .unwrap();
     let operations = root
-        .get::<SelectableModelsHost>()
+        .get::<ProviderFace>()
         .unwrap()
-        .selectable_for_modality(cancel())
+        .selectable(SelectableRequest {})
         .await
         .unwrap()
-        .models
+        .modality
         .into_iter()
         .find(|model| {
             model.target.provider_id == PROVIDER && model.target.model_id == "fixture-image"
@@ -2805,12 +2806,12 @@ async fn a_stored_unavailable_media_model_is_excluded_from_every_use() {
     drop(database);
 
     let listed = root
-        .get::<SelectableModelsHost>()
+        .get::<ProviderFace>()
         .unwrap()
-        .selectable_for_modality(cancel())
+        .selectable(SelectableRequest {})
         .await
         .unwrap()
-        .models;
+        .modality;
     assert!(
         listed
             .iter()

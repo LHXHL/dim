@@ -9,10 +9,11 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use dim_agent_capabilities::{
     file_storage::FileStoragePlugin,
     host::{
-        AuxiliaryErrorCode, AuxiliaryModel, AuxiliaryRequest, CredentialRecoveryPhase,
+        AuxiliaryErrorCode, AuxiliaryReply, AuxiliaryRequest, CredentialRecoveryPhase,
         CredentialRejection, HostError, HostErrorKind, ModalityConnectionHost, ModalityTarget,
-        ModelChunk, ModelHost, ModelProtocol, ProviderConnectionResolver, SelectableModelsHost,
+        ModelChunk, ModelHost, ModelPortError, ModelProtocol, ProviderConnectionResolver,
     },
+    provider_service::{ProviderService as ProviderFace, SelectableRequest},
 };
 use dim_agent_runtime::Names;
 use dim_agent_types::{Message, ModelId, ModelRequest, Role};
@@ -1133,13 +1134,13 @@ async fn managed_provider_selection_http_recovery_and_restart_flow() {
                 .unwrap();
         }
         if index == 0 {
-            let listed = root.get::<SelectableModelsHost>().unwrap();
+            let listed = root.get::<ProviderService>().unwrap();
             assert!(
                 listed
-                    .selectable_for_modality(cancel.clone())
+                    .selectable(SelectableRequest {})
                     .await
                     .unwrap()
-                    .models
+                    .modality
                     .iter()
                     .any(|model| model.target.provider_id == id
                         && model.target.model_id == "gpt-image-2"
@@ -1413,7 +1414,9 @@ async fn managed_provider_selection_http_recovery_and_restart_flow() {
     token_response(&f).await;
     wait_for_login(&grok, begin.attempt_id).await;
     assert!(grok.status(&cancel).await.unwrap().authenticated);
-    let auxiliary = root.get::<AuxiliaryModel>().unwrap();
+    let auxiliary = root
+        .get::<dim_agent_capabilities::provider_service::ProviderService>()
+        .unwrap();
     let sent = f.model_requests.lock().unwrap().len();
     f.model_rejections.store(2, Ordering::SeqCst);
     let error = auxiliary
@@ -1769,7 +1772,9 @@ async fn the_managed_grok_route_takes_only_the_native_xai_image_formats() {
     }
     let provider = root.get::<ProviderService>().unwrap();
     let resolver = root.get::<ProviderConnectionResolver>().unwrap();
-    let auxiliary = root.get::<AuxiliaryModel>().unwrap();
+    let auxiliary = root
+        .get::<dim_agent_capabilities::provider_service::ProviderService>()
+        .unwrap();
     let grok = root.get::<GrokOAuthService>().unwrap();
     let cancel = CancellationToken::new();
     f.polls.store(2, Ordering::SeqCst);
@@ -1897,4 +1902,50 @@ async fn login_retains_ts_claim_precedence_and_bounds_pending_attempts() {
     files.dispose().await.unwrap();
     server.abort();
     fs::remove_dir_all(home).unwrap();
+}
+
+async fn invoke_auxiliary(
+    provider: &dim_agent_capabilities::provider_service::ProviderService,
+    model: ModelId,
+    request: AuxiliaryRequest,
+    cancel: CancellationToken,
+) -> Result<
+    dim_agent_capabilities::host::AuxiliaryReply,
+    dim_agent_capabilities::host::AuxiliaryError,
+> {
+    let mut model_request = ModelRequest::new(model.provider_id, model.model_id, request.messages);
+    model_request.system = request
+        .system
+        .map(|text| Arc::new(dim_agent_types::SystemPrompt::Text(text)));
+    if let Some(max) = request.max_output_tokens {
+        model_request.config = Some(dim_agent_types::ModelConfig {
+            max_tokens: Some(f64::from(max)),
+            ..Default::default()
+        });
+    }
+    let reply = provider
+        .invoke(
+            dim_agent_capabilities::provider_service::InvokeRequest {
+                request: model_request,
+                mode: dim_agent_capabilities::provider_service::InvokeMode::Once,
+            },
+            dim_agent_capabilities::provider_service::cancelled_by(cancel),
+        )
+        .await
+        .map_err(|error| dim_agent_capabilities::host::AuxiliaryError {
+            code: match error {
+                ModelPortError::Cancelled { .. } | ModelPortError::OwnerClosed { .. } => {
+                    AuxiliaryErrorCode::Cancelled
+                }
+                ModelPortError::ModelUnavailable { .. } => AuxiliaryErrorCode::ModelUnavailable,
+                ModelPortError::InvalidRequest { .. } => AuxiliaryErrorCode::InvalidRequest,
+                ModelPortError::Failed { .. } => AuxiliaryErrorCode::Failed,
+            },
+            message: error.to_string(),
+        })?;
+    Ok(dim_agent_capabilities::host::AuxiliaryReply {
+        text: reply.text,
+        stop_reason: reply.stop_reason,
+        usage: reply.usage,
+    })
 }

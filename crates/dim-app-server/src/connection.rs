@@ -8,9 +8,10 @@ use crate::{
     skills_management::skills_error,
 };
 use dim_agent_capabilities::{
-    host::{HostError, HostErrorKind, ModelPortError, ModelSelectionRequest},
+    host::{HostError, HostErrorKind, ModelPortError},
     methods::{Accepted, CallSite, CallerConnection, Callers, NotifyError, RpcError},
     permission::{Permission, PermissionState, PermissionUpdateError},
+    provider_service::ResolveRequest,
     skills::SkillsBranch,
     workspace_tools::background::{BackgroundExec, TaskError},
 };
@@ -2978,11 +2979,13 @@ impl RpcService {
                 ),
             ));
         }
-        let request = ModelSelectionRequest::at(explicit, cwd.as_deref()).map_err(port_error)?;
         self.index
-            .model_selection()
+            .provider_service()
             .ok_or_else(RpcError::reloading)?
-            .resolve(request, self.unloading.clone())
+            .resolve(ResolveRequest {
+                explicit,
+                cwd: cwd.map(|path| path.to_string_lossy().into_owned()),
+            })
             .await
             .map_err(port_error)
     }
