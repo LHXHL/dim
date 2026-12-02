@@ -39,25 +39,28 @@ only outcome and duration.
 | Observation | Read the Session id from `sessionScope`, the creation configuration from `sessionScope` and closing from `sessionLifecycle` ([plugin contract](../plugin-contract.md#9-requirements-raised-to-mechanism-owners) R2), then the records on its Session's `session/{sessionId}` channel. C4 broadcast #180 is delivered; #63/#168 are closed. |
 | Timeline reads | Use the Session’s branch query facade on `main`, with a fixed published cutoff. Read only the adopted input identity, its user content or Goal objective, and the adopted model fields (§0.1). |
 | Configuration | Existing named Settings and row source declaration, user scope only (A.3/A12). Read settings.read({source:"session-title",scope:"user"}) at each decision and use its validated/defaulted document directly. |
-| Metadata/notice | S5b #60/#96 defines the process service `sessionMetadata` (`read` and `setTitle`, both async), its errors `conflict`/`not_found`/`storage`, the handover and the v3 list fields `title`/`titleSource`/`titleRevision` ([title metadata](../appserver/session-title-metadata.md)); A.2 restates that contract. After each commit SessionStore calls `session_broadcast::notify`, and Rpc forwards the record to attached v3 clients as `session.notice {sessionId, source, kind, data}` (C6 #49/#85, [Session broadcast notices](../appserver/session-notices.md)). Names, modes, handover and errors follow S5b. |
-| Auxiliary request | The profile's model-selection owner implements AuxiliaryModel and its named `auxiliaryModel.complete` HostDispatch/catalog binding: Provider in the product profile, ConfiguredModels in the model-config profile. Inject it through ordinary C4 dependencies; credentials stay with that owner ([S4 §4.3](../appserver/auxiliary-model.md#43-named-binding)). |
+| Metadata/notice | SessionStore owns the title value: `title({id})` answers `{revision, title?: {text, source}}`, and `setTitle(caller, {id}, change)` runs the caller's change under the store's exclusion and answers `{revision}` ([title metadata](../appserver/session-title-metadata.md)); the store's errors are `not_found`, `rejected` and `storage`. After each commit SessionStore calls `session_broadcast::notify`, and Rpc forwards the record to attached v3 clients as `session.notice {sessionId, source, kind, data}` (C6 #49/#85, [Session broadcast notices](../appserver/session-notices.md)). |
+| Model request | Provider's `providerService.invoke` with `Once` on the adopted model, a required process dependency; credentials stay with that owner ([Provider](../plugins/Provider.md)). |
+| Account title | Optional `dimAccount.title({provider, text})` read by face name at use, when the adopted provider belongs to the account; an absent owner or an unsupported/unavailable answer falls back to Provider. |
 | Policies | A1–A12 define the first implementation. Appendix D requires public-flow acceptance; documentation CI alone is not runtime acceptance. |
 
 C7 #50 is already unnecessary (#86). S4 owns its own credential/connection resolution. Missing
 required providers keep the Session part Pending under existing rules, including rename; native
-Session use continues. Only `sessionTitleGenerator` is optional (§3.3); rename retains its required owner services.
+Session use continues. Rename's owner services (`sessionScope`, `sessionLifecycle`, `sessionMethods`,
+Settings, the Session store) are required; Provider is the model owner every model profile installs, and
+the account owner's `title` is read by name only when generation needs it (§3.3).
 
 The C4 leaf callback filters `main` adoption on its own Session's channel, registers an owned task and returns;
 it does not await Settings, queries or model work. SessionBroadcast forwards published Dispatcher events.
 The first query captures published T; T must include the triggering adoption N. Subsequent queries use that
-same T. Queries use the Session's public branch facade; SessionTitle does not inject a branch service or
-read the store directly.
+same T. Queries use TimelineTree's `read` on the conversation line; SessionTitle does not inject a branch
+service or read the store directly.
 
 ### 0.1 Fields read for one title attempt
 
 1. Check the triggering input by id and capture published T. It must be an `input/message` with `data.user`, or Goal's applied `goal:state` record stating an objective (A10). Return only its id. If it does not qualify, stop here without querying earlier inputs. Other raw-block inputs, including runtime notifications, Goal's triggers and continuations, do not trigger generation.
 2. At T, select the first `input/applied` whose `data.input_id` names such an eligible `input/message`. Return only `data.input_id`. The adoption's position defines “first”; creation order does not.
-3. Read the selected first input's `data.user` by id, or its `data.blocks` when it is Goal's record; take the text blocks or the `<objective>` element. This is the message body used for generation; eligibility predicates also inspect the referenced input. A text block after the first that starts with a runtime marker is context a capability appended, not the operator's words (Hooks A.6.2, Skills §9), so the title leaves it out; the first block is the operator's whatever it opens with.
+3. Read the selected first input's `data.user` by id, or, when it is Goal's record, the objective from the value Goal publishes (`goalLine.read` at the conversation line) — never from Goal's model text. This is the message body used for generation; eligibility predicates also inspect the referenced input. A text block after the first that starts with a runtime marker is context a capability appended, not the operator's words (Hooks A.6.2, Skills §9), so the title leaves it out; the first block is the operator's whatever it opens with.
 4. Select the last `context/configured` at T and read its adopted provider/model identifiers. With no adopted configuration, use the existing excerpt fallback.
 
 Each query returns at most one row. No full-history page or input map is retained. The user content or
@@ -69,12 +72,12 @@ and registers the Session part; each Session mounts a copy. The part injects
 `sessionMethods` and registers `session.rename` with it from `apply`; it provides no service.
 `apply` reads the Session identity and creation configuration and registers observation/cleanup;
 it does not start an asynchronous initialization job. Its creation configuration is immutable.
-The plugin depends on the existing public Rust Settings and sessionMetadata bindings; it does not expose or alter their implementations. Plugin behavior and cross-plugin title flows live in this crate's tests and use the public client and host APIs. App Server tests have no dependency on this crate and install no title plugin implicitly.
+The plugin depends on the existing public Rust Settings and SessionStore bindings; it does not expose or alter their implementations. Plugin behavior and cross-plugin title flows live in this crate's tests and use the public client and host APIs. App Server tests have no dependency on this crate and install no title plugin implicitly.
 
-The part injects its required dependencies: the process services
-`settings`, `sessionMetadata` and `auxiliaryModel`, and the Session services branch queries, `sessionScope`,
-`sessionScope`, `sessionLifecycle` and `sessionMethods`. The optional `sessionTitleGenerator`
-is read by name when used, without injection or a readiness gate, under the
+The part injects its required dependencies: the process services `settings` and the Session store, Provider,
+and the Session services `sessionScope`, `sessionLifecycle` and `sessionMethods` with TimelineTree's
+conversation-line read. The account owner's `title` face is read by name when generation needs it, without
+injection or a readiness gate, under the
 [required/optional binding contract](../rutis-usage.md#3-services-by-name).
 The product assembly installs the native
 plugin independently of foreign plugin rows. Missing required service providers affect only SessionTitle's
@@ -96,7 +99,7 @@ idle unload follows the same cancellation and store-handover rules.
 ```mermaid
 flowchart LR
   subgraph PROC["Process"]
-    AUX["AuxiliaryModel (model-selection owner)"]
+    AUX["providerService (Provider)"]
     META["SessionStore title metadata"]
     Settings["Settings source session-title"]
     Rpc["Rpc"]
@@ -110,7 +113,7 @@ flowchart LR
   ST -->|"listen: input/applied on main"| SB
   ST -->|"query required fields at T >= N"| TT
   ST --> CFG
-  ST -->|"optional generate(providerId, text)"| GEN["sessionTitleGenerator (DimOAuth)"]
+  ST -->|"optional title(provider, text)"| GEN["dimAccount (DimOAuth)"]
   ST -->|"complete(model, text)"| AUX
   ST -->|"setTitle with revision"| META
   META -->|"title notice"| SB
@@ -123,7 +126,7 @@ flowchart LR
 | Part | Scope | Depends on | Provides |
 | --- | --- | --- | --- |
 | `session-title` | Process | Settings and part registry | Registers the Settings source and Session part |
-| `SessionTitle` | Session | Session services `sessionScope`, `sessionScope`, `sessionLifecycle` and `sessionMethods`; Session branch queries; process Settings, title metadata `sessionMetadata` (S5b) and required `auxiliaryModel` (a profile without an owner of model selection keeps the row Pending); optional `sessionTitleGenerator` read at use | Registers session.rename with sessionMethods |
+| `SessionTitle` | Session | Session services `sessionScope`, `sessionLifecycle` and `sessionMethods`; TimelineTree's conversation-line read; process Settings, the Session store and Provider; the account owner's `title` read by name at use | Registers session.rename with sessionMethods |
 
 Dependencies stay in the Session or enclosing process. Session observation, branch queries and Settings supply observation, field reads and configuration; S5b supplies title metadata and C6 the notices; the profile's model-selection owner supplies the named auxiliary operation. The plugin's row registers its source in its `apply`. Real provider reloads cancel the row's work (ADR 002 D3); SessionStore index reload does not. Business data changes never reload the plugin (D4).
 
@@ -196,36 +199,23 @@ sequenceDiagram
   ST-->>Rpc: title, titleSource manual, revision
 ```
 
-Rpc resolves the Session as for any Session method, loading it if needed. On `conflict` SessionTitle rereads and retries up to 3 times.
+Rpc resolves the Session as for any Session method, loading it if needed. A rename writes through the store's `setTitle(caller, {id}, change)`; the store runs the change under its own exclusion, so there is no conflict retry: an existing title is the change's own refusal, and the operator's text always wins.
 
-### 3.3 Generation routing and optional service
+### 3.3 Generation routing and optional account
 
-SessionTitle owns routing. An explicit Settings `model` goes directly to `auxiliaryModel`.
-Otherwise it reads the process service `sessionTitleGenerator` at use time, without a required
-dependency, and passes the provider of the latest adopted model in the fixed history prefix.
-It never routes from a global default or from the existence of account credentials. A missing,
-failed or reloading optional provider does not gate SessionTitle or manual rename.
+SessionTitle owns routing. An explicit Settings `model` goes directly to Provider's `invoke` with `Once`.
+Otherwise, when the latest adopted model belongs to the Dim account, it asks the account owner's
+`title` face at use time, without a required dependency; an account that answers unavailable or
+unsupported falls back to Provider. It never routes from a global default or from the existence of
+account credentials. A missing account owner does not gate SessionTitle or manual rename.
 
-The service contract belongs to SessionTitle; a provider implements only generation, not Session
-selection, persistence or fallback. Its only method is async `generate(request, cancelled?)`:
-
-| Item | Contract |
-| --- | --- |
-| Request | `{providerId: string, text: string}`; nonempty provider id and text, at most 2000 Unicode code points |
-| Generated | `{kind: "generated", title: string}`; nonempty text, normalized by SessionTitle |
-| Unavailable | `{kind: "unavailable", reason: "unsupported_provider" \| "account_unavailable" \| "disabled" \| "not_entitled" \| "quota_exhausted" \| "service_reloading"}` |
-| Failed | `{kind: "failed"}`; transport, invalid upstream response or transient rejection |
-| Cancelled | `{kind: "cancelled"}`; terminal for this title task, with no alternate request or metadata write |
-| Invalid request | Reject with `invalid_request`; validate external arguments at the service boundary |
-| Cancellation | Optional function returning a promise that resolves on cancellation. The caller resolves it and awaits the original call; the provider cancels its I/O and settles accepted work before unloading |
-
-After an unavailable or failed service call, SessionTitle uses the adopted model through
-`auxiliaryModel`. A missing model, auxiliary error, empty normalized output or the shared 30 s
-generation deadline uses the input excerpt as a fallback title: collapse whitespace, trim and apply the configured Unicode length bound while preserving punctuation, and write through the same revision-checked
-metadata operation with source `auto`. Account-service failure alone does not consume one of
-the three failed attempts that cannot complete a metadata write. Session closing or explicit cancellation never falls back.
-The deadline includes both generation paths; timing out cancels and joins the active call before
-the fallback write. Whitespace-only text has no title and is treated as no text. A model reply
+Provider is the model owner and a required process service; the call is one `invoke` with `Once`, so a
+title is a single request with no retry and no model substitution. After a failed model or account
+call, SessionTitle uses the input excerpt as a fallback title: collapse whitespace, trim and apply the
+configured Unicode length bound while preserving punctuation, and write through the store's `setTitle`
+change with source `auto`. Account or model failure alone does not consume one of the three failed
+attempts that cannot complete a write. Session closing or explicit cancellation never falls back.
+The deadline includes both paths; timing out cancels and joins the active call before the fallback write. Whitespace-only text has no title and is treated as no text. A model reply
 that completes with no non-whitespace text and no tool call is a `malformed_response`
 ([model failures §4](../model-failures.md#4-retry)); the auxiliary model retries it once, so a
 single empty answer costs one more request, and a repeated one is an auxiliary error that falls
@@ -233,7 +223,7 @@ back to the excerpt.
 
 DimOAuth implements this optional service for its own provider; its endpoint, authentication,
 refresh and rejection classification belong to its [runtime contract](../../../crates/dim-oauth/docs/runtime-contract.md).
-SessionTitle receives neither credentials nor an issuer. The model-selection owner, AuxiliaryModel,
+SessionTitle receives neither credentials nor an issuer. Provider,
 model execution, Timeline and Dispatcher have no title routing policy. No additional registry or wiring plugin is used.
 
 ### 3.4 The title a Session's creation requested
@@ -261,7 +251,7 @@ sequenceDiagram
 
 - **Once.** The write happens only while the stored revision is 0. A later rename or clear is therefore never undone
   by a reload: the configuration keeps `initialTitle`, and the part skips the write once anything has titled the
-  Session. A `conflict` at `setTitle` means another writer titled it first, and that title wins.
+  Session. A title the change finds already stored means another writer titled it first, and that title wins.
 - **The text rule.** It is `session.rename`'s: trim the text, and write nothing for an empty one or one with a control
   character or a line separator. The length is bounded to the operator's `maxLength` the way a fallback title is, and
   punctuation stays: `title_text` strips it because it is for model output, and this text is the caller's.
@@ -333,7 +323,7 @@ The first eligible input's text is sent only to the generation paths selected by
 | Principles §4 rule 4 (no business meaning in core) | The delivered C6 Session broadcast notice in §9 is a generic record for any owner of process-level Session state. |
 | Principles §4 rule 5 (batch) | The trigger acts on `input/applied` when it is consumed, in sequence order. |
 | Principles §4 rule 6 (context from handed-over events) | SessionTitle adds nothing to model context; the auxiliary request contains only adopted input text. |
-| Principles §4 rule 7 (public events and services only) | It uses the Session broadcast, fixed-prefix read, SessionStore `setTitle`, `AuxiliaryModel`, optional `sessionTitleGenerator` (§3.3) and Settings, all public. |
+| Principles §4 rule 7 (public events and services only) | It uses the Session broadcast, TimelineTree's read, SessionStore `setTitle`, Provider's `invoke`, the optional account `title` (§3.3) and Settings, all public. |
 | Principles §4 rule 8 (requirements to mechanism owners) | C6 and S5b deliver the notice and metadata contracts in §9. None for #4: SessionTitle uses the Session services, the Session channel and named process services through existing owner contracts. Requirements to other plugins (SessionStore title metadata and notice emission, Rpc forwarding of notices) are listed in [overview Appendix B.2](../overview.md#b2-app-server-process-plugins). |
 | Principles §4 rule 9 (only facts later decisions use) | The title is process-level SessionStore state: it never enters the Timeline, changes through `setTitle` and reaches UIs as a Session broadcast notice. |
 | Principles §1 (Capability and App Server boundary) | SessionTitle is a Session part, not a Capability: it injects neither Dispatcher nor Timeline; Rpc only dispatches `session.rename` and reads title fields from SessionStore. |
@@ -380,10 +370,10 @@ Registered with `sessionMethods` (Session, namespace `session.rename`) with one 
 
 | Service | Method | Kind | Request | Reply and errors |
 | --- | --- | --- | --- | --- |
-| SessionStore `sessionMetadata` (S5b) | `read` | async | `{sessionId}` | `{revision, title: {text, source: "auto" \| "manual"} \| null}`; errors `not_found`, `storage` ([S5b §4](../appserver/session-title-metadata.md#4-operations)) |
-| SessionStore `sessionMetadata` (S5b) | `setTitle` | async | `{sessionId, expectedRevision, title: {text, source} \| null}` | `{revision}`; errors `conflict`, `not_found`, `storage`. The call is the handover; after a commit SessionStore emits the title notice |
+| SessionStore | `title` | async | `{id}` | `{revision, title: {text, source: "auto" \| "manual"} \| null}`; errors `not_found`, `storage` ([SessionStore](../plugins/SessionStore.md)) |
+| SessionStore | `setTitle` | async | `{id}` + the caller's `change` | `{revision}`; errors `not_found`, `rejected` (the change's own code), `storage`. The call is the handover; after a commit SessionStore emits the title notice |
 | SessionStore (S5b) | title notice | Session broadcast notice (C6 record, §9) | — | `{source: "SessionStore", kind: "title", data: {title, titleSource, titleRevision}}` on the Session's broadcast channel; no sequence number, not replayed |
-| `AuxiliaryModel` (the profile's model-selection owner) | `complete` | async | `{model: {providerId, modelId}, request: {system, messages: [{role: "user", content: text}]}}`, optional `cancelled: () => Promise<void>` ([S4 §4.3](../appserver/auxiliary-model.md#43-named-binding)) | `{text, stopReason, usage}`; rejects with the existing error code/message. Resolve the cancellation reference on timeout or closing and await the original call's settlement |
+| `providerService` (Provider) | `invoke` | async | `{request, mode: "once"}`, with the consumer as a direct parameter | `{accepted, chain?}`; a failed request is `provider_failed`. Resolve the cancellation on timeout or closing and await the original call's settlement |
 
 ### A.3 Configuration
 
@@ -408,10 +398,10 @@ omits `maxOutputTokens`, using S4's existing model limit; the 30 s budget remain
 | Listen | The Session's copy of the part listens to its Session's `session/{sessionId}` from `apply`, filters main input/applied, registers an owned task and returns; `sessionLifecycle.closing()` or copy cleanup ends owned work |
 | Eligibility | C4 creation snapshot: `interactive !== false && collaborationRole === "leader"` for generation; native omission means true. A requested initial title (`initialTitle`, §3.4) is written for interactive and non-interactive Sessions alike: it needs no model, and it is the caller's own text |
 | Trigger | On `input/applied` at `N`: skip if not eligible, disabled, in flight or failed attempts ≥ 3 (A5); otherwise start a generation task owned by the plugin's lifetime |
-| Check | `sessionMetadata.read({sessionId})`: skip if any title exists; keep revision `r` |
+| Check | The `setTitle` change reads the stored title: a title that exists refuses the change and the attempt is discarded |
 | Read | The four field queries in §0.1 share published T >= N. No adopted eligible input/text means no title (A8/A10). |
 | Generate | Route and fall back under §3.3 within the shared 30 s budget (A4); normalize the first line, remove quotes and trailing punctuation, collapse whitespace, cut at `maxLength`, trim again |
-| Write | `setTitle({sessionId, expectedRevision: r, title: {text, source: "auto"}})`; `conflict` or `not_found` discards |
+| Write | The store commits `{text, source: "auto"}` returned by the change; a refusal or `not_found` discards |
 | Timeline | No writes, no Dispatcher registration, no `StateCell` |
 | Reload / unload | Cancel before store handover; the owner settles an admitted mutation. Events in the gap are not replayed |
 
@@ -425,7 +415,7 @@ omits `maxOutputTokens`, using S4's existing model limit; the 30 s budget remain
 | First input withdrawn (`session.input.withdraw`) before it is applied | input < withdraw < `input/deleted` | Never applied: no generation, text never sent; the first applied eligible input triggers | SessionTitle |
 | First user input carries only images | — | No automatic title (A8) | SessionTitle |
 | Rename before the check | rename < check | Title present: skip | SessionTitle |
-| Rename during generation | check (r) < rename (r+1) < write | `conflict`: automatic title discarded | SessionStore revision |
+| Rename during generation | rename < the generation's change | The change sees the title and refuses: automatic title discarded | SessionStore's change exclusion |
 | Concurrent renames | revision order | Last committed rename wins | SessionStore |
 | Duplicate `session.rename` | — | Rewrites the same text | SessionTitle |
 | Steer/Queue/Append inputs after the first | — | Never in the excerpt | SessionTitle |

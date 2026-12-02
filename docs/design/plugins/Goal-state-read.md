@@ -75,9 +75,9 @@ Goal branch 通过自己的 timeline 写私有业务事件 type=goal、name=stat
 | 一次自动续行 | 零条状态事件；只写原有 continuation 输入。count/idle 可保留在必需输入的诊断文本中，但不用于重建执行。 |
 | 查询、重连、无目标聊天、重载时 active 映射为 paused | 零条。 |
 
-同一次业务变更的模型状态输入、命令 trigger、goal/state 由 Goal branch 用已有 append_batch 原子提交。原状态输入仍紧邻并位于 trigger 前；结构化 goal/state 放在它们之后。没有 trigger 的暂停/完成将模型状态输入与 goal/state 同批提交。
+命令输入由 Session 入口写到该行的输入所有者；Goal branch 消费后先提交结构化 goal/state（恢复读它），再写模型状态记录（一条输入草案）。
 
-输入由 Goal 的参数边界校验，submission ID、输入事件 ID 由生产者一次确定；不新增 TimelineTree 写接口，不修改 Branch::inputs。continuation 沿用原输入入口。公开方法仍返回 trigger 的 sequence。提交失败不报告变更成功；无法落盘 paused 时，下一次加载仍按 §4 暂停。
+本段取代原「模型状态输入、命令 trigger、goal/state 同批提交」的规则：事实先于文本，两者之间崩溃只会丢一条状态块，下一次变更重述完整状态。状态记录不经过输入所有者，也不构成二次提交；公开方法不返回 sequence。提交失败不报告变更成功；无法落盘 paused 时，下一次加载仍按 §4 暂停。
 
 普通事件仅推进内存消费位置。getter 就绪与持久状态事件无关；不得为发布 getter 进度、关闭时刷 source_through 或确认归零而追加事件。
 

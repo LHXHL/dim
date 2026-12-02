@@ -41,7 +41,8 @@ Goal 有两个不同的对象：
 | 可控卸载 | 先追平折叠：追得上才写 paused，追不平不写，由加载映射把运行中的 Goal 映射为内存 paused。 |
 | continuation、普通输入、任务和轮次变化 | 本实例内存变化，不写 Goal 状态事件。 |
 
-Goal 命令的模型状态输入与 trigger 仍紧邻，状态输入在前；结构化业务事件同批置后。状态只在提交成功且按序消费后可见；后一个命令等待先前本插件写入已消费，不能对旧目标组成下一条状态。自动状态记录只在折叠已追平分支的已提交截点、且它答复的事实仍然成立时写入：结算期间抵达的驱动输入、更新的轮次或中断让暂停不再成立，暂停就不写，交给随后那轮或该中断自己的暂停答复。状态记录或变更写失败时不接手它在结算期间搁置的 interrupt：那条暂停留在 fold 里，等之后的结算接手；这次结算取消掉的每个决定也不会再决定一次，因为结算在写入之前会等它取消掉的每个 task 收尾。结算期间折叠进来的 evaluator 结论或评估失败不被丢掉：走条件写入的变更在写下自己的记录之前，先把这些决定要写的状态记录写出来；它的记录只在最后一次 drain 看到的已提交截点仍然成立时提交，截点变了就重新 drain，因此不会在一条它必须先写出的已提交事实还没折进来时写自己的记录。带触发器的批次还经过分支的输入准入：行已结束或正在关闭时不写入。这些记录保留它们答复的事实：done 和 blocked 是终态，后台任务仍开着也照常写出（Pursuit §5 的后台等待只针对 continue）；某条记录 append 失败时，它和它之后还没写出的决定留在队列里，由之后的结算写出，或按已被更新事实取代丢掉。设置和恢复的 Queue 输入仍驱动第一轮；evaluator 完成申请不产生假的目标状态变更。
+Session 入口只写一条命令输入、读分支部件发布的值；命令由该行自己的输入所有者按序提交，GoalBranch 消费后先写业务事实、再写状态记录（
+[Goal-state-read.md](Goal-state-read.md) 的「命令与状态记录同批」一段已被本形态取代）。状态只在事实提交且按序消费后可见；自动状态记录只在折叠已追平分支的已提交截点、且它答复的事实仍然成立时写入：结算期间抵达的驱动输入、更新的轮次或中断让暂停不再成立，暂停就不写，交给随后那轮或该中断自己的暂停答复。状态记录或变更写失败时不接手它在结算期间搁置的 interrupt：那条暂停留在 fold 里，等之后的结算接手；这次结算取消掉的每个决定也不会再决定一次，因为结算在写入之前会等它取消掉的每个 task 收尾。结算期间折叠进来的 evaluator 结论或评估失败不被丢掉：登记点在写下自己的记录之前，先把这些决定要写的状态记录写出来。这些记录保留它们答复的事实：done 和 blocked 是终态，后台任务仍开着也照常写出（Pursuit §5 的后台等待只针对 continue）；某条记录 append 失败时，它和它之后还没写出的决定留在队列里，由之后的结算写出，或按已被更新事实取代丢掉。设置和恢复的 Queue 输入仍驱动第一轮；evaluator 完成申请不产生假的目标状态变更。
 
 ## 3. Flows
 
@@ -120,7 +121,7 @@ guide 和 active 文本不能把历史 active 解释为当前实例的运行授�
 
 ## 6. Interfaces (summary)
 
-公开入口仍为 session.goal.set/edit/pause/resume/clear/get 和工具 goal_update；参数、GoalRead 和命令 sequence 返回保持原接口。[Appendix A](#appendix-a-interface-details)列出合同。无 Goal 数据库或专用查询机制。
+公开入口仍为 session.goal.set/edit/pause/resume/clear/get 和工具 goal_update；参数与 GoalRead 保持原接口，写回不再带 sequence（没有调用方读取）。[Appendix A](#appendix-a-interface-details)列出合同。无 Goal 数据库或专用查询机制。
 
 ## 7. Security
 
@@ -133,7 +134,7 @@ guide 和 active 文本不能把历史 active 解释为当前实例的运行授�
 | principles §1 | Goal branch 是 Capability；Session 部件是入口，不把所有部件统称 Capability。 |
 | §4.1、§4.2 | 不写别的所有者的结果，不回收已交接输入；删除按 InputQueue 的事实。 |
 | §4.3、§4.4 | 无 before I/O；核心不解释 Goal。 |
-| §4.5 | 业务状态和必要输入同批提交，Dispatcher 按序消费，任务写前重查。 |
+| §4.5 | 业务事实先提交，状态记录随其后；Dispatcher 按序消费，任务写前重查。 |
 | §4.6 | 模型内容只经采用输入，不注入内存状态。 |
 | §4.7、§4.8 | 已声明的现有服务；唯一的核心机制新增是条件输入提交（§9）。 |
 | §4.9 | 业务状态及实际驱动输入持久化，执行进度不落盘。 |
@@ -163,14 +164,14 @@ namespace 为 session.goal，mutating 方法 interruption=report、progress=fals
 
 | 方法 | 参数 | 结果 / 行为 |
 | --- | --- | --- |
-| set | sessionId、branchId?、objective、judge? | {sequence}；judge=model（默认）或 evaluator，目标 1..=4000 字符。 |
-| edit | sessionId、branchId?、objective | {sequence}；保留当前有效状态及 judge，不启动暂停目标。 |
-| pause | sessionId、branchId? | {sequence}；用户暂停，Append。 |
-| resume | sessionId、branchId? | {sequence}；Queue，新的执行、次数归零。 |
-| clear | sessionId、branchId? | {sequence}；清除并终止当前执行。 |
-| get | sessionId、branchId? | 原 GoalRead，见 A.3。 |
+| set | sessionId、branchId?、objective、judge? | {}；judge=model（默认）或 evaluator，目标 1..=4000 字符。 |
+| edit | sessionId、branchId?、objective | {}；保留当前有效状态及 judge，不启动暂停目标。 |
+| pause | sessionId、branchId? | {}；用户暂停，Append。 |
+| resume | sessionId、branchId? | {}；Queue，新的执行、次数归零。 |
+| clear | sessionId、branchId? | {}；清除并终止当前执行。 |
+| get | sessionId、branchId? | 原 GoalRead，见 A.3；读分支部件发布的值。 |
 
-Session 入口校验参数和 Session 身份，Goal branch 决定状态并提交原子批次。sequence 仍是命令 trigger 的位置；结构化业务事件不改变它。没有目标时保持原命令的空目标结果，不凭空创建目标；没有生效变化不写伪造的业务状态。
+Session 入口校验参数和行 id，把一条命令输入写到该行的输入所有者；GoalBranch 消费后决定状态，先写业务事实、再写状态记录。没有目标时保持原命令的空目标结果，不凭空创建目标；没有生效变化不写伪造的业务状态。写回不再带 sequence（没有调用方读取）；入口不自己查时间线，已结束的行没有活的 goal 所有者，`get` 以 `service_reloading` 回答，客户端从该行的事实读历史。
 
 ### A.3 Reading the goal
 
@@ -272,4 +273,4 @@ active 协议文本与 guide 的变更必须用产品请求验证：重载后普
 
 ## Appendix G. Rust binding
 
-沿用 GoalSession/GoalBranch、原 Changes 身份路由、TypedPlugin、ctx.effect、TaskTracker、CancellationToken、Settings、Dispatcher::consume 和现有 TimelineQuery。一个 Goal 业务状态定义用于生产与读取；text.rs 负责唯一模型文本转换。append_batch 构造的内部输入在 Goal 边界校验并赋予 submission ID，不新增通用写入包装或数据库能力。具体文件拆分不构成新增需求。
+沿用 GoalSession/GoalBranch、按行 id 的解析（line_owner）、TypedPlugin、ctx.effect、TaskTracker、CancellationToken、Settings、Dispatcher::consume 和现有 TimelineQuery。一个 Goal 业务状态定义用于生产与读取；text.rs 负责唯一模型文本转换。命令输入由入口写到行的输入所有者，状态记录是分支自己的输入草案，不新增通用写入包装或数据库能力。具体文件拆分不构成新增需求。

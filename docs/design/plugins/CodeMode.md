@@ -25,13 +25,13 @@ Rules: [design rules](../../architecture/rust-agent/principles.md), [ADR 002](..
 
 | Part | Scope | Owns |
 | --- | --- | --- |
-| `CodeMode` | Process | The structural `CodeModeConfig` bounds, the process `CodeModeRuns` map from `(session id, branch id)` to its runner, the program semaphore, and the registrations of the Session and branch parts. |
-| `CodeModeSession` | Session | The `codemode` tool declaration and handler. The handler resolves the caller's `(session id, branch id)` in `CodeModeRuns`; it does not read Session state to find a branch. |
-| `CodeModeBranch` | branch | The one-shot QuickJS program, the `tools` bridge, the parent gate use and the confirmed child effects copied onto the outer result. |
+| `CodeMode` | Process | The structural `CodeModeConfig` bounds, the program slots (`codeMode.with_slot`), and the registrations of the Session and branch parts. |
+| `CodeModeSession` | Session | The `codemode` tool declaration and handler. The handler resolves `codeModeLine` by the call's line id; it holds no process table and no executor object. |
+| `CodeModeBranch` | branch | The one-shot QuickJS program (`codeModeLine.run`), the `tools` bridge, the executor gate opened and closed by id, and the confirmed child effects copied onto the outer result. |
 | ToolExecutor nested invocation | branch, mechanism owner | The pinned `ToolBinding` lookup, the child `step/tool-call` command, nested execution, Approval admission and the child terminal result. This is not Code Mode business state. |
 | QuickJS runtime | branch | The execution boundary for model code. It receives only the serializable `tools` bridge. |
 
-`CodeMode` is a process plugin, not a `Feature`: it provides `CodeModeRuns` and registers the two
+`CodeMode` is a process plugin, not a `Feature`: it provides `codeMode` and registers the two
 parts. `CodeModeSession` and `CodeModeBranch` are plain parts. `CodeModeBranch` is not a Capability
 in this delivery: the part owns runtime-only execution state and the parent gate use, while
 ToolExecutor owns the child `step/tool-call`/`step/tool-result` facts.
@@ -102,8 +102,8 @@ max_output_bytes        16 MiB
 max_single_result_bytes 4 MiB
 ```
 
-`max_programs` bounds concurrent programs in one process. `CodeModeRuns` holds the program
-semaphore; aggregate QuickJS memory is bounded by `max_programs * max_memory_bytes`. A program
+`max_programs` bounds concurrent programs in one process. `codeMode` holds the program slots;
+aggregate QuickJS memory is bounded by `max_programs * max_memory_bytes`. A program
 waiting for a slot is cancelled by the outer call token. `max_parallel_calls` bounds child tool
 tasks, and `max_single_result_bytes` bounds one child result before its full JSON string is
 materialized. These bounds are host policy, not tool parameters and not prompt text.

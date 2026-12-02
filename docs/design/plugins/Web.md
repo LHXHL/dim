@@ -10,7 +10,7 @@ Web is a Session plugin with two tools. `web_fetch` is always declared while the
 flowchart LR
   subgraph PROC["Process"]
     Settings["Settings: web business source"]
-    Managed["managedSearch: search"]
+    Managed["dimAccount: availability, subscribe, search"]
   end
   subgraph SESS["Session"]
     Web["Web: web_fetch, web_search source"]:::new
@@ -30,11 +30,11 @@ flowchart LR
 | Part | Scope | Depends on | Provides |
 | --- | --- | --- | --- |
 | `web` | Process, when a home exists | `settings`, `partRegistry` | Registers the `web` Settings source and the Session part `Web` |
-| `Web` | Session | `settings`, `toolRegistry`, `managedSearch`, the Session config and lifecycle | Registers `web_fetch` and the `web_search` tool source; owns the Session fetch cache; provides no name |
+| `Web` | Session | `settings`, `toolRegistry`, the account owner's `dimAccount` face, the Session config and lifecycle | Registers `web_fetch` and the `web_search` tool source; owns the Session fetch cache; provides no name |
 
 **Contracts depended on:** the implemented [C4 tool binding](../session-typescript.md), [named Settings/source declarations](../appserver/settings-service.md), [managed provider contract](../../../crates/dim-app-server/README.md#managed-provider-contract), and Permission's existing `network` risk. #150 supplies tools, #166/#175 supply Settings, and #177 supplies Settings events. Web consumes the `web` source's change events and the managed account's availability, and no Session broadcast; it does not wait for #168. **Contracts defined here:** the two tools, result formats and the `web` document.
 
-Web is a built-in process row in the App Server. That row registers the `web` Settings source and the Session part; it adds no Web-specific registry or host port. When `searchService` is absent (default) or `{"kind": "dim-oauth"}`, `web_search` delegates the authenticated relay query to `managedSearch` so OAuth tokens stay inside the Rust managed provider; when `searchService` names an explicit adapter such as `brave`, Web queries that adapter directly. Calls read Settings at use time. The part also subscribes, before its first read, to committed writes of the `web` source and to the managed account's availability, and re-evaluates the `web_search` source after either changes, so the declarations follow without a reload: the branch adopts the offered set as its tool part, and a request declares what the branch had adopted when the request was built (A3, [tool contributions §7](../../architecture/rust-agent/tool-contributions.md#7-动态工具来源)). When managed search first becomes necessary for a Session — its assembly, or a Settings change from an explicit adapter to the default — the part asks the account owner for one provider-owned observation of its store before deciding the declaration, so a sign-in or sign-out another process wrote reaches a new or switched Session without an account RPC; afterwards the provider's watch is the source. Non-fatal configuration diagnostics use existing `ToolResult.structuredContent`.
+Web is a built-in process row in the App Server. That row registers the `web` Settings source and the Session part; it adds no Web-specific registry or host port. When `searchService` is absent (default) or `{"kind": "dim-oauth"}`, `web_search` delegates the authenticated relay query to `dimAccount.search` so the credential stays with the account owner; when `searchService` names an explicit adapter such as `brave`, Web queries that adapter directly. Calls read Settings at use time. The part also subscribes, before its first read, to committed writes of the `web` source and to the account owner's `availability` subscription, and re-evaluates the `web_search` source after either changes, so the declarations follow without a reload: the branch adopts the offered set as its tool part, and a request declares what the branch had adopted when the request was built (A3, [tool contributions §7](../../architecture/rust-agent/tool-contributions.md#7-动态工具来源)). When managed search first becomes necessary for a Session — its assembly, or a Settings change from an explicit adapter to the default — the part asks the account owner's `availability` before deciding the declaration, and follows its `subscribe` afterwards, so a sign-in or sign-out another process wrote reaches a new or switched Session without an account RPC; afterwards the provider's watch is the source. Non-fatal configuration diagnostics use existing `ToolResult.structuredContent`.
 
 The search API key is `searchService.apiKey`, a user-only field in Web's Settings source ([settings-service §1.2](../appserver/settings-service.md#12-decision-secrets-belong-to-their-owner)). On Unix, the file-backed profile writes the user document with mode 0600. The native profile stores it as `user/web` in SQLite; its boundary is the product home, created with mode 0700 for a new directory on Unix (Windows inherits the parent DACL). Existing home permissions are preserved, and the database has no separate 0600 guarantee. `userOnly` restricts writes, not local reads: the field is written through the client method `settings.update`, never by Web, and local clients can read it through `settings.read`; remote and paired clients cannot. Web reads it with the document at each call, never keeps it, and never places it in definitions, results, `structuredContent`, diagnostics, errors or logs.
 
@@ -98,7 +98,7 @@ sequenceDiagram
   participant X as ToolExecutor
   participant W as Web handler
   participant S as Settings
-  participant M as managedSearch
+  participant M as dimAccount
   participant Q as Search service
   X->>W: execute(ToolCall: query, filters)
   W->>S: read searchService
@@ -188,7 +188,7 @@ No Session methods, `managementMethods` or CLI subcommand: protected client conf
 
 ### 6.1 Registration and source
 
-The process row `web` is registered with the App Server when a home exists. Its apply registers the Settings source `web` (user file `web.json`, no project file) and the Session part `Web` with `partRegistry`. Each Session mounts that part. The part injects `settings`, `toolRegistry` and `managedSearch`, and reads the Session's configuration (its mount list) and lifecycle. Its apply registers cleanup, `web_fetch`, and the `web_search` source; when the configuration needs the managed account, it asks the owner for one provider-owned observation of the account store while assembling the source, then re-evaluates the source on each committed write of the configuration and each account change, observing the account once more when a later configuration starts needing it. The Rust spelling is Appendix G.
+The process row `web` is registered with the App Server when a home exists. Its apply registers the Settings source `web` (user file `web.json`, no project file) and the Session part `Web` with `partRegistry`. Each Session mounts that part. The part injects `settings` and `toolRegistry`, reads the Session's configuration (its mount list) and lifecycle, and resolves the account owner's `dimAccount` face by name only when the search service needs it. Its apply registers cleanup, `web_fetch`, and the `web_search` source; when the configuration needs the account, it reads the owner's `availability` while assembling the source, then re-evaluates the source on each committed write of the configuration and each availability change the owner's `subscribe` reports. The Rust spelling is Appendix G.
 
 The source schema the row registers, with `userOnly` paths `/searchService`, `/allowPrivateHosts`, `/blockPrivateAddresses` and `/proxyDns`:
 
@@ -219,7 +219,7 @@ The source schema the row registers, with `userOnly` paths `/searchService`, `/a
 }
 ```
 
-Execution follows the tool handler with the call's cancellation token. Every call reads the user-scoped `web` source. A read failure, or a stored document that does not deserialize into the web document, fails the call with `settings_unavailable` and opens no connection. Web does not substitute defaults for that document. When an API-key adapter is configured, the key is `searchService.apiKey`. When `searchService` is absent or `{"kind":"dim-oauth"}`, `web_search` calls `managedSearch` and does not read OAuth tokens.
+Execution follows the tool handler with the call's cancellation token. Every call reads the user-scoped `web` source. A read failure, or a stored document that does not deserialize into the web document, fails the call with `settings_unavailable` and opens no connection. Web does not substitute defaults for that document. When an API-key adapter is configured, the key is `searchService.apiKey`. When `searchService` is absent or `{"kind":"dim-oauth"}`, `web_search` calls `dimAccount.search` and does not read credentials.
 
 Settings treats `format: "uri"` as an annotation. Web parses `searchService.endpoint` and `proxy` when constructing an HTTP request, rather than revalidating the Settings document. An unparsable endpoint fails `web_search` with `search_unavailable`. An unparsable proxy fails `web_search` with `search_unavailable` or `web_fetch` with `connect_failed`. No connection is attempted, no direct-connection fallback is used, and diagnostics omit configuration values. Web's proxy settings apply to fetches and directly configured search adapters; account-backed search follows the managed provider contract.
 
@@ -244,8 +244,8 @@ The initial source is the user file `web.json`, read at user scope, with no proj
 | Principles §4 rule 4 (no business meaning in core) | No core change; the tools use the generic tool registration contract. |
 | Principles §4 rule 5 (batch) | Not applicable: Web decides from call arguments and configuration, not from events. |
 | Principles §4 rule 6 (context from handed-over events) | Results reach the model only as `step/tool-result` facts written by ToolExecutor. |
-| Principles §4 rule 7 (public events and services only) | Web uses only `toolRegistry`, `managedSearch`, the Settings business source and its change events. |
-| Principles §4 rule 8 (requirements to mechanism owners) | Reuse implemented C4, `managedSearch` and Settings bindings; adapter API keys live in Web's own user-only field and account OAuth tokens stay in the Rust managed provider. |
+| Principles §4 rule 7 (public events and services only) | Web uses only `toolRegistry`, the account owner's `availability`/`subscribe`/`search`, the Settings business source and its change events. |
+| Principles §4 rule 8 (requirements to mechanism owners) | Reuse implemented C4, the account face and Settings bindings; adapter API keys live in Web's own user-only field and account credentials stay with the account owner. |
 | Principles §4 rule 9 (only facts later decisions use) | Web writes no event; its fetch cache is memory only. |
 | Principles §1 (Capability and App Server boundary) | Web is a built-in Session capability. Its code is the App Server process row `web` and the Session part `Web`. It adds no Web-specific host port. |
 | ADR 002 D1 (scope follows state) | Session scope: Web holds no state shared across Sessions. |
@@ -351,7 +351,7 @@ Fake-IP DNS answers are ordinary addresses. With a proxy and `proxyDns: true` th
 
 | Field | Type | Default |
 | --- | --- | --- |
-| `searchService` | `{ kind: "<built-in adapter id>", endpoint?: string, apiKey?: string }` or absent; user-only | absent (uses `dim-oauth` via `managedSearch` when signed in; otherwise `web_search` is not declared) |
+| `searchService` | `{ kind: "<built-in adapter id>", endpoint?: string, apiKey?: string }` or absent; user-only | absent (uses `dimAccount.search` when signed in; otherwise `web_search` is not declared) |
 | `allowPrivateHosts` | string[]; user-only | `[]` |
 | `blockPrivateAddresses` | boolean; user-only | `false` |
 | `proxy` | string (URL); write-only; absent means the session's own proxy (A.4) | absent |
