@@ -355,10 +355,10 @@ Escape from a picker or panel opened by a command returns focus to the composer
 with its command query and selected row intact. In the command list, Escape
 clears a matching filter to `/`, then dismisses the unfiltered list without
 sending the draft. Mouse selection opens the same command path.
-Command handling does not run during IME composition, and the Enter that confirms a composition
-never sends: WebKit ends the composition before that Enter, so the key is taken as its
-confirmation rather than as Enter. Known commands are
-handled locally rather than submitted as model input.
+Command handling does not run during IME composition. The Enter that confirms a
+composition never sends, even if the browser reports that composition has already
+ended. The first ordinary Enter after confirmation works normally. Known commands
+are handled locally rather than submitted as model input.
 
 The menu lists Skills after the commands, by the same rule as the TUI: only an enabled,
 unshadowed, user-invocable Skill whose name the `/skill:` token can carry. A Skill row reads

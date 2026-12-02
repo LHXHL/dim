@@ -66,8 +66,6 @@ export function Composer({ session, connected, branchId, active = true, readOnly
   const run = useRef(0)
   const [focused, setFocused] = useState(false)
   const [composing, setComposing] = useState(false)
-  /** Whether the Enter that confirms an IME composition is still the next key. */
-  const imeEnter = useRef(false)
   const [selectedCommand, setSelectedCommand] = useState(0)
   const [skills, setSkills] = useState<readonly SkillChoice[]>([])
   const commandId = useId()
@@ -386,9 +384,6 @@ export function Composer({ session, connected, branchId, active = true, readOnly
         onCompositionStart={() => setComposing(true)}
         onCompositionEnd={(event) => {
           setComposing(false)
-          // WebKit ends a composition before the Enter that confirmed it, so the
-          // next Enter is that confirmation and not a send.
-          imeEnter.current = true
           mentions.update(event.currentTarget)
         }}
         onSelect={(event) => mentions.update(event.currentTarget)}
@@ -414,13 +409,6 @@ export function Composer({ session, connected, branchId, active = true, readOnly
         }}
         onKeyDown={(event) => {
           if (busy || composing || event.nativeEvent.isComposing || event.keyCode === 229) return
-          if (imeEnter.current) {
-            imeEnter.current = false
-            if (event.key === "Enter") {
-              event.preventDefault()
-              return
-            }
-          }
           if (mentions.keyDown(event)) return
           if (event.key === "Escape" && draft.startsWith("/") && !literalSlash) {
             event.preventDefault()

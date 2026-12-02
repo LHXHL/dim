@@ -776,7 +776,6 @@ function NewSession({ workspaces, preferredWorkspace, enabled, onCreated }: {
   const [created, setCreated] = useState<{ id: string; text: string; submissionId: string }>()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
-  const imeEnter = useRef(false)
   const [modelChoice] = useState(() => useNewSessionModel(useModels().preview))
   const model = useStoreValue(useCallback(() => modelChoice.model, [modelChoice]))
   const resolution = useStoreValue(useCallback(() => modelChoice.resolution, [modelChoice]))
@@ -820,13 +819,11 @@ function NewSession({ workspaces, preferredWorkspace, enabled, onCreated }: {
     <form className="rw-composer rw-new-composer" onSubmit={(event) => { void send(event) }}>
       <textarea aria-label={translate("chat.composer")} placeholder={translate("composer.sendMessage")}
         value={draft} rows={4} readOnly={busy} onChange={(event) => setDraft(event.target.value)}
-        onCompositionEnd={() => { imeEnter.current = true }} onKeyDown={(event) => {
+        onKeyDown={(event) => {
           if (event.nativeEvent.isComposing || event.keyCode === 229) return
-          const justComposed = imeEnter.current
-          imeEnter.current = false
           if (event.key !== "Enter" || event.shiftKey || event.altKey) return
           event.preventDefault()
-          if (!justComposed) event.currentTarget.form?.requestSubmit()
+          event.currentTarget.form?.requestSubmit()
         }} />
       {!absolute && <p className={invalid ? "rw-error" : "rw-muted"}>{translate("newThread.workspaceRequired")}</p>}
       {resolution.state === "failed" && <p className="rw-muted">{resolution.message}</p>}

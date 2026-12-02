@@ -40,7 +40,10 @@ async function show(session: SessionView) {
       field.dispatchEvent(new Event("input", { bubbles: true }))
     }),
     focus: () => act(async () => field.focus()),
-    enter: () => act(async () => { field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })) }),
+    enter: (keyCode = 13) => act(async () => {
+      const init = { key: "Enter", keyCode, bubbles: true, cancelable: true }
+      field.dispatchEvent(new KeyboardEvent("keydown", init))
+    }),
   }
 }
 
@@ -86,13 +89,13 @@ test("the Enter that confirms a composition does not send the message", async ()
   const send = vi.spyOn(chat, "submit").mockResolvedValue("sent")
   const page = await show(sessionOf("composing"))
   try {
-    await page.type("nihao")
     await act(async () => { page.field.dispatchEvent(new Event("compositionstart", { bubbles: true })) })
+    await page.type("你好")
     await act(async () => { page.field.dispatchEvent(new Event("compositionend", { bubbles: true })) })
-    await page.enter()
+    await page.enter(229)
     expect(send).not.toHaveBeenCalled()
     await page.enter()
-    expect(send).toHaveBeenCalledWith("composing", "main", "nihao", expect.anything(), "queue")
+    expect(send).toHaveBeenCalledExactlyOnceWith("composing", "main", "你好", expect.anything(), "queue")
   } finally {
     await act(async () => page.root.unmount())
     page.host.remove()
