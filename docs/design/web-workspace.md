@@ -167,6 +167,11 @@ For a Scheduler tool call, the transcript summary identifies the recorded action
 Completed Mermaid fences in assistant Markdown render as non-interactive diagrams.
 An unfinished fence or a diagram that cannot be rendered remains visible as source.
 
+Command rows prefer the task title when supplied and otherwise show the command.
+Expanded rows separate command and output, each with its own copy action. Output
+longer than four lines initially shows the last four; copying always includes
+the full output. Raw arguments are collapsed by default.
+
 Session labels in the sidebar, chat header, browser title and archived-session
 list prefer the owner's title, then `preview`, then the surface's untitled
 fallback. Title metadata from `session.summaries` and SessionStore title notices

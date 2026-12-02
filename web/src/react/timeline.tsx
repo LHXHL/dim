@@ -318,8 +318,10 @@ function describeTool(step: ToolRow) {
   const { renderer, labelKey } = resolveToolDisplay(step.name, step.input)
   const read = labelKey === "tool.read"
   const category = read ? "read" : renderer === "web" ? labelKey === "tool.webSearch" ? "search" : "generic" : renderer
+  const command = renderer === "command" && typeof step.input.command === "string" ? step.input.command : undefined
+  const title = command && typeof step.input.title === "string" ? step.input.title.trim() : ""
   const { path, pattern } = step.input
-  const field = renderer === "command" ? step.input.command
+  const field = renderer === "command" ? title || command
     : renderer === "search" ? labelKey === "tool.listFiles" ? path : [pattern, path].filter((part) => typeof part === "string" && part !== "").join(" · ")
       : renderer === "file" ? step.input.path
         : renderer === "web" ? step.input.query || step.input.url : undefined
@@ -332,7 +334,52 @@ function describeTool(step: ToolRow) {
       : offset !== undefined ? `L${offset}+` : null
     : null
   const verb = labelKey === "tool.run" && !step.pending ? "Ran" : activityVerbs[labelKey] ?? step.name
-  return { category, verb, target, range, command: renderer === "command" }
+  return { category, verb, target, range, command, title }
+}
+
+function CommandText({ label, copyLabel, text, preview, children }: {
+  label: TranslationKey; copyLabel: TranslationKey; text: string; preview?: string; children?: ReactNode
+}) {
+  const [copyState, setCopyState] = useState<"copied" | "failed">()
+  useEffect(() => {
+    if (copyState === undefined) return
+    const timer = setTimeout(() => setCopyState(undefined), 2000)
+    return () => clearTimeout(timer)
+  }, [copyState])
+  return <div className="rw-command-section">
+    <div className="rw-command-bar">
+      <span>{translate(label)}</span>
+      <Button size="sm" variant="ghost" onPress={() => {
+        void copyText(text).then(() => setCopyState("copied"), () => setCopyState("failed"))
+      }}>
+        {copyState === "copied" ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
+        <span aria-live="polite">{translate(copyState === "copied" ? "tool.copied" : copyLabel)}</span>
+      </Button>
+    </div>
+    <pre tabIndex={0}>{preview ?? text}</pre>
+    {children}
+    {copyState === "failed" && <p className="rw-error" role="status">{translate("chat.copyFailed")}</p>}
+  </div>
+}
+
+function CommandDetails({ step, command }: { step: ToolRow; command: string }) {
+  const [full, setFull] = useState(false)
+  const output = step.result?.text
+  const lines = (output ?? "").replace(/\r?\n$/, "").split(/\r?\n/)
+  const long = lines.length > 4
+  return <div className="rw-command-detail">
+    <CommandText label="tool.command" copyLabel="tool.copyCommand" text={command} />
+    {output && <CommandText label="tool.output" copyLabel="tool.copyOutput" text={output}
+      preview={!full && long ? `⋯\n${lines.slice(-4).join("\n")}` : undefined}>
+      {long && <Button size="sm" variant="ghost" aria-expanded={full} onPress={() => setFull(!full)}>
+        {translate(full ? "tool.collapseOutput" : "tool.expandOutput", { count: lines.length })}
+      </Button>}
+    </CommandText>}
+    <details className="rw-command-args">
+      <summary><ChevronRight size={13} aria-hidden="true" />{translate("tool.rawArguments")}</summary>
+      <pre tabIndex={0}>{JSON.stringify(step.input, null, 2)}</pre>
+    </details>
+  </div>
 }
 
 function Execution({ item, sessionId, expanded, toggle }: {
@@ -356,11 +403,11 @@ function Execution({ item, sessionId, expanded, toggle }: {
       {running ? <small>Running</small> : failed && <small className="rw-error">Failed</small>}
     </summary>
     {open && <ol className="rw-execution-body">
-      {descriptions.map(({ step, verb, target, range, command }) => <li key={step.key}>
+      {descriptions.map(({ step, verb, target, range, command, title }) => <li key={step.key}>
         <details className="rw-tool" open={expanded.has(step.key)} onToggle={(event) => toggle(step.key, event.currentTarget.open)}>
           <summary>
-            <span>{verb}</span>
-            {target && (command
+            {(!title || step.input.runInBackground === true) && <span>{verb}</span>}
+            {target && (command && !title
               ? <code className="rw-activity-label rw-tool-target" title={target}>{target}</code>
               : <span className="rw-activity-label rw-tool-target" title={target}>{target}</span>)}
             {range && <small>{range}</small>}
@@ -368,8 +415,10 @@ function Execution({ item, sessionId, expanded, toggle }: {
             <ChevronRight size={13} />
           </summary>
           {expanded.has(step.key) && <div className="rw-tool-output">
-            {Object.keys(step.input).length > 0 && <pre>{JSON.stringify(step.input, null, 2)}</pre>}
-            {step.result?.text && <pre>{step.result.text}</pre>}
+            {command ? <CommandDetails step={step} command={command} /> : <>
+              {Object.keys(step.input).length > 0 && <pre>{JSON.stringify(step.input, null, 2)}</pre>}
+              {step.result?.text && <pre>{step.result.text}</pre>}
+            </>}
             {step.result?.diff && <Suspense fallback={<pre>{step.result.diff}</pre>}><ToolDiff patch={step.result.diff} /></Suspense>}
             {step.result?.images?.map((image, index) => <Image key={`${image.source.fileId}:${index}`} sessionId={sessionId} fileId={image.source.fileId} />)}
           </div>}

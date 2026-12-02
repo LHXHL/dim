@@ -325,6 +325,21 @@ button:disabled { cursor: default; }
 .rw-execution-body, .rw-reasoning-body { border-inline-start: 1px solid var(--rw-line); margin-inline-start: .65rem; padding: .2rem .55rem; }
 .rw-reasoning-body { padding-inline: .75rem; color: var(--rw-muted); overflow-wrap: anywhere; }
 .rw-tool-output { display: grid; min-width: 0; gap: .35rem; padding: .25rem 0 .4rem .35rem; }
+.rw-command-detail { min-width: 0; padding-inline: .65rem; border: 1px solid var(--rw-line); border-radius: .45rem; background: var(--rw-panel); }
+.rw-command-section { padding-block: .35rem .55rem; }
+.rw-command-section + .rw-command-section, .rw-command-args { border-block-start: 1px solid var(--rw-line); }
+.rw-command-bar { display: flex; align-items: center; justify-content: space-between; gap: .45rem; color: var(--rw-muted); font-size: .85rem; }
+.rw-tool .rw-command-detail pre { padding: .12rem 0; background: transparent; font-family: "Geist Mono Variable", monospace; font-size: .85rem; line-height: 1.6; }
+.rw-command-detail .button { border-radius: .3rem; color: var(--rw-muted); font-size: .85rem; }
+.rw-command-detail .button:hover { color: var(--rw-ink); }
+.rw-command-section > .button { margin-block-start: .25rem; }
+.rw-command-args > summary { display: flex; align-items: center; gap: .3rem; min-height: 2.4rem; color: var(--rw-muted); font-size: .85rem; }
+.rw-command-args > summary:hover { color: var(--rw-ink); }
+.rw-command-args[open] > summary > svg { transform: rotate(90deg); }
+.rw-command-args[open] { padding-block-end: .55rem; }
+@media (pointer: coarse) {
+  .rw-command-detail .button, .rw-command-args > summary { min-height: 44px; }
+}
 .rw-diff { display: grid; min-width: 0; gap: .5rem; overflow: auto; }
 .rw-notice, .rw-muted { color: var(--rw-muted); }
 .rw-error { color: var(--rw-danger); overflow-wrap: anywhere; }
