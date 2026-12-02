@@ -163,7 +163,7 @@ Elapsed 02:14     Ctrl+C: stop after accepted writes settle
 | `migration.cancel` | `{taskId}` → 当前 `status`；写入该任务的取消意图，已经结算的返回其终态；调用或连接结束不等同于停止 |
 | `migration.report` | `{taskId,cursor?,limit?}` → `{objects,nextCursor?}`；终态按 `(kind,id)` 稳定排序，游标绑定任务，默认 50、上限 100。活动期显式详情与 `show` 可固定一次只读视图。沿用逐项 `kind,id,outcome,targetId?,reason?,omitted`，原因和标识经宿主筛选，排除正文、凭据、任意诊断原文。翻页不重新读取全部结果 |
 
-`inspect` 是既有明确要求旧版停止的只读命令，复用源快照扫描，无需创建后台写任务。`show` 及脚本执行结果聚合分页，仍输出已有单 home 或分发行版 JSON。`show` 查看运行中任务时也可分页：第一页由所有者固定已落盘结果的只读视图，续页以同一视图为准；游标过期返回 `cursor_expired`，CLI 从第一页重读，不混合两次读取。既有 `cancel` 命令仍返回 `TaskReport`，从同一任务读取状态和结果页。活动报告视图有生存期，连接关闭或消费完即释放；旧格式单项很多时以有界临时文件归并生成只读页，聊天页不建立索引。首次探测和提醒不插入管道、脚本、JSON 或显式命令输出。旧 daemon 缺少在线方法时提示使用支持此合同的 daemon，保留目标和旧客户端。
+CLI 无 daemon 时的行为见[命令合同](../cli-commands.md#migration-interaction)。格式 1/2 的账本读取与旧报告投影由 Migration 共用，离线查询只读取持久化记录并根据任务租约投影状态；清理、回执核对和重试由在线任务所有者负责。在线 `show` 及脚本执行结果聚合分页，仍输出已有单 home 或分发行版 JSON。`show` 查看运行中任务时也可分页：第一页由所有者固定已落盘结果的只读视图，续页以同一视图为准；游标过期返回 `cursor_expired`，CLI 从第一页重读，不混合两次读取。既有 `cancel` 命令仍返回 `TaskReport`，从同一任务读取状态和结果页。活动报告视图有生存期，连接关闭或消费完即释放；旧格式单项很多时以有界临时文件归并生成只读页，聊天页不建立索引。首次探测和提醒不插入管道、脚本、JSON 或显式命令输出。旧 daemon 缺少在线方法时提示使用支持此合同的 daemon，保留目标和旧客户端。
 
 错误按 `{code,message}` 传递。缺确认 `source_not_stopped`，来源缺失/不安全 `invalid_source`，当前入口不可见的配对或任务 `not_found`，其他配对写入中 `target_busy`，目标正在退出 `service_reloading`，参数或游标无效 `invalid_params`，运行中报告视图已释放 `cursor_expired`。`target_busy` 仅在调用方有权看见占用者时带其任务 ID。重连先取 `notice/status`，传输超时不撤销受理；业务冲突和暂缓是逐项结果。账本损坏或目标存储不可用是任务级失败，给出可核对的固定原因。
 
@@ -208,6 +208,7 @@ Elapsed 02:14     Ctrl+C: stop after accepted writes settle
 用一次性 v2 来源和隔离目标验证。以下是后续实现的通过条件，数值是待评审预算：
 
 - 在隔离 fixture 同时放置 CN 和 Global 旧库，分别从 CLI 和本机 Web 首次打开非 Alpha CN、非 Alpha Global、Alpha 目标，核对提醒中的来源和目标与上表一致。在一端选稍后，另一端可从迁移页重开，同一来源的另一目标仍可首次提醒。显式隔离 home 只显示自身来源；只有其他 home 有旧库时直接进入工作区。另测全新安装、已有格式 1 手工账本和再次进入，脚本字节结构和退出码与现行命令对照。
+- 停止目标 daemon 后，对格式 1/2 账本执行 `list/show`，验证单 home 和分发行版 JSON 形状照旧，失去租约的 `running` 显示为 `interrupted`。对该任务执行 `cancel` 返回已有报告，仍有活动租约但无法连到所有者时报告错误。确认任务记录及取消意图无变化。用已确认关闭的旧来源执行 `inspect`，验证返回清单。四个命令均不启动 daemon 或打开目标库。
 - 从 Web 开始时在 CLI 持续流式回复、编辑草稿和新建聊天，反向也测；每次首次可见的旧 Session 可立即读完整历史、打开附件并续聊。双击、丢失受理回复、关闭两端再打开，均得到同一任务或结果；不同来源不能抢占目标。
 - 只有活动迁移 hold 阻止空闲关闭时，从 CLI 发起升级并让任务跨过升级的短暂重试窗口。验证收到 `daemon_busy`、升级以繁忙退出、daemon 继续服务，同一任务仍可查询并继续提交。
 - 在一个对象已交给所有者且尚未结算时发出显式 `daemon.shutdown`。验证停止接收新任务和下一对象，所有者完成或回滚该操作，清理与 `interrupted` 落盘先于释放 hold 及所有者停用，随后关闭成功。重启按同一 ID 查到终态，已提交的对象和回执仍可查。
