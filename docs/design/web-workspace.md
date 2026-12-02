@@ -164,6 +164,9 @@ The frontend directory is fixed when the daemon starts (§2.4); a daemon started
 
 For a Scheduler tool call, the transcript summary identifies the recorded action and schedule form. A `loop start` shows one-shot or recurring timing and whether the task is persistent. Preserve the recorded `schedule`, `wakeup` and `loop next` names and results in historical rows. The Scheduled tasks page uses the operator methods. [Scheduler tool contract](plugins/Scheduler.md#a2-tool-loop)
 
+Completed Mermaid fences in assistant Markdown render as non-interactive diagrams.
+An unfinished fence or a diagram that cannot be rendered remains visible as source.
+
 Session labels in the sidebar, chat header, browser title and archived-session
 list prefer the owner's title, then `preview`, then the surface's untitled
 fallback. Title metadata from `session.summaries` and SessionStore title notices

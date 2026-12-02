@@ -272,6 +272,15 @@ button:disabled { cursor: default; }
   background: transparent;
   padding: .65rem .85rem;
 }
+.rw-mermaid {
+  max-block-size: 32rem;
+  overflow: auto;
+  padding: .65rem;
+  border: 1px solid var(--rw-line);
+  border-radius: .65rem;
+  background: #fafafa;
+}
+.rw-mermaid img { display: block; max-inline-size: none; margin-inline: auto; }
 .rw-markdown [data-streamdown="table-wrapper"] {
   padding: 0;
   border: 1px solid var(--rw-line);

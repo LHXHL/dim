@@ -2,7 +2,7 @@ import { Button, Popover } from "@heroui/react"
 import { useVirtualizer } from "@tanstack/react-virtual"
 import { ArrowDown, Check, ChevronRight, Copy, GitBranch, GitFork, List, Quote } from "lucide-react"
 import { lazy, Suspense, type ComponentProps, type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
-import { defaultComponents, defaultRehypePlugins, Streamdown } from "streamdown"
+import { CodeBlock, defaultComponents, defaultRehypePlugins, Streamdown, type CustomRendererProps } from "streamdown"
 import type { Root } from "hast"
 import { visit } from "unist-util-visit"
 import { copyText } from "../clipboard"
@@ -411,9 +411,20 @@ function MarkdownLink(props: ComponentProps<typeof defaultComponents.a>) {
 
 const markdownComponents = { a: MarkdownLink }
 
+const MermaidDiagram = lazy(() => import("./mermaid-diagram"))
+
+function MermaidFence({ code, language, isIncomplete }: CustomRendererProps) {
+  const source = <CodeBlock code={code} language={language} isIncomplete={isIncomplete} />
+  return isIncomplete ? source : <Suspense fallback={source}>
+    <MermaidDiagram code={code} fallback={source} />
+  </Suspense>
+}
+
+const markdownRenderers = { renderers: [{ language: "mermaid", component: MermaidFence }] }
+
 function Markdown({ text, streaming = false }: { text: string; streaming?: boolean }) {
   return <div className="rw-markdown">
-    <Streamdown components={markdownComponents} rehypePlugins={markdownPlugins} isAnimating={streaming} controls={false}>{text}</Streamdown>
+    <Streamdown components={markdownComponents} rehypePlugins={markdownPlugins} plugins={markdownRenderers} isAnimating={streaming} controls={false}>{text}</Streamdown>
   </div>
 }
 
