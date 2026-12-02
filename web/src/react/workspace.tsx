@@ -1,5 +1,5 @@
-import { Button, Drawer, Modal, Popover } from "@heroui/react"
-import { ArrowLeft, ArrowUp, ChevronDown, ChevronRight, Folder, GitBranch, Menu, PanelLeftClose, SquarePen, X } from "lucide-react"
+import { Button, Drawer, ListBox, Modal, Popover } from "@heroui/react"
+import { ArrowLeft, ArrowUp, Check, ChevronDown, ChevronRight, Folder, GitBranch, Menu, PanelLeftClose, Search, SquarePen, X } from "lucide-react"
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from "react"
 import { createPortal } from "react-dom"
 import { appLocale, translate } from "./i18n"
@@ -787,6 +787,8 @@ function ConversationActionDialog({ action, close, run }: {
   </Modal>
 }
 
+const absoluteWorkspacePath = /^(?:\/|[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)/
+
 function NewSession({ workspaces, preferredWorkspace, enabled, onCreated }: {
   workspaces: string[]
   preferredWorkspace?: string
@@ -798,12 +800,19 @@ function NewSession({ workspaces, preferredWorkspace, enabled, onCreated }: {
   const [created, setCreated] = useState<{ id: string; text: string; submissionId: string }>()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
+  const [workspaceOpen, setWorkspaceOpen] = useState(false)
+  const [workspaceQuery, setWorkspaceQuery] = useState("")
+  const workspaceOptions = useRef<HTMLDivElement>(null)
   const [modelChoice] = useState(() => useNewSessionModel(useModels().preview))
   const model = useStoreValue(useCallback(() => modelChoice.model, [modelChoice]))
   const resolution = useStoreValue(useCallback(() => modelChoice.resolution, [modelChoice]))
   const directory = cwd?.trim() ?? ""
-  const absolute = /^(?:\/|[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)/.test(directory)
-  const invalid = directory !== "" && !absolute
+  const absolute = absoluteWorkspacePath.test(directory)
+  const queryPath = workspaceQuery.trim()
+  const query = queryPath.toLowerCase()
+  const paths = (absolute && !workspaces.includes(directory) ? [directory, ...workspaces] : workspaces)
+    .filter(path => path.toLowerCase().includes(query))
+  const customPath = absoluteWorkspacePath.test(queryPath) && !paths.includes(queryPath) ? queryPath : undefined
   const text = draft.trim()
   const canSend = enabled && absolute && text !== ""
   const setupLocked = busy || created !== undefined
@@ -818,6 +827,16 @@ function NewSession({ workspaces, preferredWorkspace, enabled, onCreated }: {
     const timer = setTimeout(() => { void modelChoice.refresh(directory) }, 180)
     return () => clearTimeout(timer)
   }, [directory, absolute, enabled, modelChoice])
+
+  function changeWorkspaceOpen(open: boolean) {
+    setWorkspaceOpen(open)
+    if (!open) setWorkspaceQuery("")
+  }
+
+  function chooseWorkspace(path: string) {
+    setCwd(path)
+    changeWorkspaceOpen(false)
+  }
 
   async function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -847,23 +866,48 @@ function NewSession({ workspaces, preferredWorkspace, enabled, onCreated }: {
           event.preventDefault()
           event.currentTarget.form?.requestSubmit()
         }} />
-      {!absolute && <p className={invalid ? "rw-error" : "rw-muted"}>{translate("newThread.workspaceRequired")}</p>}
+      {!absolute && <p className="rw-muted">{translate("newThread.workspaceRequired")}</p>}
       {resolution.state === "failed" && <p className="rw-muted">{resolution.message}</p>}
       {error && <p className="rw-error" role="alert">{error}</p>}
       <div className="rw-composer-bar rw-new-toolbar">
-        <Popover>
+        <Popover isOpen={workspaceOpen} onOpenChange={changeWorkspaceOpen}>
           <Button type="button" size="sm" variant="tertiary" className="rw-new-workspace" isDisabled={setupLocked}
             aria-label={directory ? `${translate("new.workspace")}: ${directory}` : translate("newThread.selectWorkspace")}>
             <Folder size={15} aria-hidden="true" /><span>{directory ? workspaceName(directory) : translate("newThread.selectWorkspace")}</span>
             <ChevronDown size={13} aria-hidden="true" />
           </Button>
-          <Popover.Content placement="top start" className="rw-controls-menu">
+          <Popover.Content placement="bottom start" shouldFlip={false} className="rw-controls-menu rw-workspace-picker">
             <Popover.Dialog aria-label={translate("new.workspace")}>
-              <label htmlFor="rw-workspace">{translate("new.path")}</label>
-              <input id="rw-workspace" className="rw-new-path" autoComplete="off" spellCheck={false} list="rw-workspaces"
-                value={cwd ?? ""} placeholder={translate("newThread.pathPlaceholder")} onChange={(event) => setCwd(event.target.value)}
-                aria-invalid={invalid || undefined} />
-              <datalist id="rw-workspaces">{workspaces.map((path) => <option key={path} value={path} />)}</datalist>
+              <label className="rw-model-search">
+                <Search size={16} aria-hidden="true" />
+                <input autoFocus autoComplete="off" spellCheck={false} aria-label={translate("new.findWorkspace")}
+                  placeholder={translate("new.findWorkspace")} value={workspaceQuery} onChange={(event) => setWorkspaceQuery(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.nativeEvent.isComposing || event.keyCode === 229) return
+                    if (event.key === "Enter") {
+                      event.preventDefault()
+                      const path = query ? (paths.find(path => path === queryPath) ?? paths[0] ?? customPath) : undefined
+                      if (path) chooseWorkspace(path)
+                    } else if (event.key === "ArrowDown") {
+                      const first = workspaceOptions.current?.querySelector<HTMLElement>('[role="option"]')
+                      if (first) { event.preventDefault(); first.focus() }
+                    }
+                  }} />
+              </label>
+              <ListBox ref={workspaceOptions} className="rw-workspace-options" aria-label={translate("new.workspace")}
+                selectionMode="single" selectedKeys={paths.includes(directory) ? [directory] : []}
+                onSelectionChange={(keys) => {
+                  const path = keys === "all" ? undefined : keys.values().next().value
+                  if (typeof path === "string") chooseWorkspace(path)
+                }}
+                renderEmptyState={() => <span className="rw-muted">{translate("new.noWorkspaces")}</span>}>
+                {[...paths, ...(customPath ? [customPath] : [])].map(path => <ListBox.Item key={path} id={path}
+                  className="rw-workspace-option" textValue={workspaceName(path)} onAction={() => chooseWorkspace(path)}>
+                  <Folder size={16} aria-hidden="true" />
+                  <span><strong>{path === customPath ? translate("new.useWorkspacePath") : workspaceName(path)}</strong><small>{path}</small></span>
+                  {path === directory && <Check size={16} aria-hidden="true" />}
+                </ListBox.Item>)}
+              </ListBox>
             </Popover.Dialog>
           </Popover.Content>
         </Popover>

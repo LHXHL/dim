@@ -167,6 +167,8 @@ For a Scheduler tool call, the transcript summary identifies the recorded action
 Completed Mermaid fences in assistant Markdown fit the chat width and follow the workspace theme. The inline diagram offers only an enlarge action; the full-screen view supports zoom, pan and reset, and Escape returns to the chat.
 An unfinished fence or a diagram that cannot be rendered remains visible as source. Diagram SVG stays in the browser's image context in both views.
 
+The new Session composer lists known workspaces in one picker, with their names and absolute paths. Its search also accepts a new absolute path as a choice. Confirming a directory changes the draft's workspace without sending the draft; dismissing the picker leaves the workspace unchanged.
+
 Command rows prefer the task title when supplied and otherwise show the command.
 Expanded rows separate command and output, each with its own copy action. Output
 longer than four lines initially shows the last four; copying always includes

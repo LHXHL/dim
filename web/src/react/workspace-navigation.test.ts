@@ -391,6 +391,33 @@ test("a new session is created on send and a lost first message reply can be ret
   })
 })
 
+test("choosing a custom workspace updates the first send without submitting the draft", async () => {
+  const create = vi.spyOn(sessions, "create").mockResolvedValue("created")
+  vi.spyOn(chat, "open").mockImplementation(() => {})
+  vi.spyOn(chat, "submit").mockResolvedValue("input")
+  const enter = (input: HTMLElement) => input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }))
+  await withSettings("/chat/new?cwd=%2Fwork%2Fproject", async (host) => {
+    const draft = host.querySelector("textarea")!
+    const picker = host.querySelector<HTMLButtonElement>('button[aria-label="Workspace: /work/project"]')!
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(draft, "Build it")
+      draft.dispatchEvent(new Event("input", { bubbles: true }))
+      picker.click()
+    })
+    const search = document.querySelector<HTMLInputElement>('input[aria-label="Search projects or enter an absolute path"]')!
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(search, "/tmp/another-project")
+      search.dispatchEvent(new Event("input", { bubbles: true }))
+    })
+    await act(async () => enter(search))
+    expect(picker.getAttribute("aria-label")).toBe("Workspace: /tmp/another-project")
+    expect(draft.value).toBe("Build it")
+    expect(create).not.toHaveBeenCalled()
+    await act(async () => enter(draft))
+    expect(create.mock.calls).toEqual([["/tmp/another-project", undefined]])
+  })
+})
+
 test("only the original create form may open the session when its reply arrives", async () => {
   const path = "/chat/new?cwd=%2Fwork"
   history.replaceState(null, "", path)
