@@ -416,6 +416,8 @@ button:disabled { cursor: default; }
 .rw-model-search input { min-width: 0; flex: 1; outline: none; color: var(--rw-ink); }
 .rw-model-trigger { border-radius: 99px; background: var(--rw-wash); color: var(--rw-ink); }
 .rw-model-panel .rw-model-search { background: transparent; border-bottom: 1px solid var(--rw-line); }
+.rw-model-efforts { display: flex; flex-wrap: wrap; gap: .3rem; padding-inline: .45rem; }
+.rw-model-efforts legend { margin-block-end: .3rem; color: var(--rw-muted); font-size: .85rem; }
 .rw-model-panel .rw-control-options { overflow-y: auto; min-height: 0; }
 .rw-model-panel .rw-model-provider button { display: flex; justify-content: flex-start; gap: .6rem; min-height: 2.4rem; }
 .rw-model-provider button > span { flex: 1; overflow-wrap: anywhere; }
@@ -426,9 +428,15 @@ button:disabled { cursor: default; }
 .rw-model-provider h3 { color: var(--rw-muted); padding: .2rem .4rem; }
 .rw-control-options button { justify-content: space-between; text-align: start; white-space: normal; }
 .rw-control-options small { display: block; color: var(--rw-muted); }
+.rw-permission-options > button { width: 100%; height: auto; padding: .45rem .65rem; border-radius: .55rem; line-height: 1.4; }
 .rw-control-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: .35rem; }
 .rw-files { display: flex; flex-wrap: wrap; gap: .3rem; }
 .rw-files li, .rw-queue li { display: flex; align-items: center; gap: .35rem; padding: .16rem .45rem; border-radius: .45rem; background: var(--rw-wash); overflow-wrap: anywhere; max-width: 100%; }
+.rw-draft-image { display: grid; place-items: center; flex: none; width: 3.8rem; height: 3rem; overflow: hidden; border-radius: .35rem; background: var(--rw-paper); color: var(--rw-muted); }
+.rw-draft-image img { width: 100%; height: 100%; object-fit: contain; }
+.rw-draft-file { min-width: 0; padding-block: .15rem; line-height: 1.25; }
+.rw-draft-file small { display: block; color: var(--rw-muted); }
+.rw-files li > :is(svg, button) { flex: none; }
 .rw-upload-progress { width: 100%; accent-color: var(--primary); }
 .rw-queue {
   --queue-row-height: 2.65rem;

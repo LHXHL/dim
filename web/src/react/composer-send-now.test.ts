@@ -24,6 +24,7 @@ function sessionOf(line: BranchView, methods: string[] = [], sessionId = "sessio
 async function show(session: SessionView) {
   vi.stubGlobal("React", React)
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true)
+  vi.stubGlobal("CSS", { escape: (value: string) => value })
   const host = document.body.appendChild(document.createElement("div"))
   const root = createRoot(host)
   const render = async (next: SessionView) => act(async () => root.render(createElement(Composer, {
@@ -32,6 +33,7 @@ async function show(session: SessionView) {
   })))
   await render(session)
   const field = host.querySelector("textarea")!
+  const sendMenu = () => host.querySelector<HTMLButtonElement>('button[aria-label="More send actions"]')!
   return {
     host,
     root,
@@ -45,6 +47,12 @@ async function show(session: SessionView) {
       const button = [...host.querySelectorAll("button")].find((candidate) => candidate.textContent?.includes(label))
       expect(button, `a button labelled ${label}`).toBeDefined()
       button!.click()
+    }),
+    sendMenu,
+    chooseSendAction: (label: string) => act(async () => {
+      const item = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(candidate => candidate.textContent === label)
+      expect(item, `a send action labelled ${label}`).toBeDefined()
+      item!.click()
     }),
     sendNow: () => act(async () => { field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true })) }),
     alert: () => host.querySelector('[role="alert"]')?.textContent,
@@ -62,7 +70,8 @@ test("a withdrawal failure keeps the recalled draft and never stops the run", as
     { id: "second", text: "second message", user: { content: [] }, content: [{ type: "text", text: "second message" }] },
   ] }), ["session.input.withdraw"], "withdrawing"))
   try {
-    await page.sendNow()
+    await act(async () => page.sendMenu().click())
+    await page.chooseSendAction("Interrupt & send")
     expect(chat.withdrawInput).toHaveBeenCalledTimes(2)
     expect(stop).not.toHaveBeenCalled()
     expect(send).not.toHaveBeenCalled()
@@ -134,13 +143,27 @@ test("stopping leaves the draft editable and says it is stopping", async () => {
   }
 })
 
-test("a held message stops saying it is held once the run takes it from the queue", async () => {
+test("the send menu dismisses without sending and queues a draft without changing the default", async () => {
   const send = vi.spyOn(chat, "submit").mockResolvedValue("held")
+  const stop = vi.spyOn(chat, "stop")
   const page = await show(sessionOf(view({ running: true }), [], "notices"))
   try {
     await page.type("follow up")
-    await page.press("Queue")
-    expect(send).toHaveBeenCalledWith("notices", "main", "follow up", expect.anything(), "queue")
+    const trigger = page.sendMenu()
+    expect(page.host.querySelector('button[type="submit"]')?.textContent).toBe("Steer")
+    expect(page.host.querySelector(".rw-send-actions")?.textContent).not.toContain("Queue")
+    await act(async () => { trigger.focus(); trigger.click() })
+    const menu = document.querySelector<HTMLElement>('[role="menu"]')!
+    expect(menu).not.toBeNull()
+    await act(async () => menu.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })))
+    expect(trigger.getAttribute("aria-expanded")).not.toBe("true")
+    expect(page.field.value).toBe("follow up")
+    expect(send).not.toHaveBeenCalled()
+    expect(stop).not.toHaveBeenCalled()
+    await act(async () => trigger.click())
+    await page.chooseSendAction("Queue")
+    expect(send).toHaveBeenCalledExactlyOnceWith("notices", "main", "follow up", expect.anything(), "queue")
+    expect(page.host.querySelector('button[type="submit"]')?.textContent).toBe("Steer")
     await page.render(sessionOf(view({ running: true, queued: [
       { id: "held", text: "follow up", user: { content: [] }, content: [{ type: "text", text: "follow up" }] },
     ] }), [], "notices"))

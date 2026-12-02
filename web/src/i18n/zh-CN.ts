@@ -144,6 +144,7 @@ const zhCN: Messages = {
   "composer.supportedEfforts": "推理档位",
   "composer.send": "发送",
   "composer.sendMessage": "发送消息...",
+  "composer.moreSendActions": "更多发送操作",
   "composer.newlineHint": "Shift + Enter 换行",
   "composer.stopResponse": "停止回复",
   "composer.stoppingResponse": "正在停止……",

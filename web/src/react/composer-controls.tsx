@@ -10,10 +10,12 @@ const presets: PermissionPreset[] = ["read-only", "workspace-write", "full-acces
 
 export type PickerHandle = { open: (onApply: () => void, onClose?: () => void) => void }
 
-export function ModelPicker({ model, disabled, choose, follow, label = translate("composer.command.models"), placeholder = translate("composer.notConfigured"), ref }: {
+export function ModelPicker({ model, disabled, choose, efforts, chooseEffort, follow, label = translate("composer.command.models"), placeholder = translate("composer.notConfigured"), ref }: {
   model: ModelId | undefined
   disabled: boolean
   choose: (value: ModelId) => void | Promise<void>
+  efforts?: readonly string[]
+  chooseEffort?: (value: string) => Promise<void>
   follow?: () => void
   label?: string
   placeholder?: string
@@ -68,12 +70,12 @@ export function ModelPicker({ model, disabled, choose, follow, label = translate
     }
   }
 
-  async function select(value: ModelId) {
+  async function apply(update: () => void | Promise<void>) {
     if (saving) return
     setSaving(true)
     setError("")
     try {
-      await choose(value)
+      await update()
       commandApplied.current?.()
       changeOpen(false)
     } catch (cause) {
@@ -111,6 +113,10 @@ export function ModelPicker({ model, disabled, choose, follow, label = translate
               if (first) { event.preventDefault(); first.focus() }
             }} />
         </label>
+        {chooseEffort && !!efforts?.length && <fieldset className="rw-model-efforts" disabled={saving || disabled}>
+          <legend>{modelName} · {translate("composer.supportedEfforts")}</legend>
+          {efforts.map(value => <Button key={value} size="sm" variant="tertiary" onPress={() => { void apply(() => chooseEffort(value)) }}>{value}</Button>)}
+        </fieldset>}
         {follow && <Button size="sm" variant="tertiary" onPress={() => { follow(); changeOpen(false) }}>{translate("composer.followDefaults")}</Button>}
         {(catalog.error || error) && <p className="rw-error" role="alert">{error || catalog.error}</p>}
         {catalog.error && <Button size="sm" variant="tertiary" onPress={() => { void models.load({ query: query.trim() }) }}>{translate("composer.modelRetry")}</Button>}
@@ -131,7 +137,7 @@ export function ModelPicker({ model, disabled, choose, follow, label = translate
               const selected = model?.providerId === provider.providerId && model.modelId === row.id
               const id = { providerId: provider.providerId, modelId: row.id }
               return <Button key={row.id} size="sm" variant="tertiary" data-preview={preview === row || undefined}
-                aria-pressed={selected} isDisabled={saving} onPointerMove={() => { if (preview !== row) setBrowsing(id) }} onFocus={() => setBrowsing(id)} onPress={() => { void select(id) }}>
+                aria-pressed={selected} isDisabled={saving} onPointerMove={() => { if (preview !== row) setBrowsing(id) }} onFocus={() => setBrowsing(id)} onPress={() => { void apply(() => choose(id)) }}>
                 <Boxes size={15} aria-hidden="true" /><span>{row.name}</span>{selected && <Check size={14} aria-hidden="true" />}
               </Button>
             })}
@@ -219,7 +225,7 @@ export function PermissionPicker({ policy, disabled, choose, openSettings, ref }
               <Button size="sm" isPending={saving} onPress={() => { void select("full-access") }}>{translate("composer.permission.preset.full-access")}</Button>
             </div>
           </>
-          : <div className="rw-control-options">
+          : <div className="rw-control-options rw-permission-options">
             {presets.map((preset) => <Button key={preset} size="sm" variant={preset === policy.preset ? "secondary" : "tertiary"}
               ref={preset === "full-access" ? fullAccess : undefined}
               aria-pressed={preset === policy.preset} isDisabled={saving}

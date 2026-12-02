@@ -704,7 +704,7 @@ function BranchConversation({ session, branchId, active, sessionReadOnly, slot, 
         {translate(retrying ? "lines.retrying" : "lines.retryLoading")}
       </Button>
     </>}
-    {!sessionReadOnly && <Composer ref={composer} session={session} branchId={branchId} connected={connected} readOnly={readOnly} actions={{
+    {!sessionReadOnly && <Composer ref={composer} session={session} branchId={branchId} connected={connected} active={active} readOnly={readOnly} actions={{
       newSession, scheduled,
       branch: canBranch ? async (words) => {
         if (branch?.lastTurnEnd === undefined) throw new Error(translate("lines.noFinishedTurn"))

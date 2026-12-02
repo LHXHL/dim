@@ -1,5 +1,5 @@
-import { Button } from "@heroui/react"
-import { ArrowUp, Paperclip, Square, X } from "lucide-react"
+import { Button, Dropdown } from "@heroui/react"
+import { ArrowUp, ChevronDown, FileText, Image as ImageIcon, Paperclip, Square, X } from "lucide-react"
 import { useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState, type FormEvent, type Ref } from "react"
 import { alwaysCommand, fileGrant } from "../approvals"
 import { RpcError } from "../rpc/client"
@@ -26,10 +26,27 @@ const maximumImages = 20
 
 export type ComposerHandle = { quote: (text: string) => void }
 
-export function Composer({ session, connected, branchId, readOnly = false, actions, ref }: {
+function DraftImage({ source, label }: { source: File | string; label: string }) {
+  const [url, setUrl] = useState("")
+  const [failed, setFailed] = useState("")
+  useEffect(() => {
+    if (typeof source === "string") return
+    const preview = URL.createObjectURL(source)
+    setUrl(preview)
+    return () => URL.revokeObjectURL(preview)
+  }, [source])
+  const src = typeof source === "string" ? source : url
+  return <span className="rw-draft-image" title={label}>
+    {src && src !== failed ? <img src={src} alt={label} onError={() => setFailed(src)} />
+      : <span role="img" aria-label={label}><ImageIcon size={20} aria-hidden="true" /></span>}
+  </span>
+}
+
+export function Composer({ session, connected, branchId, active = true, readOnly = false, actions, ref }: {
   session: SessionView
   connected: boolean
   branchId: string
+  active?: boolean
   readOnly?: boolean
   actions: {
     newSession: () => void
@@ -164,6 +181,11 @@ export function Composer({ session, connected, branchId, readOnly = false, actio
     }
   }
 
+  async function setEffort(value: string) {
+    const outcome = await chat.setEffort(session.sessionId, value, branchId)
+    setNotice(translate("command.effortSet", { outcome, value }))
+  }
+
   function addImages(added: readonly File[]) {
     const images = added.filter((file) => file.type.startsWith("image/"))
     if (images.length !== added.length) setError(translate("composer.onlyImages"))
@@ -195,10 +217,8 @@ export function Composer({ session, connected, branchId, readOnly = false, actio
       case "loop": setNotice(await loopCommand(session.sessionId, branchId, words)); break
       case "effort": {
         if (!words) setNotice(translate("command.effortChoices", { choices: efforts?.join(", ") ?? "" }))
-        else if (efforts?.includes(words)) {
-          const outcome = await chat.setEffort(session.sessionId, words, branchId)
-          setNotice(translate("command.effortSet", { outcome, value: words }))
-        } else throw new Error(translate(/\s/.test(words) ? "command.effortUsage" : "command.effortUnknown"))
+        else if (efforts?.includes(words)) await setEffort(words)
+        else throw new Error(translate(/\s/.test(words) ? "command.effortUsage" : "command.effortUnknown"))
         break
       }
     }
@@ -434,16 +454,20 @@ export function Composer({ session, connected, branchId, readOnly = false, actio
       </div>
       <FileMentions state={mentions} field={messageField} />
       {(files.length > 0 || pastes.length > 0 || restored.length > 0) && <ul className="rw-files">{files.map((file, index) => <li key={`${file.name}:${index}`}>
-        {file.name}<Button size="sm" variant="tertiary" isIconOnly isDisabled={busy}
+        <DraftImage source={file} label={file.name} />
+        <Button size="sm" variant="tertiary" isIconOnly isDisabled={busy}
           aria-label={`Remove ${file.name}`} onPress={() => store.write({ files: files.filter((_, i) => i !== index) })}><X size={13} /></Button>
       </li>)}
         {pastes.map((text, index) => <li key={`paste:${index}`}>
-          {translate("composer.pastedText", { lines: text.split("\n").length })}
+          <FileText size={19} aria-hidden="true" />
+          <span className="rw-draft-file">{translate("composer.pastedText", { lines: text.split("\n").length })}<small>TXT</small></span>
           <Button size="sm" variant="tertiary" isIconOnly isDisabled={busy} aria-label={`Remove pasted text ${index + 1}`}
             onPress={() => store.write({ pastes: pastes.filter((_, i) => i !== index) })}><X size={13} /></Button>
         </li>)}
         {restored.map((image, index) => <li key={`${image.image.source.fileId}:${index}`}>
-          Restored image <Button size="sm" variant="tertiary" isIconOnly aria-label={`Remove restored image ${index + 1}`} isDisabled={busy}
+          <DraftImage source={`/api/sessions/${encodeURIComponent(session.sessionId)}/files/${encodeURIComponent(image.image.source.fileId)}`}
+            label={translate("composer.imageAttachment")} />
+          <Button size="sm" variant="tertiary" isIconOnly aria-label={`Remove restored image ${index + 1}`} isDisabled={busy}
             onPress={() => store.write({ restored: restored.filter((_, i) => i !== index) })}><X size={13} /></Button>
         </li>)}
       </ul>}
@@ -461,20 +485,27 @@ export function Composer({ session, connected, branchId, readOnly = false, actio
             if (await chat.setPermission(session.sessionId, preset) === "conflict") throw new Error(translate("permission.conflict"))
           }} />}
         {canChooseModel
-          ? <ModelPicker ref={modelPicker} model={branch?.model} disabled={!enabled} choose={(model) => chat.setModel(session.sessionId, model, branchId)} />
+          ? <ModelPicker ref={modelPicker} model={branch?.model} disabled={!enabled} efforts={efforts} chooseEffort={setEffort}
+              choose={(model) => chat.setModel(session.sessionId, model, branchId)} />
           : branch?.model && <span className="rw-model">{branch.model.modelId}</span>}
         <div className="rw-send-actions">
           {!branch?.running && focused && hasDraft && !busy && !composing && !menuOpen && !mentions.open &&
             <span className="rw-compose-hint">{translate("composer.newlineHint")}</span>}
-          {branch?.running && <>
+          {branch?.running &&
             <Button size="sm" variant="tertiary" isDisabled={!enabled || stopping || branch.stopping}
-              onPress={() => { void stopRun() }}><Square size={13} />{translate(stopping || branch.stopping ? "composer.stoppingResponse" : "composer.stopResponse")}</Button>
-            <Button size="sm" variant="tertiary" isDisabled={!canSendNow} onPress={sendNow}>{translate("composer.interruptSend")}</Button>
-            <Button size="sm" variant="secondary" isDisabled={!enabled || busy || !hasDraft}
-              onPress={() => submit(alternate)}>{translate(`composer.${alternate}`)}</Button>
-          </>}
+              onPress={() => { void stopRun() }}><Square size={13} />{translate(stopping || branch.stopping ? "composer.stoppingResponse" : "composer.stopResponse")}</Button>}
           <Button type="submit" size="sm" variant="primary" isIconOnly={!branch?.running} aria-label={branch?.running ? undefined : translate("composer.send")}
             isDisabled={!enabled || !hasDraft} isPending={busy}>{branch?.running ? translate(`composer.${sendMode}`) : <ArrowUp size={19} />}</Button>
+          {branch?.running && active && !prompt && !readOnly && <Dropdown>
+            <Button type="button" size="sm" variant="tertiary" isIconOnly isDisabled={!enabled}
+              aria-label={translate("composer.moreSendActions")}><ChevronDown size={15} aria-hidden="true" /></Button>
+            <Dropdown.Popover placement="top end">
+              <Dropdown.Menu aria-label={translate("composer.moreSendActions")}>
+                <Dropdown.Item isDisabled={!enabled || busy || !hasDraft} onAction={() => submit(alternate)}>{translate(`composer.${alternate}`)}</Dropdown.Item>
+                <Dropdown.Item isDisabled={!canSendNow} onAction={sendNow}>{translate("composer.interruptSend")}</Dropdown.Item>
+              </Dropdown.Menu>
+            </Dropdown.Popover>
+          </Dropdown>}
         </div>
       </div>
     </form>

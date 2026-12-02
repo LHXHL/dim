@@ -12,6 +12,7 @@ vi.mock("#workspace-i18n", () => import("./i18n"))
 test("leaving and reopening a conversation keeps its complete draft until its own send succeeds", async () => {
   vi.stubGlobal("React", React)
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true)
+  vi.stubGlobal("CSS", { escape: (value: string) => value })
   const scrollIntoView = HTMLElement.prototype.scrollIntoView
   HTMLElement.prototype.scrollIntoView = vi.fn()
   const line: BranchView = { status: "ready", rows: [], queued: [], running: false, stopping: false, retry: undefined,
@@ -41,9 +42,11 @@ test("leaving and reopening a conversation keeps its complete draft until its ow
     await act(async () => field().focus())
     await type("/")
     expect(host.querySelector('[role="listbox"]')).not.toBeNull()
-    const queue = [...host.querySelectorAll("button")].find(button => button.textContent === "Queue")!
-    await act(async () => queue.focus())
+    const sendMenu = host.querySelector<HTMLButtonElement>('button[aria-label="More send actions"]')!
+    await act(async () => sendMenu.focus())
     expect(host.querySelector('[role="listbox"]')).toBeNull()
+    await act(async () => sendMenu.click())
+    const queue = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(item => item.textContent === "Queue")!
     await act(async () => queue.click())
     expect(actions.newSession).not.toHaveBeenCalled()
     expect(send).toHaveBeenCalledExactlyOnceWith("queue", "main", "/", expect.anything(), "queue")

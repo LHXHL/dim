@@ -1103,9 +1103,10 @@ switches it, so a missing or unknown stored value means `steer`.
 | Item | Contract |
 | --- | --- |
 | Default | `steer`: Enter submits the draft into the running turn at its next boundary. The alternate action holds it for the next turn. With `queue` the two swap |
+| Running toolbar | Stop and the default send action stay directly accessible on one row. A separate menu trigger beside the send button opens the other actions without sending or stopping. Escape dismisses it without changing the draft |
 | Stop | Sent as its own request, not through the composer's busy state: the draft stays editable while the stop is out, and an upload in flight does not take the button away. It reads `Stopping…` from the moment it is pressed and while the line reports that it is stopping |
-| Alternate action | A button beside Send, labelled with the other mode, through `session.submit {mode}` with the same text and attachments |
-| Interrupt and send now | `Ctrl+Enter` (`⌘+Enter` on macOS), and a button beside them. It withdraws every held message of the shown line oldest first (`session.input.withdraw`), waits for each reply, stops the run (`session.stop`), and submits the combined draft once that reply arrives. The withdrawals reach the session before the stop, and the submit only after it, because a submit written before the last interrupt cannot start a run after it |
+| Alternate action | The first menu item is labelled with the other mode. Choosing it submits the same text and attachments once through `session.submit {mode}` without changing the default |
+| Interrupt and send now | `Ctrl+Enter` (`⌘+Enter` on macOS), or the second menu item. It withdraws every held message of the shown line oldest first (`session.input.withdraw`), waits for each reply, stops the run (`session.stop`), and submits the combined draft once that reply arrives. The withdrawals reach the session before the stop, and the submit only after it, because a submit written before the last interrupt cannot start a run after it |
 | Combined draft | The recalled messages in queue order, then the draft that was typed, each message keeping its own content in the order it was written: a text run stays where it stood and an image keeps the place it held between text runs, as the TUI's inline token does. Recalled text goes ahead of the typed text through the same separator rule the TUI uses: a newline before a recalled message when the draft there does not end a line, one between two adjacent text blocks, and one after the message when typed text follows |
 | Recalled images | A recalled message's stored images keep the draft offset they stood at and are sent with it as their existing file references, the text around them split at that offset; the draft's own pasted or dropped files are uploaded as usual and follow. Editing the draft moves an image with the text it stood between, and an inserted `@` file is linked within the run of text it belongs to, so a link never straddles an image. A recalled message goes in as one insertion, so an image already in the draft moves with the words it stood between, and an edit during a submit only moves offsets: the accepted message still recognizes the images it took, so text typed while it is out goes out without them. Images at one offset are ordered by the gesture that recalled them: a later gesture's images come first in queue order, so an image-only message takes its place ahead of an image-only draft, while an image ending an earlier message of the same gesture keeps its place ahead of the next one |
 | Failed stop | Nothing is submitted: the whole combined draft stays in the composer with the reason, and the withdrawals that already went are not repeated |
@@ -1132,8 +1133,8 @@ no composer.
 │   2  then fix the warnings              [Remove]         │
 ├──────────────────────────────────────────────────────────┤
 │ Held for the next turn                                   │
-│ and then commit                [model]                   │
-│        [Stop response] [Interrupt & send] [Queue] [Steer] │
+│ and then commit                                          │
+│ [Attach] [Permission] [Model]         [Stop] [Steer] [▾] │
 └──────────────────────────────────────────────────────────┘
 ```
 
@@ -1144,11 +1145,13 @@ delayed withdrawal with an empty draft, a failed stop that keeps the draft, a
 message the run already adopted, recalled images in their own order, and an idle
 submit. The preference's own storage is `web/src/stores/composer.test.mjs`. The
 React composer is checked by `web/src/react/composer-send-now.test.ts`: a
-withdrawal that fails, a queue the run already took, a slash draft the gesture
-sends as a message, the stopping state, and the held notice leaving with the
-message. `web/src/projection.test.ts` holds the withdrawn message leaving no row
-and a consumed one settling at its turn end. The flows against a running entry are browser checks with an offline model that
-takes a while to answer.
+withdrawal that fails from the send menu, a queue the run already took, a slash
+draft the gesture sends as a message, the stopping state, Escape leaving the
+draft intact, and the alternate send leaving the default unchanged. The held
+notice leaves with the message. `web/src/projection.test.ts` holds the withdrawn
+message leaving no row and a consumed one settling at its turn end. The flows
+against a running entry are browser checks with an offline model that takes a
+while to answer.
 
 ### 4.6 New Session model
 

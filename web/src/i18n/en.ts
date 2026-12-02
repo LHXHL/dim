@@ -140,6 +140,7 @@ const en = {
   "composer.supportedEfforts": "Reasoning levels",
   "composer.send": "Send",
   "composer.sendMessage": "Send a message...",
+  "composer.moreSendActions": "More send actions",
   "composer.newlineHint": "Shift + Enter for a new line",
   "composer.stopResponse": "Stop response",
   "composer.stoppingResponse": "Stopping…",
