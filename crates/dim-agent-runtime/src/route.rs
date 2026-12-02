@@ -277,10 +277,11 @@ const RELOADING: &str = "Reloading";
 /// cancellation to settle, and a routed call carries data only. The list is
 /// maintained by hand; the generated authoring requests read this same
 /// constant, so the runtime and the declarations cannot disagree.
-pub const LIFECYCLE_METHODS: [(&str, &str); 8] = [
+pub const LIFECYCLE_METHODS: [(&str, &str); 9] = [
     ("dispatcher", "consume"),
     ("dispatcher", "listen"),
     ("permission", "check"),
+    ("submitChecks", "register"),
     ("toolHost", "execute"),
     ("timelineTree", "create"),
     ("uiResources", "publishFile"),
@@ -298,12 +299,11 @@ const NOT_CALLABLE: [&str; 1] = ["sessionScope"];
 /// not hand them to a caller.
 const LIFECYCLE_SERVICES: [&str; 2] = ["sessionLifecycle", "branchLifecycle"];
 
-const REGISTRATION_POINTS: [&str; 5] = [
+const REGISTRATION_POINTS: [&str; 4] = [
     "sessionMethods",
     "toolRegistry",
     "promptRegistry",
     "guideEntries",
-    "submitChecks",
 ];
 
 /// One Session's own lines and data faces, provided to the Session's parts and

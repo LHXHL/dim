@@ -3011,7 +3011,7 @@ async fn an_interrupted_entry_ends_the_check_and_writes_nothing() {
 }
 
 /// A reloaded `InputMethods` serves the check table its own generation owns:
-/// the branch's `submitChecksFace` is not the unloaded generation's, so a
+/// the branch's `submitChecks` face is not the unloaded generation's, so a
 /// check the Session registered since the reload still decides a Steer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reloaded_entry_serves_the_current_check_table() {
@@ -3034,16 +3034,13 @@ async fn a_reloaded_entry_serves_the_current_check_table() {
         let scope = scope.clone();
         async move {
             scope
-                .call(SessionCall::new("submitChecksFace", "check", vec![request]))
+                .call(SessionCall::new("submitChecks", "check", vec![request]))
                 .await
         }
     };
-    let blocked = |reply: &Option<serde_json::Value>| {
-        reply
-            .as_ref()
-            .is_some_and(|decision| decision["kind"] == "block")
-    };
-    let before = decision(request.clone()).await.expect("the check runs");
+    let blocked =
+        |reply: &Result<Option<serde_json::Value>, dim_agent_runtime::RouteError>| reply.is_err();
+    let before = decision(request.clone()).await;
     assert!(
         blocked(&before),
         "the check blocks before the reload: {before:?}"
@@ -3081,10 +3078,9 @@ async fn a_reloaded_entry_serves_the_current_check_table() {
     // back, the face the branch resolves must see them.
     let deadline = Instant::now() + Duration::from_secs(10);
     let after = loop {
-        if let Ok(Some(decision)) = decision(request.clone()).await
-            && blocked(&Some(decision.clone()))
-        {
-            break decision;
+        let reply = decision(request.clone()).await;
+        if blocked(&reply) {
+            break reply;
         }
         assert!(
             Instant::now() < deadline,
@@ -3092,7 +3088,7 @@ async fn a_reloaded_entry_serves_the_current_check_table() {
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     };
-    assert!(blocked(&Some(after.clone())), "{after:?}");
+    assert!(blocked(&after), "{after:?}");
     // The part that registered the check reloaded behind the entry, so the
     // answer above can only come from the table this generation provides.
     let after_generation = env

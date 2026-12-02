@@ -4,7 +4,7 @@ use crate::tree_protocol as wire;
 use dim_agent_capabilities::host::{SessionFileErrorCode, SessionFiles};
 use dim_agent_capabilities::images::RequestImageBudget;
 use dim_agent_capabilities::input_queue::{
-    CheckInterrupted, SubmitCheckRequest, SubmitChecks, SubmitDecision, SubmitEntry, append_blocks,
+    SubmitCheckAnswer, SubmitCheckError, SubmitCheckRequest, SubmitChecks, SubmitEntry,
 };
 use dim_agent_capabilities::prompt::Prompt;
 use dim_agent_capabilities::timeline_tree::TimelineTree;
@@ -25,20 +25,29 @@ fn publication_unknown() -> RpcError {
 
 impl Connection {
     /// Runs the Session's submit checks before writing operator input (Hooks
-    /// A.6.2); `Err` is the error the call answers with.
+    /// A.6.2); `Err` is the error the call answers with, and a block is the
+    /// input the entry must not write.
     async fn submit_check(
         &self,
         rpc: &RpcService,
         session: &Session,
         request: SubmitCheckRequest,
-    ) -> Result<SubmitDecision, RpcError> {
+    ) -> Result<SubmitCheckAnswer, RpcError> {
         let checks = session
             .session_service::<SubmitChecks>()
             .map_err(RpcError::from)?;
-        checks
-            .check(&request, &rpc.unloading.child_token())
-            .await
-            .map_err(|CheckInterrupted| RpcError::reloading())
+        // Interrupting this entry's own call drops the check, and the owner
+        // ends the check that was running; nothing is written (Hooks A.6.2).
+        tokio::select! {
+            biased;
+            _ = rpc.unloading.cancelled() => Err(RpcError::reloading()),
+            result = checks.check(request) => result.map_err(|error| match error {
+                SubmitCheckError::Blocked { message } => {
+                    RpcError::app(-32000, "input_blocked", message)
+                }
+                SubmitCheckError::Interrupted => RpcError::reloading(),
+            }),
+        }
     }
 
     pub(super) async fn submit(&self, rpc: &RpcService, params: Submit) -> Result<Reply, RpcError> {
@@ -216,16 +225,10 @@ impl Connection {
             .await?;
         // A warning is the caller's, never the model's: it names work the
         // checks did not do, and the input is written without it. Version 1
-        // and 2 encodings are frozen, so they carry no warnings.
-        let checked = match checked {
-            SubmitDecision::Block { message } => {
-                return Err(RpcError::app(-32000, "input_blocked", message));
-            }
-            SubmitDecision::Proceed { blocks, warnings } => {
-                append_blocks(&mut data.user, blocks);
-                warnings
-            }
-        };
+        // and 2 encodings are frozen, so they carry no warnings. The owner
+        // placed each context after the operator's own content.
+        data.user = checked.user;
+        let checked = checked.warnings;
         let written = self
             .line_ended_aware(&session, &branch)?
             .context()
@@ -899,8 +902,8 @@ impl Connection {
             provider.scoped_connection_owner(&self.id, metadata, false)?;
         }
         // A blocked prompt creates no branch (Hooks A.6.2). A branch's first
-        // input is built from the prompt alone, so the checks' contexts are
-        // dropped and their warnings ride on the reply.
+        // input is built from the prompt alone, so the owner places none of the
+        // checks' contexts and their warnings ride on the reply.
         let checked = self
             .submit_check(
                 rpc,
@@ -917,26 +920,14 @@ impl Connection {
                 },
             )
             .await?;
-        let warnings = match checked {
-            SubmitDecision::Block { message } => {
-                return Err(RpcError::app(-32000, "input_blocked", message));
-            }
-            SubmitDecision::Proceed { blocks, warnings } => {
-                if !blocks.is_empty() {
-                    tracing::warn!(
-                        contexts = blocks.len(),
-                        "submit check contexts dropped: a branch's first input is its prompt"
-                    );
-                }
-                // `session.branch_create` is served from protocol v2 on
-                // (`connection.rs`'s `validate_call`), and the v2 encoding is
-                // frozen, so only v3 and later carry the warnings.
-                warnings
-                    .into_iter()
-                    .filter(|_| self.protocol_version() >= 3)
-                    .collect()
-            }
-        };
+        // `session.branch_create` is served from protocol v2 on
+        // (`connection.rs`'s `validate_call`), and the v2 encoding is frozen, so
+        // only v3 and later carry the warnings.
+        let warnings: Vec<_> = checked
+            .warnings
+            .into_iter()
+            .filter(|_| self.protocol_version() >= 3)
+            .collect();
         let tree = crate::session_tree::tree(&session)?;
         let id = tree
             .create(

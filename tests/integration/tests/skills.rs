@@ -1,7 +1,7 @@
 use crate::local_support;
 
 use dim_agent_capabilities::{
-    input_queue::{SubmitCheckRequest, SubmitChecks, SubmitDecision, SubmitEntry},
+    input_queue::{SubmitCheckRequest, SubmitChecks, SubmitEntry},
     settings::{SettingsChanged, SettingsScope, settings_changes},
     skill_settings::{SOURCE, SkillInstallSource, SkillInstallation, SkillSettings},
     skills::{
@@ -117,15 +117,18 @@ async fn wait_skill_body(session: &Session, body: &str) {
         mode: InputMode::Queue,
     };
     for _ in 0..200 {
-        let decision = checks.check(&request, &Default::default()).await.unwrap();
-        if let SubmitDecision::Proceed { blocks, warnings } = decision {
-            assert!(warnings.is_empty());
-            if blocks
+        let answer = checks.check(request.clone()).await.unwrap();
+        assert!(answer.warnings.is_empty());
+        if answer.user.is_some_and(|user| {
+            user.content
                 .iter()
-                .any(|block| block.lines().any(|line| line == body))
-            {
-                return;
-            }
+                .filter_map(|block| match block {
+                    ContentBlock::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .any(|text| text.lines().any(|line| line == body))
+        }) {
+            return;
         }
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }

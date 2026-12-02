@@ -1,9 +1,9 @@
 use super::{CatalogChanged, SkillDefinition, SkillSummary, SkillView, SkillsCatalog, SkillsError};
 use crate::{
-    host::{HostError, HostFuture, LoadPrompt, ToolExecutionContext},
-    input_queue::{
-        CheckSubmission, SubmitCheckReply, SubmitCheckRequest, SubmitChecks, SubmitEntry,
+    host::{
+        CancelledFn, HostError, HostFuture, LoadPrompt, ToolExecutionContext, call_until_cancelled,
     },
+    input_queue::{SubmitCheckReply, SubmitCheckRequest, SubmitChecks, SubmitEntry},
     prompt_registry::{PromptRegistry, targets},
     prompt_sources::sha256_version,
     tool_registry::{ToolConcurrency, ToolContribution, ToolHandler, ToolRegistry},
@@ -317,14 +317,13 @@ impl DynPlugin for SkillsPlugin {
                 },
             )?;
             let checks = ctx.require_at(&self.checks)?;
-            checks.register(
-                ctx,
-                "skills",
-                Arc::new(SkillSubmitCheck {
-                    skills: skills.clone(),
-                    stopped: lifecycle,
-                }),
-            )?;
+            let check = SkillSubmitCheck {
+                skills: skills.clone(),
+                stopped: lifecycle,
+            };
+            checks.register(ctx, "skills".to_owned(), move |request, cancelled| {
+                Box::pin(async move { check.check(request, cancelled).await })
+            })?;
             for source in [INSTRUCTIONS_SOURCE, LIST] {
                 prompts.register(ctx, source, skills.clone())?;
             }
@@ -377,13 +376,23 @@ struct SkillSubmitCheck {
     /// The part's lifetime: a stopped or reloading part adds nothing.
     stopped: CancellationToken,
 }
-impl CheckSubmission for SkillSubmitCheck {
-    fn check(
+impl SkillSubmitCheck {
+    async fn check(
+        &self,
+        request: SubmitCheckRequest,
+        cancelled: CancelledFn,
+    ) -> Result<SubmitCheckReply, HostError> {
+        let cancel = CancellationToken::new();
+        let _dropped = cancel.clone().drop_guard();
+        call_until_cancelled(cancelled, cancel.clone(), self.check_until(request, cancel)).await
+    }
+
+    async fn check_until(
         &self,
         request: SubmitCheckRequest,
         cancel: CancellationToken,
-    ) -> HostFuture<'_, SubmitCheckReply> {
-        Box::pin(async move {
+    ) -> Result<SubmitCheckReply, HostError> {
+        {
             let interrupted = || HostError::Cancelled("the entry's call was interrupted".into());
             if cancel.is_cancelled() {
                 return Err(interrupted());
@@ -446,7 +455,7 @@ impl CheckSubmission for SkillSubmitCheck {
                 blocks,
                 warnings: Vec::new(),
             })
-        })
+        }
     }
 }
 

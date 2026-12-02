@@ -15,8 +15,7 @@
       "new": "TimelineLifecycle",
       "note": "the control trait is the assembly-internal lifecycle"
     },
-    { "old": "TimelineTree::input", "new": "timelineContext.input" },
-    { "old": "TimelineTree::inputs", "new": "timelineContext.inputs" },
+    { "old": "TimelineTree::input", "new": "timelineContext.input" },    { "old": "TimelineTree::inputs", "new": "timelineContext.inputs" },
     { "old": "TimelineTree::input_if_head", "new": "timelineContext.inputIfHead" },
     { "old": "TimelineTree::query", "new": "timelineTree.read" },
     { "old": "TimelineTree::page", "new": "timelineTree.pageEnd" },
@@ -41,6 +40,13 @@
       "old": "session_line_face",
       "new": "SessionScope::lineCall",
       "note": "a line's face is reached by name"
-    }
+    },
+    {
+      "old": "SubmitChecksFace",
+      "new": "SubmitChecks",
+      "note": "the registration point's own check places the contexts"
+    },
+    { "old": "append_blocks", "new": "SubmitChecks::check" },
+    { "old": "SubmitDecision", "new": "SubmitCheckAnswer" }
   ]
 }

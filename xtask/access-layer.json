@@ -62,11 +62,6 @@
     },
     {
       "kind": "host-dispatch",
-      "file": "crates/dim-agent-capabilities/src/input_queue/face.rs",
-      "item": "SubmitChecks"
-    },
-    {
-      "kind": "host-dispatch",
       "file": "crates/dim-agent-capabilities/src/methods.rs",
       "item": "ForeignMethods"
     },

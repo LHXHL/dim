@@ -1,9 +1,8 @@
-mod face;
 mod pending;
 mod recovery;
 
 use crate::{
-    host::HostFuture,
+    host::{CancelledFn, HostError, HostFuture},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply},
     timeline_tree::TimelineTree,
 };
@@ -263,7 +262,7 @@ impl Drop for WithdrawalWaiter<'_> {
 impl InputQueue {
     /// Withdraws a held input, optionally replacing it with a Steer candidate.
     /// The candidate runs the Session's submit checks here, through
-    /// `submitChecksFace` by name: a part that reaches this operation directly
+    /// `submitChecks` by name: a part that reaches this operation directly
     /// gets the same checks a submission does, so no caller can skip them.
     pub async fn withdraw(&self, command: InputWithdrawData) -> Result<WithdrawalOutcome> {
         self.withdraw_outcome(command).await
@@ -371,8 +370,8 @@ impl InputQueue {
     /// A Steer result is committed; callers confirm publication before exposing a receipt.
     /// Plain withdrawals wait for publication here.
     ///
-    /// A Steer candidate runs the Session's submit checks here, through
-    /// `submitChecksFace` by name: a part that reaches this operation directly
+    /// A Steer candidate runs the Session's submit checks here, through the
+    /// `submitChecks` face by name: a part that reaches this operation directly
     /// gets the same checks a submission does, so no caller can skip them.
     async fn withdraw_outcome(&self, mut request: InputWithdrawData) -> Result<WithdrawalOutcome> {
         let mut warnings = Vec::new();
@@ -389,28 +388,30 @@ impl InputQueue {
             let reply = self
                 .scope
                 .call(dim_agent_runtime::SessionCall::new(
-                    "submitChecksFace",
+                    "submitChecks",
                     "check",
                     vec![
                         serde_json::to_value(&check)
                             .map_err(|error| AgentError::fault("InputQueue", error.to_string()))?,
                     ],
                 ))
-                .await?;
-            match serde_json::from_value(reply.unwrap_or_default())
-                .map_err(|error| AgentError::fault("InputQueue", error.to_string()))?
-            {
-                SubmitDecision::Block { message } => {
-                    return Err(AgentError::InputBlocked(message));
-                }
-                SubmitDecision::Proceed {
-                    blocks,
-                    warnings: raised,
-                } => {
-                    append_blocks(&mut steer.user, blocks);
-                    warnings = raised;
-                }
-            }
+                .await
+                .map_err(|error| match &error {
+                    dim_agent_runtime::RouteError::Owner {
+                        code: Some(code),
+                        message,
+                        ..
+                    } => match code.as_str() {
+                        "blocked" => AgentError::InputBlocked(message.clone()),
+                        "interrupted" => AgentError::Cancelled(message.clone()),
+                        _ => error.into(),
+                    },
+                    _ => error.into(),
+                })?;
+            let answer: SubmitCheckAnswer = serde_json::from_value(reply.unwrap_or_default())
+                .map_err(|error| AgentError::fault("InputQueue", error.to_string()))?;
+            steer.user = answer.user;
+            warnings = answer.warnings;
         }
         let (withdrawal, replacement) = self.withdraw_commit(request).await?;
         // The warnings describe the replacement this call wrote, so a reply
@@ -617,103 +618,136 @@ pub enum SubmitCheckReply {
     Block { message: String },
 }
 
-/// What the table decided for the input (Hooks A.6.2): every check that ran,
-/// combined in name order. A block ends the table's work and carries neither
-/// blocks nor warnings.
+/// What the entry may write after its checks ran (Hooks A.6.2): the input
+/// with each check's context placed where the owner decided, and what the
+/// checks left undone for the caller to show. A block is
+/// [`SubmitCheckError::Blocked`], not an answer.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
-pub enum SubmitDecision {
-    /// The input may be written.
-    Proceed {
-        blocks: Vec<String>,
-        warnings: Vec<SubmitWarning>,
-    },
+#[serde(rename_all = "camelCase")]
+pub struct SubmitCheckAnswer {
+    /// The input to write. [`SubmitEntry::Branch`] writes no checked input:
+    /// a branch's first input is the prompt alone, so its contexts are
+    /// dropped here.
+    pub user: Option<UserInput>,
+    /// Work a check did not do; the caller shows it and never the model.
+    pub warnings: Vec<SubmitWarning>,
+}
+
+/// Why the checks answered no input (Hooks A.6.2).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum SubmitCheckError {
     /// The input must not be written; the message is the caller's error.
-    Block { message: String },
+    #[error("{message}")]
+    Blocked { message: String },
+    /// The entry's own call was interrupted while a check ran, so nothing
+    /// may be written.
+    #[error("the entry's call was interrupted; nothing may be written")]
+    Interrupted,
 }
 
-/// The check-only face of [`SubmitChecks`], the name `submitChecksFace` a
-/// branch resolves: it exposes `check` and no `register`, so reaching it by
-/// name cannot add a check. The registry itself stays a Session part's own
-/// table.
-#[derive(Clone)]
-pub struct SubmitChecksFace(Arc<SubmitChecks>);
-
-#[rutis::service(name = "submitChecksFace")]
-impl SubmitChecksFace {
-    /// Runs every registered check for `request` and answers its decision.
-    ///
-    /// The token the checks receive is cancelled when this future is dropped,
-    /// so a check ends with the call that asked for it. A caller that
-    /// disconnects cancels nothing (session-boundary A.1) and the check runs to
-    /// completion; an interruption of the entry's own call drops this call and
-    /// ends the check, and nothing is written (Hooks A.6.2).
-    pub async fn check(
-        &self,
-        request: SubmitCheckRequest,
-    ) -> std::result::Result<SubmitDecision, AgentError> {
-        let cancel = CancellationToken::new();
-        let _finish = cancel.clone().drop_guard();
-        self.0
-            .check(&request, &cancel)
-            .await
-            .map_err(|_| AgentError::Cancelled("checks were interrupted".into()))
-    }
-}
-
-/// A check of operator input, registered with [`SubmitChecks`] by the part
-/// that answers it. An error is no opinion and counts as proceed.
+/// A check of operator input as a part registers it: the request, and the
+/// cancellation of the entry's own call. An error is no opinion and counts as
+/// proceed.
 pub trait CheckSubmission: Send + Sync + 'static {
     fn check(
         &self,
         request: SubmitCheckRequest,
-        cancel: CancellationToken,
+        cancelled: CancelledFn,
     ) -> HostFuture<'_, SubmitCheckReply>;
 }
 
-/// The entry's own call was interrupted; the input must not be written.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CheckInterrupted;
+/// A submitted check's cancellation as the function another language receives
+/// ([service faces §1](../../../docs/design/service-faces.md#1-规则)): it
+/// completes once the entry's own call is interrupted.
+pub(crate) fn cancelled_fn(cancel: CancellationToken) -> CancelledFn {
+    let _finish = cancel.drop_guard();
+    Arc::new(move || {
+        let cancel = cancel.clone();
+        Box::pin(async move {
+            cancel.cancelled().await;
+            Ok(())
+        })
+    })
+}
 
-/// The Session table of submit checks (Hooks A.6.2), provided by InputQueue's
-/// Session part. Session parts register checks with it while they run, and
-/// the operator-input entries call them before writing anything. No check is
-/// registered unless a part registers one, and then the entries write
+impl<F> CheckSubmission for F
+where
+    F: Fn(
+            SubmitCheckRequest,
+            CancelledFn,
+        ) -> BoxFuture<'static, std::result::Result<SubmitCheckReply, HostError>>
+        + Send
+        + Sync
+        + 'static,
+{
+    fn check(
+        &self,
+        request: SubmitCheckRequest,
+        cancelled: CancelledFn,
+    ) -> HostFuture<'_, SubmitCheckReply> {
+        (self)(request, cancelled)
+    }
+}
+
+/// The Session's registration point for submit checks (Hooks A.6.2), provided
+/// by InputQueue's Session part: a part registers a check while it runs, and
+/// the operator-input entries ask this face before writing anything. No check
+/// is registered unless a part registers one, and then the entries write
 /// unchecked.
+///
+/// `register` takes the calling row's context, so only a part can add a check
+/// and the registration ends with that part; `check` runs the table and places
+/// what it produced, so no caller can write an input beside its checks.
 #[derive(Clone, Default)]
 pub struct SubmitChecks {
     checks: Arc<Registrations<Arc<dyn CheckSubmission>>>,
 }
+
+#[rutis::service]
 impl SubmitChecks {
     /// Registers `check` under `name` on behalf of the part that owns `ctx`,
     /// until that part unloads. A second check of the same name fails.
     pub fn register(
         &self,
         ctx: &Ctx,
-        name: &str,
-        check: Arc<dyn CheckSubmission>,
+        name: String,
+        check: impl Fn(
+            SubmitCheckRequest,
+            CancelledFn,
+        ) -> BoxFuture<'static, std::result::Result<SubmitCheckReply, HostError>>
+        + Send
+        + Sync
+        + 'static,
     ) -> std::result::Result<(), Error> {
-        self.checks.register(ctx, name, check).map(|_| ())
+        self.checks
+            .register(ctx, name, Arc::new(check) as Arc<dyn CheckSubmission>)
+            .map(|_| ())
     }
 
-    /// Calls each registered check in name order. The first block in name
-    /// order is the answer; otherwise every check's blocks and warnings are
-    /// returned in name order. `Err` means the entry's own call was
-    /// interrupted while a check ran, and nothing may be written.
+    /// Runs every registered check in name order and answers the input to
+    /// write. The first block in name order is the answer; otherwise every
+    /// check's contexts are placed after the operator's own content, in name
+    /// order, and its warnings are returned.
+    ///
+    /// The checks' cancellation follows this call: dropping it ends the check
+    /// that was running, so a caller that abandons the call writes nothing.
+    /// A caller that disconnects cancels nothing (session-boundary A.1).
     pub async fn check(
         &self,
-        request: &SubmitCheckRequest,
-        cancel: &CancellationToken,
-    ) -> std::result::Result<SubmitDecision, CheckInterrupted> {
+        request: SubmitCheckRequest,
+    ) -> std::result::Result<SubmitCheckAnswer, SubmitCheckError> {
+        let cancel = CancellationToken::new();
+        let _finish = cancel.clone().drop_guard();
         let mut blocks = Vec::new();
         let mut warnings = Vec::new();
         for registration in self.checks.all() {
             if cancel.is_cancelled() {
-                return Err(CheckInterrupted);
+                return Err(SubmitCheckError::Interrupted);
             }
             match registration
                 .value
-                .check(request.clone(), cancel.clone())
+                .check(request.clone(), cancelled_fn(cancel.child_token()))
                 .await
             {
                 Ok(SubmitCheckReply::Proceed {
@@ -739,16 +773,28 @@ impl SubmitChecks {
                     }));
                 }
                 Ok(SubmitCheckReply::Block { message }) => {
-                    return Ok(SubmitDecision::Block { message });
+                    return Err(SubmitCheckError::Blocked { message });
                 }
-                Err(_) if cancel.is_cancelled() => return Err(CheckInterrupted),
+                Err(_) if cancel.is_cancelled() => return Err(SubmitCheckError::Interrupted),
                 Err(_) => {}
             }
         }
         if cancel.is_cancelled() {
-            return Err(CheckInterrupted);
+            return Err(SubmitCheckError::Interrupted);
         }
-        Ok(SubmitDecision::Proceed { blocks, warnings })
+        let mut user = request.user;
+        match request.entry {
+            SubmitEntry::Branch => {
+                if !blocks.is_empty() {
+                    tracing::warn!(
+                        contexts = blocks.len(),
+                        "submit check contexts dropped: a branch's first input is its prompt"
+                    );
+                }
+            }
+            SubmitEntry::Submit | SubmitEntry::Steer => place_blocks(&mut user, blocks),
+        }
+        Ok(SubmitCheckAnswer { user, warnings })
     }
 }
 
@@ -759,9 +805,9 @@ impl SubmitChecks {
 ///
 /// Each block must be one runtime marker element
 /// (`dim_agent_types::markup::runtime_context`), which is the producer's
-/// precondition: a block that is not one is dropped with a diagnostic instead
-/// of appended, because both readers would take it for the operator's words.
-pub fn append_blocks(user: &mut Option<UserInput>, blocks: Vec<String>) {
+/// precondition: a block that is not one is dropped with a diagnostic rather
+/// than appended.
+fn place_blocks(user: &mut Option<UserInput>, blocks: Vec<String>) {
     let Some(user) = user.as_mut().filter(|user| user.has_operator_content()) else {
         if !blocks.is_empty() {
             tracing::warn!("submit check contexts dropped: the input has no operator content");
@@ -769,9 +815,6 @@ pub fn append_blocks(user: &mut Option<UserInput>, blocks: Vec<String>) {
         return;
     };
     for text in blocks {
-        // The submit-check table decides this drop for every in-tree entry;
-        // the gate here guards a caller that appends blocks without going
-        // through the table.
         if !markup::runtime_context(user.content.len(), &text) {
             tracing::warn!("submit check context dropped: it is not a runtime marker element");
             continue;
@@ -798,7 +841,6 @@ struct WithdrawParams {
 /// Serves `session.input.withdraw` for every branch of its Session through
 /// the branch's InputQueue, so Rpc names no owning service.
 pub struct InputMethodsPlugin {
-    session: rutis::host::InstanceId,
     tree: Key<TimelineTree>,
     scope: Key<SessionScope>,
     methods: Key<SessionMethods>,
@@ -807,7 +849,6 @@ pub struct InputMethodsPlugin {
 impl InputMethodsPlugin {
     pub fn new(names: &Names<'_>) -> std::result::Result<Self, Error> {
         Ok(Self {
-            session: names.instance(dim_agent_runtime::SESSION_GROUP)?,
             tree: names.key()?,
             scope: names.key()?,
             methods: names.key()?,
@@ -829,17 +870,14 @@ impl DynPlugin for InputMethodsPlugin {
             let methods = ctx.require_at(&self.methods)?;
             let checks = Arc::new(SubmitChecks::default());
             ctx.provide_at(self.checks.clone(), checks.clone())?;
-            // The check-only face a branch resolves by name, over this
-            // generation's table: the generation that provided the table owns
-            // the face, so a reload cannot leave branches reading an unloaded
-            // generation's checks.
+            // The same face in the instance this part runs in: the exposer
+            // serves it as `submitChecks`, which a Session call reaches. The
+            // part that provides the table owns the face, so a reload cannot
+            // leave branches reading an unloaded generation's checks.
             ctx.provide_at(
-                rutis::host::Key::<SubmitChecksFace>::of().instance(self.session),
-                Arc::new(SubmitChecksFace(checks.clone())),
-            )?;
-            ctx.provide_at::<dyn rutis_bridge::session::HostDispatch>(
-                rutis_bridge::session::host_key_in("submitChecks", self.session),
-                checks.clone(),
+                rutis::host::Key::<SubmitChecks>::of()
+                    .instance(rutis::host::CtxHost::instance(ctx)),
+                checks,
             )?;
             methods.register(
                 ctx,
@@ -869,7 +907,7 @@ impl DynPlugin for InputMethodsPlugin {
                             ..Default::default()
                         });
                         // The owner runs the submit checks for a Steer
-                        // candidate through `submitChecksFace`, so the RPC and
+                        // candidate through `submitChecks`, so the RPC and
                         // a part that reaches the operation directly meet one
                         // set of checks. An interruption of this entry's own
                         // call drops the withdrawal here, and with it the check
@@ -985,8 +1023,9 @@ mod tests {
     use std::sync::Mutex;
     use tokio::sync::Notify;
 
-    /// How a [`TestCheck`] answers; `Gate` records that it is running, then
-    /// waits for the token it was handed and reports that the token fired.
+    /// How a test check answers; `Gate` records that it is running, then waits
+    /// for the cancellation it was handed and reports that it fired.
+    #[derive(Clone)]
     enum Answer {
         Proceed(Vec<String>),
         ProceedWith {
@@ -997,75 +1036,64 @@ mod tests {
         Fail,
         Gate {
             entered: Arc<Notify>,
-            /// Set once the check saw its own token cancelled.
+            /// Set once the check saw its own cancellation.
             cancelled: Arc<Mutex<bool>>,
         },
     }
 
-    /// One check: it records every call in its label, in call order, then
-    /// answers as told.
-    struct TestCheck {
-        label: &'static str,
-        log: Arc<Mutex<Vec<&'static str>>>,
-        answer: Answer,
-    }
-    impl CheckSubmission for TestCheck {
-        fn check(
-            &self,
-            _: SubmitCheckRequest,
-            cancel: CancellationToken,
-        ) -> HostFuture<'_, SubmitCheckReply> {
-            self.log.lock().unwrap().push(self.label);
-            match &self.answer {
-                Answer::Proceed(blocks) => {
-                    let blocks = blocks.clone();
-                    Box::pin(async move {
-                        Ok(SubmitCheckReply::Proceed {
-                            blocks,
-                            warnings: Vec::new(),
-                        })
-                    })
-                }
-                Answer::ProceedWith { blocks, warnings } => {
-                    let (blocks, warnings) = (blocks.clone(), warnings.clone());
-                    Box::pin(async move { Ok(SubmitCheckReply::Proceed { blocks, warnings }) })
-                }
-                Answer::Block(message) => {
-                    let message = message.clone();
-                    Box::pin(async move { Ok(SubmitCheckReply::Block { message }) })
-                }
-                Answer::Fail => Box::pin(async move { Err(HostError::failed("the check failed")) }),
-                Answer::Gate { entered, cancelled } => {
-                    let (entered, cancelled) = (entered.clone(), cancelled.clone());
-                    Box::pin(async move {
-                        entered.notify_one();
-                        cancel.cancelled().await;
-                        *cancelled.lock().unwrap() = true;
-                        Err(HostError::failed("cancelled while running"))
-                    })
-                }
-            }
-        }
-    }
+    /// The callback a part registers with the face.
+    type Callback = Arc<
+        dyn Fn(
+                SubmitCheckRequest,
+                CancelledFn,
+            ) -> BoxFuture<'static, std::result::Result<SubmitCheckReply, HostError>>
+            + Send
+            + Sync,
+    >;
 
-    fn request() -> SubmitCheckRequest {
+    fn request(user: Option<UserInput>) -> SubmitCheckRequest {
         SubmitCheckRequest {
             entry: SubmitEntry::Submit,
             branch_id: "main".into(),
-            user: None,
+            user,
             mode: InputMode::Queue,
         }
     }
 
-    fn check(
-        log: &Arc<Mutex<Vec<&'static str>>>,
-        label: &'static str,
-        answer: Answer,
-    ) -> Arc<dyn CheckSubmission> {
-        Arc::new(TestCheck {
-            label,
-            log: log.clone(),
-            answer,
+    /// The operator's own content, as an entry writes it.
+    fn operator(text: &str) -> Option<UserInput> {
+        Some(UserInput {
+            content: vec![ContentBlock::Text {
+                text: text.to_owned(),
+            }],
+        })
+    }
+
+    /// One check: it records its label in call order, then answers as told.
+    fn check(log: &Arc<Mutex<Vec<&'static str>>>, label: &'static str, answer: Answer) -> Callback {
+        let log = log.clone();
+        Arc::new(move |_: SubmitCheckRequest, cancelled: CancelledFn| {
+            log.lock().unwrap().push(label);
+            let answer = answer.clone();
+            Box::pin(async move {
+                match answer {
+                    Answer::Proceed(blocks) => Ok(SubmitCheckReply::Proceed {
+                        blocks,
+                        warnings: Vec::new(),
+                    }),
+                    Answer::ProceedWith { blocks, warnings } => {
+                        Ok(SubmitCheckReply::Proceed { blocks, warnings })
+                    }
+                    Answer::Block(message) => Ok(SubmitCheckReply::Block { message }),
+                    Answer::Fail => Err(HostError::failed("the check failed")),
+                    Answer::Gate { entered, cancelled } => {
+                        entered.notify_one();
+                        let _ = cancelled().await;
+                        *cancelled.lock().unwrap() = true;
+                        Err(HostError::failed("cancelled while running"))
+                    }
+                }
+            })
         })
     }
     /// A check that proceeds with one runtime marker context per text, as a
@@ -1096,7 +1124,7 @@ mod tests {
     /// A part that registers its checks on apply, as an owner does.
     struct ChecksPart {
         checks: Arc<SubmitChecks>,
-        entries: Vec<(&'static str, Arc<dyn CheckSubmission>)>,
+        entries: Vec<(&'static str, Callback)>,
     }
     impl Plugin for ChecksPart {
         type Deps = ();
@@ -1105,7 +1133,11 @@ mod tests {
         }
         async fn apply(&self, ctx: &Ctx, (): Self::Deps) -> rutis::Result {
             for (name, check) in &self.entries {
-                self.checks.register(ctx, name, check.clone())?;
+                let check = check.clone();
+                self.checks
+                    .register(ctx, (*name).to_owned(), move |request, cancelled| {
+                        check(request, cancelled)
+                    })?;
             }
             Ok(())
         }
@@ -1114,7 +1146,7 @@ mod tests {
     async fn mount(
         root: &Ctx,
         checks: &Arc<SubmitChecks>,
-        entries: Vec<(&'static str, Arc<dyn CheckSubmission>)>,
+        entries: Vec<(&'static str, Callback)>,
     ) -> FiberView {
         let part = root.plugin(ChecksPart {
             checks: checks.clone(),
@@ -1146,8 +1178,8 @@ mod tests {
         )
         .await;
         assert_eq!(
-            checks.check(&request(), &CancellationToken::new()).await,
-            Ok(SubmitDecision::Block {
+            checks.check(request(operator("hi"))).await,
+            Err(SubmitCheckError::Blocked {
                 message: "no prompts".into()
             })
         );
@@ -1156,10 +1188,19 @@ mod tests {
         root.shutdown().await.unwrap();
     }
 
-    /// A.6.2: without a block every check's contexts come back, in name
-    /// order, and every check is called.
+    /// The input `text` with `blocks` placed after it, as the owner answers it.
+    fn placed(text: &str, blocks: &[&str]) -> Option<UserInput> {
+        let mut user = operator(text).expect("operator content");
+        for block in marked(blocks) {
+            user.content.push(ContentBlock::Text { text: block });
+        }
+        Some(user)
+    }
+
+    /// A.6.2: without a block every check's contexts are placed after the
+    /// operator's own content, in name order, and every check is called.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn proceeding_checks_add_their_blocks_in_name_order() {
+    async fn proceeding_checks_place_their_contexts_in_name_order() {
         let root = Ctx::root().unwrap();
         let checks = Arc::new(SubmitChecks::default());
         let log = Arc::new(Mutex::new(Vec::new()));
@@ -1174,9 +1215,9 @@ mod tests {
         )
         .await;
         assert_eq!(
-            checks.check(&request(), &CancellationToken::new()).await,
-            Ok(SubmitDecision::Proceed {
-                blocks: marked(&["1", "2", "3"]),
+            checks.check(request(operator("hi"))).await,
+            Ok(SubmitCheckAnswer {
+                user: placed("hi", &["1", "2", "3"]),
                 warnings: Vec::new(),
             })
         );
@@ -1208,9 +1249,9 @@ mod tests {
         )
         .await;
         assert_eq!(
-            checks.check(&request(), &CancellationToken::new()).await,
-            Ok(SubmitDecision::Proceed {
-                blocks: marked(&["1"]),
+            checks.check(request(operator("hi"))).await,
+            Ok(SubmitCheckAnswer {
+                user: placed("hi", &["1"]),
                 warnings: vec![
                     SubmitWarning {
                         check: "alpha".into(),
@@ -1252,9 +1293,9 @@ mod tests {
         )
         .await;
         assert_eq!(
-            checks.check(&request(), &CancellationToken::new()).await,
-            Ok(SubmitDecision::Proceed {
-                blocks: marked(&["kept"]),
+            checks.check(request(operator("hi"))).await,
+            Ok(SubmitCheckAnswer {
+                user: placed("hi", &["kept"]),
                 warnings: Vec::new(),
             })
         );
@@ -1279,9 +1320,9 @@ mod tests {
         )
         .await;
         assert_eq!(
-            checks.check(&request(), &CancellationToken::new()).await,
-            Ok(SubmitDecision::Proceed {
-                blocks: marked(&["b"]),
+            checks.check(request(operator("hi"))).await,
+            Ok(SubmitCheckAnswer {
+                user: placed("hi", &["b"]),
                 warnings: Vec::new(),
             })
         );
@@ -1290,34 +1331,11 @@ mod tests {
         root.shutdown().await.unwrap();
     }
 
-    /// A.6.2: a call already interrupted runs no check and reports it.
+    /// A.6.2: the entry's own call owns the checks it runs. Dropping the call
+    /// reaches the running check through the cancellation it was handed, so a
+    /// caller that abandons the call writes nothing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_interrupted_call_runs_no_check() {
-        let root = Ctx::root().unwrap();
-        let checks = Arc::new(SubmitChecks::default());
-        let log = Arc::new(Mutex::new(Vec::new()));
-        let part = mount(
-            &root,
-            &checks,
-            vec![("alpha", check(&log, "alpha", proceed(&[])))],
-        )
-        .await;
-        let cancel = CancellationToken::new();
-        cancel.cancel();
-        assert_eq!(
-            checks.check(&request(), &cancel).await,
-            Err(CheckInterrupted)
-        );
-        assert!(log.lock().unwrap().is_empty());
-        part.shutdown().await.unwrap();
-        root.shutdown().await.unwrap();
-    }
-
-    /// A.6.2: interrupting the call while a check runs reaches the check
-    /// through its token, stops it and reports the interruption instead of a
-    /// proceed.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_interrupted_call_stops_a_running_check() {
+    async fn dropping_the_call_stops_a_running_check() {
         let root = Ctx::root().unwrap();
         let checks = Arc::new(SubmitChecks::default());
         let log = Arc::new(Mutex::new(Vec::new()));
@@ -1339,22 +1357,20 @@ mod tests {
             )],
         )
         .await;
-        let cancel = CancellationToken::new();
         let running = tokio::spawn({
             let checks = checks.clone();
-            let cancel = cancel.clone();
-            async move { checks.check(&request(), &cancel).await }
+            async move { checks.check(request(operator("hi"))).await }
         });
         entered.notified().await;
-        cancel.cancel();
-        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), running)
-            .await
-            .expect("the interrupted call did not return");
-        assert_eq!(outcome.unwrap(), Err(CheckInterrupted));
-        assert!(
-            *cancelled.lock().unwrap(),
-            "the check did not see its token cancelled"
-        );
+        running.abort();
+        let _ = running.await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !*cancelled.lock().unwrap() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the dropped call did not cancel the check");
         part.shutdown().await.unwrap();
         root.shutdown().await.unwrap();
     }
@@ -1373,14 +1389,19 @@ mod tests {
                 "DuplicateChecks"
             }
             async fn apply(&self, ctx: &Ctx, (): Self::Deps) -> rutis::Result {
-                let check: Arc<dyn CheckSubmission> = Arc::new(TestCheck {
-                    label: "dup",
-                    log: Arc::new(Mutex::new(Vec::new())),
-                    answer: proceed(&[]),
-                });
-                self.checks.register(ctx, "dup", check.clone())?;
-                *self.second.lock().unwrap() =
-                    Some(self.checks.register(ctx, "dup", check).is_err());
+                let check = check(&Arc::new(Mutex::new(Vec::new())), "dup", proceed(&[]));
+                let second = check.clone();
+                self.checks
+                    .register(ctx, "dup".to_owned(), move |request, cancelled| {
+                        check(request, cancelled)
+                    })?;
+                *self.second.lock().unwrap() = Some(
+                    self.checks
+                        .register(ctx, "dup".to_owned(), move |request, cancelled| {
+                            second(request, cancelled)
+                        })
+                        .is_err(),
+                );
                 Ok(())
             }
         }
@@ -1408,9 +1429,9 @@ mod tests {
         )
         .await;
         assert_eq!(
-            checks.check(&request(), &CancellationToken::new()).await,
-            Ok(SubmitDecision::Proceed {
-                blocks: Vec::new(),
+            checks.check(request(operator("hi"))).await,
+            Ok(SubmitCheckAnswer {
+                user: placed("hi", &[]),
                 warnings: Vec::new(),
             })
         );
@@ -1436,16 +1457,16 @@ mod tests {
         )
         .await;
         assert_eq!(
-            checks.check(&request(), &CancellationToken::new()).await,
-            Ok(SubmitDecision::Block {
+            checks.check(request(operator("hi"))).await,
+            Err(SubmitCheckError::Blocked {
                 message: "no prompts".into()
             })
         );
         part.shutdown().await.unwrap();
         assert_eq!(
-            checks.check(&request(), &CancellationToken::new()).await,
-            Ok(SubmitDecision::Proceed {
-                blocks: Vec::new(),
+            checks.check(request(operator("hi"))).await,
+            Ok(SubmitCheckAnswer {
+                user: placed("hi", &[]),
                 warnings: Vec::new(),
             })
         );

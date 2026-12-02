@@ -4,8 +4,8 @@ use super::*;
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::{
     adapters::EchoModel,
-    host::{HostFuture, ModelConnection, ModelDriver, ModelStream},
-    input_queue::{CheckSubmission, SubmitCheckReply, SubmitCheckRequest, SubmitChecks},
+    host::{HostError, HostFuture, ModelConnection, ModelDriver, ModelStream},
+    input_queue::{SubmitCheckReply, SubmitCheckRequest, SubmitChecks},
 };
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::branch_events;
@@ -55,40 +55,37 @@ impl TestCheck {
             .collect()
     }
 }
-impl CheckSubmission for TestCheck {
-    fn check(
-        &self,
+impl TestCheck {
+    async fn check(
+        self: Arc<Self>,
         request: SubmitCheckRequest,
-        _: CancellationToken,
-    ) -> HostFuture<'_, SubmitCheckReply> {
-        Box::pin(async move {
-            self.requests.lock().unwrap().push(request);
-            let gate = self.gate.lock().unwrap().clone();
-            let together = self.together.lock().unwrap().clone();
-            if let Some(entered) = self.entered.lock().unwrap().take() {
-                let _ = entered.send(());
-            }
-            if let Some(together) = together {
-                together.wait().await;
-            }
-            if let Some(gate) = gate {
-                let _ = gate.acquire().await;
-            }
-            Ok(match self.answer() {
-                Answer::Proceed => SubmitCheckReply::Proceed {
-                    blocks: Vec::new(),
-                    warnings: Vec::new(),
-                },
-                Answer::ProceedWith(blocks) => SubmitCheckReply::Proceed {
-                    blocks,
-                    warnings: Vec::new(),
-                },
-                Answer::ProceedWithWarnings(warnings) => SubmitCheckReply::Proceed {
-                    blocks: Vec::new(),
-                    warnings,
-                },
-                Answer::Block(message) => SubmitCheckReply::Block { message },
-            })
+    ) -> Result<SubmitCheckReply, HostError> {
+        self.requests.lock().unwrap().push(request);
+        let gate = self.gate.lock().unwrap().clone();
+        let together = self.together.lock().unwrap().clone();
+        if let Some(entered) = self.entered.lock().unwrap().take() {
+            let _ = entered.send(());
+        }
+        if let Some(together) = together {
+            together.wait().await;
+        }
+        if let Some(gate) = gate {
+            let _ = gate.acquire().await;
+        }
+        Ok(match self.answer() {
+            Answer::Proceed => SubmitCheckReply::Proceed {
+                blocks: Vec::new(),
+                warnings: Vec::new(),
+            },
+            Answer::ProceedWith(blocks) => SubmitCheckReply::Proceed {
+                blocks,
+                warnings: Vec::new(),
+            },
+            Answer::ProceedWithWarnings(warnings) => SubmitCheckReply::Proceed {
+                blocks: Vec::new(),
+                warnings,
+            },
+            Answer::Block(message) => SubmitCheckReply::Block { message },
         })
     }
 }
@@ -107,7 +104,11 @@ impl DynPlugin for CheckPart {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let checks = ctx.require_at(&self.checks)?;
-            checks.register(ctx, "test", self.check.clone())?;
+            let check = self.check.clone();
+            checks.register(ctx, "test".to_owned(), move |request, _| {
+                let check = check.clone();
+                Box::pin(async move { check.check(request).await })
+            })?;
             Ok(Effect::Done)
         })
     }

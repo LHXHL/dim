@@ -576,9 +576,16 @@ export type SubmitCheckRequest = {
 };
 export type SubmitCheckResult<W> = { kind: 'proceed'; blocks: string[]; warnings: W[] }
   | { kind: 'block'; message: string };
+/** What the entry may write after its checks ran: the input with each check's
+ * context placed after the operator's own content, and the work a check did not
+ * do. A block is rejected instead. */
+export type SubmitCheckAnswer = {
+  user?: import('./branch-services.js').UserInput | null;
+  warnings: { check: string; message: string }[];
+};
 export interface SubmitChecks {
   register(name: string, check: (request: SubmitCheckRequest, cancelled: () => Promise<void>) => Promise<SubmitCheckResult<string>>): Promise<void>;
-  check(request: SubmitCheckRequest, cancelled: () => Promise<void>): Promise<SubmitCheckResult<{check: string; message: string}>>;
+  check(request: SubmitCheckRequest): Promise<SubmitCheckAnswer>;
 }
 
 /** Process service `managementMethods` (protected-local v3 only): a process row

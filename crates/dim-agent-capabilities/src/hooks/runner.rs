@@ -13,12 +13,12 @@ use crate::{
         HookEvent, HookHandler, HookSourceId, HookSourcesHost, HookSourcesSnapshot, OnFailure,
         handlers,
     },
-    host::{HostError, HostFuture},
+    host::{CancelledFn, HostError, HostFuture, call_until_cancelled},
     host_platform::{
         HostInfo, HostPlatform, HostPlatformError, Os, OutputLimits, SpawnWithStdinReply,
         SpawnWithStdinRequest, SpawnWithStdinStatus,
     },
-    input_queue::{CheckSubmission, SubmitCheckReply, SubmitCheckRequest, SubmitChecks},
+    input_queue::{SubmitCheckReply, SubmitCheckRequest, SubmitChecks},
     permission::{AdmissionDecision, AdviseTool, Permission, ToolAdviceReply, ToolAdviceRequest},
     tool_registry::ToolRegistry,
 };
@@ -978,13 +978,20 @@ fn permission_decision(run: &HookRun) -> Option<ApprovalDecision> {
 struct PromptSubmitCheck {
     runtime: Arc<HooksRuntime>,
 }
-impl CheckSubmission for PromptSubmitCheck {
-    fn check(
+impl PromptSubmitCheck {
+    async fn check(
         &self,
         request: SubmitCheckRequest,
-        cancel: CancellationToken,
-    ) -> HostFuture<'_, SubmitCheckReply> {
-        Box::pin(async move { self.runtime.submit_check(&request, &cancel).await })
+        cancelled: CancelledFn,
+    ) -> Result<SubmitCheckReply, HostError> {
+        let cancel = CancellationToken::new();
+        let _dropped = cancel.clone().drop_guard();
+        call_until_cancelled(
+            cancelled,
+            cancel.clone(),
+            self.runtime.submit_check(&request, &cancel),
+        )
+        .await
     }
 }
 
@@ -1057,7 +1064,9 @@ impl DynPlugin for HooksSessionPlugin {
             let check = PromptSubmitCheck {
                 runtime: runtime.clone(),
             };
-            checks.register(ctx, "hooks", Arc::new(check))?;
+            checks.register(ctx, "hooks".to_owned(), move |request, cancelled| {
+                Box::pin(async move { check.check(request, cancelled).await })
+            })?;
             ctx.provide_at(self.runtime.clone(), runtime)?;
             Ok(Effect::Done)
         })
