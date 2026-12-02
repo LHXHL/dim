@@ -79,20 +79,18 @@ Provides branch-local wait state recording eligible arrivals during an open turn
 ([service faces §3.4](../../../design/service-faces.md#34-对象句柄拆成操作加-id)):
 
 ```text
-wait.wait(taskId: string | null, timeoutMs: number, cancelled: () => void | Promise<void>)
+wait.wait({taskId?: string, timeoutMs: number})
   -> {reason: "notification", taskIds, waitedMs}
    | {reason: "user_steer", waitedMs} | {reason: "already_notified", taskIds, waitedMs}
    | {reason: "timeout", waitedMs} | {reason: "interrupted", waitedMs}
-  -> error {code: "AlreadyWaiting" | "Reloading", message}
+  -> error {code: "alreadyWaiting" | "reloading", message}
 ```
 
-It is the same wait the tool call makes. `cancelled` is the call's own
-cancellation and ends it as `interrupted`, releasing the single-wait slot.
-Dropping the native Rust future also releases the slot. Bridge callers must
-signal `cancelled` before abandoning the reply; dropping the bridge reply alone
-does not cancel the wait. The Rust error binding is `WaitCallError`, with `AlreadyWaiting` and
-`Reloading` variants; the existing `AlreadyWaiting` wire code is preserved. Only the tool caps
-`timeoutMs` at 300,000; the service uses the supplied timeout.
+It is the same wait the tool call makes. The call's own cancellation is
+dropping it: the wait ends as `interrupted` and releases the single-wait slot.
+The Rust error binding is `WaitCallError`; the code crosses as data, and the
+tool matches the code rather than the message. Only the tool caps `timeoutMs`
+at 300,000; the service uses the supplied timeout.
 
 ### Events and lifetime
 
