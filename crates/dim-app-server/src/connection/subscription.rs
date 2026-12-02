@@ -751,13 +751,16 @@ impl Connection {
             previous.retire().await;
         }
         self.hub.notify_clients(&session_id);
-        crate::approval::replay(&session, |branch_id, request| {
+        // Sent before the followed stream forwards its first event, so a
+        // request's end never precedes the request itself (Approval `pending`).
+        for (branch_id, request) in crate::approval::pending(rpc.index.as_ref(), &session_id).await
+        {
             self.notify(
                 &session_id,
                 generation,
-                approval_request(version, &session_id, branch_id.to_owned(), request.clone()),
+                approval_request(version, &session_id, branch_id, request),
             );
-        });
+        }
         if version >= 3 && rpc.mcp.is_some() {
             let this = self.clone();
             let host = host.clone();

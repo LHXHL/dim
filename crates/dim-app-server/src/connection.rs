@@ -1592,17 +1592,15 @@ impl Connection {
                     .branch_id
                     .clone()
                     .unwrap_or_else(|| DEFAULT_BRANCH_ID.into());
-                let result = match rpc.index.session(&params.session_id) {
-                    Some((_, session)) => crate::approval::respond(
-                        &session,
-                        &branch,
-                        &params.request_id,
-                        params.decision,
-                    )
-                    .await
-                    .map(|_| Reply::empty()),
-                    None => Err(RpcError::closed()),
-                };
+                let result = crate::approval::respond(
+                    rpc.index.as_ref(),
+                    &params.session_id,
+                    &branch,
+                    &params.request_id,
+                    params.decision,
+                )
+                .await
+                .map(|_| Reply::empty());
                 result.map_err(|error| {
                     let live = rpc
                         .index

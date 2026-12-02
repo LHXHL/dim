@@ -1,16 +1,16 @@
-//! Branch permission: decides a tool call by risk, its file-access facts and
+//! Branch permission: judges a tool call by risk, its file-access facts and
 //! policy. The policy is `SessionConfig.permission_policy` folded with this
 //! branch's dispatched `permission/changed` events. The user's command rules,
-//! read through the Session's `CommandRules` on each decision, deny or
-//! approve commands of process-starting calls. A file read or write reads the
-//! Session's `fileAccessFacts` service, which resolves the workspace, system,
-//! owned and grant facts; without that service a write keeps the
-//! workspace-only rule and a read the preset rule.
+//! read through PermissionRules, deny or approve commands of process-starting
+//! calls. A file read or write reads the Session's `fileAccessFacts` service,
+//! which resolves the workspace, system, owned and grant facts; without that
+//! service a write keeps the workspace-only rule and a read the preset rule.
 //!
-//! The admission decision also asks the advisors registered with it (Hooks
-//! A.6.1): a branch part registers one with [`Permission::register_advice`]
-//! while it runs, and the advice is folded with Permission's own decision.
-//! [`Permission::decide`] evaluates current policy without asking advisors.
+//! The face's operations are data: `decide` judges one call (and asks the
+//! advisors when the request carries a source, Hooks A.6.1), `update` writes
+//! the policy at an expected version, and `advise` registers an advisor for as
+//! long as the registering part runs. A judgement without a source is the
+//! plain policy decision the rechecks of an admission ask.
 use crate::{
     file_access::FileAccessFacts,
     host::{CancelledFn, HostError, HostFuture, call_until_cancelled},
@@ -46,52 +46,69 @@ pub enum Decision {
     Deny { reason: String },
 }
 
-/// An admission decision and whether an advisor requires an explicit response.
-pub struct ToolAdmission {
+const CANCELLED: &str = "Tool execution cancelled.";
+
+/// One judgement: the call, its risk and, for an admission, the source it
+/// comes from (which also asks the branch's advisors, Hooks A.6.1).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DecisionRequest {
+    pub call: ApprovalCallData,
+    pub risk: Option<String>,
+    pub source: Option<BranchSource>,
+}
+
+/// A judgement, and whether a policy change can answer the question an advisor
+/// raised: when it cannot, the admission waits for the user's answer.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DecisionReply {
     pub decision: Decision,
-    /// A policy change cannot answer an advisor's approval question.
     pub advisor_approval: bool,
 }
 
-const CANCELLED: &str = "Tool execution cancelled.";
-
-/// Permission's own decision when advisors are asked: `allow` or `ask`,
-/// never `deny` (Hooks A.6.1).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AdmissionDecision {
-    Allow,
-    Ask,
+/// Why a judgement answered nothing.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DecisionError {
+    /// The call was cancelled while it was being judged.
+    #[error("{reason}")]
+    Cancelled { reason: String },
+    /// This branch is closing.
+    #[error("branch is closed")]
+    Closed,
 }
 
-/// The admission decision asked of one registered advisor (Hooks A.6.1).
-#[derive(Clone, Debug)]
-pub struct ToolAdviceRequest {
+/// What one registered advisor is asked for one admission (Hooks A.6.1):
+/// Permission's own decision, never a deny.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AdviceRequest {
     pub source: BranchSource,
     pub call: ApprovalCallData,
     pub risk: Option<String>,
-    pub decision: AdmissionDecision,
+    pub decision: Decision,
 }
 
 /// What one advisor answers (Hooks A.6.1). It is advice, not authority:
 /// Permission folds it with its own decision, and it never overrides a deny.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ToolAdviceReply {
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "advice", rename_all = "lowercase")]
+pub enum AdviceReply {
     None,
     Allow,
     Ask { reason: String },
     Deny { reason: String },
 }
 
-/// An advisor registered with the branch's Permission (Hooks A.6.1): asked
-/// at each admission whose own decision is not a deny, in name order. An
-/// error counts as no advice.
-pub trait AdviseTool: Send + Sync + 'static {
-    fn advise(
-        &self,
-        request: ToolAdviceRequest,
-        cancel: CancellationToken,
-    ) -> HostFuture<'_, ToolAdviceReply>;
-}
+/// A registered advisor: the function its part passed, called in name order at
+/// each admission whose own decision is not a deny. A failure counts as no
+/// advice.
+pub type AdviceFn = Arc<
+    dyn Fn(AdviceRequest) -> BoxFuture<'static, std::result::Result<AdviceReply, String>>
+        + Send
+        + Sync,
+>;
 
 /// The dispatched policy; `version` is the local sequence of the last
 /// `permission/changed` of this branch, 0 when there is none.
@@ -208,101 +225,103 @@ pub struct Permission {
     session_id: String,
     cwd: PathBuf,
     inner: Mutex<Inner>,
-    advisors: Arc<Registrations<Arc<dyn AdviseTool>>>,
+    advisors: Arc<Registrations<AdviceFn>>,
 }
 #[rutis::service]
 impl Permission {
-    /// Decides `call` now, as the `permission` face's `check` does: the
-    /// dispatched policy, the file facts and the command rules of the moment,
-    /// with no advisor (Hooks A.6.1 asks advisors for admission only).
-    pub async fn check(
+    /// Judges `request` now: the dispatched policy, the file facts and the
+    /// command rules of the moment and, when the request carries a source, the
+    /// advisors registered when it is made (Hooks A.6.1). Observations of
+    /// `cancelled` end the judgement.
+    pub async fn decide(
         &self,
-        call: ApprovalCallData,
-        risk: Option<String>,
+        request: DecisionRequest,
         cancelled: CancelledFn,
-    ) -> Result<Decision, HostError> {
+    ) -> Result<DecisionReply, DecisionError> {
         let cancel = CancellationToken::new();
         let _dropped = cancel.clone().drop_guard();
-        call_until_cancelled(
-            cancelled,
-            cancel.clone(),
-            self.decide(&call, risk.as_deref(), &cancel),
-        )
-        .await
+        call_until_cancelled(cancelled, cancel.clone(), self.judge(&request, &cancel)).await
     }
 
     /// Registers `advise` under `name` on behalf of the part that owns `ctx`,
     /// until that part unloads (Hooks A.6.1). A second advisor of the same
     /// name fails.
-    #[service(skip)]
-    pub fn register_advice(
+    pub fn advise(
         &self,
         ctx: &Ctx,
-        name: &str,
-        advise: Arc<dyn AdviseTool>,
+        name: String,
+        advise: impl Fn(AdviceRequest) -> BoxFuture<'static, std::result::Result<AdviceReply, String>>
+        + Send
+        + Sync
+        + 'static,
     ) -> Result<(), Error> {
-        self.advisors.register(ctx, name, advise).map(|_| ())
+        self.advisors
+            .register(ctx, name, Arc::new(advise))
+            .map(|_| ())
     }
 
-    /// The admission decision (Hooks A.6.1): its own decision first, then
-    /// the advisors registered when it is made, in name order, when that
-    /// decision is not a deny. Any deny wins, then any ask, then any allow;
-    /// a provider error counts as none, and an advisor withdrawn while its
-    /// advice is pending has that advice dropped as none. A cancelled batch
-    /// drops the advice and fails the admission as cancelled.
-    #[service(skip)]
-    pub async fn admit_decision(
+    /// The judgement behind [`Self::decide`], with the caller's own token: the
+    /// branch's own parts (Approval) ask it in process.
+    pub(crate) async fn judge(
         &self,
-        call: &ApprovalCallData,
-        source: &BranchSource,
-        risk: Option<&str>,
+        request: &DecisionRequest,
         cancel: &CancellationToken,
-    ) -> Result<ToolAdmission, HostError> {
-        let decision = self.decide(call, risk, cancel).await?;
-        let own = match decision {
-            Decision::Deny { .. } => {
-                return Ok(ToolAdmission {
-                    decision,
-                    advisor_approval: false,
-                });
-            }
-            Decision::Allow => AdmissionDecision::Allow,
-            Decision::Ask { .. } => AdmissionDecision::Ask,
+    ) -> Result<DecisionReply, DecisionError> {
+        let decision = self
+            .judge_call(&request.call, request.risk.as_deref(), cancel)
+            .await?;
+        let Some(source) = &request.source else {
+            return Ok(DecisionReply {
+                decision,
+                advisor_approval: false,
+            });
         };
+        if let Decision::Deny { .. } = decision {
+            return Ok(DecisionReply {
+                decision,
+                advisor_approval: false,
+            });
+        }
         let (mut allow, mut ask, mut deny) = (false, None, None);
         for registration in self.advisors.all() {
             if cancel.is_cancelled() {
-                return Err(HostError::Cancelled(CANCELLED.into()));
+                return Err(DecisionError::Cancelled {
+                    reason: CANCELLED.into(),
+                });
             }
-            let request = ToolAdviceRequest {
+            let request = AdviceRequest {
                 source: source.clone(),
-                call: call.clone(),
-                risk: risk.map(str::to_owned),
-                decision: own,
+                call: request.call.clone(),
+                risk: request.risk.clone(),
+                decision: decision.clone(),
             };
             let advised = tokio::select! {
                 biased;
-                advised = registration.value.advise(request, cancel.clone()) => Some(advised),
+                advised = (registration.value)(request) => Some(advised),
                 _ = withdrawn(&self.advisors, &registration) => None,
                 _ = cancel.cancelled() => {
-                    return Err(HostError::Cancelled(CANCELLED.into()));
+                    return Err(DecisionError::Cancelled {
+                        reason: CANCELLED.into(),
+                    });
                 }
             };
             if cancel.is_cancelled() {
-                return Err(HostError::Cancelled(CANCELLED.into()));
+                return Err(DecisionError::Cancelled {
+                    reason: CANCELLED.into(),
+                });
             }
             match advised {
-                None | Some(Err(_)) | Some(Ok(ToolAdviceReply::None)) => {}
-                Some(Ok(ToolAdviceReply::Deny { reason })) => {
+                None | Some(Err(_)) | Some(Ok(AdviceReply::None)) => {}
+                Some(Ok(AdviceReply::Deny { reason })) => {
                     deny.get_or_insert(reason);
                 }
-                Some(Ok(ToolAdviceReply::Ask { reason })) => {
+                Some(Ok(AdviceReply::Ask { reason })) => {
                     ask.get_or_insert(reason);
                 }
-                Some(Ok(ToolAdviceReply::Allow)) => allow = true,
+                Some(Ok(AdviceReply::Allow)) => allow = true,
             }
         }
-        Ok(ToolAdmission {
+        Ok(DecisionReply {
             advisor_approval: ask.is_some(),
             decision: match (deny, ask) {
                 (Some(reason), _) => Decision::Deny { reason },
@@ -313,16 +332,16 @@ impl Permission {
         })
     }
 
-    /// Decides with the policy dispatched when the decision is made and, for a
-    /// command call, the rules read now. A file call resolves its target before
-    /// sampling that policy. Cancelled reads stop admission.
-    #[service(skip)]
-    pub async fn decide(
+    /// Judges `call` with the policy dispatched when the judgement is made
+    /// and, for a command call, the rules read now. A file call resolves its
+    /// target before sampling that policy. A cancelled read ends the
+    /// judgement; a failed fact or rule read is a business denial.
+    async fn judge_call(
         &self,
         call: &ApprovalCallData,
         risk: Option<&str>,
         cancel: &CancellationToken,
-    ) -> Result<Decision, HostError> {
+    ) -> Result<Decision, DecisionError> {
         let category = Risk::of(risk);
         let write = category == Risk::Write;
         let needs_home = write || category == Risk::Read;
@@ -331,7 +350,9 @@ impl Permission {
                 platform
                     .info()
                     .await
-                    .map_err(|error| HostError::failed(error.to_string()))?
+                    .map_err(|error| Decision::Deny {
+                        reason: format!("Host home could not be read: {error}"),
+                    })?
                     .home,
             )),
             _ => None,
@@ -358,7 +379,9 @@ impl Permission {
                 .await
                 .map(|reply| reply.rules)
             {
-                Err(HostError::Cancelled(reason)) => return Err(HostError::Cancelled(reason)),
+                Err(HostError::Cancelled(reason)) => {
+                    return Err(DecisionError::Cancelled { reason });
+                }
                 read => Some(read),
             },
             None => None,
@@ -392,12 +415,12 @@ impl Permission {
                         cancel.clone(),
                     ) =>
                         result,
-                    _ = cancel.cancelled() => return Err(HostError::Cancelled(CANCELLED.into())),
+                    _ = cancel.cancelled() => return Err(DecisionError::Cancelled { reason: CANCELLED.into() }),
                 };
                 let facts = match facts {
                     Ok(facts) => facts,
                     Err(HostError::Cancelled(reason)) => {
-                        return Err(HostError::Cancelled(reason));
+                        return Err(DecisionError::Cancelled { reason });
                     }
                     Err(error) => {
                         return Ok(Decision::Deny {
@@ -406,7 +429,7 @@ impl Permission {
                     }
                 };
                 if self.state.get().version != dispatched.version {
-                    return Box::pin(self.decide(call, risk, cancel)).await;
+                    return Box::pin(self.judge_call(call, risk, cancel)).await;
                 }
                 let scope = match access {
                     FileAccess::ReadOnly => "the read-only preset",
@@ -488,12 +511,12 @@ impl Permission {
                     cancel.clone(),
                 ) =>
                     result,
-                _ = cancel.cancelled() => return Err(HostError::Cancelled(CANCELLED.into())),
+                _ = cancel.cancelled() => return Err(DecisionError::Cancelled { reason: CANCELLED.into() }),
             };
             let facts = match facts {
                 Ok(facts) => facts,
                 Err(HostError::Cancelled(reason)) => {
-                    return Err(HostError::Cancelled(reason));
+                    return Err(DecisionError::Cancelled { reason });
                 }
                 Err(error) => {
                     return Ok(Decision::Deny {
@@ -502,7 +525,7 @@ impl Permission {
                 }
             };
             if self.state.get().version != dispatched.version {
-                return Box::pin(self.decide(call, risk, cancel)).await;
+                return Box::pin(self.judge_call(call, risk, cancel)).await;
             }
             if !(facts.workspace || facts.system || facts.owned || facts.grant) {
                 return Ok(Decision::Ask {
@@ -571,7 +594,7 @@ impl Permission {
         home: Option<PathBuf>,
         facts: bool,
         cancel: &CancellationToken,
-    ) -> Result<Option<Result<(PathBuf, PathBuf), String>>, HostError> {
+    ) -> Result<Option<Result<(PathBuf, PathBuf), String>>, DecisionError> {
         let resolvable = match category {
             Risk::Write => {
                 path.is_some_and(|path| home.is_some() || std::path::Path::new(path).is_absolute())
@@ -601,15 +624,14 @@ impl Permission {
             target.map(|target| (workspace, target))
         });
         let target = tokio::select! {
-            result = target => result.map_err(|error| HostError::failed(error.to_string()))?,
-            _ = cancel.cancelled() => return Err(HostError::Cancelled(CANCELLED.into())),
+            result = target => result.map_err(|error| format!("Failed to resolve the target: {error}")),
+            _ = cancel.cancelled() => return Err(DecisionError::Cancelled { reason: CANCELLED.into() }),
         };
         Ok(Some(target))
     }
 
     /// Writes `permission/changed` when `expected` is the last written
-    /// version; returns the new version once it is dispatched.
-    #[service(skip)]
+    /// version; answers the new version once it is dispatched.
     pub async fn update(
         &self,
         expected: u64,
@@ -740,10 +762,7 @@ impl Permission {
 
 /// Resolves when `registration` is no longer the advisor of its name, which
 /// is how its part's unload appears to an admission in flight (Hooks A.6.1).
-async fn withdrawn(
-    advisors: &Registrations<Arc<dyn AdviseTool>>,
-    registration: &Arc<Registration<Arc<dyn AdviseTool>>>,
-) {
+async fn withdrawn(advisors: &Registrations<AdviceFn>, registration: &Arc<Registration<AdviceFn>>) {
     let mut changes = advisors.changes();
     loop {
         if !advisors

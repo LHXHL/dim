@@ -523,6 +523,30 @@ impl Collaboration {
 }
 
 impl Collaboration {
+    /// Answers a member branch's approval by id (ADR 027 D1): the member
+    /// Session's `approval.decide` operation, reached through `sessions.call`
+    /// so the leader never holds the member owner's object.
+    pub(crate) async fn decide_member(
+        &self,
+        session_id: &str,
+        branch_id: &str,
+        request: dim_agent_capabilities::approval::DecideRequest,
+    ) -> std::result::Result<(), RouteError> {
+        self.index
+            .call(
+                crate::agents::sessions::CallRequest {
+                    session_id: session_id.to_owned(),
+                    line_id: Some(branch_id.to_owned()),
+                    service: "approval".into(),
+                    method: "decide".into(),
+                    args: vec![serde_json::json!(request)],
+                },
+                None,
+            )
+            .await
+            .map(|_| ())
+    }
+
     /// Creates a member Session under the target Agent (created first when
     /// temporary) and records the relation. `adopted` is the requesting
     /// branch's model selection, captured when its request was consumed.

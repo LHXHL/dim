@@ -1,7 +1,7 @@
 pub mod read;
 
 use crate::{
-    approval::{AdmitCall, Approval},
+    approval::{AdmitError, AdmitRequest, Approval},
     host::*,
     tool_binding::ToolBinding,
     tool_registry::{ToolCallPublication, ToolClaim, ToolConcurrency, ToolContribution},
@@ -713,22 +713,27 @@ async fn admit(
         call
     };
     approval
-        .admit(
-            AdmitCall {
-                source: BranchSource::Tool {
+        .admit_call(
+            AdmitRequest::new(
+                ApprovalCallData {
+                    name: call.name.clone(),
+                    input: call.input.clone(),
+                },
+                BranchSource::Tool {
                     turn_id: context.turn_id.clone(),
                     request_id: context.request_id.clone(),
                     call_id: call.id.clone(),
                 },
-                call: ApprovalCallData {
-                    name: call.name.clone(),
-                    input: call.input.clone(),
-                },
-            },
-            risk,
-            cancel.clone(),
+                risk,
+            ),
+            &cancel,
         )
-        .await?;
+        .await
+        .map_err(|error| match error {
+            AdmitError::Denied { reason } => HostError::failed(reason),
+            AdmitError::Cancelled { reason } => HostError::Cancelled(reason),
+            AdmitError::Closed => HostError::Cancelled(CAPABILITY_RELOADING.into()),
+        })?;
     Ok(Admitted { tool, claim, call })
 }
 
