@@ -3155,6 +3155,7 @@ async fn a_routed_steer_withdrawal_runs_the_session_checks() {
                     media_type: None,
                     bytes: 10,
                 }],
+                ..UserInput::default()
             }),
             mode: Some(InputMode::Steer),
             ..Default::default()
