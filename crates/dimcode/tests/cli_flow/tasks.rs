@@ -986,7 +986,7 @@ fn tui_titled_silent_command_details_keep_the_command() {
 }
 
 #[test]
-fn tui_fullscreen_resize_cancels_a_task_release_before_reflow() {
+fn tui_fullscreen_resize_cancels_a_chip_release_before_reflow() {
     let home = Home::new();
     let (sent, received) = std::sync::mpsc::channel();
     let daemon = home.daemon(move |wire| {
@@ -1006,24 +1006,11 @@ fn tui_fullscreen_resize_cancels_a_task_release_before_reflow() {
     launch.args(["--resume", "session", "--fullscreen"]);
     let mut terminal = Terminal::launch_tui(launch);
     terminal.until("test / model");
-    terminal.until("sleep 60");
+    terminal.until_visible("◐ 1 task");
     terminal.write(b"kept draft");
-    terminal.until("kept draft");
-    terminal.until("\x1b[?2026l");
-    let task_row = terminal
-        .transcript
-        .rsplit_once("\x1b[17;1H")
-        .expect("task row 17 was painted")
-        .1;
-    assert!(
-        strip_ansi(task_row)
-            .trim_start()
-            .starts_with("│ ◐ sleep 60"),
-        "{task_row}"
-    );
-    terminal.write(b"\x1b[<0;5;17M processed");
-    terminal.until("kept draft processed");
-    terminal.until("\x1b[?2026l");
+    terminal.until_visible("kept draft");
+    let chip = fullscreen_chip(&terminal, "◐ 1 task");
+    terminal.write(format!("{chip}M").as_bytes());
     terminal.signal(libc::SIGSTOP);
     let mut status = 0;
     assert_eq!(
@@ -1047,17 +1034,31 @@ fn tui_fullscreen_resize_cancels_a_task_release_before_reflow() {
         },
         0
     );
-    terminal.write(b"\x1b[<0;5;17m after resize\r");
+    terminal.write(format!("{chip}m after resize\r").as_bytes());
     terminal.signal(libc::SIGCONT);
     let request = received.recv_timeout(PATIENCE).unwrap();
     home.kill(&terminal);
     terminal.wait();
     daemon.join().unwrap();
     assert_eq!(request["method"], "session.submit", "{request}");
-    assert_eq!(
-        request["params"]["text"],
-        "kept draft processed after resize"
-    );
+    assert_eq!(request["params"]["text"], "kept draft after resize");
+}
+
+fn default_size_screen(terminal: &Terminal) -> vt100::Parser {
+    let mut parser = vt100::Parser::new(24, 80, 0);
+    parser.process(&terminal.transcript.as_bytes()[..terminal.consumed]);
+    parser
+}
+
+fn fullscreen_chip(terminal: &Terminal, label: &str) -> String {
+    let parser = default_size_screen(terminal);
+    let (row, column) = parser
+        .screen()
+        .rows(0, 80)
+        .enumerate()
+        .find_map(|(row, text)| text.find(label).map(|column| (row + 1, column + 1)))
+        .unwrap_or_else(|| panic!("{label} is not visible: {}", parser.screen().contents()));
+    format!("\x1b[<0;{column};{row}")
 }
 
 #[test]
@@ -1772,26 +1773,21 @@ wire.reply(&second, json!({"events":[fact("member-input",1,1000,"input","message
     terminal.until("Ask anything...");
     terminal.write(b"start leader\r");
     terminal.until("test / model");
-    terminal.until("Inspect member code");
+    terminal.until_visible("◉ 1 subagent");
     terminal.write(b"kept leader draft");
-    terminal.until("kept leader draft");
-    terminal.until("\x1b[?2026l");
-    let task_row = terminal
-        .transcript
-        .rsplit_once("\x1b[17;1H")
-        .expect("task row 17 was painted")
-        .1;
+    terminal.until_visible("kept leader draft");
+    let chip = fullscreen_chip(&terminal, "◉ 1 subagent");
+    terminal.write(format!("{chip}M{chip}m").as_bytes());
+    terminal.until("Inspect member code");
+    terminal.write(b"\r");
+    terminal.until_visible("member thinking final paragraph");
     assert!(
-        strip_ansi(task_row)
-            .trim_start()
-            .starts_with("│ ◐ Inspect member code"),
-        "{task_row}"
+        terminal
+            .transcript
+            .contains("Read-only: you can watch this agent or stop it.")
     );
-    terminal.write(b"\x1b[<0;5;17M\x1b[<0;5;17m");
-    terminal.until("Read-only: you can watch this agent or stop it.");
-    terminal.until("member original + live");
-    terminal.until("live member thought");
-    terminal.until("member thinking final paragraph");
+    assert!(terminal.transcript.contains("member original + live"));
+    assert!(terminal.transcript.contains("live member thought"));
     assert!(!terminal.transcript.contains("member disclosure output"));
     terminal.write(b"\t\r");
     terminal.until("Ran 1 tool");
@@ -1835,6 +1831,8 @@ wire.reply(&second, json!({"events":[fact("member-input",1,1000,"input","message
             .transcript
             .contains("member original + live + live")
     );
+    terminal.write(b"\x1b[27u");
+    terminal.until("Background tasks");
     terminal.write(b"\x1b[27u and continue\r");
     terminal.until_visible("leader resumed after view");
     assert!(terminal.transcript.contains("leader notice while reading"));
@@ -2347,7 +2345,7 @@ fn tui_workflow_runs_are_discovered_from_facts_and_stopped_through_their_owner()
         wire.quiet(Duration::from_millis(1500));
     });
     let mut terminal = Terminal::resume_tui(home.command());
-    terminal.until("1 in background");
+    terminal.until("◐ 1 task");
     terminal.write(b"/tasks\r");
     terminal.until("nightly-check");
     terminal.until("workflow");
@@ -2439,7 +2437,7 @@ fn tui_workflow_inventory_errors_block_stop_all_until_reopen_and_stops_follow_ot
     });
     let mut terminal = Terminal::resume_tui(home.command());
     terminal.resize(160, 32);
-    terminal.until("2 in background");
+    terminal.until("◐ 2 tasks");
     terminal.write(b"/tasks\r");
     terminal.until("Workflow: last observed; refresh failed");
     terminal.until("store busy");
@@ -3756,6 +3754,12 @@ fn tui_reopening_tasks_rearms_a_failed_line_window() {
 /// and `/lines` refuses to open it again.
 #[test]
 fn tui_a_branch_creation_failure_settles_the_line_before_its_first_read() {
+    for fullscreen in [false, true] {
+        branch_creation_failure_settles_the_line(fullscreen);
+    }
+}
+
+fn branch_creation_failure_settles_the_line(fullscreen: bool) {
     let home = Home::new();
     let (ready, readiness) = std::sync::mpsc::channel();
     let (proceed, control) = std::sync::mpsc::channel();
@@ -3764,14 +3768,14 @@ fn tui_a_branch_creation_failure_settles_the_line_before_its_first_read() {
         let attach = wire.read("session.attach");
         wire.reply(&attach, attach_record(&attach));
         let methods = wire.read("session.methods");
-        wire.reply(
-            &methods,
-            json!({"methods":[
-                {"name":"session.input.pending","mutating":false},
-                {"name":"session.exec.pending","mutating":false},
-                {"name":"session.turn.get","mutating":false}
-            ]}),
-        );
+        let method_table = json!({"methods":[
+            {"name":"session.input.pending","mutating":false},
+            {"name":"session.exec.pending","mutating":false},
+            {"name":"session.turn.get","mutating":false},
+            {"name":"session.loop.list","mutating":false},
+            {"name":"session.loop.start","mutating":true}
+        ]});
+        wire.reply(&methods, method_table.clone());
         let main = wire.read("session.history");
         wire.reply(
             &main,
@@ -3779,19 +3783,34 @@ fn tui_a_branch_creation_failure_settles_the_line_before_its_first_read() {
             "turn_id":"turn","request_id":"request","delta":"main transcript"
         }))],"through":1,"nextAfter":1,"done":true}),
         );
-        wire.no_context();
+        let parent_loop = json!({"loops":[{
+            "loopId":"parent-loop","state":"waiting","round":1,"prompt":"Check the parent"
+        }]});
         let mut providers = false;
-        while !providers {
+        let mut listed = false;
+        let mut context = false;
+        while !providers || !listed || !context {
             let request = wire.read_any();
-            if request["method"] == "account.providers" {
-                providers = true;
-                wire.reply(&request, json!([]));
-            } else {
-                let other = request["method"].as_str().unwrap();
-                assert!(
+            match request["method"].as_str().unwrap() {
+                "account.providers" => {
+                    providers = true;
+                    wire.reply(&request, json!([]));
+                }
+                "session.context.usage" => {
+                    context = true;
+                    wire.send(json!({"jsonrpc":"2.0","id":request["id"],"error":{
+                        "code":-32601,"message":"Unknown method: session.context.usage",
+                        "data":{"appError":"unknown_method"}}}));
+                }
+                "session.loop.list" => {
+                    assert_eq!(request["params"]["branchId"], "main");
+                    listed = true;
+                    wire.reply(&request, parent_loop.clone());
+                }
+                other => assert!(
                     wire.empty_state(&request),
                     "unexpected startup read {other}: {request}"
-                );
+                ),
             }
         }
         event(wire, "main", child_created("b-7c", 2, "reopen the parser"));
@@ -3814,7 +3833,18 @@ fn tui_a_branch_creation_failure_settles_the_line_before_its_first_read() {
             &inventory,
             json!({"branchId":"b-7c","through":4,"inputs":[],"next":null}),
         );
-        let read = owner_request(wire, "session.history", "b-7c");
+        let (mut read, mut child_loop) = (None, None);
+        while read.is_none() || child_loop.is_none() {
+            let request = wire.read_any();
+            match request["method"].as_str().unwrap() {
+                "session.history" => read = Some(request),
+                "session.loop.list" => {
+                    assert_eq!(request["params"]["branchId"], "b-7c");
+                    child_loop = Some(request);
+                }
+                _ => assert!(wire.empty_state(&request), "{request}"),
+            }
+        }
         ready.send(()).unwrap();
         control.recv_timeout(Duration::from_secs(10)).unwrap();
         event(
@@ -3832,11 +3862,30 @@ fn tui_a_branch_creation_failure_settles_the_line_before_its_first_read() {
             ),
         );
         wire.reply(
-            &read,
+            &read.unwrap(),
             json!({"events":[fact("b-7c",5,5000,"step","text",json!({
                 "turn_id":"turn","request_id":"request","delta":"late child transcript"
             }))],"through":5,"nextBefore":1,"nextAfter":5}),
         );
+        let refreshed = owner_request(wire, "session.loop.list", "main");
+        wire.reply(&refreshed, parent_loop.clone());
+        wire.reply(&child_loop.unwrap(), json!({"loops":[]}));
+        let methods = wire.read("session.methods");
+        wire.reply(&methods, method_table);
+        let report = owner_request(wire, "session.loop.list", "main");
+        wire.reply(&report, parent_loop);
+        let notice = json!({"sessionId":"session","source":"Scheduler","kind":"loop",
+            "data":{"branchId":"main","loopId":"parent-loop","state":"stopped","round":1}});
+        control.recv_timeout(PATIENCE).unwrap();
+        wire.notice("session.notice", notice.clone());
+        let failed = owner_request(wire, "session.loop.list", "main");
+        wire.send(json!({"jsonrpc":"2.0","id":failed["id"],"error":{
+            "code":-32603,"message":"Loop storage unavailable"
+        }}));
+        control.recv_timeout(PATIENCE).unwrap();
+        wire.notice("session.notice", notice);
+        let empty = owner_request(wire, "session.loop.list", "main");
+        wire.reply(&empty, json!({"loops":[]}));
         wire.quiet(Duration::from_millis(200));
         assert_eq!(
             wire.trailing_request(),
@@ -3844,16 +3893,44 @@ fn tui_a_branch_creation_failure_settles_the_line_before_its_first_read() {
             "the failed line was read after the refusal"
         );
     });
-    let mut terminal = Terminal::resume_tui(home.command());
+    let mut launch = home.command();
+    launch.arg(if fullscreen {
+        "--fullscreen"
+    } else {
+        "--scrollback"
+    });
+    let mut terminal = Terminal::resume_tui(launch);
     terminal.until("test / model");
+    terminal.until_visible("↻ 1 loop");
     readiness.recv_timeout(Duration::from_secs(10)).unwrap();
     terminal.write(b"/lines\r");
     terminal.until("reopen the parser");
     terminal.write(b"\x1b[B\r");
     readiness.recv_timeout(Duration::from_secs(10)).unwrap();
+    terminal.until_gone("↻ 1 loop");
     proceed.send(()).unwrap();
     terminal.until("Branch b-7c: creation refused");
+    terminal.until("↻ 1 loop");
     terminal.until_visible("main transcript");
+    terminal.write(b"/loop\r\r");
+    terminal.until_visible("Check the parent");
+    assert!(terminal.transcript.contains("Loops on main (1):"));
+    assert!(
+        default_size_screen(&terminal)
+            .screen()
+            .contents()
+            .contains("↻ 1 loop")
+    );
+    proceed.send(()).unwrap();
+    terminal.until_visible("↻ Loops unavailable");
+    proceed.send(()).unwrap();
+    terminal.until_gone("↻ Loops unavailable");
+    assert!(
+        !default_size_screen(&terminal)
+            .screen()
+            .contents()
+            .contains('↻')
+    );
     terminal.write(b"/lines\r");
     terminal.until("creation failed");
     terminal.write(b"\x1b[B\r");

@@ -103,20 +103,30 @@ pub(crate) async fn list(
     branch_id: &str,
 ) -> Result<Vec<loop_view::Loop>> {
     let reply = client
-        .rpc(
-            "session.loop.list",
-            serde_json::json!({"sessionId": session_id, "branchId": branch_id}),
-        )
+        .rpc("session.loop.list", list_request(session_id, branch_id))
         .await?;
-    Ok(reply["loops"]
+    Ok(read_loops(&reply).collect())
+}
+
+pub(crate) fn list_request(session_id: &str, branch_id: &str) -> serde_json::Value {
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Params<'a> {
+        session_id: &'a str,
+        branch_id: &'a str,
+    }
+    serde_json::json!(Params {
+        session_id,
+        branch_id
+    })
+}
+
+pub(crate) fn read_loops(reply: &serde_json::Value) -> impl Iterator<Item = loop_view::Loop> {
+    reply["loops"]
         .as_array()
-        .map(|loops| {
-            loops
-                .iter()
-                .filter_map(loop_view::Loop::from_wire)
-                .collect()
-        })
-        .unwrap_or_default())
+        .into_iter()
+        .flatten()
+        .filter_map(loop_view::Loop::from_wire)
 }
 
 /// The branch's only live loop, when it has exactly one.
@@ -128,7 +138,7 @@ pub(crate) async fn only_live(
     let live: Vec<loop_view::Loop> = list(client, session_id, branch_id)
         .await?
         .into_iter()
-        .filter(|record| matches!(record.state.as_str(), "running" | "waiting"))
+        .filter(loop_view::Loop::is_live)
         .collect();
     Ok((live.len() == 1).then(|| live[0].loop_id.clone()))
 }

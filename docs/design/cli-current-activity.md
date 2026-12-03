@@ -7,9 +7,9 @@ owns the command menu.
 
 ## Display with shipped facts
 
-Use the existing composer status and task strip in both modes. Foreground
-activity describes the selected branch. The task strip and `/tasks` retain
-their scope, labels, controls and terminal fade. Permission and question
+Use the existing composer status and [activity chips](background-task-list.md#task-titles-and-composer-rows)
+in both modes. Foreground activity describes the selected branch. `/tasks`
+retains its Session scope, labels and controls. Permission and question
 interactions take precedence, retry keeps its countdown, and a disconnected
 or synchronizing view says “Status pending sync” before asserting activity.
 
@@ -25,14 +25,14 @@ or synchronizing view says “Status pending sync” before asserting activity.
 including scheduling and admission. If the count is useful, show “Tool batch
 pending (N calls)” using the total dispatched count. It represents the batch
 size, including siblings that may already have settled or still be queued.
-An open turn with uncertain activity can show “Working” alongside the task
-strip. The strip by itself establishes no foreground wait. An idle line
+An open turn with uncertain activity can show “Working” alongside the activity
+chips. The chips by themselves establish no foreground wait. An idle line
 keeps the existing idle treatment when there is no confirmed background
 work. `LineState::Waiting` means an open line with no running turn.
 
 Both modes use the same composer layout: the run status, status slot
 (`esc interrupt`, notices, `permission required` / `answer required`,
-disconnect), background task count, goal and context usage share the left side
+disconnect), goal and context usage share the left side
 of the composer’s bottom border. The place and unread badge continue to share
 the right side of the bottom border. The model label sits on the right side of
 the top border, while shell mode keeps the top-border left title. The footer
@@ -44,8 +44,7 @@ notice slots and
 Shorten the status within its existing space by terminal cell width. Preserve
 the phase and any known object ahead of optional elapsed text.
 
-The examples use `o` for the existing task marker and brackets for a history
-placeholder. The outer frame in the fullscreen example denotes the viewport.
+The brackets in the examples denote a history placeholder.
 
 Scrollback during a dispatched batch at the default tool detail setting:
 
@@ -53,7 +52,7 @@ Scrollback during a dispatched batch at the default tool detail setting:
 > Fix the issue and verify
   [committed tool history]
 
-  o CI checks                                     2m13s
+  ◐ 1 task
 +----------------------------------- provider / model -+
 | >                                                    |
 +-- Tool batch pending ---------- Unread (1) · /lines -+
@@ -62,23 +61,23 @@ Scrollback during a dispatched batch at the default tool detail setting:
 Scrollback while the model generates and a server runs in the background:
 
 ```text
-  o Dev server                                    8m02s
+  ◐ 1 task
 +----------------------------------- provider / model -+
 | >                                                    |
 +-- Generating · this turn 24s --------------- ~/repo -+
 ```
 
-The same generating state in narrow scrollback, with both elapsed labels
-omitted, the model label dropped to fit, and the task still visible:
+The same generating state in narrow scrollback, with the elapsed time and
+model label omitted and the task chip still visible:
 
 ```text
-  o Dev server
+  ◐ 1 task
 +------------------------------+
 | >                            |
 +-- Generating ------- ~/repo -+
 ```
 
-The task row’s elapsed time comes from the task’s own start. Show “this turn”
+In the task list, a row’s elapsed time comes from the task’s own start. Show “this turn”
 elapsed only with the authoritative turn start. Omit unavailable durations.
 Dispatch time measures neither tool execution nor wait admission and supplies
 no wait clock. A successful task row means the command reported success.
@@ -206,7 +205,7 @@ adopted inputs. Repainting adds zero RPCs, history scans or remote CI polls.
   wait dispatch, batch settlement and the next request. Exercise success,
   failure, cancellation, wait timeout, steer and stop. In an `[exec, wait]`
   batch, delay exec and approval and verify the display never claims a
-  named wait, running call count or wait clock. Check the task row and
+  named wait, running call count or wait clock. Check the activity chips and
   foreground status settle independently. Compare model inputs, requests,
   tool calls and task outcomes. Count RPCs during a quiet repaint interval
   and delay an owner reply while checking input and tool settlement.
@@ -235,7 +234,7 @@ adopted inputs. Repainting adds zero RPCs, history scans or remote CI polls.
 
 ## Ablation review
 
-The existing composer, task strip and bounded projection suffice for
+The existing composer and bounded projection suffice for
 batch-level display. Keep batch and task identities separate because
 their lifetimes diverge at handoff. A per-call tracker, an additional
 store or a timer read cannot establish admission from the default facts.

@@ -135,17 +135,24 @@ owner's settled tasks at the window's cutoff, read before its unfinished ones:
 | Method | Owner | Reply |
 | --- | --- | --- |
 | `session.exec.finished {sessionId, branchId, through?}` | WorkspaceTools | `branchId`, fixed `through`, `tasks`: up to 50 `FinishedExec` items `{start, endedAt, end}`, newest end first. `start` is the item `session.exec.pending` returns; `end` is the `exec/ended` data |
-| `session.collaboration.finished {sessionId, branchId, through?}` | CollaborationSession | `branchId`, fixed `through`, `requests`: up to 50 `FinishedDelegation` items `{start, endedAt, result}`, newest end first. `start` is the item `session.collaboration.pending` returns, with its latest delivery; `result` is the `collaboration/result` data, or null when a failed delivery ended it |
+| `session.collaboration.finished {sessionId, branchId, through?, after?}` | CollaborationSession | `branchId`, fixed `through`, `requests`: up to 50 `FinishedDelegation` items `{start, endedAt, result}`, newest end first, with `next` set to an opaque cursor or `null` on the last page. `start` is the item `session.collaboration.pending` returns, with its latest delivery; `result` is the `collaboration/result` data, or null when a failed delivery ended it. `after` must be the `next` cursor from the same branch and fixed `through` |
 
-Both are nonmutating and unpaged: 50 matches the task list's finished-row
-retention, not a complete history. Older results remain in the Timeline and
-their original conversation; the inventory does not restore every past task.
+Both are nonmutating. The collaboration read uses stable pages of up to 50 rows, matching the task list's finished-row retention. Callers that need older rows continue with a non-null `next` at the same fixed cutoff. Older daemons may omit `next` and offer only the first page. Older results remain in the Timeline and their original conversation.
 They read only
 the terminal facts and the starts those facts name. The client folds a reported
 task once, by branch and start event, whether or not the window also held it;
 a task already finished in the projection is kept as folded. Each is its own method entry in the owner's Session method table and is
 gated like the others: a daemon that does not list it is skipped. No new event, ledger or retention state is
 added.
+
+Each returned row's `start.startedAt` and `endedAt` are published event times, so a
+client may derive elapsed duration. The request's target is also durable: a temporary
+`profile` carries its requested `name`, `description`, tools and optional requested
+provider/model; an existing Agent or member target carries only its IDs. These are
+requested/profile values, not proof of the model actually selected after policy. The
+current collaboration facts do not persist display-name lookup for ID targets, actual
+provider/model selection, tool statistics or a duration/usage summary; clients must omit
+those unavailable fields rather than infer them.
 
 The result covers discovered branch histories and later facts. Neither the
 attach reply nor finishing main's history establishes that every branch has
@@ -199,7 +206,7 @@ Proposed first-release presentation:
   cancellation or storage cleanup.
 - Show kind, label, observed state, elapsed time and command exit code when its
   existing result supplies `structuredContent.exitCode`. Missing exit status is
-  not zero. The status-row count includes unfinished work only.
+  not zero.
 - Only `exec/ended`, a delivery error or `collaboration/result` supplies the
   corresponding terminal outcome. A stop reply, read error, idle member or
   vanished live capture cannot fabricate it.
@@ -231,87 +238,50 @@ otherwise the owner fact or pending inventory's description.
 
 Member tasks carry their Agent name independently of the title. A temporary
 profile supplies its name immediately; an existing Agent uses its id until
-`agent.list` supplies its name. The task list, member card and composer rows
-use the same projected task title and Agent identity, including after resume
-and when the originating branch is not the displayed line.
+`agent.list` supplies its name. The task list and member card use the same
+projected title and Agent identity, including after resume and when the
+originating branch is not the displayed line.
 
-Above the composer, both modes draw a live `Background tasks` strip aligned
-with the composer. The heading and task rows share a subtle theme background
-and a left rule. The heading and rule still distinguish the strip on terminals
-without that background. The strip is not part of the transcript or committed
-scrollback. With no visible task there is no strip.
+Both modes show one status row above the composer, with whole chips separated
+by ` · `. Omit zero counts; at narrow widths omit chips that do not fit and
+keep the composer. Do not repeat the counts on the composer border. The row
+is live chrome, not transcript or committed scrollback. Keep it visible but
+non-interactive behind the Fullscreen task list. Hide it for other prompts and
+palettes, including the inline Scrollback task list.
 
-Each task occupies its own row; never concatenate several task labels
-horizontally. Show the task's status mark, title, member Agent name where
-applicable, and right-aligned elapsed time. Truncate the title and then the
-Agent name to fit a narrow terminal, preserving the elapsed time when it fits.
-Running rows use an activity mark; terminal rows retain their actual outcome
-mark for five seconds and then disappear.
-The strip stays drawn while a tasks prompt is open (the `/tasks` list, a command
-or workflow detail, or a detail opened from a row or card), in both modes, so
-the other tasks and their elapsed times stay in view. Every other prompt
-(approval, question, pickers, settings) hides the strip while it is open. The
-fullscreen member conversation replaces the transcript and composer, as the
-[member conversation contract](member-conversation.md) describes, and draws no
-strip.
+- `tasks`: unfinished commands and observed unfinished Workflow runs of the
+  current Session, excluding delegations. No extra Workflow discovery.
+- `subagents`: unfinished delegations of the same Session, including Starting.
+- `loops`: records in `running` or `waiting` on the **shown branch**, from Scheduler's
+  [`session.loop.list`](plugins/Scheduler.md#126-interfaces).
+  Read on attachment and line change, then refresh on a Scheduler Loop
+  [Session notice](appserver/session-notices.md) for that line. Never display
+  a previous line's count, including when branch creation fails and the view
+  returns to its parent. A failed read shows `Loops unavailable`; a successful
+  read with no live records hides the chip. Stopped and expired records remain
+  in the `/loop` report but do not count. Host-level `/scheduled` jobs are out
+  of scope.
 
-Render every visible task as its own row, without a fixed row cap or a
-hidden-task count replacing task rows. The existing terminal viewport still
-preserves the composer when the rows exceed the available screen height. The
-heading can be clipped before task rows and does not reduce the draft's height.
-The existing empty-composer Enter shortcut opens `/tasks` while the strip
-shows, subject to the earlier shell/queue actions in
-[CLI run keys](cli-commands.md#run-keys-and-queue).
-
-In fullscreen mode, clicking a task row opens that task's existing detail
-directly; Esc returns to the composer with its draft preserved, and the
-detail box's hint reads `Esc close`. A detail opened from the `/tasks` list
-keeps `Esc back`, which returns to the list. Command rows
-open command output, and member rows use the existing
-[member conversation contract](member-conversation.md). A click requires press
-and release on the same cell with the same task identity still at that row.
-Dragging, resizing or replacing the task at that row cancels the click;
-resize cancellation is immediate even while transcript reflow is debounced.
-Elapsed-time updates do not cancel a click. Rows clipped out of the viewport
-are not clickable. An open prompt or overlay blocks task-row clicks, except
-a tasks prompt: there a row click replaces the open list or detail with the
-clicked task's detail, and the live-output watch moves to that task. The
-fullscreen tasks box is sized to leave the strip visible below it; on a
-terminal too short for both, rows the box covers are not clickable. The heading
-is not a task row and does not open a detail.
-Scrollback mode retains its keyboard-only entry points.
+Scrollback chips are status only: `/tasks` opens the existing panel above the
+composer and `/loop` prints its existing report. Fullscreen `/tasks` and
+the task or subagent chip open the same centered, single-border task list.
+A chip preselects the first unfinished task of its kind without filtering the
+list or changing the scope of `x` or `Ctrl+X`. The loop chip invokes the same
+read as bare `/loop` and opens no panel. A fullscreen click must press and
+release on the same cell of the same visible chip; separators are not targets.
+An open prompt, drag or resize cancels the click. Esc keeps the draft.
+Empty-composer Enter still opens `/tasks` when there are active tasks or
+delegations, subject to the earlier [shell and queue actions](cli-commands.md#run-keys-and-queue).
 
 ```text
-  | Background tasks
-  | ◐ Fix esbuild bundling · Builder                       27m57s
-  | ◐ Review the runtime · Reviewer                        25m27s
-  | ◐ Extend integration coverage · Test Explorer          13m01s
-  | ◐ Check generated types · Type Checker                   8m42s
-  | ◐ Audit cancellation · Safety Reviewer                  3m18s
+  ◐ 2 tasks · ◉ 3 subagents · ↻ 1 loop
+  +-----------------------------------------------------------+
+  | > Ask anything...                                         |
+  +-----------------------------------------------------------+
 
-  ╭────────────────────────────────────────────────────────────╮
-  │ › Ask anything...                                          │
-  ╰────────────────────────────────────────────────────────────╯
-
-  Fullscreen: task row --click--> task detail --Esc--> kept draft
-                                   |   ^
-                                   +---+ click another task row
-```
-
-```text
-Fullscreen, a detail opened from a row
-        ╭─ Ticker A ───────────────────────────────────────╮
-        │ Tail preview - last 2,000 lines / 50 KiB         │
-        │ for i in $(seq 1 60); do echo tick-a-$i; ...     │
-        │ tick-a-7                                         │
-        ╰───────────────────── x stop command · Esc close ─╯
-  | Background tasks
-  | ◐ Ticker A                                           7s   <- still drawn
-  | ◐ Ticker B                                           7s   <- click: switch the detail
-
-  ╭────────────────────────────────────────────────────────────╮
-  │ keep this draft                                            │
-  ╰─ 2 in background · /tasks ─────────────────────────────────╯
+  Scrollback: /tasks  -> list above composer
+  Fullscreen: /tasks or chip click -> centered list; chip row stays visible
+  Both: list -> Enter details -> Esc back -> Esc to draft
 ```
 
 ```text

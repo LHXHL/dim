@@ -33,19 +33,22 @@ pub(super) fn install(
             Box::pin(async move { read(&tree, call.params, &cancel).await })
         }),
     )?;
-    methods.register(
-        ctx,
-        "session.collaboration.finished",
-        vec![MethodDecl::new(
-            "session.collaboration.finished",
-            false,
-            Interruption::Report,
-        )],
-        Arc::new(move |call, cancel, _| {
-            let tree = finished_tree.clone();
-            Box::pin(async move { finished(&tree, call.params, &cancel).await })
-        }),
-    )
+    for (name, summary) in [
+        ("session.collaboration.finished", false),
+        ("session.collaboration.history", true),
+    ] {
+        let tree = finished_tree.clone();
+        methods.register(
+            ctx,
+            name,
+            vec![MethodDecl::new(name, false, Interruption::Report)],
+            Arc::new(move |call, cancel, _| {
+                let tree = tree.clone();
+                Box::pin(async move { finished(&tree, call.params, &cancel, summary).await })
+            }),
+        )?;
+    }
+    Ok(())
 }
 
 async fn read(
@@ -234,16 +237,14 @@ async fn finished(
     tree: &TimelineTree,
     value: Value,
     cancel: &CancellationToken,
+    summary: bool,
 ) -> std::result::Result<Value, RpcError> {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase", deny_unknown_fields)]
-    struct Params {
-        #[serde(rename = "sessionId")]
-        _session_id: String,
-        branch_id: String,
-        through: Option<u64>,
-    }
     let p: Params = params(value)?;
+    if p.after.is_some() && p.through.is_none() {
+        return Err(RpcError::invalid(
+            "finished delegation pages require the original through",
+        ));
+    }
     let kind = |kind: &str| QueryFilter::In {
         value: QueryOperand::Field {
             path: "kind".into(),
@@ -298,7 +299,7 @@ async fn finished(
         },
         page: Some(QueryPage {
             limit: NonZeroU64::new(FINISHED_LIMIT).unwrap(),
-            after: None,
+            after: p.after,
         }),
     };
     let ends = tokio::select! {
@@ -306,6 +307,7 @@ async fn finished(
         result = tree.read(p.branch_id.clone(), query.clone()) => result?,
     };
     let through = ends.through;
+    let next = ends.next;
     let QueryOutput::Rows { rows } = ends.result else {
         unreachable!("end fields")
     };
@@ -336,6 +338,9 @@ async fn finished(
     if !ends.is_empty() {
         let ids: Vec<Value> = ends.iter().map(|(id, _, _)| json!(id)).collect();
         query.through = Some(through);
+        // The terminal cursor belongs only to the terminal-fact query. The
+        // associated request and delivery lookups have different bindings.
+        query.page.as_mut().unwrap().after = None;
         query.query.filter = Some(QueryFilter::And {
             conditions: vec![
                 kind("collaboration/request"),
@@ -384,6 +389,17 @@ async fn finished(
                 )
             })
             .collect();
+        if summary {
+            let rows: Vec<_> = ends
+                .into_iter()
+                .filter_map(|(id, ended_at, result)| {
+                    Some(history_row(requests.remove(&id)?, ended_at, result))
+                })
+                .collect();
+            return Ok(
+                json!({"branchId":p.branch_id,"through":through,"requests":rows,"next":next}),
+            );
+        }
         query.query.filter = Some(QueryFilter::And {
             conditions: vec![
                 kind("collaboration/delivered"),
@@ -451,5 +467,45 @@ async fn finished(
             }
         }
     }
-    Ok(json!({"branchId":p.branch_id,"through":through,"requests":delegations}))
+    Ok(json!({"branchId":p.branch_id,"through":through,"requests":delegations,"next":next}))
+}
+
+fn history_row(
+    start: PendingDelegation,
+    ended_at: u64,
+    result: Option<CollaborationResultData>,
+) -> FinishedDelegationSummary {
+    let (target_agent, target_session, agent_name) = match start.request.target {
+        CollaborationTarget::Agent { agent_id } => (Some(agent_id), None, None),
+        CollaborationTarget::Member {
+            agent_id,
+            session_id,
+        } => (Some(agent_id), Some(session_id), None),
+        CollaborationTarget::Temporary { profile } => (None, None, Some(profile.name)),
+    };
+    let (status, agent_id, child_session_id) = match result {
+        Some(result) => {
+            let status = match result.outcome {
+                CollaborationOutcome::Completed => FinishedDelegationStatus::Completed,
+                CollaborationOutcome::Failed { .. } => FinishedDelegationStatus::Failed,
+                CollaborationOutcome::Cancelled { .. } => FinishedDelegationStatus::Cancelled,
+            };
+            (status, Some(result.agent_id), Some(result.session_id))
+        }
+        None => (
+            FinishedDelegationStatus::Failed,
+            target_agent,
+            target_session,
+        ),
+    };
+    FinishedDelegationSummary {
+        request_event_id: start.event_id,
+        started_at: start.started_at,
+        ended_at,
+        status,
+        title: start.request.title,
+        agent_name,
+        agent_id,
+        child_session_id,
+    }
 }

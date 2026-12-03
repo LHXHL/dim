@@ -1,5 +1,7 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, ref, watch, type Component } from 'vue'
+import MarkdownRender from 'markstream-vue'
+import { normalizeMarkdownWindowsPaths } from '../utils/markdown-windows-path'
 
 const props = withDefaults(defineProps<{
   blockId: string
@@ -9,9 +11,45 @@ const props = withDefaults(defineProps<{
   titleText: string
   excerpt: string
   excerptTruncated?: boolean
+  markdownComponent?: Component
+  isDark?: boolean
+  codeBlockLightTheme?: string
+  codeBlockDarkTheme?: string
+  codeBlockProps?: Readonly<Record<string, unknown>>
+  codeBlockOptions?: Readonly<Record<string, unknown>>
 }>(), {
   excerptTruncated: false,
+  markdownComponent: undefined,
+  isDark: false,
+  codeBlockLightTheme: 'github-light',
+  codeBlockDarkTheme: 'github-dark',
+  codeBlockProps: undefined,
+  codeBlockOptions: undefined,
 })
+
+// Reasoning text is small next to an answer: the streaming profile renders
+// it in one pass, there is no viewport-priority split (desktop owner spec).
+// It applies only while the run is live: a settled body has nothing to
+// smooth, and smoothStreaming defers rendering content that is already whole.
+const streamingMarkdownPerformanceProps = {
+  smoothStreaming: true,
+  deferNodesUntilVisible: false,
+  initialRenderBatchSize: 512,
+  renderBatchSize: 512,
+  renderBatchDelay: 0,
+} as const
+const markdownPerformanceProps = computed(() =>
+  props.isRunning ? streamingMarkdownPerformanceProps : {},
+)
+
+// Stable renderer identity: markstream prefixes every node key with
+// `indexKey`, so it is bound once per block and never changes when the block
+// flips streaming -> completed.
+const markdownIndexKey = computed(() => `thinking:${props.blockId}`)
+
+// Markdown escapes strip the separator before `_` in Windows paths, the same
+// as in assistant text.
+const markdownContent = computed(() => normalizeMarkdownWindowsPaths(terminalContent.value))
 
 const emit = defineEmits<{
   toggle: []
@@ -100,13 +138,28 @@ watch(() => props.expanded, (value) => {
       class="collapse-grid"
       :class="{ 'collapse-grid-open': expanded }"
     >
-      <div class="collapse-grid-inner">
+      <div class="collapse-grid-inner" :inert="!expanded || undefined">
         <div class="thinking-quote-wrap">
           <div
             ref="quoteRef"
             class="thinking-quote"
             data-testid="timeline-thinking-quote"
-          >{{ terminalContent }}</div>
+          ><component
+            :is="markdownComponent ?? MarkdownRender"
+            v-bind="markdownPerformanceProps"
+            :index-key="markdownIndexKey"
+            class="thinking-markdown"
+            :content="markdownContent"
+            :streaming="isRunning"
+            :final="!isRunning"
+            :fade="isRunning"
+            :is-dark="isDark"
+            :code-block-light-theme="codeBlockLightTheme"
+            :code-block-dark-theme="codeBlockDarkTheme"
+            :code-block-props="codeBlockProps"
+            :code-block-options="codeBlockOptions"
+            html-policy="escape"
+          /></div>
         </div>
       </div>
     </div>
@@ -217,8 +270,58 @@ watch(() => props.expanded, (value) => {
   color: var(--muted-foreground, #71717a);
   font-size: 1rem;
   line-height: 1.625;
-  white-space: pre-wrap;
   overflow-wrap: break-word;
+}
+
+/* Markdown styling stays inside the quote: headings and paragraphs take the
+   quote's own size and spacing instead of document defaults. */
+.thinking-quote :deep(.thinking-markdown h1),
+.thinking-quote :deep(.thinking-markdown h2),
+.thinking-quote :deep(.thinking-markdown h3),
+.thinking-quote :deep(.thinking-markdown h4),
+.thinking-quote :deep(.thinking-markdown h5),
+.thinking-quote :deep(.thinking-markdown h6) {
+  margin: 0.5em 0 0.25em;
+  font-size: 1em;
+  font-weight: 600;
+  line-height: inherit;
+}
+
+.thinking-quote :deep(.thinking-markdown h1:first-child),
+.thinking-quote :deep(.thinking-markdown h2:first-child),
+.thinking-quote :deep(.thinking-markdown h3:first-child),
+.thinking-quote :deep(.thinking-markdown h4:first-child),
+.thinking-quote :deep(.thinking-markdown h5:first-child),
+.thinking-quote :deep(.thinking-markdown h6:first-child) {
+  margin-top: 0;
+}
+
+.thinking-quote :deep(.thinking-markdown p) {
+  margin: 0.5em 0;
+}
+
+.thinking-quote :deep(.thinking-markdown p:first-child) {
+  margin-top: 0;
+}
+
+.thinking-quote :deep(.thinking-markdown p:last-child) {
+  margin-bottom: 0;
+}
+
+.thinking-quote :deep(.thinking-markdown ul),
+.thinking-quote :deep(.thinking-markdown ol) {
+  margin: 0.5em 0;
+  padding-left: 1.5em;
+}
+
+.thinking-quote :deep(.thinking-markdown pre) {
+  margin: 0.5em 0;
+}
+
+.thinking-quote :deep(.thinking-markdown blockquote) {
+  margin: 0.5em 0;
+  padding-left: 0.75em;
+  border-left: 2px solid color-mix(in srgb, var(--border, #e4e4e7) 70%, transparent);
 }
 
 .thinking-separator {

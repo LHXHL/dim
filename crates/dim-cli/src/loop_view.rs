@@ -95,6 +95,10 @@ pub struct Loop {
 }
 
 impl Loop {
+    pub fn is_live(&self) -> bool {
+        matches!(self.state.as_str(), "running" | "waiting")
+    }
+
     pub fn from_wire(value: &serde_json::Value) -> Option<Self> {
         Some(Self {
             loop_id: value.get("loopId")?.as_str()?.to_owned(),

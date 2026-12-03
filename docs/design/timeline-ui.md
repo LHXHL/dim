@@ -294,6 +294,6 @@ The notification shares the existing bottom border in both TUI modes. Narrow wid
 [CLI current activity](cli-current-activity.md) uses the live composer status on
 the bottom border in both TUI modes.
 The bottom-border place and unread label keep their existing priorities.
-Committed tool history keeps its existing detail and scrolling behavior. The
-background task strip continues to show task lifetimes independently of the
-selected branch’s foreground activity.
+Committed tool history keeps its existing detail and scrolling behavior.
+[Activity chips](background-task-list.md#task-titles-and-composer-rows) remain
+separate from the selected branch’s foreground activity.

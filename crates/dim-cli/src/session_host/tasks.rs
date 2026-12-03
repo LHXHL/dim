@@ -104,6 +104,7 @@ impl Worker {
         self.line_configurations.clear();
         self.unreadable_line = None;
         self.focus = DEFAULT_BRANCH_ID.into();
+        self.reset_loops();
         self.side = None;
         self.lines.clear();
         self.task_history.clear();
@@ -225,6 +226,7 @@ impl Worker {
                         self.line_projection(&parent);
                     }
                     self.focus = parent;
+                    self.reset_loops();
                     self.changed();
                 } else if first_terminal {
                     // `/lines` draws the directory from published snapshots.
@@ -681,6 +683,10 @@ impl Worker {
                         transcript_mut(&mut self.projection, &mut self.lines, &request.branch_id)
                     {
                         projection.prepend(older);
+                        // A duplicated row's head is extended in place, so
+                        // the streaming planners re-validate what they
+                        // already consumed (`ViewSnapshot::stream_revision`).
+                        self.stream_revision += 1;
                     }
                 } else {
                     for event in events {
@@ -1244,6 +1250,55 @@ mod tests {
             worker.task_history["b-7c"].window.before,
             Some(2),
             "the window holds the older request the page ended at"
+        );
+    }
+
+    /// A prepend that overlaps the loaded rows concatenates the duplicated
+    /// row's head in place, so the screen's streaming planners can no longer
+    /// trust the bytes they consumed: the prepend starts the stream revision
+    /// over, and the re-validating planners republish nothing committed.
+    #[tokio::test]
+    async fn an_overlapping_earlier_page_starts_the_stream_revision_over() {
+        let (mut worker, _receiver, _sent) =
+            crate::session_host::test_worker(&crate::session_host::TEST_FEATURES).await;
+        worker.session_id = "s1".into();
+        worker.discover_branch("b-7c");
+        worker
+            .command(crate::model::session::Command::FocusLine("b-7c".into()))
+            .await
+            .unwrap();
+        {
+            let history = worker.task_history.get_mut("b-7c").unwrap();
+            history.done = true;
+            history.window.before = Some(200);
+            history.window.through = Some(300);
+        }
+        worker.apply("b-7c", event(300, "r-loaded", "the second half."));
+        let revision = worker.stream_revision;
+
+        worker.earlier("b-7c", false);
+        worker.poll_task_history().await.unwrap();
+        // The page overlaps the loaded rows: one of its events continues the
+        // request the loaded event completed, so the prepend concatenates
+        // that row's head in place.
+        let mut older: Vec<_> = (2..=100)
+            .map(|sequence| text(sequence, &format!("r-older-{sequence}"), "older "))
+            .collect();
+        older.push(text(101, "r-loaded", "the first half, "));
+        answer(
+            &mut worker,
+            json!({"events": older, "through": 300, "nextBefore": 2, "nextAfter": 101}),
+        )
+        .await;
+
+        assert!(
+            worker.stream_revision > revision,
+            "the prepend started the stream revision over"
+        );
+        assert_eq!(
+            worker.lines["b-7c"].projection.rows()[99].text,
+            "the first half, the second half.",
+            "the duplicated row is one row of concatenated text"
         );
     }
 

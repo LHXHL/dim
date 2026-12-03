@@ -5739,7 +5739,7 @@ fn tui_command_output_refreshes_one_read_and_preserves_its_branch_and_terminal_r
     let mut terminal = Terminal::resume_tui(home.command());
     terminal.until("test / model");
     terminal.write(b"go\r");
-    terminal.until("1 in background");
+    terminal.until("◐ 1 task");
     terminal.write(b"/tasks\r");
     terminal.until("Background tasks");
     terminal.until("cargo cx build");
@@ -5832,7 +5832,7 @@ fn tui_command_output_errors_stop_refresh_and_reopening_retries() {
         let mut terminal = Terminal::resume_tui(home.command());
         terminal.until("test / model");
         terminal.write(b"go\r");
-        terminal.until("1 in background");
+        terminal.until("◐ 1 task");
         terminal.write(b"/tasks\r");
         terminal.until("command with unavailable output");
         terminal.write(b"\r");

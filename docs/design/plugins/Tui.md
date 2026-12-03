@@ -189,28 +189,21 @@ uses WorkspaceTools' optional C1 method `session.exec.output`. This UI consumes
 that read when provided; a profile without it displays an unavailable state. It never opens a
 daemon path or falls back to a tool call.
 
-Both interfaces draw one row per visible task above the composer, so work
-running apart from the turn is named without opening `/tasks`. Titles, Agent
-identity, truncation, completion fading and fullscreen clicks follow the
-[task presentation contract](../background-task-list.md#task-titles-and-composer-rows).
-There is no leading task count, horizontal concatenation or hidden-task summary:
+Both interfaces draw one row of activity chips above the composer. Counts and
+clicks follow the
+[task presentation contract](../background-task-list.md#task-titles-and-composer-rows):
 
 ```text
- | Background tasks
- | ◐ Build the workspace                          1m12s
- | ◐ Inspect member code · Reviewer                 34s
-
+   ◐ 2 tasks · ◉ 3 subagents · ↻ 1 loop
  ╭─ · working…  3s ──────────────── provider / model ─╮
  │ › Ask anything... · Ctrl+J newline                  │
  ╰─────────────────────────────────────────────────────╯
 ```
 
-The rows read the same `ViewSnapshot.tasks` as the panel, with no additional
-Session state, read or event. With no visible task there is no task strip.
-`Enter` on an empty composer opens `/tasks` while the strip shows, after the
-shell-run guard and the steer of a held message (`cli-commands.md` owns the key
-map). Fullscreen task-row clicks open the existing detail; stops remain in the
-panel.
+Task and subagent chips use the same `ViewSnapshot.tasks` as the panel. The
+loop chip reads Scheduler's live count for the shown branch. `/tasks` opens
+the existing list above the composer in scrollback and in a centered dialog
+in fullscreen; only fullscreen exposes chip clicks.
 
 ```text
 +-- Background tasks -------------------------------------------+

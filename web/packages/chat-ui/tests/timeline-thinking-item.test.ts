@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createApp, h, type App, type VNode } from 'vue'
+import { createApp, h, reactive, type App, type VNode } from 'vue'
 import { TimelineThinkingItem } from '../src'
 
 const mounted: App[] = []
@@ -71,6 +71,61 @@ describe('TimelineThinkingItem', () => {
     expect(toggle).toHaveBeenCalledTimes(1)
   })
 
+  it('renders expanded reasoning as markdown without markup characters', () => {
+    const host = mount({
+      blockId: 'thinking-md',
+      content: 'think in **bold** words\n\n- first item\n\n```ts\nconst x = 1\n```\n\nsee [the guide](https://example.com)',
+      isRunning: false,
+      expanded: true,
+      titleText: 'Thought for 2s',
+      excerpt: 'ignored while expanded',
+      excerptTruncated: false,
+    })
+
+    const quote = host.querySelector('[data-testid="timeline-thinking-quote"]')
+    expect(quote?.querySelector('strong')?.textContent).toBe('bold')
+    expect(quote?.querySelector('li')?.textContent).toContain('first item')
+    expect(quote?.querySelector('pre, code')?.textContent).toContain('const x = 1')
+    const link = quote?.querySelector('a')
+    expect(link?.getAttribute('href')).toBe('https://example.com')
+    expect(link?.textContent).toBe('the guide')
+    const text = quote?.textContent ?? ''
+    expect(text).not.toContain('**')
+    expect(text).not.toContain('```')
+  })
+
+  it('escapes raw html inside expanded reasoning', () => {
+    const host = mount({
+      blockId: 'thinking-html',
+      content: 'look at <b>not bold</b> here',
+      isRunning: false,
+      expanded: true,
+      titleText: 'Thought for 2s',
+      excerpt: 'ignored while expanded',
+      excerptTruncated: false,
+    })
+
+    const quote = host.querySelector('[data-testid="timeline-thinking-quote"]')
+    expect(quote?.querySelector('b')).toBeNull()
+    expect(quote?.textContent).toContain('not bold')
+  })
+
+  it('keeps the collapsed excerpt as plain text', () => {
+    const host = mount({
+      blockId: 'thinking-collapsed',
+      content: 'full **reasoning**',
+      isRunning: true,
+      expanded: false,
+      titleText: 'Thinking',
+      excerpt: 'tail with **markup** as typed',
+      excerptTruncated: false,
+    })
+
+    const excerpt = host.querySelector('[data-testid="timeline-thinking-excerpt-text"]')
+    expect(excerpt?.textContent).toBe('tail with **markup** as typed')
+    expect(excerpt?.querySelector('strong')).toBeNull()
+  })
+
   it('marks an excerpt whose source was longer than the rendered fragment', () => {
     const host = mount({
       blockId: 'thinking-3',
@@ -84,5 +139,58 @@ describe('TimelineThinkingItem', () => {
 
     expect(host.querySelector('[data-testid="timeline-thinking-excerpt"]')
       ?.classList.contains('has-source-gate')).toBe(true)
+  })
+
+  it('keeps collapsed reasoning controls out of keyboard navigation', async () => {
+    const state = reactive({ expanded: true })
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const app = createApp({
+      render: () => h(TimelineThinkingItem, {
+        blockId: 'thinking-nav',
+        content: 'see [the guide](https://example.com) for details',
+        isRunning: false,
+        expanded: state.expanded,
+        titleText: 'Thought for 2s',
+        excerpt: 'see the guide for details',
+        excerptTruncated: false,
+        onToggle: () => { state.expanded = !state.expanded },
+      } as never),
+    })
+    app.mount(host)
+    mounted.push(app)
+
+    // Expanded: the rendered markdown link is keyboard reachable (no inert
+    // ancestor stands between it and the block).
+    await Promise.resolve()
+    const quote = host.querySelector('[data-testid="timeline-thinking-quote"]')
+    const link = quote?.querySelector('a')
+    expect(link?.getAttribute('href')).toBe('https://example.com')
+    expect(link?.closest('[inert]')).toBeNull()
+
+    // Collapse through the toggle: the quote stays mounted (the collapse
+    // animates over real content) but its controls leave the keyboard order.
+    host.querySelector('button')?.click()
+    await Promise.resolve()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(state.expanded).toBe(false)
+    const collapsedLink = host.querySelector('[data-testid="timeline-thinking-quote"] a')
+    expect(collapsedLink).not.toBeNull()
+    expect(collapsedLink?.closest('[inert]')).not.toBeNull()
+
+    // The excerpt and the toggle itself stay available.
+    const button = host.querySelector('button')
+    expect(button?.closest('[inert]')).toBeNull()
+    expect(button?.getAttribute('aria-expanded')).toBe('false')
+    expect(host.querySelector('[data-testid="timeline-thinking-excerpt-text"]')?.textContent)
+      .toBe('see the guide for details')
+
+    // Expanding again restores keyboard access to the same link.
+    button?.click()
+    await Promise.resolve()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(state.expanded).toBe(true)
+    expect(host.querySelector('[data-testid="timeline-thinking-quote"] a')?.closest('[inert]'))
+      .toBeNull()
   })
 })

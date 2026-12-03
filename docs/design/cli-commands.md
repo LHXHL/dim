@@ -136,12 +136,80 @@ a hook context's or a `Stop` follow-up's body closed, only expanded opens it,
 and a click on the row toggles that row alone.
 
 In scrollback, expanded thinking streams its complete body into native terminal
-history, without a preview line limit or an omitted-prefix marker. Only the
-unfinished wrapping tail remains live. A streamed thought has a fixed `Thought`
-heading and appends its duration below the body on completion; it never prints
-the body again to replace the heading. Collapsed thinking remains a single-row
-excerpt. It uses only visible provider reasoning in its original language,
-not a generated summary. New complete sentences or nonempty hard lines replace
+history, without a preview line limit or an omitted-prefix marker. The body is
+Markdown: it renders with the same renderer, styles and syntax highlighting as
+assistant text, inside the thought's gutter. Committed rows are append-only at
+a fixed width. A row commits only when its block is closed in the streaming
+sense: a paragraph, heading, quote, table or list commits once a blank line
+followed by a new block leaves it behind; an open code fence commits each
+completed line as it arrives, rendered as the line will read once the fence
+closes. Rows of a block still open at the end of the stream stay live and may
+rewrap as the block grows; nothing already written changes. The live tail
+renders the Markdown as far as it is written: an unfinished fence-opening
+marker, or a mermaid diagram fence that has not closed yet, is not rendered —
+a diagram shows only a bounded `drawing diagram` notice until its fence closes —
+while a lone `-`, an unfinished `#` heading or an unclosed emphasis span reads
+as its literal characters because that is how the Markdown renderer renders it.
+When the stream ends, the remainder renders once and the thought ends exactly
+as tall as it ran: a non-diagram fence still open at the end renders as closed,
+so it keeps the shape its committed lines already had, a diagram fence still
+open at the end keeps its bounded notice, and the settled thought appends its
+duration below the body without ever printing the body again. A
+terminal resize re-lays retained history from source text at the new width,
+thoughts the same as for every other block. Lines already written are never
+rewritten, so a resize never replays them from a copy held for the renderer:
+committed source lives in the retained history block, and a resize rebuilds
+the renderer state from width-independent state plus the lines not yet
+committed. Inside the streaming planner every position is a byte offset
+into the rolling input: `base` is where its buffer starts, `committed_len`
+how far native history already holds, `stable_len` how far the scanned text
+is newline-complete and `consumed` how far it has been fed; they satisfy
+`base <= trim floor <= committed_len <= consumed`, with `stable_len` never
+behind `committed_len`, and each watermark only moves forward while the text
+it indexes only grows.
+
+A turn that ends before its thinking is written to the Timeline — an interrupt,
+a failure — settles the thought with the written text only. Progress ahead of
+it was live content, never written; its rows are retracted: rows already in
+scrollback stay (terminal history is append-only) and remain in the retained
+history block, so a resize or detail redraw re-lays them at the new width;
+the tail never reaches scrollback, so no second copy of it is kept anywhere
+in anticipation. The footer prints exactly once. Entering fullscreen or
+paging `/earlier` rebuilds the window from the written text instead: progress
+rows that only ever reached scrollback do not carry into that redraw.
+
+```text
+before interruption            after settlement
+
+scrollback                     scrollback
+ │ para one       committed     │ para one       committed (kept)
+live region                     │ para two       now committed
+ │ para two       unfinished    footer           exactly once
+ │ partial tail  live only
+```
+
+```text
+an open fence, mid-stream        scrollback     live region
+                                  │ line one    (committed, append-only)
+scrollback                        │ line two    (committed)
+ │ line one    committed          │ line three  (drained this frame)
+ │ line two    committed   ──▶
+live region                       live region
+ │ line three  draining            │ line four   (held back: youngest)
+ │ line four   youngest            │ partial…    (unfinished line)
+ │ partial…    unfinished
+```
+
+Known boundary: a reference link whose definition arrives after the reference
+itself renders as literal text in scrollback, and nothing retroactively links
+it — re-rendering a block whole (resize, history reconstruction, fullscreen)
+renders the link. Rows and visible text are identical either way; only the
+link styling of that reference differs.
+
+Collapsed thinking remains a single-row excerpt. It uses only visible provider
+reasoning in its original language,
+not a generated summary, and stays plain text even where the body is Markdown.
+New complete sentences or nonempty hard lines replace
 the excerpt; an unfinished suffix keeps the previous complete unit. Before any
 complete unit exists, show a marked, bounded prefix instead of a sliding tail.
 Content refreshes coalesce over 500ms; completion and phase changes are immediate.
@@ -152,9 +220,15 @@ not by rescanning the full thinking text on animation frames. It adds no model
 request, RPC, Timeline fact or persisted setting. See the
 [thinking display design](tui-thinking-excerpts.md) for selection and cost bounds.
 
-Fullscreen and the line side panel retain their existing expanded previews.
-Their expanded and collapsed thought titles share the same gutter and label
+Fullscreen and the line side panel render the same Markdown body. Their
+expanded and collapsed thought titles share the same gutter and label
 column; the body bar occupies that gutter, not an extra indentation layer.
+Fullscreen redraws retained history rather than appending, so the append-only
+rule does not apply there. On the web, the thought body renders with the same
+Markdown component as assistant text, scoped inside the thinking quote in its
+font size and spacing, with embedded HTML escaped; the web redraws rather than
+appends, so streaming blocks may rewrap as they grow. The collapsed excerpt is
+plain text on every client.
 Fullscreen mouse gestures, including thought- and tool-body collapse and selection
 priority, follow the [CLI interaction contract](../../crates/dim-cli/README.md).
 
@@ -426,13 +500,11 @@ same interrupt-and-send-now sequence
 
 Enter on an empty composer opens `/tasks` only after the earlier branches have
 had their say: the shell-run guard in either mode, then the steer of the oldest
-queued message, and only with nothing held. The task line must show, as it does
-while a task runs or an ended one still fades; with nothing in the background
-the key submits nothing and opens nothing.
+queued message, and only with nothing held. At least one task or delegation
+must be active; a loop alone does not open `/tasks`.
 
-Tasks above the composer use the
-[background-task title and row layout](background-task-list.md#task-titles-and-composer-rows)
-in both modes: one task per row, not a horizontal list of labels.
+Both modes use the [composer activity chips](background-task-list.md#task-titles-and-composer-rows);
+only fullscreen treats them as click targets.
 
 - A queued message runs after the current run ends, one message per run. A
   steered message joins the current run at its next turn boundary.
@@ -3362,12 +3434,14 @@ the preset, colors, localized shortcut hint and key behavior are defined in
 [`/permissions`](#permissions). It is not committed to transcript history.
 Both modes place the model label (with its effort when both fit) on the right side of the
 composer's top border, and keep the run status, the status slot (a notice, a required answer
-or permission, `esc interrupt`, or disconnect), background task count, goal and context
+or permission, `esc interrupt`, or disconnect), goal and context
 information on the left side of the composer's bottom border, leaving only the permission
-preset and its shortcut hint on the footer line. When the corner is too narrow, the first
+preset and its shortcut hint on the footer line. Activity chips sit above the composer as
+described in the [task list design](background-task-list.md#task-titles-and-composer-rows).
+When the corner is too narrow, the first
 candidate that fits wins, in this order: (1) the full run status, with its retry reason, and
 every optional part; (2) the phase with the slot and the optional parts, dropping context,
-then goal, then background tasks; (3) the optional parts with the slot and without the phase,
+then goal; (3) the optional parts with the slot and without the phase,
 dropped the same way; (4) the slot alone. The retry reason goes before the phase, and the
 slot outranks every optional part, so it is kept whole when it fits the border. The slot
 alone is clipped from its end only when it is wider than the border. While a prompt replaces the composer

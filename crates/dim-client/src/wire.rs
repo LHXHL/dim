@@ -568,10 +568,13 @@ pub struct FinishedTasks {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct FinishedDelegations {
+pub struct FinishedDelegations<Row = dim_agent_types::FinishedDelegation> {
     pub branch_id: String,
     pub through: u64,
-    pub requests: Vec<dim_agent_types::FinishedDelegation>,
+    pub requests: Vec<Row>,
+    /// An opaque cursor for older terminal rows at the same cutoff.
+    #[serde(default)]
+    pub next: Option<Value>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]

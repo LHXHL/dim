@@ -1,3 +1,5 @@
+// Modified by dim-agent: expose the anstyle-to-ratatui conversion shared by
+// the incremental fence highlighter (see PATCHES.md).
 //! Markdown parser: transforms markdown text into styled highlight ranges.
 //!
 //! The parser processes markdown events and populates buffers with:
@@ -27,8 +29,14 @@ use crate::syntax::{Syntect, syntax_highlight_raw};
 use crate::url_scan;
 
 /// Trait for converting anstyle to ratatui style.
-trait StyleInto<T> {
+pub(crate) trait StyleInto<T> {
     fn style_into(self) -> T;
+}
+
+/// The ratatui style of an `anstyle` style, shared by the batch renderer and
+/// the incremental fence highlighter so both convert identically.
+pub(crate) fn style_into_ratatui(style: Style) -> ratatui::style::Style {
+    style.style_into()
 }
 
 impl StyleInto<ratatui::style::Style> for Style {

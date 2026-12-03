@@ -65,7 +65,7 @@ enum DetailBody {
 }
 
 impl TasksPanel {
-    pub fn new(snapshot: &ViewSnapshot) -> Self {
+    pub fn new(snapshot: &ViewSnapshot, preselect: Option<&str>) -> Self {
         let mut panel = Self {
             session_id: snapshot.session_id.clone(),
             projection_id: snapshot.projection_id,
@@ -86,12 +86,16 @@ impl TasksPanel {
             detail: None,
             from_card: false,
         };
-        panel.set_tasks(snapshot);
+        panel.update_tasks(snapshot, preselect);
         panel
     }
 
     pub fn set_tasks(&mut self, snapshot: &ViewSnapshot) {
         let selected = self.list.selected_id();
+        self.update_tasks(snapshot, selected.as_deref());
+    }
+
+    fn update_tasks(&mut self, snapshot: &ViewSnapshot, preselect: Option<&str>) {
         self.tasks = snapshot.tasks.clone();
         self.history_incomplete =
             snapshot.task_history_loading != 0 || !snapshot.task_history_errors.is_empty();
@@ -196,7 +200,7 @@ impl TasksPanel {
                 format!("{kind}{agent} · {status} · {elapsed}s{exit}"),
             )
         }));
-        self.list.set_items(Ok(items), selected.as_deref());
+        self.list.set_items(Ok(items), preselect);
         if let Some(detail) = &self.detail
             && matches!(detail.body, DetailBody::Workflow)
             && !self
@@ -724,6 +728,10 @@ impl TasksPanel {
 }
 
 impl TasksPanel {
+    pub fn shows_list(&self) -> bool {
+        self.detail.is_none()
+    }
+
     /// Whether the panel shows a member's conversation.
     pub fn shows_member(&self) -> bool {
         matches!(

@@ -14,6 +14,8 @@ use crate::ui::text::{
 use crate::ui::theme::Palette;
 use crate::ui::theme::ansi::fg;
 use crate::ui::transcript::block::{Block, HookRow, Tone};
+use crate::ui::transcript::split::{StreamingSplit, split_streaming_markdown};
+use crate::ui::transcript::stream::{close_open_fence, render_open};
 use crate::ui::transcript::tool_group::render_group;
 
 pub(crate) const SHELL_PREVIEW_LINES: usize = 10;
@@ -120,21 +122,110 @@ pub(crate) const THINKING_ROWS: usize = 4;
 /// of body (the settled block holds the whole body, so it is never
 /// shorter); collapsed, one row with the newest text, as the settled row
 /// is one. Collapsed callers supply the projection's bounded excerpt.
-pub(crate) fn live_thinking(text: &str, expanded: bool, width: usize, p: &Palette) -> Vec<String> {
+pub(crate) fn live_thinking(
+    text: &str,
+    expanded: bool,
+    width: usize,
+    p: &Palette,
+    markdown: &MarkdownRenderer,
+) -> Vec<String> {
     let label = t("Thinking…");
     if !expanded {
         return vec![thinking_summary_row(label, text, width, p)];
     }
-    let body = thinking_body(text, width);
+    let body = thinking_tail_rows(text, width, p, markdown);
     let mut rows = vec![thinking_title(label, width, p), thinking_row("", width, p)];
     if body.len() > THINKING_ROWS {
         rows.push(thinking_row("…", width, p));
         let newest = &body[body.len() - (THINKING_ROWS - 1)..];
-        rows.extend(newest.iter().map(|row| thinking_row(row, width, p)));
+        rows.extend(newest.iter().cloned());
     } else {
-        rows.extend(body.iter().map(|row| thinking_row(row, width, p)));
+        rows.extend(body);
     }
     rows
+}
+
+/// The body rows of a thought still growing, behind the bar: the tail
+/// renders the Markdown as far as it is written, an open code fence as the
+/// code block it will be. An unfinished diagram fence draws nothing until it
+/// closes, only a bounded notice.
+pub(crate) fn thinking_tail_rows(
+    text: &str,
+    width: usize,
+    p: &Palette,
+    markdown: &MarkdownRenderer,
+) -> Vec<String> {
+    let content = width.saturating_sub(gutter_width(width)).max(1);
+    let split = split_streaming_markdown(text);
+    if split_streaming_diagram(&split) {
+        return diagram_notice_rows(&split, text, width, p, markdown);
+    }
+    render_open(text, split.open_fence.as_deref(), &|text| {
+        markdown.render(text, content, 0)
+    })
+    .into_iter()
+    .map(|row| thinking_markdown_row(&row, width, p))
+    .collect()
+}
+
+/// The body rows of a finished or committed thought: the source with a
+/// non-diagram fence still open at its end closed, so it renders as the code
+/// block it is, laid out with the assistant renderer and behind the bar. A
+/// diagram fence still open at the end keeps its bounded notice: its lines
+/// never render live, and the settlement must not turn them into source rows.
+pub(crate) fn thinking_body_rows(
+    text: &str,
+    width: usize,
+    p: &Palette,
+    markdown: &MarkdownRenderer,
+) -> Vec<String> {
+    let split = split_streaming_markdown(text);
+    if split_streaming_diagram(&split) {
+        return diagram_notice_rows(&split, text, width, p, markdown);
+    }
+    let content = width.saturating_sub(gutter_width(width)).max(1);
+    markdown
+        .render(&close_open_fence(text), content, 0)
+        .into_iter()
+        .map(|row| thinking_markdown_row(&row, width, p))
+        .collect()
+}
+
+/// The bounded notice of a diagram fence still open at the end of `text`:
+/// only that unfinished segment is replaced, so the text written before its
+/// fence keeps rendering as it would without the diagram and an opening
+/// diagram fence never hides the rows ahead of it.
+fn diagram_notice_rows(
+    split: &StreamingSplit,
+    text: &str,
+    width: usize,
+    p: &Palette,
+    markdown: &MarkdownRenderer,
+) -> Vec<String> {
+    let content = width.saturating_sub(gutter_width(width)).max(1);
+    let before = &text[..split.settled_len.min(text.len())];
+    let mut rows: Vec<String> =
+        render_open(before, None, &|text| markdown.render(text, content, 0));
+    let lines = text[split.settled_len.min(text.len())..]
+        .lines()
+        .count()
+        .saturating_sub(1);
+    let lead = "    ";
+    rows.push(format!("{lead}mermaid"));
+    rows.push(format!(
+        "{lead}{}",
+        tf(
+            "drawing diagram… {count} lines",
+            &[("count", &lines.to_string())]
+        )
+    ));
+    rows.into_iter()
+        .map(|row| thinking_markdown_row(&row, width, p))
+        .collect()
+}
+
+fn split_streaming_diagram(split: &StreamingSplit) -> bool {
+    crate::ui::transcript::split::is_diagram(split.open_fence_info.as_deref())
 }
 
 pub(crate) fn streamed_thinking(
@@ -142,8 +233,9 @@ pub(crate) fn streamed_thinking(
     elapsed_ms: Option<u64>,
     width: usize,
     p: &Palette,
+    markdown: &MarkdownRenderer,
 ) -> Vec<String> {
-    let mut rows = settled_thinking(text, None, true, width, p);
+    let mut rows = settled_thinking(text, None, true, width, p, markdown);
     if let Some(ms) = elapsed_ms {
         rows.push(thinking_row("", width, p));
         rows.push(thinking_title(
@@ -155,28 +247,6 @@ pub(crate) fn streamed_thinking(
     rows
 }
 
-/// The immutable prefix of a running thought. The last two wrapped rows
-/// remain live while words, graphemes and emphasis markers are incomplete.
-pub(crate) fn thinking_prefix(text: &str, width: usize) -> String {
-    let body = thinking_body(text, width);
-    let mut stable = body.len().saturating_sub(2);
-    while stable > 0 && body[stable - 1].is_empty() {
-        stable -= 1;
-    }
-    let characters = body[..stable]
-        .iter()
-        .flat_map(|row| row.chars())
-        .filter(|c| !c.is_whitespace())
-        .count();
-    let end = text
-        .char_indices()
-        .filter(|(_, c)| !c.is_whitespace())
-        .take(characters)
-        .last()
-        .map_or(0, |(at, c)| at + c.len_utf8());
-    text[..end].to_owned()
-}
-
 /// A settled thought. Collapsed callers supply the projection's excerpt;
 /// expanded callers supply the complete body.
 pub(crate) fn settled_thinking(
@@ -185,16 +255,16 @@ pub(crate) fn settled_thinking(
     expanded: bool,
     width: usize,
     p: &Palette,
+    markdown: &MarkdownRenderer,
 ) -> Vec<String> {
     let label = match elapsed_ms {
         Some(ms) => tf("Thought for {duration}", &[("duration", &duration(ms))]),
         None => t("Thought").to_owned(),
     };
     if expanded {
-        let body = thinking_body(text, width);
         return [thinking_title(&label, width, p), thinking_row("", width, p)]
             .into_iter()
-            .chain(body.iter().map(|row| thinking_row(row, width, p)))
+            .chain(thinking_body_rows(text, width, p, markdown))
             .collect();
     }
     vec![thinking_summary_row(&label, text, width, p)]
@@ -232,6 +302,36 @@ fn thinking_label(label: &str, p: &Palette) -> String {
 fn thinking_row(text: &str, width: usize, p: &Palette) -> String {
     let bar = gutter_mark(THINKING_BAR, gutter_width(width));
     format!("{}{}", fg(&bar, &p.border), fg(text, &p.muted))
+}
+
+/// One Markdown row of reasoning text behind the bar: the bar keeps its
+/// border colour and the row keeps the renderer's own styling.
+pub(crate) fn thinking_markdown_row(row: &str, width: usize, p: &Palette) -> String {
+    let bar = gutter_mark(THINKING_BAR, gutter_width(width));
+    format!("{}{}", fg(&bar, &p.border), row)
+}
+
+/// The two rows a thought opens with, the `◆ Thought` title and the blank
+/// gutter row under it. They are chrome around the Markdown body, so the
+/// stream pipeline builds them without rendering the body.
+pub(crate) fn thinking_open_rows(width: usize, p: &Palette) -> Vec<String> {
+    vec![
+        thinking_title(t("Thought"), width, p),
+        thinking_row("", width, p),
+    ]
+}
+
+/// The two rows a finished thought closes with, the blank gutter row and the
+/// `Thought for …` line, the same chrome [`streamed_thinking`] appends.
+pub(crate) fn thinking_elapsed_rows(ms: u64, width: usize, p: &Palette) -> Vec<String> {
+    vec![
+        thinking_row("", width, p),
+        thinking_title(
+            &tf("Thought for {duration}", &[("duration", &duration(ms))]),
+            width,
+            p,
+        ),
+    ]
 }
 
 /// A runtime block a hook wrote: one muted status row naming how many lines it
@@ -329,8 +429,9 @@ fn member_result(
 
 /// Reasoning text as plain prose wrapped to the content width, its
 /// paragraphs kept: runs of blank lines fold into one, the edges are trimmed
-/// and bold markers dropped.
-fn thinking_body(text: &str, width: usize) -> Vec<String> {
+/// and bold markers dropped. Compaction summaries keep this prose shape;
+/// only thinking bodies render as Markdown.
+fn prose_body(text: &str, width: usize) -> Vec<String> {
     let content = width.saturating_sub(gutter_width(width)).max(1);
     let mut rows: Vec<String> = Vec::new();
     for line in text.trim().lines().map(str::trim_end) {
@@ -564,7 +665,7 @@ fn render_compaction(
             })
         });
         rows.extend(
-            thinking_body(summary.trim(), width)
+            prose_body(summary.trim(), width)
                 .iter()
                 .map(|row| thinking_row(row, width, p)),
         );
@@ -662,9 +763,9 @@ pub(crate) fn render_block(
                 excerpt.clone()
             };
             if *streamed && *expanded {
-                streamed_thinking(&text, *elapsed_ms, width, p)
+                streamed_thinking(&text, *elapsed_ms, width, p, markdown)
             } else {
-                settled_thinking(&text, *elapsed_ms, *expanded, width, p)
+                settled_thinking(&text, *elapsed_ms, *expanded, width, p, markdown)
             }
         }
         Block::ToolGroup(group) => render_group(group, width, p, RUNNING_MARK),
@@ -893,6 +994,74 @@ mod tests {
     }
 
     #[test]
+    fn thinking_bodies_render_markdown_styles_without_markup() {
+        use crate::ui::render::panel::strip_escapes;
+        use crate::ui::theme::{Appearance, ColorMode, Theme};
+
+        let theme = Theme::system(ColorMode::TrueColor, Appearance::Dark, None);
+        let markdown = MarkdownRenderer::new(&theme);
+        let p = &theme.palette;
+        let text = "Think in **bold** words.\n\n- first item\n- second item\n\n```rust\nfn main() {}\n```\n\nSee [the guide](https://example.com) here.\n\n> quoted words\n\n| a | b |\n|---|---|\n| 1 | 2 |";
+        let rows = thinking_body_rows(text, 80, p, &markdown);
+        let plain: Vec<String> = rows.iter().map(|row| strip_escapes(row)).collect();
+        let joined = plain.join("\n");
+        assert!(joined.contains("bold"), "{joined}");
+        assert!(!joined.contains("**"), "{joined}");
+        assert!(joined.contains("- first item"), "{joined}");
+        assert!(joined.contains("fn main()"), "{joined}");
+        assert!(!joined.contains("```"), "{joined}");
+        assert!(joined.contains("the guide"), "{joined}");
+        assert!(!joined.contains("[the guide]"), "{joined}");
+        // A reference whose definition only arrives later never links: the
+        // streaming renderer does not rewrite what it already drew.
+        let referenced = thinking_body_rows(
+            "See [the guide][ref] here.\n\n[ref]: https://example.com",
+            80,
+            p,
+            &markdown,
+        );
+        let literal: String = referenced.iter().map(|row| strip_escapes(row)).collect();
+        assert!(literal.contains("[the guide][ref]"), "{literal}");
+        assert!(joined.contains("quoted words"), "{joined}");
+        assert!(joined.contains('\u{2502}'), "{joined}");
+        assert!(
+            plain.iter().all(|row| row.starts_with('│')),
+            "every row behind the thin rail: {plain:?}"
+        );
+        assert!(rows.join("\n").contains('\x1b'), "rows carry ANSI styling");
+    }
+
+    #[test]
+    fn an_unclosed_fence_at_eof_renders_as_the_closed_block() {
+        use crate::ui::render::panel::strip_escapes;
+        use crate::ui::theme::{Appearance, ColorMode, Theme};
+
+        let theme = Theme::system(ColorMode::TrueColor, Appearance::Dark, None);
+        let markdown = MarkdownRenderer::new(&theme);
+        let p = &theme.palette;
+        let open = "before\n\n```rust\nfn a() {}\nfn b() {}";
+        let closed = "before\n\n```rust\nfn a() {}\nfn b() {}\n```";
+        let strip_rows = |rows: Vec<String>| {
+            rows.iter()
+                .map(|row| strip_escapes(row).trim_end().to_owned())
+                .filter(|row| !row.is_empty())
+                .collect::<Vec<_>>()
+        };
+        let settled = strip_rows(thinking_body_rows(open, 80, p, &markdown));
+        let closed_rows = strip_rows(thinking_body_rows(closed, 80, p, &markdown));
+        assert_eq!(settled, closed_rows);
+        // The live tail draws the fence as the block it will be; the line
+        // still being written joins the drawing once it completes, so the
+        // tail is the closed rendering minus at most its last content row.
+        let live = strip_rows(thinking_tail_rows(open, 80, p, &markdown));
+        assert!(
+            closed_rows.starts_with(&live) && live.len() + 1 >= closed_rows.len(),
+            "{live:?} vs {closed_rows:?}"
+        );
+        assert!(live.iter().any(|row| row.contains("fn a()")), "{live:?}");
+    }
+
+    #[test]
     fn user_rows_carry_the_bar_on_every_row() {
         let style = UserStyle {
             color: "ansi:2",
@@ -998,5 +1167,29 @@ mod tests {
             visible.push('\n');
         }
         (visible, bold)
+    }
+
+    #[test]
+    fn an_unfinished_diagram_replaces_only_its_own_segment() {
+        use crate::ui::render::markdown::MarkdownRenderer;
+        use crate::ui::render::panel::strip_escapes;
+        use crate::ui::theme::{Appearance, ColorMode, Theme};
+
+        let theme = Theme::system(ColorMode::TrueColor, Appearance::Dark, None);
+        let renderer = MarkdownRenderer::new(&theme);
+        let palette = &theme.palette;
+        let text = "Read callers.\nKeep locks.\n```mermaid\nflowchart LR\nA --> B";
+        let rows = thinking_tail_rows(text, 60, palette, &renderer);
+        let visible: Vec<String> = rows.iter().map(|row| strip_escapes(row)).collect();
+        let joined = visible.join("\n");
+        assert!(joined.contains("Read callers."), "{joined}");
+        assert!(joined.contains("Keep locks."), "{joined}");
+        assert!(joined.contains("drawing diagram"), "{joined}");
+        assert!(!joined.contains("flowchart"), "{joined}");
+        let order = |needle: &str| joined.find(needle).unwrap_or(usize::MAX);
+        assert!(
+            order("Keep locks.") < order("drawing diagram"),
+            "the placeholder follows the text ahead of the fence: {joined}"
+        );
     }
 }

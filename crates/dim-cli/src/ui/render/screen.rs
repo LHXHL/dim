@@ -27,6 +27,13 @@ const ERASE_LINE: &[u8] = b"\x1b[2K";
 const ERASE_LINE_END: &[u8] = b"\x1b[K";
 const ERASE_DOWN: &[u8] = b"\x1b[J";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivityChip {
+    Tasks,
+    Subagents,
+    Loops,
+}
+
 /// What one frame wants on screen.
 #[derive(Debug, Default, Clone)]
 pub struct Frame {
@@ -36,8 +43,8 @@ pub struct Frame {
     /// The live region, one string per row, already wrapped to the width.
     /// Styling escapes are allowed; control characters are not.
     pub live: Vec<String>,
-    /// Task ids by row in `live`, for fullscreen task-detail clicks.
-    pub task_rows: Vec<(usize, String)>,
+    /// Activity chip cell ranges on a row in `live`, for fullscreen clicks.
+    pub activity_chips: Vec<(usize, std::ops::Range<usize>, ActivityChip)>,
     /// Panel thought rows: live row, content/gutter columns excluding outer
     /// borders and padding, opaque identity, and whether this is a body row.
     pub thought_rows: Vec<(usize, std::ops::Range<usize>, String, bool)>,
