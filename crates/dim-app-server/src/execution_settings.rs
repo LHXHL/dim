@@ -7,15 +7,18 @@ use crate::methods::ManagementMethods;
 use crate::protocol::Empty;
 use crate::settings::{Settings, SettingsScope, SourceDeclaration};
 use dim_agent_capabilities::execution_settings::{
-    ExecutionSettingsError, ExecutionSettingsHost, SOURCE,
+    ExecutionSettingsError, ExecutionSettingsRead, SOURCE, Switches,
 };
+use dim_agent_capabilities::host::{CancelledFn, HostError, HostFuture, call_until_cancelled};
 use dim_agent_capabilities::host_platform::{HostPlatform, SandboxBackend};
 use dim_agent_capabilities::methods::{Interruption, MethodCall, MethodDecl, params, reply};
+use dim_agent_runtime::PublicService;
 use dim_agent_runtime::{Names, PartRegistry};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde_json::json;
 use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 
 pub struct ExecutionSettingsPlugin {
     settings: Key<Settings>,
@@ -42,7 +45,8 @@ impl DynPlugin for ExecutionSettingsPlugin {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
             let parts = ctx.require_at(&self.parts)?;
-            settings.register(
+            crate::settings::register_declared(
+                &settings,
                 ctx,
                 SourceDeclaration {
                     source: SOURCE.into(),
@@ -59,26 +63,62 @@ impl DynPlugin for ExecutionSettingsPlugin {
                     user_only: Vec::new(),
                 },
             )?;
-            let host = ExecutionSettingsHost::new(Arc::new(move |cancel| {
-                let settings = settings.clone();
-                Box::pin(async move {
-                    let snapshot = settings
-                        .read(SOURCE, SettingsScope::User, &cancel)
-                        .await
-                        .map_err(|error| ExecutionSettingsError::Failed {
-                            message: error.to_string(),
-                        })?;
-                    serde_json::from_value(snapshot.document).map_err(|error| {
-                        ExecutionSettingsError::Failed {
-                            message: error.to_string(),
-                        }
-                    })
-                })
-            }));
-            dim_agent_capabilities::execution_settings::provide(ctx, &host)?;
+            let owner = Arc::new(ExecutionSettingsOwner {
+                settings: settings.clone(),
+            });
+            ctx.provide_at::<dyn ExecutionSettingsRead>(Key::of(), owner)?;
             dim_agent_capabilities::execution_settings::prompt::register_parts(ctx, &parts)?;
             Ok(Effect::Done)
         })
+    }
+}
+
+/// The owner of the `execution` source: the switches on the wire and through
+/// the port are the same read.
+#[derive(Clone)]
+pub struct ExecutionSettingsOwner {
+    settings: Arc<Settings>,
+}
+
+impl ExecutionSettingsOwner {
+    async fn read_switches(
+        &self,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<Switches, ExecutionSettingsError> {
+        let snapshot =
+            crate::settings::read_declared(&self.settings, SOURCE, SettingsScope::User, cancel)
+                .await
+                .map_err(|error| ExecutionSettingsError::Failed {
+                    message: error.to_string(),
+                })?;
+        serde_json::from_value(snapshot.document).map_err(|error| ExecutionSettingsError::Failed {
+            message: error.to_string(),
+        })
+    }
+}
+
+impl ExecutionSettingsRead for ExecutionSettingsOwner {
+    fn read(&self, cancel: CancellationToken) -> HostFuture<'_, Switches> {
+        Box::pin(async move {
+            self.read_switches(&cancel)
+                .await
+                .map_err(|error| HostError::failed(error.to_string()))
+        })
+    }
+}
+
+impl PublicService for ExecutionSettingsOwner {}
+
+#[rutis::service(name = "executionSettings")]
+impl ExecutionSettingsOwner {
+    /// The switches in force now; a read that cannot produce the document
+    /// fails process preparation rather than running unsandboxed.
+    pub async fn read(
+        &self,
+        cancelled: CancelledFn,
+    ) -> std::result::Result<Switches, ExecutionSettingsError> {
+        let cancel = CancellationToken::new();
+        call_until_cancelled(cancelled, cancel.clone(), self.read_switches(&cancel)).await
     }
 }
 

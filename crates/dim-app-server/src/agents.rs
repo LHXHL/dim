@@ -2,14 +2,13 @@ use crate::session_tree::{default_line, ended_head};
 use crate::{
     ProcessActivity, ServerConfig,
     protocol::{AgentInfo, CreateWorktree, SessionAttention, SessionOrigin},
-    settings::SettingsService,
-    storage::{
-        LaunchKeyInput, LaunchKeyRecord, PreparedWorktree, SessionMetadataService, SessionStore,
-        SqliteStorage, Store,
-    },
+    settings::Settings,
+    storage::{LaunchKeyInput, LaunchKeyRecord, PreparedWorktree, SessionStore, SqliteStorage},
     worktrees::{CreatedWorktree, ManagedWorktrees, WorktreeError},
 };
-use dim_agent_capabilities::{approval::Approval, host::ModelSelectionHost, methods::RpcError};
+use dim_agent_capabilities::{
+    approval::Approval, methods::RpcError, provider_service::ProviderService,
+};
 use dim_agent_runtime::{
     AGENT_GROUP, Agent, AgentBuilder, AgentError, CollaborationRole, CreateSessionOptions, InUse,
     Modules, Names, NoConfig, QueryFilter, QueryOperand, QueryOutput, QueryPage, QueryPick,
@@ -23,7 +22,6 @@ use rutis::host::{
     BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, FiberState, FiberView, Key, TypeKey,
 };
 use rutis::{Ctx, Error, Event, Plugin};
-use rutis_bridge::session::{HostDispatch, host_key};
 use rutis_loader::Loader;
 use rutis_loader::edit::{Instance, InstanceResult};
 use rutis_loader::resolve::Build;
@@ -46,7 +44,7 @@ mod fork;
 pub(crate) const SESSION_NAMESPACE: &str = "session.agent";
 
 mod sessions;
-pub use sessions::{SessionPermissions, SessionRef, SessionsError};
+pub use sessions::{SessionPermissions, SessionRef, Sessions, SessionsError};
 
 pub(crate) enum CreateSessionError {
     Agent(AgentError),
@@ -395,7 +393,7 @@ pub(crate) struct AgentDirectory {
     /// The Settings of the newest generation that provided one. An ownership
     /// can settle after that generation reloaded, so the directory keeps the
     /// weak reference rather than the service.
-    settings: Mutex<Weak<SettingsService>>,
+    settings: Mutex<Weak<Settings>>,
     /// The first generation that loads a store removes unfinished delegations;
     /// later generations may run while a creation is in flight.
     finished: AtomicBool,
@@ -478,7 +476,7 @@ impl AgentDirectory {
         };
         let settings = self.settings.lock().unwrap().upgrade();
         if let Some(settings) = settings {
-            settings.release_project(Path::new(&cwd));
+            crate::settings::release_project(&settings, Path::new(&cwd));
         }
     }
     /// Ends every ownership `agent` registered. An Agent close settles the
@@ -505,12 +503,12 @@ impl AgentDirectory {
             return;
         };
         for cwd in released {
-            settings.release_project(Path::new(&cwd));
+            crate::settings::release_project(&settings, Path::new(&cwd));
         }
     }
     /// Records the Settings of the newest generation that provides one. An
     /// ownership that settles after a reload releases through it.
-    fn set_settings(&self, settings: Option<&Arc<SettingsService>>) {
+    fn set_settings(&self, settings: Option<&Arc<Settings>>) {
         *self.settings.lock().unwrap() = settings.map(Arc::downgrade).unwrap_or_default();
     }
 }
@@ -565,11 +563,8 @@ impl Plugin for AgentDirectoryPlugin {
             default_agent_id: OnceLock::new(),
             server_instance_id: uuid::Uuid::new_v4().to_string(),
         }))?;
-        ctx.provide_at::<dyn HostDispatch>(
-            host_key("sessions"),
-            Arc::new(sessions::SessionsService(ctx.clone())),
-        )?;
-        ctx.provide_as::<SessionPermissions>(Arc::new(SessionPermissions(ctx.clone())))?;
+        ctx.provide_as::<Sessions>(Arc::new(Sessions::new(ctx.clone())))?;
+        ctx.provide_as::<SessionPermissions>(Arc::new(SessionPermissions::new(ctx.clone())))?;
         Ok(())
     }
 }
@@ -582,7 +577,7 @@ pub struct AgentIndex {
     activity: Arc<ProcessActivity>,
     builder: AgentBuilder,
     session_defaults: SessionConfig,
-    /// Protected profiles resolve Session models through a `ModelSelectionHost`.
+    /// Protected profiles resolve Session models through `providerService`.
     selects_models: bool,
     /// Loading context of `AgentsPlugin`.
     ctx: OnceLock<Ctx>,
@@ -591,9 +586,8 @@ pub struct AgentIndex {
     loader: OnceLock<(Loader, Ctx)>,
     startup_timeout: Duration,
     records: Option<Arc<SqliteStorage>>,
-    session_store: Option<Arc<Store>>,
-    session_metadata: Option<Arc<SessionMetadataService>>,
-    settings: Option<Arc<SettingsService>>,
+    session_store: Option<Arc<SessionStore>>,
+    settings: Option<Arc<Settings>>,
     stopping: CancellationToken,
     /// Notified once an `idle` call on this generation is admitted and
     /// waiting on its branch. Feature `testing` only.
@@ -798,9 +792,9 @@ impl AgentIndex {
     /// the product profile Provider supplies it, and an inactive or reloading
     /// management owner must not keep Agents, and so Rpc, from loading
     /// (methods contract §3.2). `None` while its provider is not active.
-    pub(crate) fn model_selection(&self) -> Option<Arc<ModelSelectionHost>> {
+    pub(crate) fn provider_service(&self) -> Option<Arc<ProviderService>> {
         self.selects_models
-            .then(|| self.ctx.get()?.get::<ModelSelectionHost>())
+            .then(|| self.ctx.get()?.get::<ProviderService>())
             .flatten()
     }
     /// How many `input/message` facts a session summary's preview scan keeps.
@@ -1355,12 +1349,15 @@ impl AgentIndex {
                         ));
                     }
                     if let Some(settings) = &self.settings {
-                        settings
-                            .authorize_project(config.cwd.clone().into(), &self.stopping)
-                            .await
-                            .map_err(|error| {
-                                AgentError::fault("project authorization", error.to_string())
-                            })?;
+                        crate::settings::authorize_project(
+                            settings,
+                            config.cwd.clone().into(),
+                            &self.stopping,
+                        )
+                        .await
+                        .map_err(|error| {
+                            AgentError::fault("project authorization", error.to_string())
+                        })?;
                         ownership = Some(self.directory.own(id, &host.agent_id, &config.cwd));
                     }
                 }
@@ -1623,9 +1620,9 @@ impl AgentIndex {
         session: &Session,
         version: u32,
     ) -> dim_agent_runtime::Result<crate::protocol::SessionRecord> {
-        let title = match (&self.session_metadata, version >= 3) {
+        let title = match (&self.session_store, version >= 3) {
             (_, false) => None,
-            (Some(store), true) => Some(match store.read(session.id()).await {
+            (Some(store), true) => Some(match store.title(session.id()).await {
                 Ok(metadata) => metadata.into(),
                 Err(_) => crate::storage::TitleFields::default(),
             }),
@@ -1971,8 +1968,7 @@ impl AgentIndex {
         let options = CreateSessionOptions::default().prepare(id.clone(), move |id: String| {
             Box::pin(async move {
                 if let Some(settings) = settings {
-                    settings
-                        .authorize_project(cwd.into(), &stopping)
+                    crate::settings::authorize_project(&settings, cwd.into(), &stopping)
                         .await
                         .map_err(|error| {
                             AgentError::fault("project authorization", error.to_string())
@@ -2991,12 +2987,7 @@ impl AgentIndex {
     }
 }
 
-type StoredKeys = (
-    Key<Store>,
-    Key<SessionStore>,
-    Key<SqliteStorage>,
-    Key<SessionMetadataService>,
-);
+type StoredKeys = (Key<SessionStore>, Key<SqliteStorage>);
 
 /// Owns every Agent subtree: the process assembly entry.
 pub(crate) struct AgentsPlugin {
@@ -3007,7 +2998,7 @@ pub(crate) struct AgentsPlugin {
     /// Native storage only with a database.
     stored: Option<StoredKeys>,
     /// Settings only with local execution.
-    settings: Option<Key<SettingsService>>,
+    settings: Option<Key<Settings>>,
     loader: Key<Loader>,
     directory: Key<AgentDirectory>,
     activity: Key<ProcessActivity>,
@@ -3024,11 +3015,11 @@ impl AgentsPlugin {
             stored: config
                 .database_path
                 .is_some()
-                .then(|| Ok::<_, Error>((names.key()?, names.key()?, names.key()?, names.key()?)))
+                .then(|| Ok::<_, Error>((names.key()?, names.key()?)))
                 .transpose()?,
             settings: config
                 .local_execution()
-                .then(|| names.key::<SettingsService>())
+                .then(|| names.key::<Settings>())
                 .transpose()?,
             loader: names.key()?,
             directory: Key::of(),
@@ -3046,11 +3037,9 @@ impl DynPlugin for AgentsPlugin {
     }
     fn injects(&self) -> Vec<TypeKey> {
         let mut injects = Vec::new();
-        if let Some((store, native, storage, metadata)) = &self.stored {
+        if let Some((store, storage)) = &self.stored {
             injects.push(store.erase());
-            injects.push(native.erase());
             injects.push(storage.erase());
-            injects.push(metadata.erase());
         }
         if let Some(settings) = &self.settings {
             injects.push(settings.erase());
@@ -3064,12 +3053,7 @@ impl DynPlugin for AgentsPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let stored = match &self.stored {
-                Some((store, native, storage, metadata)) => Some((
-                    ctx.require_at(store)?,
-                    ctx.require_at(native)?,
-                    ctx.require_at(storage)?,
-                    ctx.require_at(metadata)?,
-                )),
+                Some((store, storage)) => Some((ctx.require_at(store)?, ctx.require_at(storage)?)),
                 None => None,
             };
             let settings = match &self.settings {
@@ -3119,12 +3103,12 @@ impl DynPlugin for AgentsPlugin {
                 },
             )?;
             let mut builder = self.builder.clone();
-            let (records, session_store, session_metadata) = match stored {
-                Some((store, native, storage, metadata)) => {
-                    builder.timeline_store(native.timeline_store());
-                    (Some(storage), Some(store), Some(metadata))
+            let (records, session_store) = match stored {
+                Some((store, records)) => {
+                    builder.timeline_store(store.timeline_store());
+                    (Some(records), Some(store))
                 }
-                None => (None, None, None),
+                None => (None, None),
             };
             let default_id = match &records {
                 Some(records) => records
@@ -3147,7 +3131,6 @@ impl DynPlugin for AgentsPlugin {
                 startup_timeout: self.config.startup_timeout,
                 records,
                 session_store,
-                session_metadata,
                 settings,
                 selects_models: self.config.protected_profile(),
                 stopping: CancellationToken::new(),
@@ -3281,7 +3264,7 @@ impl Plugin for AgentScopePlugin {
     async fn apply(&self, ctx: &Ctx, (directory, loader): Self::Deps) -> rutis::Result {
         let spec = &self.0;
         let slot = Arc::new(Mutex::new(None));
-        let sessions = ctx.plugin(Sessions(slot.clone()));
+        let sessions = ctx.plugin(SessionHost(slot.clone()));
         (&sessions).await.map_err(|error| {
             rutis::Error::from(ErrorKind::PluginFailed(
                 format!("Session host failed: {error}").into(),
@@ -3320,8 +3303,8 @@ impl Plugin for AgentScopePlugin {
 /// Host of the listeners on one Agent's Sessions. A child of the Agent
 /// plugin registered before its settlement, it unloads after the Sessions
 /// closed.
-struct Sessions(Arc<Mutex<Option<Ctx>>>);
-impl Plugin for Sessions {
+struct SessionHost(Arc<Mutex<Option<Ctx>>>);
+impl Plugin for SessionHost {
     type Deps = ();
     fn name(&self) -> &str {
         "Sessions"

@@ -397,7 +397,7 @@ impl DynPlugin for ToolExecutorPlugin {
                         state.current_context = Some(ToolExecutionContext {
                             turn_id: batch.turn_id.clone(),
                             request_id: batch.request_id.clone(),
-                            branch_id: branch.branch_id(),
+                            branch_id: branch.identity().branch_id,
                         });
                         let batch = batch.clone();
                         let call_event_id = event.id.clone();
@@ -431,7 +431,7 @@ impl DynPlugin for ToolExecutorPlugin {
                                     let timeline = timeline.clone();
                                     let cancel = cancel.clone();
                                     let event_id = call_event_id.clone();
-                                    let session_id = branch.session_id();
+                                    let session_id = branch.identity().session_id;
                                     let segment = segment_of[index];
                                     let turn = turn.clone();
                                     let mut barrier = std::mem::replace(
@@ -441,7 +441,7 @@ impl DynPlugin for ToolExecutorPlugin {
                                     let context = ToolExecutionContext {
                                         turn_id: batch.turn_id.clone(),
                                         request_id: batch.request_id.clone(),
-                                        branch_id: branch.branch_id(),
+                                        branch_id: branch.identity().branch_id,
                                     };
                                     async move {
                                         // Releases this call's step on every exit:
@@ -663,7 +663,7 @@ impl DynPlugin for ToolExecutorPlugin {
                             }
                             if let Err(error) = AgentError::aggregate(errors) {
                                 worker.errors.lock().unwrap().push(error.clone());
-                                faults.fail(error);
+                                faults.fail(error.into());
                             }
                             faults.notify();
                         });

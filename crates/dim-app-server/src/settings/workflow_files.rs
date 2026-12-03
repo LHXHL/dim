@@ -1,11 +1,14 @@
 //! Row-scoped definition files; business parsing and enablement belong to Workflow.
-use super::SettingsService;
-use dim_agent_capabilities::file_storage::{EntryKind, FileStorageError};
+use super::SettingsEngine;
+use dim_agent_capabilities::file_storage::{
+    Bytes as FileBytes, EntryKind, FileError, PathRequest, Permissions, ReadRequest, RootRef,
+    WriteRequest,
+};
 use rutis::host::{CtxHost, ErrorKind, Key};
 use rutis::{Ctx, Error};
 use rutis_bridge::session::Bytes;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, io, path::PathBuf, sync::Arc};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 const DEFINITION_BYTES: usize = 8 * 1024 * 1024;
 
@@ -113,32 +116,26 @@ impl WorkflowFilesError {
         }
     }
 }
-impl From<FileStorageError> for WorkflowFilesError {
-    fn from(error: FileStorageError) -> Self {
+impl From<FileError> for WorkflowFilesError {
+    fn from(error: FileError) -> Self {
         let message = error.to_string();
         match error {
-            FileStorageError::InvalidPath(_) => Self::InvalidPath { message },
-            FileStorageError::Closed => Self::Closed { message },
-            FileStorageError::Cancelled => Self::Cancelled { message },
-            FileStorageError::Locked => Self::Locked { message },
-            FileStorageError::Unsupported => Self::Unsupported { message },
-            FileStorageError::Unsynced(_) => Self::Unsynced { message },
-            FileStorageError::Io(error) if error.kind() == io::ErrorKind::NotFound => {
-                Self::NotFound { message }
+            FileError::Invalid { .. } | FileError::MissingParent { .. } => {
+                Self::InvalidPath { message }
             }
-            FileStorageError::Io(error) if error.kind() == io::ErrorKind::InvalidData => {
-                Self::InvalidData { message }
-            }
-            FileStorageError::Io(_)
-            | FileStorageError::Worker(_)
-            | FileStorageError::Cleanup { .. }
-            | FileStorageError::Release(_) => Self::Io { message },
+            FileError::Closed { .. } => Self::Closed { message },
+            FileError::Cancelled { .. } => Self::Cancelled { message },
+            FileError::TooLarge { .. } => Self::InvalidData { message },
+            FileError::Rejected { reason, .. } if reason == "conflict" => Self::Locked { message },
+            FileError::Rejected { .. } => Self::InvalidData { message },
+            FileError::Unsynced { .. } => Self::Unsynced { message },
+            FileError::Io { .. } => Self::Io { message },
         }
     }
 }
 
 /// Generated access to authorized project definitions and the calling row's packages.
-pub struct WorkflowFiles(pub(super) Arc<SettingsService>);
+pub struct WorkflowFiles(pub(super) Arc<SettingsEngine>);
 #[rutis::service]
 impl WorkflowFiles {
     fn root(
@@ -192,17 +189,36 @@ impl WorkflowFiles {
         request: WorkflowReadRequest,
     ) -> std::result::Result<Bytes, WorkflowFilesError> {
         let (root, prefix) = self.root(caller, &request.root, false)?;
-        let path = self
+        let base = self.0.files.root_path(RootRef { root }).await?.path;
+        let path = PathBuf::from(base)
+            .join(prefix)
+            .join(filename(&request.path)?)
+            .to_string_lossy()
+            .into_owned();
+        let reply = self
             .0
             .files
-            .path(root, PathBuf::from(prefix).join(filename(&request.path)?))?;
-        let cancel = caller.cancellation_token().child_token();
-        let _cancel = cancel.clone().drop_guard();
-        Ok(self
-            .0
-            .files
-            .read_limited(&path, DEFINITION_BYTES, &cancel)
-            .await?
+            .read(ReadRequest {
+                path,
+                offset: None,
+                length: None,
+            })
+            .await?;
+        let Some(data) = reply.data else {
+            return Err(WorkflowFilesError::NotFound {
+                message: "definition file is missing".into(),
+            });
+        };
+        if reply.size > DEFINITION_BYTES as u64 {
+            return Err(WorkflowFilesError::InvalidData {
+                message: "definition file exceeds 8 MiB".into(),
+            });
+        }
+        Ok(data
+            .decode()
+            .map_err(|error| WorkflowFilesError::InvalidData {
+                message: error.to_string(),
+            })?
             .into())
     }
 
@@ -213,21 +229,26 @@ impl WorkflowFiles {
         request: WorkflowDirectoryRequest,
     ) -> std::result::Result<Vec<WorkflowFileEntry>, WorkflowFilesError> {
         let (root, prefix) = self.root(caller, &request.root, false)?;
-        let path = self.0.files.path(root, prefix)?;
-        let cancel = caller.cancellation_token().child_token();
-        let _cancel = cancel.clone().drop_guard();
+        let base = self.0.files.root_path(RootRef { root }).await?.path;
+        let path = PathBuf::from(base)
+            .join(prefix)
+            .to_string_lossy()
+            .into_owned();
         self.0
             .files
-            .list(&path, &cancel)
+            .list(PathRequest { path })
             .await?
+            .entries
             .into_iter()
             .map(|entry| {
                 Ok(WorkflowFileEntry {
-                    name: entry.name.into_string().map_err(|_| {
-                        WorkflowFilesError::InvalidData {
+                    name: entry
+                        .name
+                        .to_str()
+                        .ok_or_else(|| WorkflowFilesError::InvalidData {
                             message: "definition entry name is not UTF-8".into(),
-                        }
-                    })?,
+                        })?
+                        .to_owned(),
                     kind: entry.kind,
                 })
             })
@@ -246,17 +267,28 @@ impl WorkflowFiles {
                 message: "definition file exceeds 8 MiB".into(),
             });
         }
-        let path = self
-            .0
+        let base = self.0.files.root_path(RootRef { root }).await?.path;
+        let path = PathBuf::from(base)
+            .join(prefix)
+            .join(filename(&request.path)?)
+            .to_string_lossy()
+            .into_owned();
+        let bytes: Vec<u8> = request.bytes.into();
+        let bytes = std::sync::Arc::new(std::sync::Mutex::new(Some(bytes)));
+        self.0
             .files
-            .path(root, PathBuf::from(prefix).join(filename(&request.path)?))?;
-        let cancel = caller.cancellation_token().child_token();
-        let _cancel = cancel.clone().drop_guard();
-        Ok(self
-            .0
-            .files
-            .replace(&path, request.bytes.into(), None, &cancel)
-            .await?)
+            .write(
+                WriteRequest {
+                    path,
+                    permissions: Permissions::Preserve,
+                },
+                move || {
+                    let bytes = bytes.clone();
+                    Box::pin(async move { Ok(bytes.lock().unwrap().take().map(FileBytes::new)) })
+                },
+            )
+            .await?;
+        Ok(())
     }
 
     /// Ensures only the project's .dimcode and .dimcode/workflows directories.
@@ -266,11 +298,13 @@ impl WorkflowFiles {
         request: WorkflowDirectoryRequest,
     ) -> std::result::Result<(), WorkflowFilesError> {
         let (root, prefix) = self.root(caller, &request.root, true)?;
-        let cancel = caller.cancellation_token().child_token();
-        let _cancel = cancel.clone().drop_guard();
+        let base = self.0.files.root_path(RootRef { root }).await?.path;
         for relative in [".dimcode", prefix] {
-            let path = self.0.files.path(root, relative)?;
-            self.0.files.create_directory(&path, &cancel).await?;
+            let path = PathBuf::from(&base)
+                .join(relative)
+                .to_string_lossy()
+                .into_owned();
+            self.0.files.create_directory(PathRequest { path }).await?;
         }
         Ok(())
     }

@@ -7,13 +7,14 @@
 //! provider reads the conversation's cached prefix. The reply is one validated
 //! line, delivered as a Session notice; nothing enters the Timeline.
 //!
-//! The `prompt-suggestion` Settings source belongs to the App Server
-//! ([`PromptSuggestionSettingsHost`]); the part reads it at each decision and
-//! stays idle while it is off.
+//! The `prompt-suggestion` Settings source belongs to the App Server, which
+//! serves it as `promptSuggestionSettings`; the part reads it at each
+//! decision through [`PromptSuggestionSettingsRead`] and stays idle while it
+//! is off.
 use crate::history::fold_output_parts;
 use crate::host::{
-    HostError, ModelChunk, ModelConnection, ModelHost, ModelStream, ProviderConnectionResolver,
-    ResolvedModelConnection,
+    HostError, HostFuture, ModelChunk, ModelConnection, ModelHost, ModelStream,
+    ProviderConnectionResolver, ResolvedModelConnection,
 };
 use crate::methods::{
     Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply,
@@ -32,7 +33,6 @@ use dim_agent_types::{
 use futures_util::StreamExt;
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
-use rutis_bridge::session::{HostDispatch, Reply as BridgeReply, Value as BridgeValue};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -73,7 +73,7 @@ impl Default for PromptSuggestionSettings {
     }
 }
 
-/// What `promptSuggestionSettingsHost` fails with: `{code, message}`.
+/// What `promptSuggestionSettings` fails with: `{code, message}`.
 #[derive(Debug, serde::Serialize, thiserror::Error)]
 #[serde(tag = "code", rename_all = "snake_case")]
 pub enum PromptSuggestionSettingsError {
@@ -81,74 +81,11 @@ pub enum PromptSuggestionSettingsError {
     Failed { message: String },
 }
 
-/// An owner's read of the document, bound as the face's one operation. The
-/// owner bounds it by its own lifetime; a caller ends it by dropping the call.
-pub type PromptSuggestionSettingsRead = Arc<
-    dyn Fn(
-            CancellationToken,
-        )
-            -> BoxFuture<'static, Result<PromptSuggestionSettings, PromptSuggestionSettingsError>>
-        + Send
-        + Sync,
->;
-
-/// The `promptSuggestionSettingsHost` face: `read` is the one operation,
-/// served under the name for any language and called directly by the Session
-/// part through the binding that holds it.
-#[derive(Clone)]
-pub struct PromptSuggestionSettingsHost(PromptSuggestionSettingsRead);
-
-impl PromptSuggestionSettingsHost {
-    /// Binds an owner's read as the face's operation.
-    pub fn new(read: PromptSuggestionSettingsRead) -> Self {
-        Self(read)
-    }
-
-    /// The `prompt-suggestion` document as its source holds it now.
-    pub async fn read(
-        &self,
-        cancel: CancellationToken,
-    ) -> std::result::Result<PromptSuggestionSettings, PromptSuggestionSettingsError> {
-        crate::port_faces::read(
-            cancel,
-            || PromptSuggestionSettingsError::Failed {
-                message: format!("{SETTINGS}: cancelled"),
-            },
-            |cancel| (self.0)(cancel),
-        )
-        .await
-    }
-}
-
-/// Provides one owner's [`PromptSuggestionSettingsHost`]: the binding its Rust
-/// readers hold and the face any other language calls by name.
-pub fn provide_settings(ctx: &Ctx, host: &PromptSuggestionSettingsHost) -> rutis::Result<()> {
-    let host = Arc::new(host.clone());
-    ctx.provide_at(Key::<PromptSuggestionSettingsHost>::of(), host.clone())?;
-    ctx.provide_at(
-        crate::port_faces::face_key::<PromptSuggestionSettingsHost>(),
-        host,
-    )?;
-    Ok(())
-}
-
-const SETTINGS: &str = "promptSuggestionSettingsHost";
-
-impl HostDispatch for PromptSuggestionSettingsHost {
-    fn methods(&self) -> Option<Value> {
-        Some(json!({"read": "async"}))
-    }
-
-    fn invoke(&self, method: &str, args: BridgeValue) -> BridgeReply {
-        if method != "read" {
-            return Err(crate::port_faces::unknown_method(SETTINGS, method));
-        }
-        let crate::port_faces::Empty {} = crate::port_faces::request(SETTINGS, args)?;
-        let host = self.clone();
-        crate::port_faces::serving(SETTINGS, async move {
-            host.read(CancellationToken::new()).await
-        })
-    }
+/// The Rust port of the `promptSuggestionSettings` owner, for consumers
+/// outside the App Server: the owner serves the same read on the wire. The
+/// caller's cancellation is the call's own token, and a read changes nothing.
+pub trait PromptSuggestionSettingsRead: Send + Sync + 'static {
+    fn read(&self, cancel: CancellationToken) -> HostFuture<'_, PromptSuggestionSettings>;
 }
 
 /// Installs PromptSuggestion in every Session, resolving each request's
@@ -489,7 +426,7 @@ impl State {
 struct Hosts {
     model: Arc<ModelHost>,
     resolver: Option<Arc<ProviderConnectionResolver>>,
-    settings: Option<Arc<PromptSuggestionSettingsHost>>,
+    settings: Option<Arc<dyn PromptSuggestionSettingsRead>>,
     tree: Arc<TimelineTree>,
     scope: Arc<SessionScope>,
 }
@@ -502,7 +439,7 @@ struct PromptSuggestionPlugin {
     tree: Key<TimelineTree>,
     model: Key<ModelHost>,
     resolver: Option<Key<ProviderConnectionResolver>>,
-    settings: Option<Key<PromptSuggestionSettingsHost>>,
+    settings: Option<Key<dyn PromptSuggestionSettingsRead>>,
 }
 
 impl PromptSuggestionPlugin {
@@ -516,8 +453,8 @@ impl PromptSuggestionPlugin {
             model: names.key()?,
             resolver: process_resolver.then(|| names.key()).transpose()?,
             settings: names
-                .registered::<PromptSuggestionSettingsHost>()
-                .then(|| names.key::<PromptSuggestionSettingsHost>())
+                .registered::<dyn PromptSuggestionSettingsRead>()
+                .then(|| names.key::<dyn PromptSuggestionSettingsRead>())
                 .transpose()?,
         })
     }
@@ -785,7 +722,7 @@ impl Part {
         cancel: CancellationToken,
     ) -> Result<PromptSuggestionSettings, RpcError> {
         match &self.hosts.settings {
-            Some(host) => host
+            Some(port) => port
                 .read(cancel)
                 .await
                 .map_err(|error| RpcError::service("failed", error.to_string())),

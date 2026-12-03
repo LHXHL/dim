@@ -10,7 +10,10 @@ use dim_agent_types::*;
 use dim_app_server::session_typescript::SessionTypeScriptConfig;
 use dim_app_server::{RunningServer, ServerConfig, serve};
 use dim_client::{Client, ConnectionConfig, Server};
-use dim_event_hub::{DeclareRequest, EventHub, EventHubError, PublishRequest};
+use dim_event_hub::{
+    DeclareRequest, EventHub, EventHubError, ListRequest, Origin, PublishRequest, SubscribeRequest,
+    SubscribeTarget,
+};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde_json::{Value, json};
@@ -169,7 +172,8 @@ impl ProducerState {
         let hub = self
             .hub()
             .ok_or_else(|| EventHubError::new("no_caller_row", "eventHub is not installed"))?;
-        hub.publish(&self.ctx(), request).await
+        let receipt = hub.publish(&self.ctx(), request).await?;
+        Ok(serde_json::to_value(&receipt).expect("a publish receipt serializes"))
     }
 }
 
@@ -509,33 +513,45 @@ pub fn im_event(id: &str) -> PublishRequest {
     }
 }
 
-/// Subscribes over the management plane and answers the subscription id.
+/// EventHub's face, read the way a process service is read.
+pub fn hub(server: &RunningServer) -> Arc<EventHub> {
+    server
+        .service::<EventHub>()
+        .expect("EventHub provides its face")
+}
+
+/// Subscribes through the `eventHub` face and answers the subscription id.
 pub async fn subscribe(
-    client: &mut Client,
+    server: &RunningServer,
     session: &str,
     types: Vec<&str>,
     mode: Option<&str>,
 ) -> String {
-    subscribe_on(client, session, "main", types, mode).await
+    subscribe_on(server, session, "main", types, mode).await
 }
 
 /// [`subscribe`] against one named branch.
 pub async fn subscribe_on(
-    client: &mut Client,
+    server: &RunningServer,
     session: &str,
     branch: &str,
     types: Vec<&str>,
     mode: Option<&str>,
 ) -> String {
-    let mut params = json!({
-        "types": types,
-        "target": {"sessionId": session, "branchId": branch},
-    });
-    if let Some(mode) = mode {
-        params["mode"] = json!(mode);
-    }
-    let reply = client.rpc("eventhub.subscribe", params).await.unwrap();
-    reply["subscriptionId"].as_str().unwrap().to_owned()
+    let reply = hub(server)
+        .subscribe(SubscribeRequest {
+            origin: Origin::Client,
+            types: types.into_iter().map(str::to_owned).collect(),
+            matches: None,
+            target: SubscribeTarget {
+                session_id: session.to_owned(),
+                branch_id: Some(branch.to_owned()),
+            },
+            mode: mode.and_then(|mode| serde_json::from_value(json!(mode)).ok()),
+        })
+        .await
+        .unwrap();
+    reply.subscription_id
 }
 
 /// Opens a child branch of `session`'s main line and answers its id, the way
@@ -576,13 +592,12 @@ pub async fn unload(agent: &dim_agent_runtime::Agent, session: &str) {
     .unwrap_or_else(|_| panic!("{session} unloads"));
 }
 
-/// The `eventhub.subscriptions` list for one Session, read over the client.
-pub async fn listed(client: &mut Client, session: &str) -> Vec<Value> {
-    let reply: Value = client
-        .rpc("eventhub.subscriptions", json!({"sessionId": session}))
-        .await
-        .unwrap();
-    reply["subscriptions"]
+/// The `eventHub.list` answer for one Session, read through the face.
+pub async fn listed(server: &RunningServer, session: &str) -> Vec<Value> {
+    let reply = hub(server).list(ListRequest {
+        session_id: Some(session.to_owned()),
+    });
+    serde_json::to_value(&reply).unwrap()["subscriptions"]
         .as_array()
         .cloned()
         .unwrap_or_default()

@@ -254,7 +254,10 @@ async fn a_deleted_input_leaves_the_key_at_its_earlier_live_block_or_absent() {
         )
         .await
         .unwrap();
-    let queue = session.service::<InputQueue>("main").unwrap();
+    let queue = session
+        .line("main")
+        .and_then(|owner| owner.service::<InputQueue>())
+        .unwrap();
     let outcome = queue
         .withdraw(InputWithdrawData {
             input_id: held.id.clone(),

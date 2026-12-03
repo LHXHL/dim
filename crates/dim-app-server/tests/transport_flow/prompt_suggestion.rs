@@ -419,7 +419,8 @@ impl Held {
         self.armed.store(true, std::sync::atomic::Ordering::SeqCst);
         let session = fixture.server.agent().unwrap().get_session(id).unwrap();
         let settings = session
-            .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>("main")
+            .line("main")
+            .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())
             .unwrap()
             .unwrap()
             .configuration
@@ -428,7 +429,8 @@ impl Held {
         metadata.trace_id = Some(uuid::Uuid::new_v4().to_string());
         dim_agent_capabilities::prompt::configure_loaded(
             session
-                .service::<dim_agent_capabilities::prompt::Prompt>("main")
+                .line("main")
+                .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
                 .unwrap(),
             Some(dim_agent_types::ModelSelection {
                 provider_id: settings.provider_id,

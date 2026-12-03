@@ -108,7 +108,7 @@ impl DynPlugin for ProbePart {
                 .timelines
                 .lock()
                 .unwrap()
-                .insert(identity.branch_id().clone(), timeline);
+                .insert(identity.identity().branch_id.clone(), timeline);
             self.probe.mounted.send_modify(|mounted| *mounted += 1);
             Ok(Effect::Done)
         })

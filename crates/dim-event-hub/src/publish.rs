@@ -12,7 +12,7 @@ use crate::{
     subscribe::{refresh_submission, write_live_guide},
     text::{digest, preview, stamp},
 };
-use dim_agent_capabilities::host::{SessionFiles, StoredSessionFile};
+use dim_agent_capabilities::host::{SessionFilesHost, StoredSessionFile};
 use dim_agent_types::{InputMode, markup::escaped};
 use futures_util::{StreamExt, stream};
 use jiff::Timestamp;
@@ -32,7 +32,7 @@ const EVENT_FILE: &str = "event.txt";
 /// `publish`'s reply (design A.2).
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct Receipt {
+pub struct Receipt {
     pub event_id: String,
     pub deliveries: Vec<Delivery>,
 }
@@ -40,7 +40,7 @@ pub(crate) struct Receipt {
 /// One target branch's outcome (design §2.3).
 #[derive(Debug, Serialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
-pub(crate) enum Delivery {
+pub enum Delivery {
     #[serde(rename_all = "camelCase")]
     Delivered {
         session_id: String,
@@ -118,9 +118,10 @@ pub(crate) async fn publish(
     shared: Arc<Shared>,
     ctx: &Ctx,
     request: PublishRequest,
-) -> Result<Value, EventHubError> {
+) -> Result<Receipt, EventHubError> {
     validate_publish(&request)?;
-    let activity = crate::Activity::take(&shared.activity)
+    let admission = shared
+        .admit()
         .ok_or_else(|| EventHubError::new("service_reloading", "Process admission is paused"))?;
     let owner = ctx.instance();
     let declaration = shared
@@ -152,7 +153,7 @@ pub(crate) async fn publish(
     // a caller that drops its reply, or a reload, neither stops it nor frees
     // the event lock (design §2.4).
     tokio::spawn(async move {
-        let _activity = activity;
+        let _admission = admission;
         publish_to_completion(shared, request, unresolved, declaration, declared_mode).await
     })
     .await
@@ -232,7 +233,7 @@ async fn publish_to_completion(
     unresolved: Vec<UnresolvedTarget>,
     declaration: Declaration,
     declared_mode: InputMode,
-) -> Result<Value, EventHubError> {
+) -> Result<Receipt, EventHubError> {
     let event_id = request
         .id
         .clone()
@@ -347,10 +348,10 @@ async fn publish_to_completion(
         // next publish whose outcome changes it writes again (Appendix B).
         tracing::warn!(%error, "EventHub could not record a publish's subscription changes");
     }
-    Ok(json!(Receipt {
+    Ok(Receipt {
         event_id,
         deliveries,
-    }))
+    })
 }
 
 /// Builds one target per branch: the resolved `to` targets plus the in-memory
@@ -535,7 +536,7 @@ async fn overflow_files(
             sessions.push(plan.session_id.clone());
         }
     }
-    let Some(service) = shared.ctx.get::<SessionFiles>() else {
+    let Some(service) = shared.ctx.get::<SessionFilesHost>() else {
         // No native store: the markers carry `truncated="true"` (design §3.2).
         return sessions
             .into_iter()
@@ -556,7 +557,6 @@ async fn overflow_files(
                     return (session_id, Some(file));
                 }
                 let stored = service
-                    .0
                     .put(
                         session_id.clone(),
                         EVENT_FILE.to_owned(),
@@ -821,7 +821,7 @@ async fn reconcile_closed(shared: &Shared, deliveries: &[Delivery]) {
 /// subscriptions in one transaction, at most eight reads at a time (design
 /// §3.4). Any error keeps them.
 pub(crate) async fn reconcile(shared: Arc<Shared>) {
-    let Some(_activity) = crate::Activity::take(&shared.activity) else {
+    let Some(_admission) = shared.admit() else {
         return;
     };
     let mut sessions: Vec<String> = Vec::new();

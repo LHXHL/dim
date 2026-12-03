@@ -300,7 +300,7 @@ async fn managed_launch_refuses_conflicts_and_rolls_back_failed_association() {
             sessions
                 .error("launch", json!({"cwd":repo,"worktree":worktree}))
                 .await,
-            "rejected"
+            "bad-argument"
         );
         let reply = client
             .rpc("session.create", json!({"cwd":repo,"worktree":worktree}))

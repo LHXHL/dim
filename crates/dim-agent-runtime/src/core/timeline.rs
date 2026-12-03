@@ -163,29 +163,7 @@ impl Timeline {
             FaultReporter::default(),
         )
     }
-    /// Constructs a Timeline over validated, previously committed storage,
-    /// for a caller that holds the store exclusively: an offline tool, which
-    /// opens it with no daemon running. A live branch's Timeline comes from
-    /// its owner ([`TimelineFactory::build`](crate::TimelineFactory)), never
-    /// from here. Not exported to other languages.
-    #[service(skip)]
-    pub async fn restore(
-        ctx: Ctx,
-        key: TimelineKey,
-        ancestors: Vec<(String, u64)>,
-        store: Arc<dyn TimelineStore>,
-    ) -> Result<Self> {
-        let sequence = store.head(&key).await?;
-        Ok(Self::branch(
-            ctx.instance(),
-            ctx,
-            key,
-            ancestors,
-            store,
-            sequence,
-            FaultReporter::default(),
-        ))
-    }
+
     /// The Timeline of the branch scope `instance`, restored at `sequence`.
     pub(crate) fn branch(
         instance: InstanceId,
@@ -234,7 +212,6 @@ impl Timeline {
     /// Appends one event stamped with the producer's `create_at`: the fact it
     /// records began before the producer could commit it, as a thinking block
     /// does with its first delta.
-    #[service(skip)]
     pub fn append_with_create_at(
         &self,
         original: EventDraft,
@@ -591,21 +568,28 @@ impl Timeline {
         let data = self.0.data.lock().unwrap();
         data.failure.is_none() && data.allocated > data.published
     }
-    #[service(skip)]
-    pub fn failure(&self) -> Option<AgentError> {
-        self.0.data.lock().unwrap().failure.clone().or_else(|| {
-            self.0
-                .faults
-                .failure()
-                .filter(|error| matches!(error, AgentError::Storage(_)))
-        })
+    /// The failure that stopped this Timeline, as data; a storage fault of the
+    /// branch is its own.
+    pub fn failure(&self) -> Option<crate::SessionFault> {
+        self.0
+            .data
+            .lock()
+            .unwrap()
+            .failure
+            .clone()
+            .or_else(|| {
+                self.0
+                    .faults
+                    .failure()
+                    .filter(|error| matches!(error, AgentError::Storage(_)))
+            })
+            .map(Into::into)
     }
     fn through(&self, through: Option<u64>) -> Result<u64> {
         through.map_or_else(|| Ok(self.committed()), |through| self.bound(through))
     }
     /// The last sequence a read may take: `through`, which may not pass the
     /// sequence this branch has assigned.
-    #[service(skip)]
     pub fn bound(&self, through: u64) -> Result<u64> {
         if through > self.committed() {
             return Err(AgentError::InvalidInput(format!(
@@ -756,12 +740,10 @@ impl Timeline {
     /// not event content, so the store answers it and it is not a query
     /// (ADR 020 D4). The check stays out of the service surface because no
     /// other language reads batch structure.
-    #[service(skip)]
     pub async fn batch_end(&self, sequence: u64) -> Result<()> {
         self.0.store.batch_end(&self.0.key, sequence).await
     }
     /// Returns the containing batch's end, including the branch's committed tail.
-    #[service(skip)]
     pub async fn batch_end_at(&self, sequence: u64) -> Result<u64> {
         self.bound(sequence)?;
         if sequence == 0 {
@@ -779,7 +761,6 @@ impl Timeline {
         }
         self.0.store.batch_end_at(&self.0.key, sequence).await
     }
-    #[service(skip)]
     /// The branch chain the context covers, root first: each ancestor to its
     /// fixed cut and the local branch to `through`.
     pub fn segments(&self, through: u64) -> Result<Vec<(String, u64)>> {
@@ -865,7 +846,6 @@ impl Timeline {
         Ok(None)
     }
     /// The stored position of the checkpoint's resume event, if it still exists.
-    #[service(skip)]
     async fn resume_position(&self, resume: &ResumePoint) -> Result<Option<TimelinePosition>> {
         let reply = self
             .query(TimelineQuery {
@@ -903,12 +883,11 @@ impl Timeline {
     }
     /// Waits for the anchor's durable publication, then writes only the cache.
     /// The owner tracks this future along with its other preparation work.
-    #[service(skip)]
     pub async fn save_snapshot(&self, snapshot: RecoverySnapshot) -> Result<()> {
         self.through(Some(snapshot.sequence))?;
         let mut changed = self.watch();
         loop {
-            if let Some(error) = self.failure() {
+            if let Some(error) = self.failure().map(AgentError::from) {
                 return Err(error);
             }
             if self.sequence() >= snapshot.sequence {
@@ -940,9 +919,52 @@ impl Timeline {
             data.hot.pop_front();
         }
     }
-    #[service(skip)]
-    pub fn watch(&self) -> watch::Receiver<(u64, bool)> {
+    fn watch(&self) -> watch::Receiver<(u64, bool)> {
         self.0.changed.subscribe()
+    }
+    /// This Timeline's publication progress: the published tail and whether it
+    /// closed.
+    pub fn publication_state(&self) -> PublicationState {
+        let data = self.0.data.lock().unwrap();
+        PublicationState {
+            published: data.published,
+            closed: data.closed,
+        }
+    }
+    /// Waits for the next publication change and answers the state after it;
+    /// a Timeline whose channel ended answers its last state.
+    pub async fn next_publication(&self) -> PublicationState {
+        let mut changed = self.watch();
+        let _ = changed.changed().await;
+        let state = *changed.borrow_and_update();
+        PublicationState {
+            published: state.0,
+            closed: state.1,
+        }
+    }
+    /// Waits until this Timeline published through `sequence`: every fact up to
+    /// it is durable. It answers the failure that stopped the Timeline, and
+    /// `Closed` once it closed before reaching the position.
+    pub async fn published(&self, sequence: u64) -> std::result::Result<(), crate::SessionFault> {
+        let mut changed = self.watch();
+        loop {
+            {
+                let (published, closed) = *changed.borrow_and_update();
+                if published >= sequence {
+                    return Ok(());
+                }
+                if closed {
+                    let error = self
+                        .failure()
+                        .map(AgentError::from)
+                        .unwrap_or_else(|| AgentError::Closed("timeline closed".into()));
+                    return Err(error.into());
+                }
+            }
+            if changed.changed().await.is_err() {
+                return Err(crate::AgentError::Closed("timeline publication".into()).into());
+            }
+        }
     }
     /// The published tail when the Timeline accepts appends: it is not
     /// closing or failed and every allocated event is published. A read that
@@ -992,7 +1014,7 @@ impl Timeline {
         let this = self.clone();
         Box::pin(async move {
             loop {
-                if let Some(error) = this.failure() {
+                if let Some(error) = this.failure().map(AgentError::from) {
                     return Err(error);
                 }
                 if changed.borrow().1 {
@@ -1049,6 +1071,62 @@ impl Timeline {
     /// branch instance. Only the Timeline builds it.
     fn before_name(&self) -> String {
         format!("dim/timeline/{}/before", self.0.instance)
+    }
+}
+/// How far a Timeline's facts are durable, as a read answers it in any
+/// language.
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicationState {
+    pub published: u64,
+    pub closed: bool,
+}
+
+/// Read-only publication progress for durable receipt and lifecycle observation.
+#[derive(Clone)]
+pub struct Publication(pub(crate) Timeline);
+impl Publication {
+    pub fn sequence(&self) -> u64 {
+        self.0.sequence()
+    }
+    /// The publication progress channel, for the code that already holds the
+    /// publication state: it is the Timeline's own, so the accessor lives here
+    /// where the channel is private.
+    pub fn watch(&self) -> tokio::sync::watch::Receiver<(u64, bool)> {
+        self.0.watch()
+    }
+    pub fn failure(&self) -> Option<AgentError> {
+        self.0.failure().map(AgentError::from)
+    }
+    pub fn has_pending(&self) -> bool {
+        self.0.has_pending()
+    }
+}
+
+/// The offline constructor: a caller that holds the store exclusively builds
+/// one without an owner, so it is not a service operation.
+impl Timeline {
+    /// Constructs a Timeline over validated, previously committed storage,
+    /// for a caller that holds the store exclusively: an offline tool, which
+    /// opens it with no daemon running. A live branch's Timeline comes from
+    /// its owner ([`TimelineFactory::build`](crate::TimelineFactory)), never
+    /// from here. Not exported to other languages.
+    pub async fn restore(
+        ctx: Ctx,
+        key: TimelineKey,
+        ancestors: Vec<(String, u64)>,
+        store: Arc<dyn TimelineStore>,
+    ) -> Result<Self> {
+        let sequence = store.head(&key).await?;
+        Ok(Self::branch(
+            ctx.instance(),
+            ctx,
+            key,
+            ancestors,
+            store,
+            sequence,
+            FaultReporter::default(),
+        ))
     }
 }
 

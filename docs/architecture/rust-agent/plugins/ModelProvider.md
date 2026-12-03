@@ -67,7 +67,7 @@ Waiting is cancellable and owner shutdown releases the waiters.
 | `P:sessionFiles` (optional) | Resolve durable images through the [SessionStore data face](../../../design/appserver/session-files.md#9-interface) before request adaptation. Read at load without a gate; standalone hosts need no file service for text or inline-image requests. |
 | `B:Dispatcher` | Replay unsettled calls, receive calls/steers/interrupts and report faults. |
 | `B:Timeline` | Commit output. |
-| `B:BranchLifecycle` | This branch\'s phase, and its `session_id`/`branch_id` for Rust-only reads.
+| `B:BranchLifecycle` | This branch's phase, and its identity as one value (`identity()` carries `session_id` and `branch_id`). |
 
 ## Events and lifetime
 

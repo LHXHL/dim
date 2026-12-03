@@ -8,11 +8,11 @@ use super::{
     server::{McpRuntime, McpServer, McpServerError, McpServerPlugin, McpServerState},
     source_revision, sources_in_precedence,
 };
-use crate::settings::{SettingsScope, SettingsService};
+use crate::settings::{Settings, SettingsScope};
 use dim_agent_capabilities::host::CredentialVariablesHost;
 use dim_agent_runtime::{
     Modules, Names, SessionInstance, SessionInstanceDefinition, SessionInstanceError,
-    SessionLifecycle, SessionLoader, SessionPhase, StateCell, names::ServiceCatalog, register_part,
+    SessionLoader, SessionPhase, SessionScope, StateCell, names::ServiceCatalog, register_part,
 };
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Plugin};
@@ -40,7 +40,7 @@ pub struct McpOwner {
     loader: Arc<SessionLoader>,
     scope: rutis::host::InstanceId,
     closed: CancellationToken,
-    session: Option<SessionLifecycle>,
+    session: Option<Arc<SessionScope>>,
 }
 impl McpOwner {
     pub fn new(ctx: Ctx, loader: Loader) -> Self {
@@ -65,7 +65,7 @@ impl McpOwner {
         ctx: Ctx,
         loader: Arc<SessionLoader>,
         instance: rutis::host::InstanceId,
-        session: SessionLifecycle,
+        session: Arc<SessionScope>,
     ) -> Self {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
@@ -235,7 +235,7 @@ impl Publication {
 }
 
 pub struct McpPublication {
-    settings: Key<SettingsService>,
+    settings: Key<Settings>,
     credentials: Key<CredentialVariablesHost>,
 }
 struct Worker {
@@ -271,7 +271,7 @@ impl McpPublication {
     }
 }
 impl Worker {
-    async fn run(mut self, settings: Arc<SettingsService>, stop: CancellationToken) -> Result<()> {
+    async fn run(mut self, settings: Arc<Settings>, stop: CancellationToken) -> Result<()> {
         let mut projection = Projection {
             port: self.port.clone(),
             credentials: self.credentials.clone(),
@@ -454,23 +454,29 @@ impl Projection {
             }
         })
     }
-    async fn refresh(&mut self, settings: &SettingsService, cancel: &CancellationToken) {
-        let projects = settings.project_sources();
+    async fn refresh(&mut self, settings: &Settings, cancel: &CancellationToken) {
+        let projects: Vec<(usize, std::path::PathBuf)> =
+            crate::settings::authorized_projects(settings)
+                .into_iter()
+                .map(|project| (project.root, project.cwd))
+                .collect();
         let enablement = if projects.is_empty() {
             Ok(McpProjectEnablement::default())
         } else {
-            settings
-                .read::<McpProjectEnablement>(SettingsScope::User, cancel)
-                .await
-                .map(|snapshot| snapshot.document)
+            crate::settings::read_typed::<McpProjectEnablement>(
+                settings,
+                SettingsScope::User,
+                cancel,
+            )
+            .await
+            .map(|snapshot| snapshot.document)
         };
         let unreadable = enablement.is_err();
         let enablement = enablement.unwrap_or_default();
         let secrets = if projects.is_empty() {
             Ok(McpSecrets::default())
         } else {
-            settings
-                .read::<McpSecrets>(SettingsScope::User, cancel)
+            crate::settings::read_typed::<McpSecrets>(settings, SettingsScope::User, cancel)
                 .await
                 .map(|snapshot| snapshot.document)
         };
@@ -492,14 +498,16 @@ impl Projection {
                 continue;
             }
             let read = match source.scope() {
-                Some(scope) => settings
-                    .read::<McpSettings>(scope, cancel)
+                Some(scope) => crate::settings::read_typed::<McpSettings>(settings, scope, cancel)
                     .await
                     .map(|snapshot| (snapshot.revision, snapshot.document.into_parts().0)),
-                None => settings
-                    .read::<McpPluginServers>(SettingsScope::User, cancel)
-                    .await
-                    .map(|snapshot| (snapshot.revision, snapshot.document.entries())),
+                None => crate::settings::read_typed::<McpPluginServers>(
+                    settings,
+                    SettingsScope::User,
+                    cancel,
+                )
+                .await
+                .map(|snapshot| (snapshot.revision, snapshot.document.entries())),
             };
             let (revision, servers) = match read {
                 Ok(read) => read,
@@ -689,7 +697,7 @@ impl Projection {
     }
     async fn acquire(
         &mut self,
-        settings: &SettingsService,
+        settings: &Settings,
         owner: McpOwner,
         project: Option<usize>,
         id: String,

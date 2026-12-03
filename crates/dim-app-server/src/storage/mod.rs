@@ -24,14 +24,11 @@ pub(crate) use catalog::{ACTIVITY_KINDS, activity_time, truncate_preview};
 pub use codec::NodeLoads;
 pub use dim_agent_capabilities::file_access::WorktreeDirectory;
 pub use export::export_timeline;
-pub use face::Store;
 pub use identities::initialize_session_output_id_index;
 pub use members::initialize_session_member_index;
 #[cfg(feature = "testing")]
 pub use metadata::testing;
-pub use metadata::{
-    MetadataError, SessionMetadata, SessionMetadataService, Title, TitleFields, TitleSource,
-};
+pub use metadata::{MetadataError, SessionMetadata, Title, TitleFields, TitleSource};
 pub use prompt_migration::{Migrated, migrate_prompt_references};
 #[cfg(feature = "testing")]
 pub use query::{QueryStatementStats, sqlite_memory};

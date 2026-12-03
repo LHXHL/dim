@@ -11,37 +11,19 @@ mod loops;
 mod methods;
 mod runs;
 mod session;
-mod watch;
 
 #[cfg(feature = "testing")]
 pub mod testing;
 
 use dim_agent_runtime::{AgentBuilder, Names};
-use dim_app_server::ProcessActivity;
 use rutis::host::DynPlugin;
-use std::sync::Arc;
-
-/// Process admission for one operation, released when it ends. The face
-/// exposes ids; the operation's holder owns the settlement.
-pub(crate) struct Activity(Arc<ProcessActivity>, u64);
-
-impl Activity {
-    /// Takes admission for one operation; `None` when closing has begun, so
-    /// the caller must not accept it.
-    pub(crate) fn take(activity: &Arc<ProcessActivity>) -> Option<Self> {
-        Some(Self(activity.clone(), activity.hold()?))
-    }
-}
-
-impl Drop for Activity {
-    fn drop(&mut self) {
-        self.0.release(self.1);
-    }
-}
 
 pub use document::ScheduleDocument;
 pub use loops::{LOOPS_FILE, Loop, LoopState, Loops};
-pub use methods::{ScheduleJobs, SchedulerPlugin};
+pub use methods::{
+    Caller, HistoryRequest, JobRequest, JobWriteRequest, ListRequest, ScheduleJobs,
+    SchedulerPlugin, SetEnabledRequest,
+};
 pub use runs::{RUNS_FILE, SchedulerError};
 pub use session::SchedulerSession;
 
@@ -95,10 +77,11 @@ fn install_inner(
     + 'static,
 ) -> Result<(), String> {
     let texts = std::sync::Arc::new(texts);
+    // One process face, `scheduleJobs`; the loop records have no catalog
+    // name, since only this feature's Session part calls them (§12.6).
     builder
         .catalog_mut()
-        .register_shared(dim_agent_runtime::names::name_of::<ScheduleJobs>())
-        .register_shared(dim_agent_runtime::names::name_of::<Loops>());
+        .register_shared(dim_agent_runtime::names::name_of::<ScheduleJobs>());
     let deliveries = methods::DeliveryHolds::default();
     builder.optional_plugin(move |names| {
         let mut plugin = make(names, texts.clone())?;

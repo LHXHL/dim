@@ -2,12 +2,13 @@ mod content;
 mod network;
 
 use crate::{
-    managed_provider::{ManagedSearch, ManagedSearchError, WebSearchRequest},
+    account::DimAccount,
+    managed_provider::WebSearchRequest,
     settings::{Settings, SettingsChanged, SettingsScope, SourceDeclaration, settings_changes},
 };
 use content::{convert, plain_text, redact};
 use dim_agent_capabilities::{
-    host::{HostFuture, ToolExecutionContext},
+    host::{HostFuture, ToolExecutionContext, cancelled_by},
     tool_registry::{
         ToolConcurrency, ToolContribution, ToolHandler, ToolProvider, ToolProviderChanged,
         ToolRegistry, ToolSourceSet, tool_provider_changes,
@@ -173,7 +174,7 @@ impl DynPlugin for WebPlugin {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
             let parts = ctx.require_at(&self.parts)?;
-            settings.register(ctx, source_declaration())?;
+            crate::settings::register_declared(&settings, ctx, source_declaration())?;
             PartRegistry::register(&parts, ctx, PartScope::Session, "Web", |mount| {
                 Ok(Some(Box::new(WebSessionPlugin::new(mount.names)?)))
             })?;
@@ -192,7 +193,6 @@ fn now_ms() -> u64 {
 pub struct WebSessionPlugin {
     settings: Key<Settings>,
     tools: Key<ToolRegistry>,
-    managed: Key<ManagedSearch>,
     config: Key<SessionScope>,
     lifecycle: Key<SessionLifecycle>,
     session: InstanceId,
@@ -203,7 +203,6 @@ impl WebSessionPlugin {
         Ok(Self {
             settings: names.key()?,
             tools: names.key()?,
-            managed: names.key()?,
             config: names.key()?,
             lifecycle: names.key()?,
             session: names.instance(SESSION_GROUP)?,
@@ -220,7 +219,6 @@ impl DynPlugin for WebSessionPlugin {
         vec![
             self.settings.erase(),
             self.tools.erase(),
-            self.managed.erase(),
             self.config.erase(),
             self.lifecycle.erase(),
         ]
@@ -230,7 +228,7 @@ impl DynPlugin for WebSessionPlugin {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
             let tools = ctx.require_at(&self.tools)?;
-            let managed = ctx.require_at(&self.managed)?;
+            let account = ctx.get::<DimAccount>();
             let config = Arc::new(
                 ctx.require_at(&self.config)?
                     .describe()
@@ -247,7 +245,8 @@ impl DynPlugin for WebSessionPlugin {
                 .is_none_or(|names| names.iter().any(|name| name == SEARCH_TOOL));
             let state = Arc::new(SessionState {
                 settings,
-                managed: managed.clone(),
+                account: account.clone(),
+                available: AtomicBool::new(false),
                 mounted,
                 cache: Mutex::new(PageCache::default()),
                 closing: CancellationToken::new(),
@@ -289,14 +288,16 @@ impl DynPlugin for WebSessionPlugin {
                     async { Ok(None) }
                 })?;
             let mut settings_wake = wake.subscribe();
-            let mut usable_changes = managed.subscribe_usable();
             let document = state.document(&cancel).await;
-            let needed = mounted && document.as_ref().is_ok_and(managed_search_needed);
-            let signed_in = if needed {
-                managed.refresh_usable(&cancel).await
-            } else {
-                false
+            let needed = mounted && document.as_ref().is_ok_and(account_search_needed);
+            let signed_in = match (&account, needed) {
+                (Some(account), true) => account
+                    .availability()
+                    .await
+                    .is_ok_and(|reply| reply.available),
+                _ => false,
             };
+            state.available.store(signed_in, Ordering::SeqCst);
             let available = mounted
                 && match &document {
                     Ok(document) => search_configured(document, signed_in),
@@ -318,7 +319,23 @@ impl DynPlugin for WebSessionPlugin {
                         biased;
                         _ = task_cancel.cancelled() => return,
                         _ = settings_wake.changed() => {}
-                        _ = usable_changes.changed() => {}
+                        changed = async {
+                            match state.account.clone() {
+                                Some(account) => Some(
+                                    account
+                                        .subscribe(cancelled_by(task_cancel.clone()))
+                                        .await,
+                                ),
+                                None => {
+                                    task_cancel.cancelled().await;
+                                    None
+                                }
+                            }
+                        } => {
+                            if let Some(Ok(reply)) = changed {
+                                state.available.store(reply.available, Ordering::SeqCst);
+                            }
+                        }
                     }
                     source.reconcile(&task_cancel, session, &task_ctx).await;
                 }
@@ -401,15 +418,26 @@ impl SearchSource {
         let Ok(document) = self.state.document(cancel).await else {
             return;
         };
-        let needed = self.state.mounted && managed_search_needed(&document);
+        let needed = self.state.mounted && account_search_needed(&document);
         let observe = needed && !self.observed.swap(true, Ordering::SeqCst);
         if !needed {
             self.observed.store(false, Ordering::SeqCst);
         }
         let signed_in = if observe {
-            self.state.managed.refresh_usable(cancel).await
+            match &self.state.account {
+                Some(account) => match account.availability().await {
+                    Ok(reply) => {
+                        self.state
+                            .available
+                            .store(reply.available, Ordering::SeqCst);
+                        reply.available
+                    }
+                    Err(_) => self.state.available.load(Ordering::SeqCst),
+                },
+                None => false,
+            }
         } else {
-            self.state.managed.usable()
+            self.state.available.load(Ordering::SeqCst)
         };
         let available = self.state.mounted && search_configured(&document, signed_in);
         if self.set_available(available)
@@ -523,7 +551,10 @@ struct Hit {
 
 struct SessionState {
     settings: Arc<Settings>,
-    managed: Arc<ManagedSearch>,
+    account: Option<Arc<DimAccount>>,
+    /// The last availability the owner answered; a failed re-read keeps it,
+    /// so a transient failure in one Session does not withdraw another's tool.
+    available: AtomicBool,
     /// Whether the Session's mount list names `web_search`.
     mounted: bool,
     cache: Mutex<PageCache>,
@@ -534,13 +565,12 @@ struct SessionState {
 impl SessionState {
     /// Reads the business document a declaration decision or a call uses.
     async fn document(&self, cancel: &CancellationToken) -> Result<WebDocument, WebError> {
-        let snapshot = self
-            .settings
-            .read(SOURCE, SettingsScope::User, cancel)
-            .await
-            .map_err(|_| {
-                WebError::new("settings_unavailable", "Web settings could not be read.")
-            })?;
+        let snapshot =
+            crate::settings::read_declared(&self.settings, SOURCE, SettingsScope::User, cancel)
+                .await
+                .map_err(|_| {
+                    WebError::new("settings_unavailable", "Web settings could not be read.")
+                })?;
         serde_json::from_value(snapshot.document)
             .map_err(|_| WebError::new("settings_unavailable", "Web settings are invalid."))
     }
@@ -882,29 +912,31 @@ impl SessionState {
             } else {
                 effective_query
             };
-            let reply = self
-                .managed
+            let Some(account) = &self.account else {
+                return Err(WebError::new(
+                    "search_unavailable",
+                    "No usable search service is configured.",
+                ));
+            };
+            let reply = account
                 .search(
                     WebSearchRequest {
                         query: relay_query,
                         count: count as u32,
                     },
-                    cancel,
+                    cancelled_by(cancel.clone()),
                 )
                 .await
                 .map_err(|err| {
                     if cancel.is_cancelled() {
                         WebError::new("cancelled", "Call cancelled.")
+                    } else if err.code == "unavailable" {
+                        WebError::new(
+                            "search_unavailable",
+                            "No usable search service is configured.",
+                        )
                     } else {
-                        match err {
-                            ManagedSearchError::Unavailable => WebError::new(
-                                "search_unavailable",
-                                "No usable search service is configured.",
-                            ),
-                            ManagedSearchError::SearchFailed => {
-                                WebError::new("search_failed", "The search service failed.")
-                            }
-                        }
+                        WebError::new("search_failed", "The search service failed.")
                     }
                 })?;
             let mut hits = Vec::with_capacity(reply.results.len());
@@ -914,7 +946,8 @@ impl SessionState {
                 })?;
                 let published_at = item
                     .published_at
-                    .map(|p| plain_text(&p))
+                    .as_deref()
+                    .map(plain_text)
                     .filter(|p| !p.is_empty())
                     .map(|p| truncate_chars(&p, 500));
                 hits.push(Hit {
@@ -1025,14 +1058,14 @@ fn search_configured(document: &WebDocument, signed_in: bool) -> bool {
     match document.search_service.as_ref() {
         None => signed_in,
         Some(service) if service.kind == "brave" => service.api_key.is_some(),
-        Some(_) => managed_search_needed(document) && signed_in,
+        Some(_) => account_search_needed(document) && signed_in,
     }
 }
 
 /// Whether deciding the declaration needs the managed account: the default
 /// service, or `dim-oauth` without an endpoint or key. An explicit adapter or
 /// an unusable `dim-oauth` configuration answers without an account read.
-fn managed_search_needed(document: &WebDocument) -> bool {
+fn account_search_needed(document: &WebDocument) -> bool {
     match document.search_service.as_ref() {
         None => true,
         Some(service) => {

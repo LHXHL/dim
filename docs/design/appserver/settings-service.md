@@ -17,8 +17,9 @@ each source with Settings when it starts ([ADR 007](../../adr/007-plugin-configu
 the source name, its files, a JSON Schema (with `default` values) and its user-only fields
 (§3.1). Settings then offers three things over JSON documents:
 
-- the process service `settings`, which the owner uses: `register`, `read`, `update` (CAS on
-  the revision) and `projects`;
+- the process service `settings`, which the owner uses: `register`, `read`, `change`,
+  `read_user`, `replace_user`, `agent_read`, `agent_set`, `declared_sources`,
+  `authorize_project` and `authorized_projects`;
 - the client management methods `settings.read`, `settings.update`, `settings.sources` and
   `settings.projects`;
 - the same rutis events as S8a, `settings.changed` and `settings.project_authorized`. Their
@@ -119,7 +120,7 @@ owner depends on `settings`.
 
 Every owner, built-in Rust and TypeScript alike, registers its sources from its own process row's
 `apply`. Declared sources use `settings.register(declaration)` through their language binding
-(§4.2, §4.5); native `BusinessDocument` sources use `SettingsService::register::<D>` (§4.5). Neither the App Server's assembly nor PluginManager
+(§4.2, §4.5); native `BusinessDocument` sources use the Rust binding `register_typed` (§4.5). Neither the App Server's assembly nor PluginManager
 declares sources. A registration belongs to the plugin that made it and is withdrawn when that
 plugin unloads (turned off, removed or reloaded); a reload registers again from the new
 generation. The stored documents stay in the home whether or not their source is registered: an
@@ -215,24 +216,36 @@ Process scope, no instance key, provided by Settings.
 
 | Method | Mode | Request | Reply |
 | --- | --- | --- | --- |
-| `register` | async | a declaration (§3.1) | nothing; rejects when refused |
-| `read` | async | `{source, scope: Scope}` | `Snapshot` |
-| `update` | async | `{source, scope: Scope, expectedRevision, document}` | `Snapshot` (the stored document) |
-| `declaredBy` | sync | `{instanceId: string}` (the live loader instance ID in decimal) | The JSON Schema declarations registered by that instance, ordered by source name. An instance with no live declarations returns an empty array. |
-| `projects` | sync | `{}` | `{projects: [{root, cwd}]}`: the authorized project roots now |
+| `register` | async | a declaration (§3.1) | `{instance, source}`: the id its owner reads and changes the source by |
+| `read` | async | `{source: id, scope: Scope}` | the stored document, with defaults |
+| `change` | async | `{source: id, scope: Scope}` and a change callback | the stored document after the change |
+| `read_user` | async | `{source, scope: Scope}` | `Snapshot`: the document and its revision |
+| `replace_user` | async | `{source, scope: Scope, expectedRevision, document}` | `Snapshot` (the stored document) |
+| `agent_read` | async | `{source, scope: Scope}` | `{document, writeOnly}`: the document with `writeOnly` members hidden |
+| `agent_set` | async | `{source, scope: Scope, pointer, value}` | `{document, writeOnly}`, as `agent_read` answers |
+| `declared_sources` | sync | `{instance?}` (the live loader instance ID in decimal) | The JSON Schema declarations registered by that instance, each with its id, or every declaration when `instance` is absent |
+| `authorize_project` | async | `{cwd}` | the root number of this process generation; the same `cwd` answers the same number |
+| `authorized_projects` | sync | `{}` | `[{root, cwd}]`: the authorized project roots now |
 
 - `register` is a registration of the calling row, withdrawn when that row unloads. It is called
-  from the row's own `apply`; a refusal (§3.1) rejects the call rather than returning an
-  envelope, so it fails that `apply` as every owner's `register` does.
-- `update` is CAS: it fails with `conflict` unless `expectedRevision` is the current revision.
-- `update` is an owner write. It fails with `user_only_field` when the stored document and the new
-  one differ at any `userOnly` pointer (a value changed, added or removed). The comparison uses
-  the documents after defaults.
-- `projects` is what an owner reads first. Afterwards it follows `settings/projects` (§4.4).
+  from the row's own `apply`; a refusal (§3.1) fails that `apply` as every owner's `register`
+  does. The answer names the id `read` and `change` take; an id of another row is `invalid`.
+- `change` is an owner write: the callback states `current → next`, Settings fills defaults,
+  checks the schema and runs the callback again when the stored document moved, so an owner
+  never states a revision and never sees a conflict. A user-only pointer the change touches
+  fails it with `user_only`. A change its owner refuses answers `rejected`, with the owner's own
+  code in `reason`.
+- `read_user`/`replace_user` are the client draft path: a client edit carries the revision it read
+  and fails with `conflict` when the stored document moved. A client write may change user-only
+  fields.
+- `agent_read`/`agent_set` are the agent path (§1.2): `writeOnly` members are hidden and refused.
+- `authorized_projects` is what an owner reads first; `authorize_project` admits a working
+  directory and announces it once on `settings/projects` (§4.4).
 - Cancellation: the caller drops the call. A write that has already committed stays committed,
   as in S8a.
-- Errors of `read`, `update` and `projects` (§6): `unknown_source`, `invalid_scope`,
-  `invalid_document`, `user_only_field`, `conflict`, `unsynced`, `failed`, `closed`, `cancelled`.
+- Errors (§6): `unregistered`, `invalid`, `unknown_source`, `invalid_scope`,
+  `invalid_document`, `user_only`, `conflict`, `rejected`, `unsynced`, `storage`, `closed`,
+  `cancelled`.
 
 Only `register` uses the caller's identity, to withdraw the registration with the calling row.
 Ownership comes from the registering row: each source has one owner, and only that package is
@@ -381,7 +394,7 @@ impl SettingsService {
   refused. It holds two booleans, `sandbox` and `network`, both defaulting to `false`, and its
   revisions are the ordinary CAS ones. The TUI's `Process isolation` control and any local management client use
   `settings.read`/`settings.update`; the owner's reader reaches the document through the
-  `ExecutionSettingsHost` port, which is an in-process read contract and not a management method
+  `executionSettings` read, which is an in-process read contract and not a management method
   ([ADR 011](../../adr/011-execution-settings.md) D1). The visible choices map to these existing
   booleans as defined by [process isolation](../host-platform-isolation.md#process-isolation);
   Permission presets and tool lists do not write this source.

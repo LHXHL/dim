@@ -229,7 +229,8 @@ async fn compare(
 ) {
     let expected = expected(history, taken, task_id);
     let result = session
-        .service::<Wait>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<Wait>())
         .unwrap()
         .wait(
             task_id.map(str::to_owned),

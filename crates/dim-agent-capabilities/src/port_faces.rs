@@ -1,12 +1,7 @@
 //! Data encoding at the process host-port boundary and cancellation of
 //! typed owner reads. Native calls do not pass through the dispatcher.
-use rutis::host::Key;
-use rutis_bridge::session::{
-    Error as BridgeError, HostDispatch, Reply, Value as BridgeValue, host_key,
-};
-use serde::Serialize;
+use rutis_bridge::session::{Error as BridgeError, Value as BridgeValue};
 use serde::de::DeserializeOwned;
-use std::future::Future;
 use tokio_util::sync::CancellationToken;
 
 /// The request of an operation that takes none: the documented `{}`.
@@ -44,36 +39,6 @@ pub(crate) fn request<T: DeserializeOwned>(
     serde_json::from_value(request).map_err(|error| invalid(port, error))
 }
 
-/// Encodes a typed operation's reply for a caller across the bridge.
-/// Abandoning the wait drops the operation and its cancellation guard.
-pub(crate) fn serving<T, E>(
-    port: &'static str,
-    call: impl Future<Output = Result<T, E>> + Send + 'static,
-) -> Reply
-where
-    T: Serialize + Send + 'static,
-    E: Serialize + std::fmt::Display + Send + 'static,
-{
-    Ok(BridgeValue::cancellable_future(async move {
-        match call.await {
-            Ok(reply) => rutis_bridge::session::arg(&reply),
-            Err(error) => Err(failure(port, error)),
-        }
-    }))
-}
-
-/// One owner's error as its caller reads it: its serde `code`, and its text.
-pub(crate) fn failure<E: Serialize + std::fmt::Display>(
-    port: &'static str,
-    error: E,
-) -> BridgeError {
-    let code = serde_json::to_value(&error)
-        .ok()
-        .and_then(|value| value.get("code")?.as_str().map(str::to_owned))
-        .unwrap_or_else(|| "failed".into());
-    rutis_bridge::exports::failure(port, &code, error.to_string(), None)
-}
-
 /// A caller's argument the port refuses: `invalid_request`.
 pub(crate) fn invalid(port: &str, message: impl std::fmt::Display) -> BridgeError {
     rutis_bridge::exports::failure(port, "invalid_request", format!("{port}: {message}"), None)
@@ -100,12 +65,6 @@ pub(crate) async fn read<T, E, F: Future<Output = Result<T, E>>>(
         result = read(child) => result,
         _ = cancel.cancelled() => Err(cancelled()),
     }
-}
-
-/// The key a port type's face is served at: its name in camelCase, as a
-/// marked service is named.
-pub(crate) fn face_key<T: ?Sized>() -> Key<dyn HostDispatch> {
-    host_key(&dim_agent_runtime::names::name_of::<T>())
 }
 
 #[cfg(test)]

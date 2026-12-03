@@ -161,7 +161,8 @@ async fn turns(session: &dim_agent_runtime::Session, turns: usize, chars: usize)
 async fn compact_now(session: &dim_agent_runtime::Session) -> (u64, Vec<Arc<AgentEvent>>) {
     let command = dim_agent_capabilities::agent_loop::compact(
         &session
-            .service::<dim_agent_capabilities::agent_loop::AgentLoop>("main")
+            .line("main")
+            .and_then(|owner| owner.service::<dim_agent_capabilities::agent_loop::AgentLoop>())
             .unwrap(),
     )
     .unwrap();

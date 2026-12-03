@@ -28,7 +28,10 @@ async fn legacy_session(database: &Path) -> String {
         .await
         .unwrap();
     let id = session.id().to_owned();
-    let prompt = session.service::<Prompt>("main").unwrap();
+    let prompt = session
+        .line("main")
+        .and_then(|owner| owner.service::<Prompt>())
+        .unwrap();
     let scope = PromptScope::Branch {
         timeline: "main".into(),
     };
@@ -95,7 +98,8 @@ async fn resume(
     .await;
     let snapshot = match result {
         Ok(session) => session
-            .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>("main")
+            .line("main")
+            .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())
             .unwrap(),
         Err(error) => {
             let _ = agent.close().await;

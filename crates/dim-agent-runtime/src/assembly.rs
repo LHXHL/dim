@@ -1134,6 +1134,9 @@ pub(crate) struct SessionAssembly {
     pub unloading: CancellationToken,
     pub closing: CancellationToken,
     pub lifecycle: SessionLifecycle,
+    /// The Session's own phase, faults and holds; the face over it is
+    /// [`crate::SessionScope`].
+    pub activity: crate::config::SessionActivity,
     pub loaded: Mutex<Option<Arc<Loaded<SessionScopeId>>>>,
     /// The parts the Session's mounters mounted when it opened, until its
     /// creation ends.
@@ -1239,9 +1242,11 @@ impl DynPlugin for SessionScopePlugin {
                 scope.key::<dyn TimelineStore>(),
                 owner.assembly.store.clone(),
             )?;
-            ctx.provide_at::<dyn rutis_bridge::session::HostDispatch>(
-                rutis_bridge::session::host_key("timelineStore").instance(scope.instance),
-                owner.assembly.store.clone(),
+            ctx.provide_at(
+                scope.key::<crate::TimelineStoreFace>(),
+                Arc::new(crate::TimelineStoreFace::new(
+                    (*owner.assembly.store).clone(),
+                )),
             )?;
             for provide in &owner.assembly.values {
                 provide(ctx, &scope)?;
@@ -1372,6 +1377,7 @@ struct LoadedBranch {
     scope: Loaded<BranchScope>,
     timeline: Timeline,
     dispatcher: Dispatcher,
+    progress: crate::core::DispatchProgress,
     lifecycle: BranchLifecycle,
     opening: BranchOpening,
 }
@@ -1403,9 +1409,10 @@ impl DynPlugin for BranchScopePlugin {
                 ancestors,
                 session.assembly.store.clone(),
                 owner.sequence,
-                session.lifecycle.faults.clone(),
+                session.activity.faults().clone(),
             );
-            let dispatcher = Dispatcher::new(scope.instance, owner.sequence, timeline.clone());
+            let progress = crate::core::DispatchProgress::new(owner.sequence);
+            let dispatcher = Dispatcher::new(progress.clone(), scope.instance, timeline.clone());
             ctx.provide_at(scope.key::<Timeline>(), Arc::new(timeline.clone()))?;
             ctx.provide_at(scope.key::<Dispatcher>(), Arc::new(dispatcher.clone()))?;
             let ended = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -1424,6 +1431,7 @@ impl DynPlugin for BranchScopePlugin {
                 },
                 timeline,
                 dispatcher,
+                progress,
                 lifecycle,
                 opening,
             }));
@@ -1557,10 +1565,11 @@ impl TimelineFactory {
                     scope,
                     branch.timeline.clone(),
                     branch.dispatcher.clone(),
+                    branch.progress.clone(),
                     branch.lifecycle.ended_handle(),
                     branch.lifecycle.clone(),
                     branch.opening.clone(),
-                    parent.lifecycle.faults.clone(),
+                    parent.activity.faults().clone(),
                     parent.assembly.catalog.clone(),
                     parent.assembly.faces.clone(),
                 );
@@ -1921,6 +1930,7 @@ pub(crate) async fn build_session(
     let startup_timeout = assembly.startup_timeout;
     let host = &placement.anchor;
     let unloading = CancellationToken::new();
+    let activity = crate::config::SessionActivity::new(closing.clone());
     let owner = Arc::new(SessionAssembly {
         assembly,
         extension: Mutex::new(extension),
@@ -1930,7 +1940,8 @@ pub(crate) async fn build_session(
         id,
         restored: matches!(initialization, SessionInitialization::Restore(_)),
         unloading: unloading.clone(),
-        lifecycle: SessionLifecycle::new(closing.clone(), unloading),
+        lifecycle: SessionLifecycle::new(activity.clone(), unloading),
+        activity,
         closing,
         loaded: Mutex::new(None),
         mounted: Arc::default(),
@@ -2021,7 +2032,7 @@ pub(crate) async fn build_session(
         // recorded fault is the more precise cause, while a storage failure
         // supersedes a non-storage one as it does among reported faults
         // (#1955).
-        let failure = match (initialize, owner.lifecycle.faults.failure()) {
+        let failure = match (initialize, owner.activity.faults().failure()) {
             (Ok(()), recorded) => recorded,
             (Err(error), Some(fault))
                 if matches!(fault, AgentError::Storage(_))

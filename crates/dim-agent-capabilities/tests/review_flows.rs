@@ -497,7 +497,8 @@ async fn both_calls_of_one_batch_ask_before_either_is_answered() {
         .await
         .unwrap();
     let approval = session
-        .service::<dim_agent_capabilities::approval::Approval>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::approval::Approval>())
         .unwrap();
     // Both questions are pending at the same time: admission of the whole
     // batch runs before any call's step does.
@@ -552,7 +553,8 @@ async fn an_approved_concurrent_call_runs_while_its_sibling_still_waits() {
         .await
         .unwrap();
     let approval = session
-        .service::<dim_agent_capabilities::approval::Approval>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::approval::Approval>())
         .unwrap();
     // Answer only the later call, then require the earlier one to be pending
     // and the later one to have run.
@@ -717,7 +719,8 @@ async fn a_denied_step_settles_first_without_starting_the_steps_after_it() {
     // runs, because `x0` yields before returning, so a prefix rule that counts
     // any settled step lets `x1` start early.
     let approval = session
-        .service::<dim_agent_capabilities::approval::Approval>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::approval::Approval>())
         .unwrap();
     let denied = soon(async {
         loop {

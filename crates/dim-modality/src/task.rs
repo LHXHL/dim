@@ -7,8 +7,11 @@
 //! takes the file's lock and compares `revision`; the first terminal write
 //! wins and a later outcome is discarded.
 use crate::adapter::AdapterProgress;
+use dim_agent_capabilities::file_storage::Bytes;
 use dim_agent_types::ModelId;
-use dim_app_server::plugin_files::{FileScope, PluginFileError};
+use dim_app_server::plugin_files::{
+    NameRequest, PluginFileError, PluginFiles, WithLock, WithLockChange,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -220,17 +223,43 @@ fn parse(text: &str) -> Result<TaskRecord, serde_json::Error> {
 
 /// Reads a task record, or `None` when it does not exist. The file's lock is
 /// taken and the bytes are left unchanged.
-pub async fn load(files: &FileScope, task_id: &str) -> Result<Option<TaskRecord>, StoreError> {
-    let parsed = files
-        .with_lock(&record_name(task_id), |text| {
-            (None, text.map(parse).transpose())
-        })
+pub async fn load(files: &PluginFiles, task_id: &str) -> Result<Option<TaskRecord>, StoreError> {
+    let value = files
+        .with_lock(
+            WithLock {
+                name: record_name(task_id),
+            },
+            |text| {
+                Box::pin(async move {
+                    let record = match text.as_deref().map(parse).transpose() {
+                        Ok(record) => record,
+                        Err(error) => {
+                            return Err(PluginFileError::Rejected {
+                                reason: "modality".into(),
+                                message: error.to_string(),
+                            });
+                        }
+                    };
+                    Ok(Some(WithLockChange {
+                        text: None,
+                        value: record
+                            .map(|record| serde_json::to_value(record).unwrap_or_default())
+                            .unwrap_or_default(),
+                    }))
+                })
+            },
+        )
         .await?;
-    parsed.map_err(|error| StoreError::Invalid(error.to_string()))
+    match value {
+        Value::Null => Ok(None),
+        value => serde_json::from_value(value)
+            .map(Some)
+            .map_err(|error| StoreError::Invalid(error.to_string())),
+    }
 }
 
 /// Writes the first revision of a new record. The file must not exist yet.
-pub async fn create(files: &FileScope, record: TaskRecord) -> Result<TaskRecord, StoreError> {
+pub async fn create(files: &PluginFiles, record: TaskRecord) -> Result<TaskRecord, StoreError> {
     match write(files, record, Expect::Revision(0)).await? {
         Write::Written(record) => Ok(record),
         Write::Discarded(_) => Err(StoreError::Invalid("task id already exists".into())),
@@ -240,63 +269,120 @@ pub async fn create(files: &FileScope, record: TaskRecord) -> Result<TaskRecord,
 /// Writes `record` under the file's lock when `expect` accepts the current
 /// record; `record.revision` becomes one more than the current revision.
 pub async fn write(
-    files: &FileScope,
-    mut record: TaskRecord,
+    files: &PluginFiles,
+    record: TaskRecord,
     expect: Expect,
 ) -> Result<Write, StoreError> {
     let name = record_name(&record.task_id);
-    let outcome = files
-        .with_lock(&name, move |text| {
-            let current = match text {
-                Some(text) => match parse(text) {
-                    Ok(current) => Some(current),
-                    Err(error) => return (None, Err(error)),
-                },
-                None => None,
-            };
-            let (expected, accepted) = match expect {
-                Expect::Revision(expected) => {
-                    let accepted = match &current {
-                        Some(current) => current.revision == expected,
-                        None => expected == 0,
+    let record = Arc::new(Mutex::new(Some(record)));
+    let value = files
+        .with_lock(
+            WithLock { name },
+            move |text| {
+                let mut record = record
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("one task record write");
+                Box::pin(async move {
+                    let current = match text.as_deref() {
+                        Some(text) => match parse(text) {
+                            Ok(current) => Some(current),
+                            Err(error) => {
+                                return Err(PluginFileError::Rejected {
+                                    reason: "modality".into(),
+                                    message: error.to_string(),
+                                });
+                            }
+                        },
+                        None => None,
                     };
-                    (expected, accepted)
-                }
-                Expect::Queued(expected) => {
-                    let accepted = current.as_ref().is_some_and(|current| {
-                        current.revision == expected && current.state == TaskState::Queued
-                    });
-                    (expected, accepted)
-                }
-                Expect::NonTerminal(expected) => {
-                    let accepted = current.as_ref().is_some_and(|current| {
-                        current.revision == expected && !current.state.is_terminal()
-                    });
-                    (expected, accepted)
-                }
-            };
-            if !accepted {
-                return (None, Ok(Write::Discarded(current)));
-            }
-            record.revision = expected + 1;
-            match serde_json::to_string(&record) {
-                Ok(text) => (Some(text), Ok(Write::Written(record))),
-                Err(error) => (None, Err(error)),
-            }
-        })
+                    let (expected, accepted) = match expect {
+                        Expect::Revision(expected) => {
+                            let accepted = match &current {
+                                Some(current) => current.revision == expected,
+                                None => expected == 0,
+                            };
+                            (expected, accepted)
+                        }
+                        Expect::Queued(expected) => {
+                            let accepted = current.as_ref().is_some_and(|current| {
+                                current.revision == expected && current.state == TaskState::Queued
+                            });
+                            (expected, accepted)
+                        }
+                        Expect::NonTerminal(expected) => {
+                            let accepted = current.as_ref().is_some_and(|current| {
+                                current.revision == expected && !current.state.is_terminal()
+                            });
+                            (expected, accepted)
+                        }
+                    };
+                    if !accepted {
+                        return Ok(Some(WithLockChange {
+                            text: None,
+                            value: serde_json::json!({
+                                "discarded": current.as_ref().map(|current| serde_json::to_value(current).unwrap_or_default()),
+                            }),
+                        }));
+                    }
+                    record.revision = expected + 1;
+                    match serde_json::to_string(&record) {
+                        Ok(text) => Ok(Some(WithLockChange {
+                            text: Some(text),
+                            value: serde_json::json!({
+                                "written": serde_json::to_value(&record).unwrap_or_default(),
+                            }),
+                        })),
+                        Err(error) => Err(PluginFileError::Rejected {
+                            reason: "modality".into(),
+                            message: error.to_string(),
+                        }),
+                    }
+                })
+            },
+        )
         .await?;
-    outcome.map_err(|error| StoreError::Invalid(error.to_string()))
+    if let Some(written) = value.get("written") {
+        return serde_json::from_value(written.clone())
+            .map(Write::Written)
+            .map_err(|error| StoreError::Invalid(error.to_string()));
+    }
+    let discarded = value.get("discarded").cloned().unwrap_or(Value::Null);
+    match discarded {
+        Value::Null => Ok(Write::Discarded(None)),
+        value => serde_json::from_value(value)
+            .map(|current| Write::Discarded(Some(current)))
+            .map_err(|error| StoreError::Invalid(error.to_string())),
+    }
 }
 
 /// Writes an inline input file of `task_id`.
 pub async fn write_input(
-    files: &FileScope,
+    files: &PluginFiles,
     task_id: &str,
     name: &str,
     bytes: Vec<u8>,
 ) -> Result<(), StoreError> {
+    write_chunks(files, input_name(task_id, name), bytes).await?;
+    Ok(())
+}
+
+/// Replaces `name` with `bytes` through the async chunk source.
+pub async fn write_chunks(
+    files: &PluginFiles,
+    name: String,
+    bytes: Vec<u8>,
+) -> Result<(), StoreError> {
+    let bytes = Arc::new(Mutex::new(Some(bytes)));
     files
-        .write_stream(&input_name(task_id, name), io::Cursor::new(bytes))
+        .write(NameRequest { name }, move || {
+            let bytes = bytes.clone();
+            Box::pin(async move {
+                let next = bytes.lock().unwrap().take();
+                Ok(next.map(Bytes::new))
+            })
+        })
         .await?;
     Ok(())
 }
@@ -312,6 +398,12 @@ struct DigestState {
     bytes: u64,
 }
 impl Digest {
+    /// Counts and hashes `bytes`.
+    pub fn update(&self, bytes: &[u8]) {
+        let mut state = self.state.lock().unwrap();
+        state.hasher.update(bytes);
+        state.bytes += bytes.len() as u64;
+    }
     /// The bytes read so far.
     pub fn bytes(&self) -> u64 {
         self.state.lock().unwrap().bytes
@@ -358,33 +450,141 @@ pub fn sha256(bytes: &[u8]) -> String {
 /// Streams `source` into the result file `name` of `task_id`, returning the
 /// bytes written and their SHA-256.
 pub async fn write_result(
-    files: &FileScope,
+    files: &PluginFiles,
     task_id: &str,
     name: &str,
     source: impl Read + Send + 'static,
 ) -> Result<(u64, String), StoreError> {
     let digest = Digest::default();
+    let source = Arc::new(Mutex::new(source));
+    let counted = digest.clone();
     files
-        .write_stream(&result_name(task_id, name), digest.reader(source))
+        .write(
+            NameRequest {
+                name: result_name(task_id, name),
+            },
+            move || {
+                let source = source.clone();
+                let digest = counted.clone();
+                Box::pin(async move {
+                    let mut buffer = vec![0; 64 * 1024];
+                    let count = source
+                        .lock()
+                        .unwrap()
+                        .read(&mut buffer)
+                        .map_err(|error| PluginFileError::Io(error.to_string()))?;
+                    if count == 0 {
+                        return Ok(None);
+                    }
+                    digest.update(&buffer[..count]);
+                    Ok(Some(Bytes::new(&buffer[..count])))
+                })
+            },
+        )
+        .await?;
+    Ok((digest.bytes(), digest.sha256()))
+}
+
+/// Copies the result file `source_name` to `result_name` page by page,
+/// answering the byte count and digest. `cap` refuses a source over the
+/// limit before any byte is written.
+pub async fn write_result_from(
+    files: &Arc<PluginFiles>,
+    task_id: &str,
+    name: &str,
+    source_name: &str,
+    cap: Option<u64>,
+) -> Result<(u64, String), StoreError> {
+    let first = files
+        .read(dim_app_server::plugin_files::Read {
+            name: source_name.to_owned(),
+            offset: 0,
+            length: dim_app_server::plugin_files::PAGE_BYTES,
+        })
+        .await?;
+    let Some(_) = first.data else {
+        return Err(StoreError::Invalid("the result source is missing".into()));
+    };
+    if cap.is_some_and(|cap| first.size > cap) {
+        return Err(StoreError::Invalid(
+            "the result source exceeds its size limit".into(),
+        ));
+    }
+    let digest = Digest::default();
+    let counted = digest.clone();
+    let files_ref = files.clone();
+    let source_name = source_name.to_owned();
+    let offset = Arc::new(Mutex::new(0u64));
+    let page = offset.clone();
+    files
+        .write(
+            NameRequest {
+                name: result_name(task_id, name),
+            },
+            move || {
+                let source_name = source_name.clone();
+                let page = page.clone();
+                let digest = counted.clone();
+                let files_ref = files_ref.clone();
+                Box::pin(async move {
+                    let at = *page.lock().unwrap();
+                    let reply = files_ref
+                        .read(dim_app_server::plugin_files::Read {
+                            name: source_name.clone(),
+                            offset: at,
+                            length: dim_app_server::plugin_files::PAGE_BYTES,
+                        })
+                        .await?;
+                    let Some(data) = reply.data else {
+                        return Ok(None);
+                    };
+                    let bytes = data
+                        .decode()
+                        .map_err(|error| PluginFileError::Io(error.to_string()))?;
+                    if bytes.is_empty() {
+                        return Ok(None);
+                    }
+                    *page.lock().unwrap() = at + bytes.len() as u64;
+                    digest.update(&bytes);
+                    Ok(Some(Bytes::new(&bytes)))
+                })
+            },
+        )
         .await?;
     Ok((digest.bytes(), digest.sha256()))
 }
 
 /// Removes one result file of `task_id`, if it exists.
-pub async fn remove_result(files: &FileScope, task_id: &str, name: &str) -> Result<(), StoreError> {
-    files.remove(&result_name(task_id, name)).await?;
+pub async fn remove_result(
+    files: &PluginFiles,
+    task_id: &str,
+    name: &str,
+) -> Result<(), StoreError> {
+    files
+        .remove(NameRequest {
+            name: result_name(task_id, name),
+        })
+        .await?;
     Ok(())
 }
 
 /// Removes the task's work directory, if it exists.
-pub async fn remove_work(files: &FileScope, task_id: &str) -> Result<(), StoreError> {
-    files.remove(&work_name(task_id)).await?;
+pub async fn remove_work(files: &PluginFiles, task_id: &str) -> Result<(), StoreError> {
+    files
+        .remove(NameRequest {
+            name: work_name(task_id),
+        })
+        .await?;
     Ok(())
 }
 
 /// Removes the whole task directory with its inputs and results.
-pub async fn remove_task(files: &FileScope, task_id: &str) -> Result<(), StoreError> {
-    files.remove(&task_dir(task_id)).await?;
+pub async fn remove_task(files: &PluginFiles, task_id: &str) -> Result<(), StoreError> {
+    files
+        .remove(NameRequest {
+            name: task_dir(task_id),
+        })
+        .await?;
     Ok(())
 }
 

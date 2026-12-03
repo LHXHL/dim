@@ -88,7 +88,8 @@ async fn assert_line_state(
 ) {
     let session = agent.get_session(session).unwrap();
     let line = session
-        .service::<dim_agent_capabilities::timeline_tree::BranchLine>(branch)
+        .line(branch)
+        .and_then(|owner| owner.service::<dim_agent_capabilities::timeline_tree::BranchLine>())
         .unwrap();
     let view = line.view().await.unwrap();
     let state: serde_json::Value =

@@ -7,9 +7,8 @@ use dim_agent_capabilities::{
     host_platform::{HostFacts, HostPlatform, ShellStatus, testing},
     model_provider::ModelProviderPlugin,
     permission::{
-        AdmissionDecision, AdviseTool, CommandRules, Decision, NoCommandRules, Permission,
-        PermissionState, PermissionUpdateError, ReadCommandRules, ToolAdviceReply,
-        ToolAdviceRequest,
+        AdmissionDecision, AdviseTool, Decision, NoCommandRules, Permission, PermissionState,
+        PermissionUpdateError, ReadCommandRules, ToolAdviceReply, ToolAdviceRequest,
     },
     prompt::InitialPromptConfiguration,
     session_grants::{ReadSessionGrants, SessionGrantsHost},
@@ -133,7 +132,7 @@ impl TestFiles {
         self.fails.store(fails, Ordering::SeqCst);
     }
 }
-impl SessionFilesService for TestFiles {
+impl SessionFileHost for TestFiles {
     fn put(
         &self,
         _: String,
@@ -312,7 +311,7 @@ async fn ruled_agent(tools: Arc<RiskTools>, rules: Arc<dyn ReadCommandRules>) ->
         )))
         .session_data_value(Arc::new(PromptHost(Arc::new(EmptyPromptHost))))
         .session_value(Arc::new(InitialPromptConfiguration::fixed(None)))
-        .session_data_value(Arc::new(CommandRules(rules)));
+        .session_value(rules.clone() as Arc<dyn ReadCommandRules>);
     defaults::install_with_prompt_capability(&mut builder, ModelProviderPlugin::new);
     defaults::mock_model_hosts(&mut builder);
     defaults::tool_host(&mut builder, tools);
@@ -351,9 +350,9 @@ async fn granted_agent_with(
         )))
         .session_data_value(Arc::new(PromptHost(Arc::new(EmptyPromptHost))))
         .session_value(Arc::new(InitialPromptConfiguration::fixed(None)))
-        .session_data_value(Arc::new(CommandRules(Arc::new(NoCommandRules))))
+        .session_value(Arc::new(NoCommandRules) as Arc<dyn ReadCommandRules>)
         .session_value(Arc::new(SessionGrantsHost(grants)))
-        .process_value(Arc::new(SessionFiles(files)))
+        .process_value(Arc::new(SessionFilesHost::new(files)))
         .process_value(Arc::new(platform));
     if let Some(associations) = associations {
         builder.process_value(Arc::new(associations));
@@ -542,7 +541,10 @@ async fn a_composition_without_facts_builds_and_asks() {
         )
         .await
         .unwrap();
-    let permission = session.service::<Permission>("main").unwrap();
+    let permission = session
+        .line("main")
+        .and_then(|owner| owner.service::<Permission>())
+        .unwrap();
     assert_eq!(
         write_verdict(&permission, &work.join("inside.txt")).await,
         "allow"
@@ -602,7 +604,10 @@ async fn file_write_facts_decide_each_path_by_preset() {
                 .create_session(config_in(&work, preset(policy)), Default::default())
                 .await
                 .unwrap();
-            let permission = session.service::<Permission>("main").unwrap();
+            let permission = session
+                .line("main")
+                .and_then(|owner| owner.service::<Permission>())
+                .unwrap();
             for (path, expected) in [&inside, &outside, &owned, &system]
                 .into_iter()
                 .zip(expected)
@@ -626,7 +631,10 @@ async fn file_write_facts_decide_each_path_by_preset() {
             )
             .await
             .unwrap();
-        let permission = session.service::<Permission>("main").unwrap();
+        let permission = session
+            .line("main")
+            .and_then(|owner| owner.service::<Permission>())
+            .unwrap();
         assert_eq!(
             write_verdict(&permission, Path::new("inside.txt")).await,
             "allow"
@@ -655,7 +663,10 @@ async fn file_write_facts_decide_each_path_by_preset() {
             )
             .await
             .unwrap();
-        let permission = session.service::<Permission>("main").unwrap();
+        let permission = session
+            .line("main")
+            .and_then(|owner| owner.service::<Permission>())
+            .unwrap();
         assert_eq!(write_verdict(&permission, &inside).await, "allow");
         assert_eq!(write_verdict(&permission, &owned).await, "deny");
         assert_eq!(write_verdict(&permission, &system).await, "deny");
@@ -670,7 +681,10 @@ async fn file_write_facts_decide_each_path_by_preset() {
             )
             .await
             .unwrap();
-        let permission = session.service::<Permission>("main").unwrap();
+        let permission = session
+            .line("main")
+            .and_then(|owner| owner.service::<Permission>())
+            .unwrap();
         for path in [&inside, &outside] {
             assert_eq!(write_verdict(&permission, path).await, "deny");
         }
@@ -732,7 +746,10 @@ async fn file_read_facts_decide_each_path_by_preset() {
                 .create_session(config_in(&work, preset(policy)), Default::default())
                 .await
                 .unwrap();
-            let permission = session.service::<Permission>("main").unwrap();
+            let permission = session
+                .line("main")
+                .and_then(|owner| owner.service::<Permission>())
+                .unwrap();
             let ask = root.join("ask.txt");
             for (path, expected) in [&inside, &outside, &owned, &system, &read_granted, &ask]
                 .into_iter()
@@ -748,7 +765,10 @@ async fn file_read_facts_decide_each_path_by_preset() {
             // A write grant also permits reads.
             assert_eq!(read_verdict(&permission, &write_granted).await, "allow");
             if policy != PermissionPreset::FullAccess {
-                let approval = session.service::<Approval>("main").unwrap();
+                let approval = session
+                    .line("main")
+                    .and_then(|owner| owner.service::<Approval>())
+                    .unwrap();
                 let input = serde_json::json!({"path": outside});
                 session
                     .submit(format!("tool:read {input}"), InputMode::Queue, "main")
@@ -783,7 +803,10 @@ async fn file_read_facts_decide_each_path_by_preset() {
             )
             .await
             .unwrap();
-        let permission = session.service::<Permission>("main").unwrap();
+        let permission = session
+            .line("main")
+            .and_then(|owner| owner.service::<Permission>())
+            .unwrap();
         assert_eq!(
             read_verdict(&permission, Path::new("file.txt")).await,
             "allow"
@@ -824,7 +847,10 @@ async fn file_read_facts_decide_each_path_by_preset() {
             )
             .await
             .unwrap();
-        let permission = session.service::<Permission>("main").unwrap();
+        let permission = session
+            .line("main")
+            .and_then(|owner| owner.service::<Permission>())
+            .unwrap();
         assert_eq!(
             read_verdict(&permission, &escape.join("outside.txt")).await,
             "ask"
@@ -850,7 +876,10 @@ async fn file_read_facts_decide_each_path_by_preset() {
             )
             .await
             .unwrap();
-        let permission = session.service::<Permission>("main").unwrap();
+        let permission = session
+            .line("main")
+            .and_then(|owner| owner.service::<Permission>())
+            .unwrap();
         assert_eq!(read_verdict(&permission, &inside).await, "allow");
         assert_eq!(read_verdict(&permission, &outside).await, "ask");
         session.close().await.unwrap();
@@ -864,7 +893,10 @@ async fn file_read_facts_decide_each_path_by_preset() {
             )
             .await
             .unwrap();
-        let permission = session.service::<Permission>("main").unwrap();
+        let permission = session
+            .line("main")
+            .and_then(|owner| owner.service::<Permission>())
+            .unwrap();
         for path in [&inside, &outside] {
             assert_eq!(read_verdict(&permission, path).await, "deny");
         }
@@ -878,7 +910,10 @@ async fn file_read_facts_decide_each_path_by_preset() {
             )
             .await
             .unwrap();
-        let permission = session.service::<Permission>("main").unwrap();
+        let permission = session
+            .line("main")
+            .and_then(|owner| owner.service::<Permission>())
+            .unwrap();
         assert_eq!(read_verdict(&permission, &outside).await, "deny");
         session.close().await.unwrap();
 
@@ -908,7 +943,10 @@ async fn a_session_grant_matches_only_the_canonical_target_and_mode() {
             )
             .await
             .unwrap();
-        let permission = session.service::<Permission>("main").unwrap();
+        let permission = session
+            .line("main")
+            .and_then(|owner| owner.service::<Permission>())
+            .unwrap();
         let target = granted.join("new.txt");
 
         assert!(matches!(
@@ -1026,7 +1064,10 @@ async fn presets_decide_by_risk_and_denied_calls_do_not_run() {
                 .create_session(config(preset(policy)), Default::default())
                 .await
                 .unwrap();
-            let permission = session.service::<Permission>("main").unwrap();
+            let permission = session
+                .line("main")
+                .and_then(|owner| owner.service::<Permission>())
+                .unwrap();
             for ((name, risk), expected) in TOOLS.iter().zip(verdicts) {
                 assert_eq!(
                     verdict(&permission, name, *risk).await,
@@ -1105,7 +1146,10 @@ async fn tool_lists_override_presets_and_disallowed_wins() {
             .create_session(config(policy), Default::default())
             .await
             .unwrap();
-        let permission = session.service::<Permission>("main").unwrap();
+        let permission = session
+            .line("main")
+            .and_then(|owner| owner.service::<Permission>())
+            .unwrap();
         assert_eq!(verdict(&permission, &name, risk).await, expected);
         session.close().await.unwrap();
     }
@@ -1121,7 +1165,7 @@ async fn updates_are_versioned_per_branch_take_effect_when_dispatched_and_surviv
             .create_session(config(serde_json::from_value(serde_json::json!({"preset":"full-access","fileAccess":"read-only","toolApproval":"ask","allowedTools":[],"disallowedTools":[]})).unwrap()), Default::default())
             .await
             .unwrap();
-        let permission = session.service::<Permission>("main").unwrap();
+        let permission = session.line("main").and_then(|owner| owner.service::<Permission>()).unwrap();
         let changes = async |session: &Session, branch: &str| {
             branch_events(session, branch, ..)
                 .await
@@ -1142,7 +1186,7 @@ async fn updates_are_versioned_per_branch_take_effect_when_dispatched_and_surviv
             .unwrap();
         assert!(version > 0);
         assert_eq!(
-            session.get::<PermissionState>("main").unwrap().unwrap(),
+            session.line("main").map(|owner| owner.get::<PermissionState>()).unwrap().unwrap(),
             PermissionState {
                 version,
                 policy: preset(PermissionPreset::ReadOnly)
@@ -1173,7 +1217,7 @@ async fn updates_are_versioned_per_branch_take_effect_when_dispatched_and_surviv
         };
         assert_eq!(lost, Err(PermissionUpdateError::Conflict { current: won }));
         assert_eq!(changes(&session, "main").await, 2);
-        let current = session.get::<PermissionState>("main").unwrap().unwrap();
+        let current = session.line("main").map(|owner| owner.get::<PermissionState>()).unwrap().unwrap();
         assert_eq!(current.version, won);
 
         let tail = session.sequence("main").unwrap();
@@ -1190,7 +1234,7 @@ async fn updates_are_versioned_per_branch_take_effect_when_dispatched_and_surviv
             )
             .await
             .unwrap();
-        let inherited = session.get::<PermissionState>(&child).unwrap().unwrap();
+        let inherited = session.line(&child).map(|owner| owner.get::<PermissionState>()).unwrap().unwrap();
         assert_eq!(
             inherited,
             PermissionState {
@@ -1198,13 +1242,13 @@ async fn updates_are_versioned_per_branch_take_effect_when_dispatched_and_surviv
                 policy: current.policy.clone()
             }
         );
-        let child_permission = session.service::<Permission>(&child).unwrap();
+        let child_permission = session.line(&child).and_then(|owner| owner.service::<Permission>()).unwrap();
         child_permission
             .update(0, preset(PermissionPreset::ReadOnly))
             .await
             .unwrap();
         assert_eq!(
-            session.get::<PermissionState>("main").unwrap().unwrap(),
+            session.line("main").map(|owner| owner.get::<PermissionState>()).unwrap().unwrap(),
             current
         );
 
@@ -1213,7 +1257,7 @@ async fn updates_are_versioned_per_branch_take_effect_when_dispatched_and_surviv
         drop(session);
         let restored = agent.restore_session(id, Default::default()).await.unwrap();
         assert_eq!(
-            restored.get::<PermissionState>("main").unwrap().unwrap(),
+            restored.line("main").map(|owner| owner.get::<PermissionState>()).unwrap().unwrap(),
             current
         );
         restored.close().await.unwrap();
@@ -1249,7 +1293,10 @@ async fn full_access_releases_all_waiting_calls_without_user_responses() {
             )
             .await
             .unwrap();
-        let child_approval = session.service::<Approval>(&child).unwrap();
+        let child_approval = session
+            .line(&child)
+            .and_then(|owner| owner.service::<Approval>())
+            .unwrap();
         let child_request = loop {
             if let Some(request) = child_approval.pending().pop() {
                 break request.approval_id;
@@ -1258,7 +1305,10 @@ async fn full_access_releases_all_waiting_calls_without_user_responses() {
         };
         submit_exec(&session, "echo model call").await;
         let model_request = approval_request(&session, "echo model call").await;
-        let approval = session.service::<Approval>("main").unwrap();
+        let approval = session
+            .line("main")
+            .and_then(|owner| owner.service::<Approval>())
+            .unwrap();
         let mut waiting = Vec::new();
         let mut requests = vec![model_request];
         let cancelled = CancellationToken::new();
@@ -1291,7 +1341,8 @@ async fn full_access_releases_all_waiting_calls_without_user_responses() {
         )]));
         cancelled.cancel();
         session
-            .service::<Permission>("main")
+            .line("main")
+            .and_then(|owner| owner.service::<Permission>())
             .unwrap()
             .update(0, preset(PermissionPreset::FullAccess))
             .await
@@ -1376,7 +1427,10 @@ async fn a_policy_denial_settles_a_waiting_call_without_a_user_response() {
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         };
-        let permission = session.service::<Permission>("main").unwrap();
+        let permission = session
+            .line("main")
+            .and_then(|owner| owner.service::<Permission>())
+            .unwrap();
         permission
             .update(
                 0,
@@ -1388,7 +1442,10 @@ async fn a_policy_denial_settles_a_waiting_call_without_a_user_response() {
             )
             .await
             .unwrap();
-        let approval = session.service::<Approval>("main").unwrap();
+        let approval = session
+            .line("main")
+            .and_then(|owner| owner.service::<Approval>())
+            .unwrap();
         session.idle("main").await.unwrap();
         assert_eq!(
             approval
@@ -1446,16 +1503,21 @@ impl rutis::host::DynPlugin for RespondOnStop {
         Box::pin(async move {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let approval = ctx.require_at(&self.approval)?;
-            dispatcher.subscribe(ctx, "RespondOnStop", &["stop/interrupt"], move |_| {
-                let mut pending = Vec::new();
-                approval.replay(|request| pending.push(request.approval_id.clone()));
-                for id in pending {
-                    let _ = approval
-                        .respond(&id, ApprovalDecision::Allow)
-                        .now_or_never();
-                }
-                Box::pin(async { Ok(()) })
-            })?;
+            dispatcher.listen(
+                ctx,
+                "RespondOnStop".to_owned(),
+                vec!["stop/interrupt".to_owned()],
+                Arc::new(move |_| {
+                    let mut pending = Vec::new();
+                    approval.replay(|request| pending.push(request.approval_id.clone()));
+                    for id in pending {
+                        let _ = approval
+                            .respond(&id, ApprovalDecision::Allow)
+                            .now_or_never();
+                    }
+                    Box::pin(async { Ok(()) })
+                }),
+            )?;
             Ok(rutis::host::Effect::Done)
         })
     }
@@ -1489,7 +1551,10 @@ async fn a_response_that_finds_its_batch_stopped_ends_as_an_interrupt() {
             .submit("tool:exec {}".into(), InputMode::Queue, "main")
             .await
             .unwrap();
-        let approval = session.service::<Approval>("main").unwrap();
+        let approval = session
+            .line("main")
+            .and_then(|owner| owner.service::<Approval>())
+            .unwrap();
         loop {
             let mut pending = false;
             approval.replay(|_| pending = true);
@@ -1545,7 +1610,10 @@ async fn allow_rules_answer_approval_only_for_simple_commands_within_the_preset(
             .unwrap();
         assert_eq!(text(&exec(&session, "cargo test -p x").await), "exec ran");
         assert_eq!(approval_requests(&session).await, 0);
-        let approval = session.service::<Approval>("main").unwrap();
+        let approval = session
+            .line("main")
+            .and_then(|owner| owner.service::<Approval>())
+            .unwrap();
         for command in ["cargo test; rm x", "cargo test > out", "cargo testx"] {
             submit_exec(&session, command).await;
             let id = approval_request(&session, command).await;
@@ -1583,7 +1651,8 @@ async fn allow_rules_answer_approval_only_for_simple_commands_within_the_preset(
             submit_exec(&session, "cargo test; rm x").await;
             let id = approval_request(&session, "cargo test; rm x").await;
             session
-                .service::<Approval>("main")
+                .line("main")
+                .and_then(|owner| owner.service::<Approval>())
                 .unwrap()
                 .respond(&id, ApprovalDecision::Deny)
                 .await
@@ -1675,7 +1744,10 @@ async fn a_deny_rule_written_while_approval_is_pending_cancels_the_allowed_call(
             CommandMatch::Exact,
             CommandRuleDecision::Deny,
         )]));
-        let approval = session.service::<Approval>("main").unwrap();
+        let approval = session
+            .line("main")
+            .and_then(|owner| owner.service::<Approval>())
+            .unwrap();
         approval
             .respond(&id, ApprovalDecision::Allow)
             .await
@@ -1765,7 +1837,10 @@ async fn a_policy_tightened_during_the_rules_read_decides_the_call() {
         rules.hold.store(true, Ordering::SeqCst);
         submit_exec(&session, "ls").await;
         rules.entered.notified().await;
-        let permission = session.service::<Permission>("main").unwrap();
+        let permission = session
+            .line("main")
+            .and_then(|owner| owner.service::<Permission>())
+            .unwrap();
         permission
             .update(0, preset(PermissionPreset::ReadOnly))
             .await
@@ -1790,8 +1865,14 @@ async fn a_policy_tightened_during_the_rules_read_decides_the_call() {
             submit_exec(&session, "ls").await;
             let id = approval_request(&session, "ls").await;
             rules.hold.store(true, Ordering::SeqCst);
-            let approval = session.service::<Approval>("main").unwrap();
-            let permission = session.service::<Permission>("main").unwrap();
+            let approval = session
+                .line("main")
+                .and_then(|owner| owner.service::<Approval>())
+                .unwrap();
+            let permission = session
+                .line("main")
+                .and_then(|owner| owner.service::<Permission>())
+                .unwrap();
             let version = if manual {
                 approval
                     .respond(&id, ApprovalDecision::Allow)
@@ -1991,7 +2072,7 @@ async fn advised_agent(
         )))
         .session_data_value(Arc::new(PromptHost(Arc::new(EmptyPromptHost))))
         .session_value(Arc::new(InitialPromptConfiguration::fixed(None)))
-        .session_data_value(Arc::new(CommandRules(rules)));
+        .session_value(rules.clone() as Arc<dyn ReadCommandRules>);
     defaults::install_with_prompt_capability(&mut builder, ModelProviderPlugin::new);
     defaults::mock_model_hosts(&mut builder);
     defaults::tool_host(&mut builder, tools);
@@ -2127,7 +2208,10 @@ async fn advisors_are_asked_in_name_order_and_an_ask_refines_an_allow() {
         )
         .await
         .unwrap();
-    let approval = session.service::<Approval>("main").unwrap();
+    let approval = session
+        .line("main")
+        .and_then(|owner| owner.service::<Approval>())
+        .unwrap();
     let admitted = tokio::spawn({
         let approval = approval.clone();
         async move {
@@ -2200,7 +2284,10 @@ async fn full_access_keeps_advisor_questions_without_repeating_advice() {
         )
         .await
         .unwrap();
-    let approval = session.service::<Approval>("main").unwrap();
+    let approval = session
+        .line("main")
+        .and_then(|owner| owner.service::<Approval>())
+        .unwrap();
     let mut admitted = tokio::spawn({
         let approval = approval.clone();
         async move {
@@ -2215,7 +2302,8 @@ async fn full_access_keeps_advisor_questions_without_repeating_advice() {
     });
     let request = asked_approval(&session, "ls").await;
     session
-        .service::<Permission>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<Permission>())
         .unwrap()
         .update(0, preset(PermissionPreset::FullAccess))
         .await
@@ -2252,7 +2340,10 @@ async fn a_policy_change_during_advice_does_not_leave_a_stale_question() {
         )
         .await
         .unwrap();
-    let approval = session.service::<Approval>("main").unwrap();
+    let approval = session
+        .line("main")
+        .and_then(|owner| owner.service::<Approval>())
+        .unwrap();
     let admitted = tokio::spawn({
         let approval = approval.clone();
         async move {
@@ -2267,7 +2358,8 @@ async fn a_policy_change_during_advice_does_not_leave_a_stale_question() {
     });
     entered(&handles).await;
     session
-        .service::<Permission>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<Permission>())
         .unwrap()
         .update(0, preset(PermissionPreset::FullAccess))
         .await
@@ -2304,7 +2396,10 @@ async fn an_allow_advice_admits_a_call_the_preset_would_ask_about() {
         )
         .await
         .unwrap();
-    let approval = session.service::<Approval>("main").unwrap();
+    let approval = session
+        .line("main")
+        .and_then(|owner| owner.service::<Approval>())
+        .unwrap();
     admit(
         &approval,
         exec_call("ls"),
@@ -2348,7 +2443,10 @@ async fn a_deny_advice_wins_over_an_allow_and_an_ask() {
         )
         .await
         .unwrap();
-    let approval = session.service::<Approval>("main").unwrap();
+    let approval = session
+        .line("main")
+        .and_then(|owner| owner.service::<Approval>())
+        .unwrap();
     let error = admit(
         &approval,
         exec_call("ls"),
@@ -2382,7 +2480,10 @@ async fn a_second_registration_of_the_same_name_fails() {
         )
         .await
         .unwrap();
-    let _ = session.service::<Permission>("main").unwrap();
+    let _ = session
+        .line("main")
+        .and_then(|owner| owner.service::<Permission>())
+        .unwrap();
     assert_eq!(*mounted.registered.lock().unwrap(), [true, false]);
     session.close().await.unwrap();
     agent.close().await.unwrap();
@@ -2407,7 +2508,10 @@ async fn a_registration_is_withdrawn_when_its_part_unloads() {
         )
         .await
         .unwrap();
-    let approval = session.service::<Approval>("main").unwrap();
+    let approval = session
+        .line("main")
+        .and_then(|owner| owner.service::<Approval>())
+        .unwrap();
     admit(
         &approval,
         exec_call("ls"),
@@ -2475,7 +2579,10 @@ async fn advisors_are_not_asked_when_the_policy_denies() {
             .create_session(config(policy.clone()), Default::default())
             .await
             .unwrap();
-        let approval = session.service::<Approval>("main").unwrap();
+        let approval = session
+            .line("main")
+            .and_then(|owner| owner.service::<Approval>())
+            .unwrap();
         let error = approval
             .admit(
                 exec_call("ls"),
@@ -2529,7 +2636,10 @@ async fn advisors_are_not_asked_when_a_command_rule_denies() {
         )
         .await
         .unwrap();
-    let approval = session.service::<Approval>("main").unwrap();
+    let approval = session
+        .line("main")
+        .and_then(|owner| owner.service::<Approval>())
+        .unwrap();
     let error = approval
         .admit(
             exec_call("rm -rf"),
@@ -2569,7 +2679,10 @@ async fn advisors_are_not_asked_on_the_recheck_after_an_answer() {
         )
         .await
         .unwrap();
-    let approval = session.service::<Approval>("main").unwrap();
+    let approval = session
+        .line("main")
+        .and_then(|owner| owner.service::<Approval>())
+        .unwrap();
     let admitted = tokio::spawn({
         let approval = approval.clone();
         async move {
@@ -2617,7 +2730,10 @@ async fn an_advisor_error_counts_as_none() {
         )
         .await
         .unwrap();
-    let approval = session.service::<Approval>("main").unwrap();
+    let approval = session
+        .line("main")
+        .and_then(|owner| owner.service::<Approval>())
+        .unwrap();
     admit(
         &approval,
         exec_call("ls"),
@@ -2650,7 +2766,10 @@ async fn cancelling_the_batch_fails_the_admission_and_the_advisor_sees_it() {
         )
         .await
         .unwrap();
-    let approval = session.service::<Approval>("main").unwrap();
+    let approval = session
+        .line("main")
+        .and_then(|owner| owner.service::<Approval>())
+        .unwrap();
     let cancel = CancellationToken::new();
     let admitted = tokio::spawn({
         let approval = approval.clone();
@@ -2706,7 +2825,10 @@ async fn cancelling_the_batch_drops_an_advice_that_never_answers() {
         )
         .await
         .unwrap();
-    let approval = session.service::<Approval>("main").unwrap();
+    let approval = session
+        .line("main")
+        .and_then(|owner| owner.service::<Approval>())
+        .unwrap();
     let cancel = CancellationToken::new();
     let admitted = tokio::spawn({
         let approval = approval.clone();
@@ -2752,7 +2874,10 @@ async fn an_advisor_withdrawn_while_its_advice_is_pending_counts_as_none() {
         )
         .await
         .unwrap();
-    let approval = session.service::<Approval>("main").unwrap();
+    let approval = session
+        .line("main")
+        .and_then(|owner| owner.service::<Approval>())
+        .unwrap();
     let admitted = tokio::spawn({
         let approval = approval.clone();
         async move {

@@ -123,18 +123,18 @@ S2 §8.6 把“Collaboration 成员关系”列为持有者。D2 把它收窄为
 
 ### 5.1 活动持有
 
-运行时在 `SessionLifecycle` 上增加一个通用的持有。Session 部件和分支部件都以 `Keyed<SessionLifecycle>` 取得它（R1）：
+运行时在 `sessionScope` 上增加一个通用的持有。Session 部件和分支部件都以 `Keyed<SessionScope>` 取得它（R1）：
 
 ```rust
-impl SessionLifecycle {
+impl SessionScope {
     /// None once the Session is closing or being released.
-    pub fn hold(&self) -> Option<SessionHold>;
+    pub fn hold(&self, caller: &Ctx) -> Option<u64>;
+    /// Releases a hold this row took; unload releases the rest.
+    pub async fn release(&self, caller: &Ctx, id: u64) -> Result<bool>;
 }
-/// Dropping it releases the hold.
-pub struct SessionHold { /* private */ }
 ```
 
-所有者为每一项已接纳的脱离工作取得一个持有，时机在接纳这项工作的 turn 或租约结束之前；在工作的最后一个事实提交之后释放。持有不带身份、结果或取消；任务仍归所有者，
+所有者为每一项已接纳的脱离工作取得一个持有，时机在接纳这项工作的 turn 或租约结束之前；在工作的最后一个事实提交之后释放。持有 id 属于调用行，其余由该行卸载时结算。持有不带身份、结果或取消；任务仍归所有者，
 符合生命周期 §4 的要求。只要还有持有，`unload_if_idle()` 就拒绝。持有检查与释放决定在同一步完成：决定之前取得的持有让它拒绝，决定之后请求的持有得到
 `None`，与正在关闭的 Session 一样。`Session::close()` 不理会持有，照旧结束工作。`Session::idle()`、`session.idle` 和 `timelineContext.idle` 不变：
 它们仍不包含脱离工作（S2 D10）。
@@ -365,7 +365,7 @@ Agents 为每个 Session id 保留一个准入槽（`SessionSlot`），存放该
 
 ### 11.1 R1：运行时，Session 活动持有
 
-状态：已实现。`SessionLifecycle::take_hold()` 与 `SessionHold` 在 [config.rs](../../../../crates/dim-agent-runtime/src/config.rs)，
+状态：已实现。`SessionActivity::take_hold` 与 `sessionScope` 的 `hold`/`release` 操作在 [config.rs](../../../../crates/dim-agent-runtime/src/config.rs)，
 `Session::unload_if_idle()` 按 §6.1 所示的顺序检查持有，验证在
 [session_lifecycle.rs](../../../../tests/integration/tests/session_lifecycle.rs)。R2 到 R4 之前没有所有者取得持有。
 
@@ -373,7 +373,7 @@ Agents 为每个 Session id 保留一个准入槽（`SessionSlot`），存放该
 | --- | --- |
 | 被什么挡住 | [生命周期 §5](../../../architecture/rust-agent/lifecycle.md#5-stop-与-close) 把在途脱离工作是否阻止空闲释放、以及如何识别它留待后续设计；`unload_if_idle()` 不检查它，所有者在卸载时取消工作（§2）。[事件驱动流程 §3](../../../architecture/rust-agent/event-driven-flows.md#3-后台任务停止与自动唤醒) 把在途工作识别留到出现需要时再设计；自动空闲卸载就是这个需要。D3 要求空闲释放永不取消已接纳的工作 |
 | 考虑过的现有机制 | `Session::idle` 与 Loop 空闲：按合同不包含脱离工作（S2 D10）。所有者的公开事实：ShellInput 不写，宿主读它们就是解读插件事件（第 4 条）。Agents 的租约：App Server 的类型，dim-agent-capabilities 够不到，且检查在提交锁步骤之外。`SessionLifecycle::closing()`：告诉所有者何时停止，而不是告诉运行时何时不释放 |
-| 需要的通用能力 | `SessionLifecycle::take_hold() -> Option<SessionHold>`，Session 部件和分支部件经 `Keyed<SessionLifecycle>` 取得。Session 正在关闭或正在释放时为 `None`。释放持有即丢弃它。它不带身份，也不带业务含义。只要有任何持有，`Session::unload_if_idle()` 返回 `false`；持有检查与释放决定在同一步完成（决定之前取得的持有让释放被拒绝，之后请求的得到 `None`）。因持有而拒绝时不取提交锁。`close()`、`idle()` 和门面的其他调用不变。生命周期 §4 的“没有共享的在途计数”对执行仍然成立：持有不报告任何东西，也不取消任何东西，只否决空闲释放 |
+| 需要的通用能力 | `sessionScope.hold(caller) -> Option<id>` 与 `sessionScope.release(caller, id)`，Session 部件和分支部件经 `Keyed<SessionScope>` 取得。Session 正在关闭或正在释放时为 `None`。释放持有即丢弃它。它不带身份，也不带业务含义。只要有任何持有，`Session::unload_if_idle()` 返回 `false`；持有检查与释放决定在同一步完成（决定之前取得的持有让释放被拒绝，之后请求的得到 `None`）。因持有而拒绝时不取提交锁。`close()`、`idle()` 和门面的其他调用不变。生命周期 §4 的“没有共享的在途计数”对执行仍然成立：持有不报告任何东西，也不取消任何东西，只否决空闲释放 |
 | 对序号、批次、中断、重载的影响 | 序号与批次：无，没有事件。中断：不变；分支关闭取消该分支的脱离工作，所有者在工作结束时释放持有。重载：重载中的所有者照旧结束工作，持有随之释放。关闭：从不被持有推迟或拒绝 |
 | 验证 | 用一个测试能力做运行时测试：持有期间 `unload_if_idle()` 为 `false`，释放后为 `true`；释放开始后请求的持有为 `None`；持有期间 `close()` 成功。生命周期 §4/§5 与事件驱动流程 §3 随之更新；BackgroundExec 页面随 R2 更新（§14） |
 | 负责方与 issue | 运行时生命周期，核心机制负责线（eric8810，[路线图 §3.5](../../../design/roadmap.md#35-按人按批次)）；拆分之前在 [#126](https://github.com/arcships/dim/issues/126) 中跟踪 |
