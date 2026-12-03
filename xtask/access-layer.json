@@ -269,11 +269,6 @@
       "kind": "rust-only-method",
       "file": "crates/dim-app-server/src/ui_extensions/resources.rs",
       "item": "UiResources::read"
-    },
-    {
-      "kind": "rust-only-field",
-      "file": "crates/dim-app-server/src/agents/sessions.rs",
-      "item": "SessionPermissions::0"
     }
   ],
   "removed": [

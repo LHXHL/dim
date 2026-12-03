@@ -1171,7 +1171,7 @@ async fn history(shared: &Shared, input: HistoryParams) -> Result<Value, Schedul
 /// is the calling Session and branch; a management call omits it and gives the
 /// target explicitly.
 pub struct ScheduleJobs {
-    pub(crate) shared: Arc<Shared>,
+    shared: Arc<Shared>,
 }
 
 /// The Session a tool call saves from: the target of a job it creates

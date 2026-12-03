@@ -20,7 +20,7 @@ use rutis::Ctx;
 use std::sync::Arc;
 
 pub struct EventHub {
-    pub(crate) shared: Arc<Shared>,
+    shared: Arc<Shared>,
 }
 
 impl EventHub {
