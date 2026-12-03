@@ -1444,6 +1444,17 @@ beside the composer. An approval's details scroll independently of its
 decision buttons, which stay visible below them.
 Wide output such as images and diffs can use the wider content area.
 
+Initial conversation loading shows a centered indicator in the transcript area,
+not above the composer. It respects reduced-motion preferences. Loading earlier
+messages and retrying a failed read keep their existing controls.
+
+```text
+             ( Dim )
+       Loading conversation…
+
+       [ Composer           ]
+```
+
 The composer stays outside the scroll viewport. An outline next to it lists
 loaded user messages and jumps to their location in the current line. The Web
 uses TanStack Virtual with stable row keys to keep the visible row in place

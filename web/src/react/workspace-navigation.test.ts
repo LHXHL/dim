@@ -615,13 +615,14 @@ test("a direct branch link shows initial loading and retries a failed branch dir
   vi.spyOn(connection, "supports").mockImplementation(method => ["session.methods", "session.history.latestTurn"].includes(method))
   const initial = deferred()
   const retry = deferred()
+  const workerHistory = deferred()
   let branchReads = 0
   vi.spyOn(connection.client, "call").mockImplementation(async (method, { branchId, through }, read) => {
     switch (method) {
       case "session.attach": return read({ model: summary(id).model })
       case "session.methods": return read({ methods: ["session.input.pending", "session.question.pending", "session.turn.get"].map(name => ({ name })) })
       case "session.branches": return read(await (++branchReads === 1 ? initial.promise : retry.promise))
-      case "session.history": return read({ events: [], through: 0, nextAfter: 0, done: true })
+      case "session.history": return read(branchId === "worker" ? await workerHistory.promise : { events: [], through: 0, nextAfter: 0, done: true })
       case "session.question.pending": return read({ branchId, through, batches: [], next: null })
       case "session.input.pending": return read({ branchId, through, inputs: [], next: null })
       case "session.turn.get": return read({ branchId, through, turn: null, output: null })
@@ -632,9 +633,10 @@ test("a direct branch link shows initial loading and retries a failed branch dir
   const host = document.body.appendChild(document.createElement("div"))
   const root = createRoot(host)
   const slot = () => host.querySelector(".rw-conversation-slot")!
+  const activeLine = () => slot().querySelector(":scope > div:not([hidden])")!
   try {
     await act(async () => root.render(createElement(WorkspaceApp)))
-    expect(slot().textContent).toContain("Loading conversation…")
+    expect(slot().querySelector(':scope > [role="status"]')?.textContent).toBe("Loading conversation…")
     await act(async () => initial.reject(new Error("Branch directory unavailable")))
     expect(slot().querySelector('[role="alert"]')?.textContent).toBe("Branch directory unavailable")
     await act(async () => slot().querySelector("button")!.click())
@@ -642,6 +644,9 @@ test("a direct branch link shows initial loading and retries a failed branch dir
     expect(slot().querySelector("button")?.textContent?.trim()).toBe("Retrying line…")
     expect(slot().querySelector("button")?.disabled).toBe(true)
     await act(async () => retry.resolve({ defaultBranchId: "main", branches: [worker] }))
+    expect(activeLine().querySelector(':scope > [role="status"]')?.textContent).toBe("Loading conversation…")
+    expect(activeLine().querySelector('.rw-dock [role="status"]')).toBeNull()
+    await act(async () => workerHistory.resolve({ events: [], through: 0, nextAfter: 0, done: true }))
     await act(async () => new Promise(requestAnimationFrame))
     expect(slot().textContent).not.toContain("Loading conversation…")
     expect(slot().querySelector('[role="alert"]')).toBeNull()

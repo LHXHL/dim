@@ -547,6 +547,16 @@ function ParentSessionLink({ id, title, open }: { id: string; title: string; ope
   }}>{text(`Parent · ${title}`, `父会话 · ${title}`)}</a>
 }
 
+function ConversationLoading() {
+  const locale = useStoreValue(readLocale)
+  return <p className="rw-conversation-loading" role="status">
+    <span className="rw-conversation-loader" aria-hidden="true">
+      <svg viewBox="0 0 45 32"><path fill="currentColor" d={dimMarkPath} /></svg>
+    </span>
+    <span>{locale === "zh-CN" ? "正在加载会话……" : "Loading conversation…"}</span>
+  </p>
+}
+
 function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDirectoryError, connected, openSession, openMember, openBranch, newSession, scheduled, openSettings }: {
   id: string
   active: boolean
@@ -626,17 +636,17 @@ function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDire
               </div>}
             </header>
             <div className="rw-conversation-slot">
-              {!centerExists && <p className="rw-branch-unavailable">
+              {!centerExists && (view.status === "loading" && !view.retryingCentre ? <ConversationLoading /> : <p className="rw-branch-unavailable">
                 {view.retryingCentre || view.status === "failed" ? <>
                   {view.error && <span className="rw-error" role="alert">{view.error}</span>}
                   <button type="button" disabled={!connected || view.retryingCentre} onClick={() => chat.retryCentre(id)}>
                     {translate(view.retryingCentre ? "lines.retrying" : "lines.retryLoading")}
                   </button>
-                </> : view.status === "ready" ? <>
+                </> : <>
                   <span role="status">{text("This branch is unavailable.", "此分支不可用。")}</span>
                   <button type="button" onClick={() => openSession(id)}>{text("Return to conversation", "返回会话")}</button>
-                </> : <span role="status">{text("Loading conversation…", "正在加载会话……")}</span>}
-              </p>}
+                </>}
+              </p>)}
               {[...conversations].map((branchId) => <div key={branchId} hidden={branchId !== center}>
                 <BranchConversation session={view} branchId={branchId} sessionReadOnly={readOnly} active={active && branchId === center}
                   connected={connected} openLine={openBranch} openSession={openSession} newSession={newSession} scheduled={scheduled}
@@ -652,7 +662,7 @@ function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDire
               }} />
           </aside>}
         </>
-      : <p className="rw-session-status" role="status">{view?.status === "closed" ? "This session is closed." : "Loading conversation…"}</p>}
+      : view?.status === "closed" ? <p className="rw-session-status" role="status">This session is closed.</p> : <ConversationLoading />}
   </div>
 }
 
@@ -710,7 +720,6 @@ function BranchConversation({ session, branchId, active, sessionReadOnly, connec
       forkTurn: canForkMessage ? (cut, text) => setAction({ kind: "fork", cut, text, afterTurn: true }) : undefined,
     }}
     loadEarlier={() => chat.loadEarlier(session.sessionId, branchId)}>
-    {loading && !failed && !retrying && <p role="status">Loading conversation…</p>}
     {(failed || retrying) && <div className="rw-line-load-error">
       {failed && <p className="rw-error" role="alert">{centreFailed ? session.error : branch?.error}</p>}
       <Button size="sm" variant="tertiary" isDisabled={!connected || retrying}
@@ -731,6 +740,7 @@ function BranchConversation({ session, branchId, active, sessionReadOnly, connec
       settings: openSettings,
     }} />}
   </Timeline>
+  {loading && !failed && !retrying && <ConversationLoading />}
   {active && !sessionReadOnly && action && <ConversationActionDialog action={action} close={() => setAction(undefined)} run={perform} />}
   </>
 }
