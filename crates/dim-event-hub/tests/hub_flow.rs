@@ -431,7 +431,7 @@ async fn the_face_answers_sources_and_lists_subscriptions() {
     assert_eq!(source["types"][0]["mode"], json!("queue"), "{sources}");
 
     let subscription = subscribe(&server, &session, vec!["im.*"], None).await;
-    let all = serde_json::to_value(&face.list(ListRequest { session_id: None })).unwrap();
+    let all = serde_json::to_value(face.list(ListRequest { session_id: None })).unwrap();
     assert_eq!(all["subscriptions"].as_array().unwrap().len(), 1, "{all}");
     assert_eq!(all["subscriptions"][0]["id"], json!(subscription));
     assert_eq!(all["subscriptions"][0]["origin"], json!("client"));
