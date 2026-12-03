@@ -131,7 +131,6 @@ async fn completion(
 
 struct Capture {
     captured: Arc<OnceLock<(Arc<ProviderService>, Arc<ProviderConnectionResolver>)>>,
-    provider: Key<ProviderService>,
     resolver: Key<ProviderConnectionResolver>,
 }
 impl Capture {
@@ -141,7 +140,6 @@ impl Capture {
     ) -> rutis::Result<Self> {
         Ok(Self {
             captured,
-            provider: names.named("providerOwner")?,
             resolver: names.key()?,
         })
     }
@@ -151,11 +149,13 @@ impl DynPlugin for Capture {
         "test.provider.capture"
     }
     fn injects(&self) -> Vec<TypeKey> {
-        vec![self.provider.erase(), self.resolver.erase()]
+        vec![self.resolver.erase()]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
-            let provider = ctx.require_at(&self.provider)?;
+            let provider = ctx
+                .get::<ProviderService>()
+                .ok_or_else(|| rutis::Error::msg("ProviderService is not provided"))?;
             let resolver = ctx.require_at(&self.resolver)?;
             self.captured.set((provider, resolver)).map_err(|_| {
                 rutis::Error::from(ErrorKind::PluginFailed("duplicate capture".into()))

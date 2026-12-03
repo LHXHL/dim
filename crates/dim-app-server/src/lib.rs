@@ -1683,7 +1683,6 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
     register::<account::DimAccount>(catalog, None);
     catalog.register_shared("dimAccount");
     register::<provider::ProviderSecretHost>(catalog, None);
-    catalog.register::<provider::ProviderService>("providerOwner");
     catalog.register_shared("mcpService");
     register::<hooks_settings::HooksService>(catalog, None);
     catalog.register_shared("hooksService");
@@ -1742,7 +1741,6 @@ pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
         ("prepareContextHost", "hot-path"),
         ("prepareModelHost", "hot-path"),
         ("providerConnectionResolver", "host-resource"),
-        ("providerOwner", "owner-api"),
         ("serverControl", "control"),
         ("sessionStore", "owner-api"),
         ("timelineFactory", "control"),
