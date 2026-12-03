@@ -44,7 +44,10 @@ async fn legacy_session(database: &Path) -> String {
         .await
         .unwrap();
     let id = session.id().to_owned();
-    let prompt = session.service::<Prompt>("main").unwrap();
+    let prompt = session
+        .line("main")
+        .and_then(|owner| owner.service::<Prompt>())
+        .unwrap();
     let scope = PromptScope::Branch {
         timeline: "main".into(),
     };
@@ -109,7 +112,10 @@ async fn resume(database: &Path, id: &str) -> dim_agent_runtime::Result<PromptSn
     .await
     .expect("the branch settles");
     let snapshot = match restored {
-        Ok(session) => session.get::<PromptSnapshot>("main").unwrap(),
+        Ok(session) => session
+            .line("main")
+            .map(|owner| owner.get::<PromptSnapshot>())
+            .unwrap(),
         Err(error) => {
             let _ = agent.close().await;
             store.close().await.unwrap();

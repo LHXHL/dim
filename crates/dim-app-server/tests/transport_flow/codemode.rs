@@ -176,7 +176,8 @@ async fn a_product_style_app_server_runs_codemode_and_writes_child_facts() {
     let loaded = server.agent().unwrap().get_session(&session).unwrap();
     dim_agent_capabilities::prompt::configure_loaded(
         loaded
-            .service::<dim_agent_capabilities::prompt::Prompt>("main")
+            .line("main")
+            .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
             .unwrap(),
         Some(dim_agent_types::ModelSelection {
             provider_id: "mock".into(),

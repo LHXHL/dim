@@ -7,7 +7,7 @@ use crate::{
         acquire::{self, Staging},
     },
     protocol::{canonical_cwd, optional_non_null},
-    settings::{BusinessDocument, SettingsError, SettingsScope, SettingsService},
+    settings::{BusinessDocument, Settings, SettingsError, SettingsScope},
 };
 use dim_agent_capabilities::methods::{
     Interruption, MethodCall, MethodDecl, RpcError, params, reply,
@@ -107,7 +107,7 @@ impl BusinessDocument for SkillDocument {
 /// Adapts the owner's business document to the reusable Skill catalog port.
 /// Settings announces its writes; the catalog listens to them itself.
 struct SkillStorage {
-    settings: Arc<SettingsService>,
+    settings: Arc<Settings>,
 }
 impl SkillSettings for SkillStorage {
     fn skills(
@@ -115,10 +115,12 @@ impl SkillSettings for SkillStorage {
         cancel: CancellationToken,
     ) -> BoxFuture<'_, Result<SkillSettingsSnapshot, SkillSettingsError>> {
         Box::pin(async move {
-            let snapshot = self
-                .settings
-                .read::<SkillDocument>(SettingsScope::User, &cancel)
-                .await?;
+            let snapshot = crate::settings::read_typed::<SkillDocument>(
+                &self.settings,
+                SettingsScope::User,
+                &cancel,
+            )
+            .await?;
             Ok(SkillSettingsSnapshot {
                 version: snapshot.revision,
                 disabled: snapshot.document.disabled_skill_ids.into_iter().collect(),
@@ -138,10 +140,12 @@ impl SkillSettings for SkillStorage {
             if id.trim().is_empty() {
                 return Err(SkillSettingsError::Invalid("empty Skill id".into()));
             }
-            let current = self
-                .settings
-                .read::<SkillDocument>(SettingsScope::User, &cancel)
-                .await?;
+            let current = crate::settings::read_typed::<SkillDocument>(
+                &self.settings,
+                SettingsScope::User,
+                &cancel,
+            )
+            .await?;
             if current.revision != expected {
                 return Err(SkillSettingsError::Conflict);
             }
@@ -154,11 +158,15 @@ impl SkillSettings for SkillStorage {
             } else {
                 document.disabled_skill_ids.push(id);
             }
-            Ok(self
-                .settings
-                .update(SettingsScope::User, &expected, document, &cancel)
-                .await?
-                .revision)
+            Ok(crate::settings::replace_typed(
+                &self.settings,
+                SettingsScope::User,
+                &expected,
+                document,
+                &cancel,
+            )
+            .await?
+            .revision)
         })
     }
     fn set_plugin(
@@ -188,10 +196,12 @@ impl SkillStorage {
         cancel: CancellationToken,
     ) -> Result<SettingsVersion, SkillSettingsError> {
         loop {
-            let current = self
-                .settings
-                .read::<SkillDocument>(SettingsScope::User, &cancel)
-                .await?;
+            let current = crate::settings::read_typed::<SkillDocument>(
+                &self.settings,
+                SettingsScope::User,
+                &cancel,
+            )
+            .await?;
             let mut document = current.document;
             let unchanged = match &root {
                 Some(root) => document.plugin_skills.get(&plugin) == Some(root),
@@ -204,10 +214,14 @@ impl SkillStorage {
                 Some(root) => document.plugin_skills.insert(plugin.clone(), root.clone()),
                 None => document.plugin_skills.remove(&plugin),
             };
-            match self
-                .settings
-                .update(SettingsScope::User, &current.revision, document, &cancel)
-                .await
+            match crate::settings::replace_typed(
+                &self.settings,
+                SettingsScope::User,
+                &current.revision,
+                document,
+                &cancel,
+            )
+            .await
             {
                 Ok(snapshot) => return Ok(snapshot.revision),
                 Err(SettingsError::Conflict) => continue,
@@ -223,10 +237,12 @@ impl SkillStorage {
         cancel: CancellationToken,
     ) -> Result<SettingsVersion, SkillSettingsError> {
         loop {
-            let current = self
-                .settings
-                .read::<SkillDocument>(SettingsScope::User, &cancel)
-                .await?;
+            let current = crate::settings::read_typed::<SkillDocument>(
+                &self.settings,
+                SettingsScope::User,
+                &cancel,
+            )
+            .await?;
             let mut document = current.document;
             let unchanged = match &installation {
                 Some(installation) => document.installations.get(&id) == Some(installation),
@@ -241,10 +257,14 @@ impl SkillStorage {
                     .insert(id.clone(), installation.clone()),
                 None => document.installations.remove(&id),
             };
-            match self
-                .settings
-                .update(SettingsScope::User, &current.revision, document, &cancel)
-                .await
+            match crate::settings::replace_typed(
+                &self.settings,
+                SettingsScope::User,
+                &current.revision,
+                document,
+                &cancel,
+            )
+            .await
             {
                 Ok(snapshot) => return Ok(snapshot.revision),
                 Err(SettingsError::Conflict) => continue,
@@ -597,7 +617,7 @@ fn recorded(source: &SkillInstallSource) -> SourceParams {
 
 pub struct SkillsCatalogPlugin {
     platform: Key<HostPlatform>,
-    settings: Key<SettingsService>,
+    settings: Key<Settings>,
     methods: Key<ManagementMethods>,
     parts: Key<dim_agent_runtime::PartRegistry>,
 }
@@ -637,7 +657,7 @@ impl DynPlugin for SkillsCatalogPlugin {
                     .home,
             );
             clean_staging(&home);
-            settings.register::<SkillDocument>(ctx)?;
+            crate::settings::register_typed::<SkillDocument>(&settings, ctx)?;
             let settings = Arc::new(SkillSettingsHost(Arc::new(SkillStorage { settings })));
             let catalog = dim_agent_capabilities::skills::SkillsCatalogPlugin::mount(
                 ctx,

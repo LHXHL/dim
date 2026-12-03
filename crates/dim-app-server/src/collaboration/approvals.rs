@@ -182,7 +182,10 @@ struct DetailParams {
 impl CollaborationSession {
     fn member_approval(&self, session_id: &str, branch_id: &str) -> Option<Arc<Approval>> {
         let (_, member) = self.collaboration.index.session(session_id)?;
-        member.service::<Approval>(branch_id).ok()
+        member
+            .line(branch_id)
+            .and_then(|owner| owner.service::<Approval>())
+            .ok()
     }
 
     async fn deny_member(&self, descriptor: &MemberApprovalDescriptor) {
@@ -482,7 +485,9 @@ impl CollaborationSession {
             ))
             .await
         {
-            dispatcher.fail(error.into());
+            dispatcher.fail(dim_agent_runtime::SessionFault::from(AgentError::from(
+                error,
+            )));
         }
     }
 

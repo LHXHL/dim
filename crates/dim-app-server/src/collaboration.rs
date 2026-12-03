@@ -6,7 +6,7 @@
 //! registers each branch; `CollaborationTimeline` (branch) binds the branch's
 //! Dispatcher to the business that writes its collaboration facts. Peers are
 //! only reached through their public Session interface, on their main branch.
-//! An open request holds its leader (`SessionLifecycle::take_hold`) until its
+//! An open request holds its leader (`sessionScope.hold`) until its
 //! `result` is written, so an idle unload never ends it.
 mod approvals;
 mod pending;
@@ -16,25 +16,22 @@ pub use approvals::ApprovalDestination;
 use crate::agents::{AgentHost, AgentIndex, AgentProfile, SessionRestored, UnloadedSessionDeleted};
 use crate::collaboration_model_policy::ModelPolicy;
 use crate::protocol::SessionOrigin;
-use crate::settings::{SettingsScope, SettingsService};
+use crate::settings::{Settings, SettingsScope};
 use dim_agent_capabilities::{
     context_block,
-    host::{
-        HostError, HostFuture, ModelPortError, ModelSelectionRequest, SelectableModelsHost,
-        ToolExecutionContext,
-    },
+    host::{HostError, HostFuture, ModelPortError, ToolExecutionContext},
     methods::RpcError,
     narrative::{self, Person, Query},
     prompt_guide::{GuideEntries, GuideEntry, GuideScope},
     prompt_state::PromptSnapshot,
+    provider_service::{ProviderService, ResolveRequest, SelectableRequest},
     timeline_tree::TimelineTree,
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry, definition},
 };
 use dim_agent_runtime::{
     AgentBuilder, AgentError, BranchLifecycle, CollaborationRole, Dispatcher, LineCall, Names,
     QueryFilter, QueryOperand, QueryOutput, QueryPage, QuerySelect, QuerySpec, QueryValue,
-    RouteError, Session, SessionHold, SessionLifecycle, SessionScope, Timeline, TimelineQuery,
-    TimelineQueryScope,
+    RouteError, Session, SessionScope, Timeline, TimelineQuery, TimelineQueryScope,
 };
 use dim_agent_types::*;
 use futures_util::{
@@ -286,7 +283,7 @@ pub struct Collaboration {
     sessions: Arc<dyn HostDispatch>,
     directory: Arc<CollaborationDirectory>,
     /// The subagent model policy's source; local execution only.
-    settings: Option<Arc<SettingsService>>,
+    settings: Option<Arc<Settings>>,
     tasks: TaskTracker,
     #[cfg(feature = "testing")]
     approval_forward_hold:
@@ -407,7 +404,8 @@ impl Collaboration {
             InputFate::Pending => {}
         }
         match session
-            .service::<dim_agent_capabilities::input_queue::InputQueue>(line)?
+            .line(line)
+            .and_then(|owner| owner.service::<dim_agent_capabilities::input_queue::InputQueue>())?
             .withdraw(InputWithdrawData {
                 input_id: record.input.clone(),
                 reason: Some(record.reason.clone()),
@@ -541,11 +539,14 @@ impl Collaboration {
         let policy = match &self.settings {
             _ if startup => ModelPolicy::Inherit {},
             Some(settings) => {
-                settings
-                    .read::<ModelPolicy>(SettingsScope::User, &self.stop)
-                    .await
-                    .map_err(|error| member_create_failed(error.to_string()))?
-                    .document
+                crate::settings::read_typed::<ModelPolicy>(
+                    settings,
+                    SettingsScope::User,
+                    &self.stop,
+                )
+                .await
+                .map_err(|error| member_create_failed(error.to_string()))?
+                .document
             }
             None => ModelPolicy::Agent {},
         };
@@ -596,19 +597,12 @@ impl Collaboration {
                 ModelPolicy::Fixed { model } => Some(model),
                 _ => host.profile.model.clone(),
             };
-            let selected = match self.index.model_selection() {
+            let selected = match self.index.provider_service() {
                 Some(selection) => selection
-                    .resolve(
-                        ModelSelectionRequest::at(
-                            explicit,
-                            Some(std::path::Path::new(&config.cwd)),
-                        )
-                        .map_err(|error| Failure {
-                            code: Refusal::MemberCreateFailed,
-                            detail: Some(error.to_string()),
-                        })?,
-                        self.stop.clone(),
-                    )
+                    .resolve(ResolveRequest {
+                        explicit,
+                        cwd: Some(config.cwd.clone()),
+                    })
                     .await
                     .map_err(|error| error.to_string()),
                 None => Err("model selection is unavailable while its provider reloads".into()),
@@ -1002,7 +996,7 @@ impl Collaboration {
 /// with it, and the Session and branch parts it registers.
 pub(crate) struct CollaborationPlugin {
     /// The subagent model policy's source; local execution only, as Agents.
-    settings: Option<Key<SettingsService>>,
+    settings: Option<Key<Settings>>,
     index: Key<AgentIndex>,
     sessions: Key<dyn HostDispatch>,
     directory: Key<CollaborationDirectory>,
@@ -1012,7 +1006,7 @@ impl CollaborationPlugin {
     pub fn new(names: &Names<'_>, local_execution: bool) -> rutis::Result<Self> {
         Ok(Self {
             settings: local_execution
-                .then(|| names.key::<SettingsService>())
+                .then(|| names.key::<Settings>())
                 .transpose()?,
             index: names.key()?,
             sessions: host_key("sessions"),
@@ -1184,8 +1178,8 @@ struct BranchRecord {
 struct Request {
     _usage: crate::agents::SessionUse,
     /// Keeps the leader from an idle release while the request is open
-    /// (idle unload R4).
-    _hold: SessionHold,
+    /// (idle unload R4); the leader's row owns it.
+    hold: u64,
     branch: String,
     op: String,
     turn_id: String,
@@ -1292,11 +1286,11 @@ pub struct CollaborationSession {
     tree: Arc<TimelineTree>,
     /// This Session's own scope: a member line's owners answer by id.
     scope: Arc<SessionScope>,
-    /// Gives each request its hold on this Session.
-    lifecycle: Arc<SessionLifecycle>,
+    /// This part's row, which owns each request's Session hold.
+    ctx: Ctx,
     /// The deployment's selectable models, when it reads them: the `models`
     /// action is offered exactly then.
-    selectable: Option<Arc<SelectableModelsHost>>,
+    model: Option<Arc<ProviderService>>,
     state: Mutex<State>,
     interactive: bool,
     approval_tools: bool,
@@ -1608,14 +1602,14 @@ impl CollaborationSession {
     /// The models a new member can run, with their provider IDs. The
     /// deployment's model owner answers the read; without one, no `models`
     /// action is offered.
-    async fn models(&self, cancel: &CancellationToken) -> Result<ToolResult, HostError> {
-        let Some(selectable) = &self.selectable else {
+    async fn models(&self, _cancel: &CancellationToken) -> Result<ToolResult, HostError> {
+        let Some(model) = &self.model else {
             return Ok(refusal(
                 Refusal::InvalidInput,
                 "this deployment does not describe selectable models",
             ));
         };
-        let models = match selectable.selectable_models(cancel.clone()).await {
+        let models = match model.selectable(SelectableRequest {}).await {
             Ok(reply) => reply.models,
             Err(ModelPortError::Cancelled { message }) => {
                 return Err(HostError::Cancelled(message));
@@ -2025,7 +2019,10 @@ impl CollaborationSession {
                 .ok_or_else(|| member_create_failed("leader Session is closed".into()))
                 .and_then(|(_, session)| {
                     session
-                        .get::<dim_agent_capabilities::permission::PermissionState>(branch_id)
+                        .line(branch_id)
+                        .map(|line| {
+                            line.get::<dim_agent_capabilities::permission::PermissionState>()
+                        })
                         .map_err(|error| member_create_failed(error.to_string()))?
                         .map(|state| state.policy)
                         .ok_or_else(|| {
@@ -2197,7 +2194,8 @@ impl CollaborationSession {
     fn adopted_model(&self, branch_id: &str) -> Option<ModelSelection> {
         let (_, session) = self.collaboration.index.session(&self.session_id)?;
         let adopted = session
-            .get::<PromptSnapshot>(branch_id)
+            .line(branch_id)
+            .map(|owner| owner.get::<PromptSnapshot>())
             .ok()??
             .configuration?;
         Some(ModelSelection {
@@ -2434,7 +2432,7 @@ impl CollaborationSession {
         };
         let hold = covered
             .is_none()
-            .then(|| self.lifecycle.take_hold())
+            .then(|| self.scope.hold(&self.ctx))
             .flatten();
         let Some(hold) = hold else {
             if new {
@@ -2445,20 +2443,23 @@ impl CollaborationSession {
         let working = line_status(self.collaboration.sessions.as_ref(), &peer.session, &line)
             .await
             .is_some_and(|state| state.running);
+        let busy = {
+            let state = self.state.lock().unwrap();
+            !new && (state.requests.contains_key(&member)
+                || state.stopping.contains_key(&member)
+                || working)
+        };
+        if busy {
+            let _ = self.scope.release(&self.ctx, hold).await;
+            return Err(Refusal::Busy.into());
+        }
         {
             let mut state = self.state.lock().unwrap();
-            if !new
-                && (state.requests.contains_key(&member)
-                    || state.stopping.contains_key(&member)
-                    || working)
-            {
-                return Err(Refusal::Busy.into());
-            }
             state.requests.insert(
                 member.clone(),
                 Request {
                     _usage: peer.usage.clone(),
-                    _hold: hold,
+                    hold,
                     branch: branch_id.to_owned(),
                     op: event.id.clone(),
                     turn_id: data.turn_id.clone(),
@@ -2490,7 +2491,10 @@ impl CollaborationSession {
         {
             Ok(input) => input,
             Err(error) => {
-                self.state.lock().unwrap().requests.remove(&member);
+                let ended = self.state.lock().unwrap().requests.remove(&member);
+                if let Some(request) = ended {
+                    let _ = self.scope.release(&self.ctx, request.hold).await;
+                }
                 if new {
                     self.collaboration.remove(&member);
                     return Err(member_create_failed(error.to_string()));
@@ -2714,7 +2718,9 @@ impl CollaborationSession {
                 .into(),
             );
         }
-        if let Some(request) = self.state.lock().unwrap().requests.remove(member) {
+        let ended = self.state.lock().unwrap().requests.remove(member);
+        if let Some(request) = ended {
+            let _ = self.scope.release(&self.ctx, request.hold).await;
             request.done.send_replace(true);
         }
     }
@@ -2792,7 +2798,8 @@ impl CollaborationSession {
             InputFate::Pending => {}
         }
         match session
-            .service::<dim_agent_capabilities::input_queue::InputQueue>(&line)?
+            .line(&line)
+            .and_then(|owner| owner.service::<dim_agent_capabilities::input_queue::InputQueue>())?
             .withdraw(InputWithdrawData {
                 input_id: input.to_owned(),
                 reason: Some(reason.into()),
@@ -3260,7 +3267,9 @@ fn stop_member_turn(
     turn: &str,
     reason: &str,
 ) -> dim_agent_runtime::Result<()> {
-    let agent = session.service::<dim_agent_capabilities::agent_loop::AgentLoop>(branch)?;
+    let agent = session
+        .line(branch)
+        .and_then(|owner| owner.service::<dim_agent_capabilities::agent_loop::AgentLoop>())?;
     dim_agent_capabilities::agent_loop::stop_turn(&agent, turn, reason.into())?;
     Ok(())
 }
@@ -3806,7 +3815,6 @@ struct CollaborationSessionPlugin {
     identity: Key<SessionScope>,
     config: Key<SessionScope>,
     tree: Key<TimelineTree>,
-    lifecycle: Key<SessionLifecycle>,
     tools: Key<ToolRegistry>,
     guide: Key<GuideEntries>,
     methods: Key<dim_agent_capabilities::methods::SessionMethods>,
@@ -3826,7 +3834,6 @@ impl CollaborationSessionPlugin {
             identity: names.key()?,
             config: names.key()?,
             tree: names.key()?,
-            lifecycle: names.key()?,
             tools: names.key()?,
             guide: names.key()?,
             methods: names.key()?,
@@ -3847,7 +3854,6 @@ impl DynPlugin for CollaborationSessionPlugin {
             self.collaboration.erase(),
             self.config.erase(),
             self.tree.erase(),
-            self.lifecycle.erase(),
             self.tools.erase(),
             self.guide.erase(),
             self.methods.erase(),
@@ -3869,7 +3875,6 @@ impl DynPlugin for CollaborationSessionPlugin {
                     .config,
             );
             let tree = ctx.require_at(&self.tree)?;
-            let lifecycle = ctx.require_at(&self.lifecycle)?;
             let tools = ctx.require_at(&self.tools)?;
             let guide = ctx.require_at(&self.guide)?;
             let factory: Arc<CollaborationConfig> = match &self.factory {
@@ -3896,8 +3901,8 @@ impl DynPlugin for CollaborationSessionPlugin {
                 role: config.collaboration_role,
                 tree,
                 scope: identity.clone(),
-                lifecycle,
-                selectable: ctx.get::<SelectableModelsHost>(),
+                ctx: ctx.clone(),
+                model: ctx.get::<ProviderService>(),
                 state: Mutex::new(State::default()),
                 interactive: config.interactive,
                 approval_tools: config.tools.as_ref().is_none_or(|tools| {
@@ -3911,7 +3916,7 @@ impl DynPlugin for CollaborationSessionPlugin {
                     definition: agent_definition(
                         config.collaboration_role,
                         &factory,
-                        service.selectable.is_some(),
+                        service.model.is_some(),
                     ),
                     handler: Arc::new(AgentTool {
                         session: service.clone(),
@@ -3972,7 +3977,7 @@ impl DynPlugin for CollaborationTimelinePlugin {
             let timeline = ctx.require_at(&self.timeline)?;
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let phase = ctx.require_at(&self.phase)?;
-            let branch_id = phase.branch_id();
+            let branch_id = phase.identity().branch_id;
             let owner = service.clone();
             let unloading = branch_id.clone();
             ctx.effect(move || async move {
@@ -4556,7 +4561,7 @@ async fn restore(
             }
             .await;
             if let Err(error) = result {
-                dispatcher.fail(error);
+                dispatcher.fail(error.into());
             }
         });
     }

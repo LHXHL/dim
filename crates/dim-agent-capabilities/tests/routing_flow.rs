@@ -497,7 +497,8 @@ async fn an_owner_failure_keeps_its_code_through_the_route() {
         steer: Some(InputMessageData::text("x", None)),
     };
     let direct = session
-        .service::<InputQueue>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<InputQueue>())
         .expect("the line serves its input queue")
         .withdraw(command.clone())
         .await

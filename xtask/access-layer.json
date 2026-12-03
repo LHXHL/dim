@@ -17,33 +17,8 @@
     },
     {
       "kind": "host-dispatch",
-      "file": "crates/dim-agent-capabilities/src/auxiliary_model.rs",
-      "item": "AuxiliaryModel"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-agent-capabilities/src/execution_settings.rs",
-      "item": "ExecutionSettingsHost"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-agent-capabilities/src/file_storage/face.rs",
-      "item": "FsHost"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-agent-capabilities/src/host.rs",
-      "item": "ModelSelectionHost"
-    },
-    {
-      "kind": "host-dispatch",
       "file": "crates/dim-agent-capabilities/src/host.rs",
       "item": "PromptHost"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-agent-capabilities/src/host.rs",
-      "item": "SelectableModelsHost"
     },
     {
       "kind": "rust-only-field",
@@ -74,11 +49,6 @@
       "kind": "rust-only-method",
       "file": "crates/dim-agent-capabilities/src/methods.rs",
       "item": "ReservedMethods::check_type"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-agent-capabilities/src/permission.rs",
-      "item": "CommandRules"
     },
     {
       "kind": "service-skip",
@@ -121,11 +91,6 @@
       "item": "PromptRegistry"
     },
     {
-      "kind": "host-dispatch",
-      "file": "crates/dim-agent-capabilities/src/prompt_sources.rs",
-      "item": "BasePromptSettingsHost"
-    },
-    {
       "kind": "rust-only-method",
       "file": "crates/dim-agent-capabilities/src/prompt_sources.rs",
       "item": "SessionLanguage::gate"
@@ -137,13 +102,8 @@
     },
     {
       "kind": "host-dispatch",
-      "file": "crates/dim-agent-capabilities/src/prompt_suggestion.rs",
-      "item": "PromptSuggestionSettingsHost"
-    },
-    {
-      "kind": "host-dispatch",
       "file": "crates/dim-agent-capabilities/src/session_files.rs",
-      "item": "SessionFiles"
+      "item": "SessionFilesHost"
     },
     {
       "kind": "host-dispatch",
@@ -157,18 +117,8 @@
     },
     {
       "kind": "host-dispatch",
-      "file": "crates/dim-agent-capabilities/src/skills/mod.rs",
-      "item": "SkillsInstructionsSettingsHost"
-    },
-    {
-      "kind": "host-dispatch",
       "file": "crates/dim-agent-capabilities/src/skills/session.rs",
       "item": "SkillsBranch"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-agent-capabilities/src/summary_strategy.rs",
-      "item": "SummaryPromptSettingsHost"
     },
     {
       "kind": "host-dispatch",
@@ -196,86 +146,6 @@
       "item": "Session::configure"
     },
     {
-      "kind": "session-forwarding",
-      "file": "crates/dim-agent-runtime/src/agent.rs",
-      "item": "Session::get"
-    },
-    {
-      "kind": "session-forwarding",
-      "file": "crates/dim-agent-runtime/src/agent.rs",
-      "item": "Session::on"
-    },
-    {
-      "kind": "session-forwarding",
-      "file": "crates/dim-agent-runtime/src/agent.rs",
-      "item": "Session::service"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-runtime/src/config.rs",
-      "item": "BranchLifecycle::branch_id"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-runtime/src/config.rs",
-      "item": "BranchLifecycle::phase"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-runtime/src/config.rs",
-      "item": "BranchLifecycle::session_id"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-runtime/src/config.rs",
-      "item": "BranchLifecycle::watch"
-    },
-    {
-      "kind": "rust-only-field",
-      "file": "crates/dim-agent-runtime/src/config.rs",
-      "item": "SessionLifecycle::faults"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-runtime/src/config.rs",
-      "item": "SessionLifecycle::phase"
-    },
-    {
-      "kind": "rust-only-method",
-      "file": "crates/dim-agent-runtime/src/config.rs",
-      "item": "SessionLifecycle::report_native_fault"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-runtime/src/config.rs",
-      "item": "SessionLifecycle::take_hold"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-runtime/src/core/dispatcher.rs",
-      "item": "Dispatcher::fail"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-runtime/src/core/dispatcher.rs",
-      "item": "Dispatcher::failure"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-runtime/src/core/dispatcher.rs",
-      "item": "Dispatcher::subscribe"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-runtime/src/core/dispatcher.rs",
-      "item": "Dispatcher::subscribe_all"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-runtime/src/core/dispatcher.rs",
-      "item": "Dispatcher::watch"
-    },
-    {
       "kind": "service-skip",
       "file": "crates/dim-agent-runtime/src/core/timeline.rs",
       "item": "Timeline::append_batch_registered"
@@ -288,27 +158,7 @@
     {
       "kind": "service-skip",
       "file": "crates/dim-agent-runtime/src/core/timeline.rs",
-      "item": "Timeline::append_with_create_at"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-runtime/src/core/timeline.rs",
-      "item": "Timeline::batch_end"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-runtime/src/core/timeline.rs",
-      "item": "Timeline::batch_end_at"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-runtime/src/core/timeline.rs",
       "item": "Timeline::before"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-runtime/src/core/timeline.rs",
-      "item": "Timeline::bound"
     },
     {
       "kind": "service-skip",
@@ -316,44 +166,9 @@
       "item": "Timeline::checkpoint"
     },
     {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-runtime/src/core/timeline.rs",
-      "item": "Timeline::failure"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-runtime/src/core/timeline.rs",
-      "item": "Timeline::restore"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-runtime/src/core/timeline.rs",
-      "item": "Timeline::resume_position"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-runtime/src/core/timeline.rs",
-      "item": "Timeline::save_snapshot"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-runtime/src/core/timeline.rs",
-      "item": "Timeline::segments"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-runtime/src/core/timeline.rs",
-      "item": "Timeline::watch"
-    },
-    {
       "kind": "rust-only-method",
       "file": "crates/dim-agent-runtime/src/parts.rs",
       "item": "PartRegistry::register"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-agent-runtime/src/timeline_store_face.rs",
-      "item": "TimelineStoreBinding"
     },
     {
       "kind": "host-dispatch",
@@ -422,11 +237,6 @@
     },
     {
       "kind": "host-dispatch",
-      "file": "crates/dim-app-server/src/managed_provider.rs",
-      "item": "ManagedSearch"
-    },
-    {
-      "kind": "host-dispatch",
       "file": "crates/dim-app-server/src/mcp/face.rs",
       "item": "McpService"
     },
@@ -437,23 +247,8 @@
     },
     {
       "kind": "host-dispatch",
-      "file": "crates/dim-app-server/src/plugin_files.rs",
-      "item": "PluginFiles"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-app-server/src/settings/declared.rs",
-      "item": "Settings"
-    },
-    {
-      "kind": "host-dispatch",
       "file": "crates/dim-app-server/src/storage/face.rs",
-      "item": "Store"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-app-server/src/storage/metadata.rs",
-      "item": "SessionMetadata"
+      "item": "SessionStore"
     },
     {
       "kind": "host-dispatch",
@@ -489,20 +284,14 @@
       "kind": "host-dispatch",
       "file": "crates/dim-event-hub/src/bridge.rs",
       "item": "ForeignEventSubscriptions"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-modality/src/targets.rs",
-      "item": "ModalityTargets"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-oauth/src/session_title.rs",
-      "item": "DimOAuth"
     }
   ],
   "removed": [
     "agentConfig",
+    "auxiliaryModel",
+    "managedSearch",
+    "modelSelectionHost",
+    "selectableModelsHost",
     "sessionConfig",
     "sessionIdentity",
     "timelineIdentity",

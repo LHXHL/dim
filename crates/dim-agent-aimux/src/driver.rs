@@ -624,7 +624,7 @@ fn headers_arrived_reason(protocol: ModelProtocol) -> String {
 }
 
 pub(crate) struct AimuxDriver {
-    files: Option<Arc<dim_agent_capabilities::host::SessionFiles>>,
+    files: Option<Arc<dim_agent_capabilities::host::SessionFilesHost>>,
     /// The identity this driver's model requests carry, owned by the Aimux
     /// part that built it.
     identity: ModelIdentity,
@@ -640,7 +640,7 @@ pub(crate) struct AimuxDriver {
 impl AimuxDriver {
     pub fn with_files(
         generation: CancellationToken,
-        files: Option<Arc<dim_agent_capabilities::host::SessionFiles>>,
+        files: Option<Arc<dim_agent_capabilities::host::SessionFilesHost>>,
         identity: ModelIdentity,
     ) -> Result<Arc<Self>, HostError> {
         let transport = ReqwestFetch::default();

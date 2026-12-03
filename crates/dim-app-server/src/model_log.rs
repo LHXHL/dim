@@ -4,7 +4,7 @@
 use crate::settings::{
     Settings, SettingsChanged, SettingsScope, SourceDeclaration, settings_changes,
 };
-use dim_agent_capabilities::file_storage::FileStorage;
+use dim_agent_capabilities::file_storage::{FileStorage, RootRef};
 use dim_agent_runtime::Names;
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, Key, TypeKey};
@@ -71,7 +71,7 @@ impl DynPlugin for ModelLogPlugin {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
             let files = ctx.require_at(&self.files)?;
-            settings.register(ctx, source_declaration())?;
+            crate::settings::register_declared(&settings, ctx, source_declaration())?;
             if let Err(error) = apply(&settings, &files, self.home, &self.order).await {
                 return Err(rutis::Error::from(ErrorKind::PluginFailed(error)));
             }
@@ -113,9 +113,13 @@ async fn apply(
     order: &Mutex<()>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let _order = order.lock().await;
-    let root = files.root_path(home)?;
+    let root = files.root_path(RootRef { root: home }).await.map_err(
+        |error| -> Box<dyn std::error::Error + Send + Sync> { error.to_string().into() },
+    )?;
+    let root = std::path::PathBuf::from(root.path);
     let cancel = CancellationToken::new();
-    let snapshot = settings.read(SOURCE, SettingsScope::User, &cancel).await?;
+    let snapshot =
+        crate::settings::read_declared(settings, SOURCE, SettingsScope::User, &cancel).await?;
     let document: Document = serde_json::from_value(snapshot.document)?;
     let directory = document.enabled.then(|| root.join("model-log"));
     dim_agent_aimux::recording::set_request_recording(directory.as_deref())?;

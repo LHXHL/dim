@@ -8,8 +8,8 @@ Login selects a directory (`--directory` or the CLI entry's default) and optiona
 
 ## Session title generation
 
-DimOAuth's account face provides `title`, which implements the
-[SessionTitle contract](../../../docs/design/plugins/SessionTitle.md#33-generation-routing-and-optional-account).
+DimOAuth also provides the optional `dimAccount.title` operation, implementing the
+[SessionTitle contract](../../../docs/design/plugins/SessionTitle.md#33-generation-routing-and-optional-service).
 It accepts only its own provider id; another provider returns `unsupported_provider` before
 reading account data or making a request. It sends `POST {issuer}/v1/session/rename` with
 `{"messages":[{"role":"user","content":text}]}`, the existing identity headers and the account
@@ -17,7 +17,7 @@ Bearer token. The caller cannot supply credentials or an issuer. Each HTTP excha
 timeout and uses the existing single controlled refresh after 401. The server owns its model,
 prompt and quota. A successful reply must contain nonblank `title` text.
 
-Missing or unusable accounts return `unavailable`. The server error codes
+Missing or unusable accounts return `account_unavailable`. The server error codes
 `session_rename_disabled`, `session_rename_not_entitled` and `session_rename_quota_exhausted`
 map to the corresponding unavailable reasons; other rejection, transport and response failures
 return `failed`. No upstream response, account secrets or error messages are returned. There is

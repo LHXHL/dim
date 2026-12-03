@@ -4236,21 +4236,20 @@ async fn native_model_switch_keeps_stored_thinking_for_its_protocol() {
         assert_eq!(claude.endpoint.requests.lock().unwrap().len(), 2);
         let selection = |provider_id: &str| {
             let provider_id = provider_id.to_owned();
-            let host = agent.root().get::<ModelSelectionHost>().unwrap();
+            let host = agent
+                .root()
+                .get::<dim_agent_capabilities::provider_service::ProviderService>()
+                .unwrap();
             async move {
-                host.resolve(
-                    ModelSelectionRequest::at(
-                        Some(ModelId {
-                            provider_id,
-                            model_id: "test-model".into(),
-                        }),
-                        None,
-                    )
-                    .unwrap(),
-                    CancellationToken::new(),
-                )
+                host.resolve(dim_agent_capabilities::provider_service::ResolveRequest {
+                    explicit: Some(ModelId {
+                        provider_id,
+                        model_id: "test-model".into(),
+                    }),
+                    cwd: None,
+                })
                 .await
-                    .unwrap()
+                .unwrap()
             }
         };
 

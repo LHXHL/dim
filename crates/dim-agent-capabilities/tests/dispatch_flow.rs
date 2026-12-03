@@ -47,21 +47,24 @@ impl DynPlugin for PanicFlowProbe {
         let counter = self.delivered.clone();
         Box::pin(async move {
             let dispatcher = ctx.require_at(&self.dispatcher_key)?;
-            dispatcher.subscribe(
+            dispatcher.listen(
                 ctx,
-                "test.counting-subscriber",
-                &["input/message"],
-                move |_| {
+                "test.counting-subscriber".to_owned(),
+                vec!["input/message".to_owned()],
+                Arc::new(move |_| {
                     let counter = counter.clone();
                     Box::pin(async move {
                         counter.fetch_add(1, Ordering::SeqCst);
                         Ok(())
                     })
-                },
+                }),
             )?;
-            dispatcher.subscribe(ctx, "test.panic-subscriber", &["input/message"], |_| {
-                Box::pin(async { panic!("subscription handler exploded") })
-            })?;
+            dispatcher.listen(
+                ctx,
+                "test.panic-subscriber".to_owned(),
+                vec!["input/message".to_owned()],
+                Arc::new(|_| Box::pin(async { panic!("subscription handler exploded") })),
+            )?;
             assert!(self.dispatcher.set(dispatcher).is_ok());
             Ok(Effect::Done)
         })
@@ -144,14 +147,22 @@ impl DynPlugin for DomainProbe {
         let seen = self.seen.clone();
         Box::pin(async move {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
-            let rejected = dispatcher.subscribe(ctx, "test.bad-wildcard", &["input*"], |_| {
-                Box::pin(async { Ok(()) })
-            });
+            let rejected = dispatcher.listen(
+                ctx,
+                "test.bad-wildcard".to_owned(),
+                vec!["input*".to_owned()],
+                Arc::new(|_| Box::pin(async { Ok(()) })),
+            );
             assert!(matches!(rejected, Err(AgentError::InvalidInput(_))));
-            dispatcher.subscribe(ctx, "test.input-domain", &["input/*"], move |event| {
-                seen.lock().unwrap().push(event.kind.key().to_owned());
-                Box::pin(async { Ok(()) })
-            })?;
+            dispatcher.listen(
+                ctx,
+                "test.input-domain".to_owned(),
+                vec!["input/*".to_owned()],
+                Arc::new(move |event| {
+                    seen.lock().unwrap().push(event.kind.key().to_owned());
+                    Box::pin(async { Ok(()) })
+                }),
+            )?;
             Ok(Effect::Done)
         })
     }
@@ -202,12 +213,17 @@ impl DynPlugin for PhaseProbe {
         Box::pin(async move {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let state = ctx.require_at(&self.state)?;
-            dispatcher.subscribe(ctx, "test.phase-probe", &["*"], move |event| {
-                seen.lock()
-                    .unwrap()
-                    .push((event.kind.key().to_owned(), state.get().phase));
-                Box::pin(async { Ok(()) })
-            })?;
+            dispatcher.listen(
+                ctx,
+                "test.phase-probe".to_owned(),
+                vec!["*".to_owned()],
+                Arc::new(move |event| {
+                    seen.lock()
+                        .unwrap()
+                        .push((event.kind.key().to_owned(), state.get().phase));
+                    Box::pin(async { Ok(()) })
+                }),
+            )?;
             Ok(Effect::Done)
         })
     }

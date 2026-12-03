@@ -1,28 +1,27 @@
 use dim_agent_capabilities::{
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, reply},
+    provider_service::{InvokeMode, InvokeRequest, ProviderService, cancelled_by},
     session_broadcast::{SessionBroadcast, SessionBroadcastEvent, session_channel},
     timeline_tree::TimelineTree,
 };
 use dim_agent_runtime::{
-    AgentBuilder, CollaborationRole, LineCall, Names, PartRegistry, PartScope, QueryFilter,
-    QueryOperand, QueryOutput, QueryPage, QueryPick, QuerySelect, QuerySpec, QueryValue,
-    SessionLifecycle, SessionScope, TimelineQuery, TimelineQueryScope,
+    AgentBuilder, CollaborationRole, Names, PartRegistry, PartScope, QueryFilter, QueryOperand,
+    QueryOutput, QueryPage, QueryPick, QuerySelect, QuerySpec, QueryValue, SessionLifecycle,
+    SessionScope, TimelineQuery, TimelineQueryScope,
 };
 use dim_agent_types::{
-    Consumed, ContentBlock, EventKind, GoalRead, Message, ModelId, ModelRequest, ROOT_BRANCH_ID,
-    Role, SystemPrompt, UserInput, markup::runtime_context,
+    ContentBlock, EventKind, InputBlock, Message, ModelId, ModelRequest, ROOT_BRANCH_ID, Role,
+    SystemPrompt, UserInput, markup::runtime_context,
 };
 use dim_app_server::{
-    provider::{Mode, ProviderChunk, ProviderService, admit_all},
+    account::{DimAccount, TitleReply, TitleRequest},
     settings::{Settings, SettingsScope, SourceDeclaration},
-    storage::{
-        ChangeFn, SessionStore, SetTitle, StoreError, StoreRejected, Title, TitleSource, TitleState,
-    },
+    storage::{MetadataError, SessionStore, Title, TitleSource},
 };
 use regex::Regex;
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
-use rutis_bridge::session::{Value as ServiceValue, arg, host_key, settle};
+
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -34,11 +33,14 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 const SOURCE: &str = "session-title";
 
-/// Installs SessionTitle in a host profile that provides Settings, the Session
-/// store, Provider and TimelineTree.
+/// Installs SessionTitle in a host profile that provides Settings and the store.
 pub fn install(builder: &mut AgentBuilder) {
     builder.plugin(|names| Ok(Box::new(SessionTitlePlugin::new(names)?)));
 }
+
+pub use dim_app_server::account::{
+    TitleReply as GenerateTitleReply, TitleRequest as GenerateTitleRequest, TitleUnavailableReason,
+};
 
 const SYSTEM: &str = "Write a short title for this conversation: at most 8 words, in the language of the user's message, no quotes, no trailing punctuation. Reply with the title only.";
 static PUNCTUATION: LazyLock<Regex> = LazyLock::new(|| {
@@ -77,7 +79,9 @@ impl DynPlugin for SessionTitlePlugin {
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
-            ctx.require_at(&self.settings)?.register(
+            let settings = ctx.require_at(&self.settings)?;
+            dim_app_server::settings::register_declared(
+                &settings,
                 ctx,
                 SourceDeclaration {
                     source: SOURCE.into(),
@@ -170,7 +174,6 @@ impl DynPlugin for SessionTitle {
                 tree: ctx.require_at(&self.tree)?,
                 store: ctx.require_at(&self.store)?,
                 provider: ctx.require_at(&self.provider)?,
-                identity: identity.clone(),
                 state: Mutex::new(State::default()),
                 stop: CancellationToken::new(),
                 tasks: TaskTracker::new(),
@@ -272,7 +275,6 @@ struct Owner {
     tree: Arc<TimelineTree>,
     store: Arc<SessionStore>,
     provider: Arc<ProviderService>,
-    identity: Arc<SessionScope>,
     state: Mutex<State>,
     stop: CancellationToken,
     tasks: TaskTracker,
@@ -282,18 +284,29 @@ impl Owner {
         !self.stop.is_cancelled() && self.state.lock().unwrap().epoch == epoch
     }
     async fn document(&self) -> Result<Document, ()> {
-        let snapshot = self
-            .settings
-            .read(SOURCE, SettingsScope::User, &self.stop)
-            .await
-            .map_err(|_| ())?;
+        let snapshot = dim_app_server::settings::read_declared(
+            &self.settings,
+            SOURCE,
+            SettingsScope::User,
+            &self.stop,
+        )
+        .await
+        .map_err(|_| ())?;
         serde_json::from_value(snapshot.document).map_err(|_| ())
     }
-    /// Writes the title the Session's creation requested (#1421): the change
-    /// returns the text only while the title is untitled, under rename's text
-    /// rule and the operator's `maxLength`, as the first manual title. A store
-    /// that already holds a title refuses the change, and that title wins.
+    /// Writes the title the Session's creation requested (#1421): only while
+    /// nothing has titled it, under rename's text rule and the operator's
+    /// `maxLength`, as the first manual title. A `Conflict` means another
+    /// writer titled the Session first, and that title wins.
     async fn initial(&self, requested: String) {
+        let stored = self.store.title(&self.id).await;
+        let Ok(stored) = stored else {
+            tracing::info!(target: "session_title", outcome = "initial_failed", "the title record is unreadable");
+            return;
+        };
+        if stored.revision != 0 || self.stop.is_cancelled() {
+            return;
+        }
         let document = self.document().await;
         let Ok(document) = document else {
             tracing::info!(target: "session_title", outcome = "initial_failed", "the title settings are unreadable");
@@ -307,30 +320,8 @@ impl Owner {
             text,
             source: TitleSource::Manual,
         };
-        let change: ChangeFn = Arc::new(move |current: TitleState| {
-            let title = title.clone();
-            Box::pin(async move {
-                if current.title.is_some() {
-                    return Err(StoreRejected {
-                        code: "titled".into(),
-                        message: "the Session already has a title".into(),
-                    });
-                }
-                Ok(Some(title))
-            })
-        });
-        let written = self
-            .store
-            .set_title(
-                &self.ctx,
-                SetTitle {
-                    id: self.id.clone(),
-                },
-                change,
-            )
-            .await;
-        match written {
-            Ok(_) => {}
+        match self.store.set_title(&self.id, 0, Some(title)).await {
+            Ok(_) | Err(MetadataError::Conflict) => {}
             Err(error) => {
                 tracing::info!(target: "session_title", outcome = "initial_failed", %error)
             }
@@ -345,7 +336,7 @@ impl Owner {
                 return Ok("skipped");
             }
             let stored = self.store.title(&self.id).await;
-            if !self.current(epoch) || stored.as_ref().is_ok_and(|titled| titled.title.is_some()) {
+            if !self.current(epoch) || stored.as_ref().is_ok_and(|m| m.title.is_some()) {
                 return Ok("skipped");
             }
             let kind = |value: &str| QueryFilter::In {
@@ -456,7 +447,7 @@ impl Owner {
                     conditions: vec![kind("input/message"), field("id", first_id.clone().into())],
                 },
                 QuerySelect::Fields {
-                    fields: vec!["data.user".into()],
+                    fields: vec!["data.user".into(), "data.blocks".into()],
                 },
                 Some(QueryPick::First),
             );
@@ -471,11 +462,11 @@ impl Owner {
             let Some(row) = rows.first() else {
                 return Err(());
             };
-            let [user] = row.values.as_slice() else {
+            let [user, blocks] = row.values.as_slice() else {
                 return Err(());
             };
-            let source = match user {
-                QueryValue::Value { value: user } => {
+            let source = match (user, blocks) {
+                (QueryValue::Value { value: user }, _) => {
                     let input: UserInput = serde_json::from_value(user.clone()).map_err(|_| ())?;
                     input
                         .content
@@ -490,9 +481,8 @@ impl Owner {
                         .collect::<Vec<_>>()
                         .join("\n")
                 }
-                // The first adopted input is Goal's state record: the objective
-                // comes from the value Goal publishes, never from its text.
-                _ => self.goal_objective(ROOT_BRANCH_ID).await.ok_or(())?,
+                (_, QueryValue::Value { value: blocks }) => goal_objective(blocks).ok_or(())?,
+                _ => return Ok("skipped"),
             };
             let configured_query = request(
                 Some(through),
@@ -546,6 +536,7 @@ impl Owner {
             }
             entered = true;
             let document = document?;
+            let stored = stored.map_err(|_| ())?;
             let text: String = source.chars().take(2000).collect();
             if text.trim_matches(space).is_empty() {
                 self.state.lock().unwrap().no_text = true;
@@ -584,31 +575,13 @@ impl Owner {
                 text,
                 source: TitleSource::Auto,
             };
-            let change: ChangeFn = Arc::new(move |current: TitleState| {
-                let title = title.clone();
-                Box::pin(async move {
-                    if current.title.is_some() {
-                        return Err(StoreRejected {
-                            code: "titled".into(),
-                            message: "the Session already has a title".into(),
-                        });
-                    }
-                    Ok(Some(title))
-                })
-            });
             let written = self
                 .store
-                .set_title(
-                    &self.ctx,
-                    SetTitle {
-                        id: self.id.clone(),
-                    },
-                    change,
-                )
+                .set_title(&self.id, stored.revision, Some(title))
                 .await;
             match written {
                 Ok(_) => Ok("completed"),
-                Err(StoreError::Storage { .. }) => Err(()),
+                Err(MetadataError::Storage(_)) => Err(()),
                 Err(_) => Ok("discarded"),
             }
         }
@@ -624,9 +597,6 @@ impl Owner {
             tracing::info!(target: "session_title", outcome = result.unwrap_or("failed"), duration_ms = started.elapsed().as_millis() as u64);
         }
     }
-    /// One title attempt: the account's title when the adopted provider belongs
-    /// to it, else one model request, else the excerpt (SessionTitle.md "Own
-    /// contract").
     async fn generate(
         &self,
         explicit: Option<ModelId>,
@@ -639,117 +609,59 @@ impl Owner {
             return Err(());
         }
         if explicit.is_none()
-            && let Some(model) = adopted.clone()
-            && let Some(title) = self.account_title(&model, text, cancel.clone()).await
+            && let Some(model) = &adopted
+            && let Some(account) = self.ctx.get::<DimAccount>()
         {
-            let title = title_text(&title, max_length);
-            if !title.is_empty() {
-                return Ok(title);
+            let request = TitleRequest {
+                provider_id: model.provider_id.clone(),
+                text: text.into(),
+            };
+            let reply = account.title(request, cancelled_by(cancel.clone())).await;
+            if cancel.is_cancelled() {
+                return Err(());
+            }
+            match reply {
+                Ok(TitleReply::Generated { title }) => {
+                    let title = title_text(&title, max_length);
+                    if !title.is_empty() {
+                        return Ok(title);
+                    }
+                }
+                Ok(TitleReply::Cancelled) => return Err(()),
+                _ => {}
             }
         }
         if cancel.is_cancelled() {
             return Err(());
         }
         if let Some(model) = explicit.or(adopted) {
-            let reply = self.complete(&model, text, cancel.clone()).await;
+            let mut request = ModelRequest::new(
+                model.provider_id.clone(),
+                model.model_id.clone(),
+                vec![Message::text(Role::User, text)],
+            );
+            request.system = Some(Arc::new(SystemPrompt::Text(SYSTEM.into())));
+            let reply = self
+                .provider
+                .invoke(
+                    InvokeRequest {
+                        request,
+                        mode: InvokeMode::Once,
+                    },
+                    cancelled_by(cancel.clone()),
+                )
+                .await;
             if cancel.is_cancelled() {
                 return Err(());
             }
             if let Ok(reply) = reply {
-                let title = title_text(&reply, max_length);
+                let title = title_text(&reply.text, max_length);
                 if !title.is_empty() {
                     return Ok(title);
                 }
             }
         }
         Ok(fallback_title(text, max_length))
-    }
-
-    /// The account owner's title operation, when the adopted provider belongs
-    /// to it. The face is optional: an absent or refusing account owner falls
-    /// back to the model and then to the excerpt.
-    async fn account_title(
-        &self,
-        model: &ModelId,
-        text: &str,
-        cancel: CancellationToken,
-    ) -> Option<String> {
-        let service = self.ctx.get_at(&host_key("dimAccount"))?;
-        let request = json!({"provider": model.provider_id, "text": text});
-        let cancelled = cancel.clone();
-        let callback = ServiceValue::callback(move |_| {
-            let cancelled = cancelled.clone();
-            Ok(ServiceValue::cancellable_future(async move {
-                cancelled.cancelled().await;
-                Ok(ServiceValue::Undefined)
-            }))
-        });
-        let reply = async {
-            let reply =
-                service.invoke("title", ServiceValue::List(vec![arg(&request)?, callback]))?;
-            let data = settle(reply).await?.json()?;
-            data.get("title")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .ok_or_else(|| {
-                    rutis_bridge::session::Error::value("the title reply carries no title")
-                })
-        }
-        .await;
-        if cancel.is_cancelled() {
-            None
-        } else {
-            reply.ok()
-        }
-    }
-
-    /// The goal of the conversation line from the value Goal publishes, read
-    /// through its data face by id: SessionTitle decodes no model text and
-    /// takes no dependency on Goal's crate.
-    async fn goal_objective(&self, line: &str) -> Option<String> {
-        let reply = self
-            .identity
-            .line_call(LineCall::new(line, "goalLine", "read", vec![]))
-            .await
-            .ok()??;
-        let read: GoalRead = serde_json::from_value(reply).ok()?;
-        read.goal.map(|goal| goal.objective)
-    }
-
-    /// One model request with no retry and no model substitution: Provider's
-    /// `Once` mode.
-    async fn complete(
-        &self,
-        model: &ModelId,
-        text: &str,
-        cancel: CancellationToken,
-    ) -> Result<String, ()> {
-        let mut request = ModelRequest::new(
-            model.provider_id.clone(),
-            model.model_id.clone(),
-            vec![Message::text(Role::User, text)],
-        );
-        request.system = Some(Arc::new(SystemPrompt::Text(SYSTEM.into())));
-        let collected = Arc::new(Mutex::new(String::new()));
-        let sink = collected.clone();
-        let consume = move |chunk: ProviderChunk| {
-            let sink = sink.clone();
-            Box::pin(async move {
-                if let ProviderChunk::Text { delta } = chunk {
-                    sink.lock().unwrap().push_str(&delta);
-                }
-                Ok(Consumed::Continue)
-            })
-        };
-        let reply = self
-            .provider
-            .invoke(request, Mode::Once, consume, admit_all, &cancel)
-            .await;
-        if cancel.is_cancelled() || reply.is_err() {
-            return Err(());
-        }
-        let text = collected.lock().unwrap().clone();
-        Ok(text)
     }
     async fn rename(&self, params: Value, cancel: CancellationToken) -> Result<Value, RpcError> {
         if self.stop.is_cancelled() {
@@ -782,31 +694,35 @@ impl Owner {
         {
             return Err(RpcError::invalid("Invalid title length"));
         }
-        let title = text.as_ref().map(|text| Title {
-            text: text.clone(),
-            source: TitleSource::Manual,
-        });
-        let change: ChangeFn = Arc::new(move |_current: TitleState| {
-            let title = title.clone();
-            Box::pin(async move { Ok(title) })
-        });
-        let written = self
-            .store
-            .set_title(
-                &self.ctx,
-                SetTitle {
-                    id: self.id.clone(),
-                },
-                change,
-            )
-            .await;
-        if self.stop.is_cancelled() || cancel.is_cancelled() {
-            return Err(reloading());
+        for _ in 0..=3 {
+            let stored = self.store.title(&self.id).await;
+            if self.stop.is_cancelled() || cancel.is_cancelled() {
+                return Err(reloading());
+            }
+            let stored = stored.map_err(metadata_error)?;
+            let title = text.as_ref().map(|text| Title {
+                text: text.clone(),
+                source: TitleSource::Manual,
+            });
+            match self.store.set_title(&self.id, stored.revision, title).await {
+                Ok(revision) => {
+                    return reply(
+                        json!({"title":text, "titleSource":text.as_ref().map(|_| "manual"), "revision":revision}),
+                    );
+                }
+                Err(MetadataError::Conflict) => {
+                    if self.stop.is_cancelled() || cancel.is_cancelled() {
+                        return Err(reloading());
+                    }
+                }
+                Err(error) => return Err(metadata_error(error)),
+            }
         }
-        let revision = written.map_err(store_error)?.revision;
-        reply(
-            json!({"title":text, "titleSource":text.as_ref().map(|_| "manual"), "revision":revision}),
-        )
+        Err(RpcError::app(
+            -32000,
+            "service_reloading",
+            "Title changed during rename",
+        ))
     }
 }
 
@@ -853,6 +769,43 @@ fn eligible_input() -> QueryFilter {
     }
 }
 
+/// The objective an applied Goal state record states (Goal.md A.5): the block
+/// keyed `goal:state` whose marker is Goal's and whose body carries the
+/// `<objective>` element. Goal owns the format; SessionTitle follows it and
+/// owns no second contract (SessionTitle.md A10), and takes no dependency on
+/// Goal's implementation.
+fn goal_objective(blocks: &Value) -> Option<String> {
+    let blocks: Vec<InputBlock> = serde_json::from_value(blocks.clone()).ok()?;
+    blocks.iter().find_map(|block| {
+        let InputBlock::Raw { text, key, retire } = block;
+        if *retire || key.as_deref() != Some("goal:state") {
+            return None;
+        }
+        let rest = text.strip_prefix("<dim-goal ")?;
+        let end = rest.find('>')?;
+        if !rest[..end]
+            .split_whitespace()
+            .any(|attribute| attribute == "kind=\"state\"")
+        {
+            return None;
+        }
+        let body = &rest[end + 1..];
+        let start = body.find(OBJECTIVE_OPENING)? + OBJECTIVE_OPENING.len();
+        let end = start + body[start..].find("\n</objective>")?;
+        let objective = unescape(&body[start..end]);
+        (!objective.trim().is_empty()).then_some(objective)
+    })
+}
+
+/// The inverse of Goal's `escape` (Goal.md A.5): Goal owns the encoding, and
+/// SessionTitle mirrors the inverse here rather than calling Goal.
+fn unescape(text: &str) -> String {
+    text.replace("&quot;", "\"")
+        .replace("&gt;", ">")
+        .replace("&lt;", "<")
+        .replace("&amp;", "&")
+}
+
 fn fallback_title(text: &str, max_length: usize) -> String {
     let text = SPACE.replace_all(text, " ");
     let text: String = text.trim_matches(space).chars().take(max_length).collect();
@@ -896,11 +849,14 @@ fn reloading() -> RpcError {
         "SessionTitle is closing or reloading",
     )
 }
-fn store_error(error: StoreError) -> RpcError {
-    match error {
-        StoreError::NotFound => {
-            RpcError::app(-32000, "session_not_found", "The Session is not stored")
-        }
-        other => RpcError::app(-32000, "storage_failed", other.to_string()),
-    }
+fn metadata_error(error: MetadataError) -> RpcError {
+    RpcError::app(
+        -32000,
+        if error == MetadataError::NotFound {
+            "session_not_found"
+        } else {
+            "storage_failed"
+        },
+        error.to_string(),
+    )
 }

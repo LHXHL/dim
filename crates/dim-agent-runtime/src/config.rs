@@ -1,5 +1,6 @@
 use dim_agent_types::ModelSelection;
 pub use dim_agent_types::{ModelId, ToolMode};
+use rutis::host::CtxHost;
 use rutis::service;
 use serde::{Deserialize, Serialize};
 use std::sync::{
@@ -228,7 +229,8 @@ pub struct SessionDescription {
 }
 
 /// Phase of one branch's lifecycle.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum BranchPhase {
     /// Its capabilities are loading; it may still fail and never start.
     #[default]
@@ -240,7 +242,8 @@ pub enum BranchPhase {
 }
 
 /// Phase of one Session's lifecycle, ordered like [`BranchPhase`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum SessionPhase {
     /// Its capabilities are loading; it may still fail and never be published.
     #[default]
@@ -263,9 +266,6 @@ impl<P: Copy + Ord + Default + Send + Sync + 'static> Phases<P> {
     }
     fn get(&self) -> P {
         *self.0.borrow()
-    }
-    fn watch(&self) -> tokio::sync::watch::Receiver<P> {
-        self.0.subscribe()
     }
     async fn reach(&self, done: impl FnMut(&P) -> bool) -> Option<P> {
         let mut phase = self.0.subscribe();
@@ -402,25 +402,19 @@ impl BranchLifecycle {
     pub(crate) fn ended_handle(&self) -> Arc<std::sync::atomic::AtomicU64> {
         self.ended.clone()
     }
-    /// The Session this branch belongs to. Rust-only: a part that needs the
-    /// ids reads them here instead of taking a `TimelineContext`, which the
-    /// branch's own timeline row provides only after the parts are assembled.
-    #[service(skip)]
-    pub fn session_id(&self) -> String {
-        self.session_id.clone()
+    /// This branch's identity as data: the Session it belongs to and its own
+    /// id, which is its line id. A branch part reads it while assembling,
+    /// before the line's [`crate::TimelineContext`] row serves the same value.
+    pub fn identity(&self) -> TimelineIdentity {
+        TimelineIdentity {
+            session_id: self.session_id.clone(),
+            branch_id: self.branch_id.clone(),
+        }
     }
-    /// This branch's id, which is its line id.
-    #[service(skip)]
-    pub fn branch_id(&self) -> String {
-        self.branch_id.clone()
-    }
-    #[service(skip)]
+    /// Where this branch is in its lifecycle. The waits are [`Self::activated`]
+    /// and [`Self::closing`].
     pub fn phase(&self) -> BranchPhase {
         self.phases.get()
-    }
-    #[service(skip)]
-    pub fn watch(&self) -> tokio::sync::watch::Receiver<BranchPhase> {
-        self.phases.watch()
     }
     /// Waits until the branch leaves `Loading`: true when it became Active,
     /// false when it closes without ever starting.
@@ -442,74 +436,41 @@ impl BranchLifecycle {
     }
 }
 
-/// Lifecycle of one Session, provided by its scope. Session capabilities that
-/// spawn background work in `apply`, such as replacing Session-owned instances
-/// or contacting external services, wait for [`Self::activated`] and end that
-/// work when [`Self::closing`] returns. A Session whose assembly fails never
-/// activates, and readiness of its assembly never depends on that work.
+/// One Session's own activity: its phase, the token its close follows, the
+/// faults its work reported and the holds accepted detached work took. It is
+/// the owner state the runtime and the `sessionScope` face both read, so it
+/// offers no service block: the face is [`crate::SessionScope`], whose `phase`,
+/// `reportFault` and `hold` operations are the only cross-scope reach.
 ///
 /// Its Agent publishes it (`Active`) and the runtime records `Closed` after
 /// close or failed assembly. Closing follows the Session's close admission:
-/// the phase is `Closing` from the moment its closing token is cancelled, by
-/// `Session::close`, by `Agent::close` or during assembly, so no observer sees
-/// a closing Session as active.
-///
-/// Owners of accepted detached work take a [`SessionHold`] with
-/// [`Self::take_hold`], which keeps an idle release from ending that work;
-/// parts in other languages use [`Self::hold`].
+/// [`Self::phase`] is `Closing` from the moment the closing token is cancelled,
+/// by `Session::close`, by `Agent::close` or during assembly, so no observer
+/// sees a closing Session as active.
 #[derive(Clone)]
-pub struct SessionLifecycle {
-    pub(crate) faults: crate::FaultReporter,
+pub(crate) struct SessionActivity {
     phases: Phases<SessionPhase>,
     closing: tokio_util::sync::CancellationToken,
-    unloading: tokio_util::sync::CancellationToken,
+    faults: crate::FaultReporter,
     /// Live holds, with [`RELEASING`] set once an idle release is decided.
     holds: Arc<AtomicUsize>,
+    /// What this Session's caller rows own: their holds and fault
+    /// observations, settled when the row unloads.
     foreign: Arc<Mutex<ForeignResources>>,
 }
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FaultQuery {}
-#[derive(Default)]
-struct ForeignResources {
-    next: u64,
-    entries: std::collections::HashMap<u64, rutis::Disposer>,
-}
-type FaultListener = Arc<
-    dyn Fn(Option<crate::SessionFault>) -> rutis::host::BoxFuture<'static, Result<(), rutis::Error>>
-        + Send
-        + Sync,
->;
-/// Set in the hold count by the idle release decision; no hold follows it.
-const RELEASING: usize = 1 << (usize::BITS - 1);
-#[service]
-impl SessionLifecycle {
-    pub(crate) fn new(
-        closing: tokio_util::sync::CancellationToken,
-        unloading: tokio_util::sync::CancellationToken,
-    ) -> Self {
+
+impl SessionActivity {
+    pub(crate) fn new(closing: tokio_util::sync::CancellationToken) -> Self {
         Self {
             phases: Phases::new(),
-            faults: crate::FaultReporter::default(),
             closing,
-            unloading,
+            faults: crate::FaultReporter::default(),
             holds: Arc::default(),
             foreign: Arc::default(),
         }
     }
-    /// Whether this Session is leaving by idle instance release rather than by
-    /// a business close. A part reads it instead of a flag on the identity.
-    pub fn unloading(&self) -> bool {
-        self.unloading.is_cancelled()
-    }
-    pub fn report_fault(&self, error: crate::SessionFault) {
-        self.faults.report(error.into());
-    }
-    pub fn failure(&self, _request: FaultQuery) -> Option<crate::SessionFault> {
-        self.faults.failure().map(crate::SessionFault::from)
-    }
-    #[service(skip)]
-    pub fn phase(&self) -> SessionPhase {
+
+    pub(crate) fn phase(&self) -> SessionPhase {
         let phase = self.phases.get();
         if phase < SessionPhase::Closing && self.closing.is_cancelled() {
             SessionPhase::Closing
@@ -517,9 +478,10 @@ impl SessionLifecycle {
             phase
         }
     }
+
     /// Waits until the Session is published or starts closing: true only when
     /// it was published and is not closing.
-    pub async fn activated(&self) -> bool {
+    pub(crate) async fn activated(&self) -> bool {
         tokio::select! {
             phase = self.phases.reach(|phase| *phase != SessionPhase::Loading) => {
                 phase == Some(SessionPhase::Active) && !self.closing.is_cancelled()
@@ -527,17 +489,26 @@ impl SessionLifecycle {
             _ = self.closing.cancelled() => false,
         }
     }
+
     /// Waits until the Session starts closing; background work ends then,
     /// without waiting for its capability to unload.
-    pub async fn closing(&self) {
+    pub(crate) async fn closing(&self) {
         tokio::select! {
             _ = self.phases.reach(|phase| *phase >= SessionPhase::Closing) => {}
             _ = self.closing.cancelled() => {}
         }
     }
+
     pub(crate) fn advance(&self, next: SessionPhase) {
         self.phases.advance(next);
     }
+
+    /// The faults this Session's work reported; `sessionScope.reportFault`
+    /// reports one and [`SessionLifecycle::failure`] reads it.
+    pub(crate) fn faults(&self) -> &crate::FaultReporter {
+        &self.faults
+    }
+
     /// Takes an activity hold for one piece of accepted detached work: while
     /// any hold exists, [`crate::Session::unload_if_idle`] refuses. Take it
     /// while the turn or lease that admitted the work still keeps the Session
@@ -545,8 +516,7 @@ impl SessionLifecycle {
     /// the Session is closing or an idle release has been decided. A hold
     /// reports and cancels nothing, and never delays or refuses a close.
     #[must_use = "dropping the hold releases it"]
-    #[service(skip)]
-    pub fn take_hold(&self) -> Option<SessionHold> {
+    pub(crate) fn take_hold(&self) -> Option<SessionHold> {
         if self.phase() >= SessionPhase::Closing {
             return None;
         }
@@ -557,14 +527,105 @@ impl SessionLifecycle {
             .ok()?;
         Some(SessionHold(self.holds.clone()))
     }
-    /// An activity hold for parts in other languages, as [`Self::take_hold`]
-    /// takes one: the id of a hold the calling row owns. It lasts until
-    /// [`Self::release`] releases it or the calling row unloads, which
-    /// releases every hold the row still has. No hold (`None`, `null` in
-    /// TypeScript) once the Session is closing or its idle release is
-    /// decided.
+
+    /// True while a hold exists or once a release has been decided.
+    pub(crate) fn held(&self) -> bool {
+        self.holds.load(Ordering::Acquire) != 0
+    }
+
+    /// The idle release decision: true only while no hold exists, and then
+    /// every later hold is `None`.
+    pub(crate) fn refuse_holds(&self) -> bool {
+        self.holds
+            .compare_exchange(0, RELEASING, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    pub(crate) fn resume_holds(&self) {
+        self.holds.store(0, Ordering::Release);
+    }
+}
+
+/// Lifecycle of one Session, provided by its scope. Session capabilities that
+/// spawn background work in `apply`, such as replacing Session-owned instances
+/// or contacting external services, wait for [`Self::activated`] and end that
+/// work when [`Self::closing`] returns. A Session whose assembly fails never
+/// activates, and readiness of its assembly never depends on that work.
+///
+/// It reads the Session's [`SessionActivity`]: the phase, the faults and the
+/// holds belong to the Session, and this face serves the waits and the report.
+#[derive(Clone)]
+pub struct SessionLifecycle {
+    activity: SessionActivity,
+    unloading: tokio_util::sync::CancellationToken,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FaultQuery {}
+/// What a row owns in a Session until it releases it or unloads: one hold, or
+/// one fault observation. `owner` is the row that took it, so a release names
+/// the row it belongs to.
+pub(crate) struct Foreign {
+    owner: rutis::host::InstanceId,
+    disposer: rutis::Disposer,
+}
+#[derive(Default)]
+pub(crate) struct ForeignResources {
+    next: u64,
+    entries: std::collections::HashMap<u64, Foreign>,
+}
+pub(crate) type FaultListener = Arc<
+    dyn Fn(Option<crate::SessionFault>) -> rutis::host::BoxFuture<'static, Result<(), rutis::Error>>
+        + Send
+        + Sync,
+>;
+/// Set in the hold count by the idle release decision; no hold follows it.
+const RELEASING: usize = 1 << (usize::BITS - 1);
+#[service]
+impl SessionLifecycle {
+    pub(crate) fn new(
+        activity: SessionActivity,
+        unloading: tokio_util::sync::CancellationToken,
+    ) -> Self {
+        Self {
+            activity,
+            unloading,
+        }
+    }
+    /// Whether this Session is leaving by idle instance release rather than by
+    /// a business close. A part reads it instead of a flag on the identity.
+    pub fn unloading(&self) -> bool {
+        self.unloading.is_cancelled()
+    }
+    pub fn report_fault(&self, error: crate::SessionFault) {
+        self.activity.faults().report(error.into());
+    }
+    pub fn failure(&self, _request: FaultQuery) -> Option<crate::SessionFault> {
+        self.activity
+            .faults()
+            .failure()
+            .map(crate::SessionFault::from)
+    }
+    /// Waits until the Session is published or starts closing: true only when
+    /// it was published and is not closing.
+    pub async fn activated(&self) -> bool {
+        self.activity.activated().await
+    }
+    /// Waits until the Session starts closing; background work ends then,
+    /// without waiting for its capability to unload.
+    pub async fn closing(&self) {
+        self.activity.closing().await
+    }
+    pub(crate) fn advance(&self, next: SessionPhase) {
+        self.activity.advance(next);
+    }
+    /// An activity hold for parts in other languages: the id of a hold the
+    /// calling row owns. It lasts until [`Self::release`] releases it or the
+    /// calling row unloads, which releases every hold the row still has. No
+    /// hold (`None`, `null` in TypeScript) once the Session is closing or its
+    /// idle release is decided.
     pub fn hold(&self, ctx: &rutis::Ctx) -> Option<u64> {
-        self.own(ctx, self.take_hold()?).ok()
+        self.activity.hold(ctx)
     }
 
     /// Observes the current failure and subsequent reports until release or caller unload.
@@ -573,8 +634,45 @@ impl SessionLifecycle {
         ctx: &rutis::Ctx,
         listener: FaultListener,
     ) -> Result<u64, rutis::Error> {
+        self.activity.observe_fault(ctx, listener)
+    }
+
+    /// Releases a hold or fault observation. The caller's unload also releases it.
+    pub async fn release(&self, id: u64) -> std::result::Result<bool, crate::AgentError> {
+        self.activity.release_any(id).await
+    }
+    /// True while a hold exists or once a release has been decided.
+    pub(crate) fn held(&self) -> bool {
+        self.activity.held()
+    }
+    /// The idle release decision: true only while no hold exists, and then
+    /// every later hold is `None`.
+    pub(crate) fn refuse_holds(&self) -> bool {
+        self.activity.refuse_holds()
+    }
+
+    pub(crate) fn resume_holds(&self) {
+        self.activity.resume_holds();
+    }
+}
+
+impl SessionActivity {
+    /// An activity hold the calling row owns: the id lasts until the row
+    /// releases it or unloads. No hold once the Session is closing or its idle
+    /// release is decided.
+    pub(crate) fn hold(&self, caller: &rutis::Ctx) -> Option<u64> {
+        self.own(caller, self.take_hold()?).ok()
+    }
+
+    /// Observes the current failure and every later report until the calling
+    /// row releases the observation or unloads.
+    pub(crate) fn observe_fault(
+        &self,
+        caller: &rutis::Ctx,
+        listener: FaultListener,
+    ) -> Result<u64, rutis::Error> {
         let stop = tokio_util::sync::CancellationToken::new();
-        let id = self.own(ctx, stop.clone().drop_guard())?;
+        let id = self.own(caller, stop.clone().drop_guard())?;
         let mut faults = self.faults.watch();
         tokio::spawn(async move {
             tokio::select! {
@@ -592,57 +690,67 @@ impl SessionLifecycle {
         Ok(id)
     }
 
-    /// Releases a hold or fault observation. The caller's unload also releases it.
-    pub async fn release(&self, id: u64) -> std::result::Result<bool, crate::AgentError> {
-        let Some(disposer) = self.foreign.lock().unwrap().entries.remove(&id) else {
+    /// Releases a hold or fault observation `caller`'s row took. An id of
+    /// another row is refused, and an id that is already gone answers `false`.
+    pub(crate) async fn release(
+        &self,
+        caller: &rutis::Ctx,
+        id: u64,
+    ) -> std::result::Result<bool, crate::AgentError> {
+        if let Some(entry) = self.foreign.lock().unwrap().entries.get(&id)
+            && entry.owner != caller.instance()
+        {
+            return Err(crate::AgentError::InvalidInput(
+                "hold belongs to another row".into(),
+            ));
+        }
+        self.release_any(id).await
+    }
+
+    pub(crate) async fn release_any(
+        &self,
+        id: u64,
+    ) -> std::result::Result<bool, crate::AgentError> {
+        let Some(entry) = self.foreign.lock().unwrap().entries.remove(&id) else {
             return Ok(false);
         };
-        disposer
+        entry
+            .disposer
             .dispose()
             .await
             .map_err(crate::AgentError::Framework)?;
         Ok(true)
     }
-    /// True while a hold exists or once a release has been decided.
-    pub(crate) fn held(&self) -> bool {
-        self.holds.load(Ordering::Acquire) != 0
-    }
-    /// The idle release decision: true only while no hold exists, and then
-    /// every later [`Self::take_hold`] is `None`.
-    pub(crate) fn refuse_holds(&self) -> bool {
-        self.holds
-            .compare_exchange(0, RELEASING, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-    }
 
-    pub(crate) fn resume_holds(&self) {
-        self.holds.store(0, Ordering::Release);
-    }
-}
-
-impl SessionLifecycle {
-    pub fn report_native_fault(&self, error: crate::AgentError) {
-        self.faults.report(error);
-    }
-    fn own<T: Send + 'static>(&self, ctx: &rutis::Ctx, resource: T) -> Result<u64, rutis::Error> {
+    fn own<T: Send + 'static>(
+        &self,
+        caller: &rutis::Ctx,
+        resource: T,
+    ) -> Result<u64, rutis::Error> {
         let mut foreign = self.foreign.lock().unwrap();
         foreign.next += 1;
         let id = foreign.next;
         let resources = Arc::downgrade(&self.foreign);
-        let disposer = ctx.effect(move || async move {
+        let disposer = caller.effect(move || async move {
             drop(resource);
             if let Some(resources) = resources.upgrade() {
                 resources.lock().unwrap().entries.remove(&id);
             }
             Ok(())
         })?;
-        foreign.entries.insert(id, disposer);
+        foreign.entries.insert(
+            id,
+            Foreign {
+                owner: caller.instance(),
+                disposer,
+            },
+        );
         Ok(id)
     }
 }
-/// An activity hold from [`SessionLifecycle::take_hold`]; dropping it releases it.
-/// It carries no identity, result or cancellation.
-pub struct SessionHold(Arc<AtomicUsize>);
+/// An activity hold from [`SessionActivity::take_hold`]; dropping it releases
+/// it. It carries no identity, result or cancellation.
+pub(crate) struct SessionHold(Arc<AtomicUsize>);
 impl Drop for SessionHold {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);

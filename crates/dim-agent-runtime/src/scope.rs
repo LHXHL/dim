@@ -11,14 +11,14 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 /// ```compile_fail
 /// use dim_agent_runtime::{Session, Timeline};
 /// fn invalid(session: &Session) {
-///     let _ = session.service::<Timeline>("main");
+///     let _ = session.line("main").and_then(|owner| owner.service::<Timeline>());
 /// }
 /// ```
 ///
 /// ```compile_fail
 /// use dim_agent_runtime::{Session, StateCell};
 /// fn invalid(session: &Session) {
-///     let _ = session.service::<StateCell<String>>("main");
+///     let _ = session.line("main").and_then(|owner| owner.service::<StateCell<String>>());
 /// }
 /// ```
 ///

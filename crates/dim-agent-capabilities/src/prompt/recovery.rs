@@ -853,7 +853,7 @@ impl Projection {
             },
             EventKind::BranchStart(_) => {
                 self.reset = Some(TimelinePosition {
-                    branch_id: owner.branch_phase.branch_id().clone(),
+                    branch_id: owner.branch_phase.identity().branch_id,
                     sequence,
                 });
                 for (scope, changed) in &mut self.scope_reads {
@@ -879,7 +879,7 @@ impl Projection {
                     id,
                     kind,
                     TimelinePosition {
-                        branch_id: owner.branch_phase.branch_id().clone(),
+                        branch_id: owner.branch_phase.identity().branch_id,
                         sequence,
                     },
                     true,
@@ -892,7 +892,7 @@ impl Projection {
                 id,
                 kind,
                 TimelinePosition {
-                    branch_id: owner.branch_phase.branch_id().clone(),
+                    branch_id: owner.branch_phase.identity().branch_id,
                     sequence,
                 },
                 delivered,
@@ -916,7 +916,7 @@ impl Projection {
             return Ok(());
         }
         let scope = PromptScope::Turn {
-            timeline: owner.branch_phase.branch_id().clone(),
+            timeline: owner.branch_phase.identity().branch_id,
             id: turn_id.into(),
         };
         if let Some(changed) = self.scope_reads.get_mut(&scope) {
@@ -935,7 +935,7 @@ impl Projection {
         } else {
             self.snapshot.turns.remove(turn_id);
             self.expire(&PromptScope::Turn {
-                timeline: owner.branch_phase.branch_id().clone(),
+                timeline: owner.branch_phase.identity().branch_id,
                 id: turn_id.into(),
             })
         };
@@ -1427,37 +1427,29 @@ impl Prompt {
     /// Advances an active projection to `through`, waits for the written result
     /// to publish, and reports it.
     async fn advance_while_active(&self, through: u64) -> Result<u64> {
-        let mut progress = self.dispatcher.watch();
-        while self.dispatcher.sequence() < through {
-            #[cfg(feature = "testing")]
-            super::testing::read_waiting(
-                &self.branch_phase.session_id(),
-                &self.branch_phase.branch_id(),
-            );
-            if let Some(error) = self.dispatcher.failure() {
-                return Err(error);
-            }
-            let progress = tokio::select! {
-                changed = progress.changed() => changed.map_err(|_| AgentError::Closed("Prompt".into())),
-                _ = self.lifecycle.cancelled() => Err(AgentError::Closed("Prompt".into())),
-                _ = self.branch_phase.closing() => Err(AgentError::Cancelled("prompt adoption".into())),
-            };
-            if let Err(error) = progress {
-                return Err(self
-                    .timeline
-                    .failure()
-                    .or_else(|| self.dispatcher.failure())
-                    .unwrap_or(error));
-            }
-        }
-        if let Some(error) = self.dispatcher.failure() {
-            return Err(error);
+        #[cfg(feature = "testing")]
+        super::testing::read_waiting(
+            &self.branch_phase.identity().session_id,
+            &self.branch_phase.identity().branch_id,
+        );
+        let progress = tokio::select! {
+            result = self.dispatcher.reached(through) => result.map_err(AgentError::from),
+            _ = self.lifecycle.cancelled() => Err(AgentError::Closed("Prompt".into())),
+            _ = self.branch_phase.closing() => Err(AgentError::Cancelled("prompt adoption".into())),
+        };
+        if let Err(error) = progress {
+            return Err(self
+                .timeline
+                .failure()
+                .map(AgentError::from)
+                .or_else(|| self.dispatcher.dispatch().failure.map(AgentError::from))
+                .unwrap_or(error));
         }
         let written = self.projection.lock().unwrap().written_result;
         #[cfg(feature = "testing")]
         super::testing::read_publishing(
-            &self.branch_phase.session_id(),
-            &self.branch_phase.branch_id(),
+            &self.branch_phase.identity().session_id,
+            &self.branch_phase.identity().branch_id,
         );
         self.await_written(written).await?;
         self.projection.lock().unwrap().publish(self, written);
@@ -1528,7 +1520,7 @@ impl Prompt {
                         EventKind::PromptChanged(data) => {
                             delivered(
                                 &self.timeline,
-                                &self.branch_phase.branch_id(),
+                                &self.branch_phase.identity().branch_id,
                                 data,
                                 through,
                             )
@@ -1553,8 +1545,8 @@ impl Prompt {
         let written = self.projection.lock().unwrap().written_result;
         #[cfg(feature = "testing")]
         super::testing::read_publishing(
-            &self.branch_phase.session_id(),
-            &self.branch_phase.branch_id(),
+            &self.branch_phase.identity().session_id,
+            &self.branch_phase.identity().branch_id,
         );
         self.await_written(written).await?;
         self.projection.lock().unwrap().publish(self, written);
@@ -1591,15 +1583,9 @@ pub(super) async fn migrate(timeline: &Timeline) -> Result<bool> {
         Ok(())
     })?;
     let sequence = events[0].sequence;
-    let mut published = timeline.watch();
-    while published.borrow_and_update().0 < sequence {
-        if let Some(error) = timeline.failure() {
-            return Err(error);
-        }
-        published
-            .changed()
-            .await
-            .map_err(|_| AgentError::Closed("Prompt migration publication".into()))?;
-    }
+    timeline
+        .published(sequence)
+        .await
+        .map_err(AgentError::from)?;
     Ok(true)
 }

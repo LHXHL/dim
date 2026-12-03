@@ -113,6 +113,7 @@ impl DynPlugin for OpenAICodexOAuthPlugin {
             let methods = ctx.require_at(&self.methods)?;
             let service = Service::new(
                 files,
+                ctx.clone(),
                 self.root,
                 "openaiCodex",
                 self.config.clone(),

@@ -181,8 +181,8 @@ impl DynPlugin for BranchRecorder {
             let identity = ctx.require_at(&self.identity)?;
             self.log.lock().unwrap().push(format!(
                 "branch {}/{}",
-                identity.session_id(),
-                identity.branch_id()
+                identity.identity().session_id,
+                identity.identity().branch_id
             ));
             Ok(Effect::Done)
         })

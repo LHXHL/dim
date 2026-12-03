@@ -203,11 +203,11 @@ impl DynPlugin for Extension {
                 Ok(())
             })?;
             let signal = self.barrier.clone();
-            dispatcher.subscribe(
+            dispatcher.listen(
                 ctx,
-                "test.interrupt-extension",
-                &["stop/interrupt"],
-                move |_| {
+                "test.interrupt-extension".to_owned(),
+                vec!["stop/interrupt".to_owned()],
+                Arc::new(move |_| {
                     if !signal.once.swap(true, Ordering::SeqCst) {
                         let signal = signal.clone();
                         signal.seen.notify_one();
@@ -216,7 +216,7 @@ impl DynPlugin for Extension {
                         });
                     }
                     Box::pin(async { Ok(()) })
-                },
+                }),
             )?;
             Ok(Effect::Done)
         })
@@ -415,16 +415,21 @@ impl DynPlugin for InputGate {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             *self.gate.timeline.lock().unwrap() = Some((*timeline).clone());
             let gate = self.gate.clone();
-            dispatcher.subscribe(ctx, "test.input-gate", &[self.event], move |_| {
-                let gate = gate.clone();
-                Box::pin(async move {
-                    if !gate.once.swap(true, Ordering::SeqCst) {
-                        gate.entered.notify_one();
-                        gate.release.notified().await;
-                    }
-                    Ok(())
-                })
-            })?;
+            dispatcher.listen(
+                ctx,
+                "test.input-gate".to_owned(),
+                vec![self.event.to_owned()],
+                Arc::new(move |_| {
+                    let gate = gate.clone();
+                    Box::pin(async move {
+                        if !gate.once.swap(true, Ordering::SeqCst) {
+                            gate.entered.notify_one();
+                            gate.release.notified().await;
+                        }
+                        Ok(())
+                    })
+                }),
+            )?;
             Ok(Effect::Done)
         })
     }
@@ -477,7 +482,8 @@ async fn input_written_before_an_interrupt_waits_for_the_next_driving_input() {
     )));
     assert_eq!(
         session
-            .get::<InputSnapshot>("main")
+            .line("main")
+            .map(|owner| owner.get::<InputSnapshot>())
             .unwrap()
             .unwrap()
             .queued,
@@ -727,7 +733,12 @@ async fn stop_waits_for_an_interrupted_turn_whose_start_is_not_yet_dispatched() 
     gate.release.notify_one();
     soon(end_gate.entered.notified()).await;
     assert_eq!(
-        session.get::<LoopSnapshot>("main").unwrap().unwrap().phase,
+        session
+            .line("main")
+            .map(|owner| owner.get::<LoopSnapshot>())
+            .unwrap()
+            .unwrap()
+            .phase,
         LoopPhase::Idle
     );
     assert!(
@@ -763,7 +774,12 @@ async fn stop_waits_for_an_interrupted_turn_whose_start_is_not_yet_dispatched() 
         "stop returned at {returned}, turn ended at {end}"
     );
     assert_eq!(
-        session.get::<LoopSnapshot>("main").unwrap().unwrap().phase,
+        session
+            .line("main")
+            .map(|owner| owner.get::<LoopSnapshot>())
+            .unwrap()
+            .unwrap()
+            .phase,
         LoopPhase::Running
     );
     next_model.release.notify_one();
@@ -931,11 +947,19 @@ async fn a_stop_during_output_keeps_its_text_and_closes_every_started_call() {
     ] {
         chunks.send(chunk).unwrap();
     }
-    let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+    let mut progress = session
+        .line("main")
+        .map(|owner| owner.on::<ModelProgress>())
+        .unwrap()
+        .unwrap();
     soon(progress.wait_for(|progress| progress.text == "tail"))
         .await
         .unwrap();
-    let shown = session.get::<ModelProgress>("main").unwrap().unwrap();
+    let shown = session
+        .line("main")
+        .map(|owner| owner.get::<ModelProgress>())
+        .unwrap()
+        .unwrap();
     assert_eq!(shown.thinking, "half a thought");
     assert_eq!(
         shown.tools,
@@ -951,7 +975,11 @@ async fn a_stop_during_output_keeps_its_text_and_closes_every_started_call() {
     drop(chunks);
     soon(stop).await.unwrap().unwrap();
     assert_eq!(
-        session.get::<ModelProgress>("main").unwrap().unwrap(),
+        session
+            .line("main")
+            .map(|owner| owner.get::<ModelProgress>())
+            .unwrap()
+            .unwrap(),
         ModelProgress::default()
     );
     let events = chain_events(&session, "main", ..).await.unwrap();
@@ -1172,7 +1200,11 @@ async fn a_replaced_request_commits_no_output_its_host_still_streams() {
         1
     );
     assert_eq!(
-        session.get::<ModelProgress>("main").unwrap().unwrap(),
+        session
+            .line("main")
+            .map(|owner| owner.get::<ModelProgress>())
+            .unwrap()
+            .unwrap(),
         ModelProgress::default()
     );
     soon(agent.close()).await.unwrap();
@@ -1286,16 +1318,21 @@ impl DynPlugin for AppliedGatePlugin {
         Box::pin(async move {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let gate = self.gate.clone();
-            dispatcher.subscribe(ctx, "test.applied-gate", &["input/message"], move |_| {
-                let gate = gate.clone();
-                Box::pin(async move {
-                    if gate.armed.swap(false, Ordering::SeqCst) {
-                        gate.entered.notify_one();
-                        gate.release.notified().await;
-                    }
-                    Ok(())
-                })
-            })?;
+            dispatcher.listen(
+                ctx,
+                "test.applied-gate".to_owned(),
+                vec!["input/message".to_owned()],
+                Arc::new(move |_| {
+                    let gate = gate.clone();
+                    Box::pin(async move {
+                        if gate.armed.swap(false, Ordering::SeqCst) {
+                            gate.entered.notify_one();
+                            gate.release.notified().await;
+                        }
+                        Ok(())
+                    })
+                }),
+            )?;
             Ok(Effect::Done)
         })
     }
@@ -1639,7 +1676,8 @@ async fn stop_turn_stops_only_the_open_turn_it_names() {
         })
         .expect("the turn started");
     let control = session
-        .service::<dim_agent_capabilities::agent_loop::AgentLoop>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::agent_loop::AgentLoop>())
         .unwrap();
 
     // Another id names no open turn: nothing is written.

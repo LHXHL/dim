@@ -5,12 +5,10 @@
 use crate::{
     methods::ManagementMethods,
     protocol::Empty,
-    settings::{
-        Read, SettingsError, SettingsService, SourceDeclaration, Update, Writer, holds_write_only,
-    },
+    settings::{DeclaredSource, ReadUser, ReplaceUser, Settings, SettingsError},
 };
 use dim_agent_capabilities::{
-    file_storage::FileStorageError,
+    file_storage::FileError,
     methods::{Interruption, MethodCall, MethodDecl, RpcError, params, reply},
 };
 use dim_agent_runtime::Names;
@@ -35,7 +33,7 @@ struct SourcesReply {
 }
 
 /// One declared source as a client reads it. A separate wire type, so a
-/// field added to [`SourceDeclaration`] cannot leak into the reply by
+/// field added to [`DeclaredSource`] cannot leak into the reply by
 /// accident.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -77,19 +75,18 @@ struct ProjectListing {
     cwd: PathBuf,
 }
 
-impl From<SourceDeclaration> for SourceListing {
-    fn from(declaration: SourceDeclaration) -> Self {
-        let write_only = holds_write_only(&declaration.schema);
+impl From<DeclaredSource> for SourceListing {
+    fn from(declared: DeclaredSource) -> Self {
         let mut scopes = vec!["user"];
-        if declaration.project_file.is_some() {
+        if declared.project {
             scopes.push("project");
         }
         Self {
-            source: declaration.source,
-            schema: declaration.schema,
+            source: declared.id.source,
+            schema: declared.schema,
             scopes,
-            user_only: declaration.user_only,
-            write_only,
+            user_only: declared.user_only,
+            write_only: declared.write_only_hint,
         }
     }
 }
@@ -106,7 +103,7 @@ fn wire(error: SettingsError) -> RpcError {
         SettingsError::Cancelled => "operation_interrupted",
         SettingsError::UnknownSource => "settings_unknown_source",
         SettingsError::Conflict => "settings_conflict",
-        SettingsError::Storage(FileStorageError::Unsynced(_)) => "settings_unsynced",
+        SettingsError::Storage(FileError::Unsynced { .. }) => "settings_unsynced",
         _ => "settings_failed",
     };
     RpcError::app(-32000, kind, error.to_string())
@@ -115,7 +112,7 @@ fn wire(error: SettingsError) -> RpcError {
 /// Process owner of the `settings` management namespace. A client write may
 /// change user-only fields.
 pub struct SettingsMethodsPlugin {
-    service: Key<SettingsService>,
+    service: Key<Settings>,
     methods: Key<ManagementMethods>,
 }
 impl SettingsMethodsPlugin {
@@ -156,36 +153,33 @@ impl DynPlugin for SettingsMethodsPlugin {
                     Box::pin(async move {
                         match method.as_str() {
                             "settings.read" => {
-                                let Read { source, scope } = params(value)?;
+                                let ReadUser { source, scope } = params(value)?;
                                 reply(
-                                    service
-                                        .read_declared(&source, scope, &stopping)
+                                    crate::settings::read_user(&service, &source, scope, &stopping)
                                         .await
                                         .map_err(wire)?,
                                 )
                             }
                             "settings.update" => {
-                                let update: Update = params(value)?;
+                                let update: ReplaceUser = params(value)?;
                                 reply(
-                                    service
-                                        .update_declared(
-                                            &update.source,
-                                            update.scope,
-                                            &update.expected_revision,
-                                            update.document,
-                                            Writer::Client,
-                                            &stopping,
-                                        )
-                                        .await
-                                        .map_err(wire)?,
+                                    crate::settings::replace_user(
+                                        &service,
+                                        &update.source,
+                                        update.scope,
+                                        &update.expected_revision,
+                                        update.document,
+                                        &stopping,
+                                    )
+                                    .await
+                                    .map_err(wire)?,
                                 )
                             }
                             "settings.sources" => {
                                 let _: Empty = params(value)?;
                                 reply(SourcesReply {
                                     dialect: DIALECT,
-                                    sources: service
-                                        .declarations()
+                                    sources: crate::settings::declared_sources(&service, None)
                                         .into_iter()
                                         .map(SourceListing::from)
                                         .collect(),
@@ -194,10 +188,12 @@ impl DynPlugin for SettingsMethodsPlugin {
                             "settings.projects" => {
                                 let _: Empty = params(value)?;
                                 reply(ProjectsReply {
-                                    projects: service
-                                        .project_sources()
+                                    projects: crate::settings::authorized_projects(&service)
                                         .into_iter()
-                                        .map(|(root, cwd)| ProjectListing { root, cwd })
+                                        .map(|project| ProjectListing {
+                                            root: project.root,
+                                            cwd: project.cwd,
+                                        })
                                         .collect(),
                                 })
                             }

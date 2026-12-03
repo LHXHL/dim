@@ -6,7 +6,7 @@
 use super::AgentIndex;
 use crate::protocol::{Empty, PROTOCOL_VERSION, SessionId, SessionOrigin, session_cwd};
 use dim_agent_capabilities::{
-    host::ModelSelectionRequest, permission::PermissionState, timeline_tree::TimelineTree,
+    permission::PermissionState, provider_service::ResolveRequest, timeline_tree::TimelineTree,
 };
 use dim_agent_runtime::AgentError;
 use dim_agent_types::{AgentEvent, ModelId, ModelSelection, PermissionPolicy};
@@ -64,7 +64,8 @@ impl SessionPermissions {
                 let lease = index.acquire(&request.session_id).await?;
                 lease
                     .session
-                    .get::<PermissionState>(&request.branch_id)?
+                    .line(&request.branch_id)
+                    .map(|owner| owner.get::<PermissionState>())?
                     .ok_or_else(|| SessionsError::reloading("Permission"))
             })
             .await
@@ -526,7 +527,8 @@ impl AgentIndex {
                         let lease = self.acquire(&starter.session_id).await?;
                         lease
                             .session
-                            .get::<PermissionState>(&starter.branch_id)?
+                            .line(&starter.branch_id)
+                            .map(|owner| owner.get::<PermissionState>())?
                             .ok_or_else(|| SessionsError::reloading("the starter's Permission"))?
                             .policy
                     }
@@ -545,21 +547,13 @@ impl AgentIndex {
                 config.initial_title = request.title;
                 if self.selects_models {
                     let selection = self
-                        .model_selection()
+                        .provider_service()
                         .ok_or_else(|| SessionsError::reloading("model selection"))?;
                     config.model = selection
-                        .resolve(
-                            ModelSelectionRequest::at(
-                                request.model.or_else(|| host.profile.model.clone()),
-                                Some(std::path::Path::new(&config.cwd)),
-                            )
-                            .map_err(|error| {
-                                SessionsError::Failed {
-                                    message: format!("model resolution: {error}"),
-                                }
-                            })?,
-                            self.stopping.clone(),
-                        )
+                        .resolve(ResolveRequest {
+                            explicit: request.model.or_else(|| host.profile.model.clone()),
+                            cwd: Some(config.cwd.clone()),
+                        })
                         .await
                         .map_err(|error| SessionsError::Failed {
                             message: format!("model resolution: {error}"),
