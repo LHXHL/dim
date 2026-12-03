@@ -4666,7 +4666,7 @@ mod tests {
         assert_eq!(
             directory.relations(),
             CollaborationRelationsReply {
-                relations: vec![relation]
+                relations: vec![relation.clone()]
             }
         );
         directory.record(CollaborationRelation {

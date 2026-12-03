@@ -943,7 +943,11 @@ impl Sessions {
     /// Deletes Session `id` and its rows; refused while it is in use.
     pub async fn delete(&self, request: SessionRequest) -> SessionsReply<Empty> {
         SessionsReply::result(match self.index() {
-            Ok(index) => index.delete(&request.session_id).await.map(|()| Empty {}),
+            Ok(index) => index
+                .delete(&request.session_id)
+                .await
+                .map(|_| Empty {})
+                .map_err(SessionsError::from),
             Err(error) => Err(error),
         })
     }
