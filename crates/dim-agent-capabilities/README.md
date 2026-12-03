@@ -35,7 +35,7 @@ agent.close().await?;
 | `host` | 可替换的模型、工具、准备、token 计数与压缩接口 |
 | `defaults` / `adapters` | 默认安装与确定性测试宿主 |
 
-默认安装同时用于 main 和所有新分支，包含 `TreeTimelinePlugin`。Session 服务通过运行时显式桥接到 Timeline 根。`InputSnapshot`、`LoopSnapshot` 使用同一 `StateCell` 提供 `Session::get/on`。
+默认安装同时用于 main 和所有新分支，包含 `TreeTimelinePlugin`。Session 服务通过运行时显式桥接到 Timeline 根。`InputSnapshot`、`LoopSnapshot` 使用同一 `StateCell`，经 `Session::line(id)?.get/on` 读取。
 
 ## 宿主与取消契约
 

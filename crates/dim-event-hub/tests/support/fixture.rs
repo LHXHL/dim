@@ -8,7 +8,7 @@
 use super::wait_for;
 use dim_agent_capabilities::file_storage::FileStoragePlugin;
 use dim_agent_capabilities::host::{
-    SessionFileError, SessionFileErrorCode, SessionFiles, SessionFilesService, StoredSessionFile,
+    SessionFileError, SessionFileErrorCode, SessionFileHost, SessionFilesHost, StoredSessionFile,
 };
 use dim_agent_capabilities::methods::{Owner, RpcError};
 use dim_agent_runtime::testing::MinimalHost;
@@ -874,9 +874,7 @@ impl LoaderFixture {
 
     /// [`mount`](Self::mount) with a `sessionFiles` service, whose puts a test
     /// controls (design §3.2).
-    pub async fn mount_with_session_files(
-        session_files: Option<Arc<dyn SessionFilesService>>,
-    ) -> Self {
+    pub async fn mount_with_session_files(session_files: Option<Arc<dyn SessionFileHost>>) -> Self {
         let dir = directory();
         let path = dir.path().canonicalize().unwrap();
         std::fs::create_dir_all(path.join("eventhub")).unwrap();
@@ -906,7 +904,7 @@ impl LoaderFixture {
             root.provide_at::<dyn HostDispatch>(host_key("sessions"), Arc::new(fake.clone()))
                 .map_err(dim_agent_runtime::AgentError::from)?;
             if let Some(session_files) = session_files {
-                root.provide_as::<SessionFiles>(Arc::new(SessionFiles(session_files)))
+                root.provide_as::<SessionFilesHost>(Arc::new(SessionFilesHost::new(session_files)))
                     .map_err(dim_agent_runtime::AgentError::from)?;
             }
             Ok(())
@@ -1016,7 +1014,7 @@ fn failed() -> SessionFileError {
     }
 }
 
-impl SessionFilesService for FailingSessionFiles {
+impl SessionFileHost for FailingSessionFiles {
     fn put(
         &self,
         _: String,
@@ -1074,7 +1072,7 @@ impl CountingSessionFiles {
     }
 }
 
-impl SessionFilesService for CountingSessionFiles {
+impl SessionFileHost for CountingSessionFiles {
     fn put(
         &self,
         session_id: String,

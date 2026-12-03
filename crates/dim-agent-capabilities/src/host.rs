@@ -1505,7 +1505,7 @@ pub struct SessionFileError {
 }
 /// The process service `sessionFiles`, provided by SessionStore: it stores a
 /// Session file and answers which artifacts a Session owns (ADR 013 D1).
-pub trait SessionFilesService: Send + Sync + 'static {
+pub trait SessionFileHost: Send + Sync + 'static {
     /// Imports an authorized local source into an immutable Session file.
     fn import(
         &self,
@@ -1596,7 +1596,57 @@ pub trait SessionFilesService: Send + Sync + 'static {
 }
 /// The process service `sessionFiles`, provided by SessionStore, so that its
 /// consumers name no App Server type.
-pub struct SessionFiles(pub Arc<dyn SessionFilesService>);
+#[derive(Clone)]
+pub struct SessionFilesHost(pub Arc<dyn SessionFileHost>);
+impl SessionFilesHost {
+    pub fn new(port: Arc<dyn SessionFileHost>) -> Self {
+        Self(port)
+    }
+    pub async fn put(
+        &self,
+        session: String,
+        name: String,
+        content: Vec<u8>,
+        cancel: CancellationToken,
+    ) -> Result<StoredSessionFile, SessionFileError> {
+        self.0.put(session, name, content, cancel).await
+    }
+    pub async fn import(
+        &self,
+        session: String,
+        name: String,
+        source: String,
+        cancel: CancellationToken,
+    ) -> Result<StoredSessionFile, SessionFileError> {
+        self.0.import(session, name, source, cancel).await
+    }
+    pub async fn read(
+        &self,
+        session: String,
+        file: String,
+        offset: u64,
+        cancel: CancellationToken,
+    ) -> Result<Vec<u8>, SessionFileError> {
+        self.0.read(session, file, offset, cancel).await
+    }
+    pub async fn size(
+        &self,
+        session: String,
+        file: String,
+        cancel: CancellationToken,
+    ) -> Result<u64, SessionFileError> {
+        self.0.size(session, file, cancel).await
+    }
+    pub async fn register(&self, session: String, path: PathBuf) -> Result<(), SessionFileError> {
+        self.0.register(session, path).await
+    }
+    pub async fn owns(&self, session: String, path: PathBuf) -> Result<bool, SessionFileError> {
+        self.0.owns(session, path).await
+    }
+    pub async fn owned_paths(&self, session: String) -> Result<Vec<PathBuf>, SessionFileError> {
+        self.0.owned_paths(session).await
+    }
+}
 
 pub struct IdentityContext;
 impl PrepareContext for IdentityContext {

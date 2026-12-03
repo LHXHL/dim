@@ -64,7 +64,8 @@ impl SessionPermissions {
                 let lease = index.acquire(&request.session_id).await?;
                 lease
                     .session
-                    .get::<PermissionState>(&request.branch_id)?
+                    .line(&request.branch_id)
+                    .map(|owner| owner.get::<PermissionState>())?
                     .ok_or_else(|| SessionsError::reloading("Permission"))
             })
             .await
@@ -526,7 +527,8 @@ impl AgentIndex {
                         let lease = self.acquire(&starter.session_id).await?;
                         lease
                             .session
-                            .get::<PermissionState>(&starter.branch_id)?
+                            .line(&starter.branch_id)
+                            .map(|owner| owner.get::<PermissionState>())?
                             .ok_or_else(|| SessionsError::reloading("the starter's Permission"))?
                             .policy
                     }

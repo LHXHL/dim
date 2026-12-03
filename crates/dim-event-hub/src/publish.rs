@@ -12,7 +12,7 @@ use crate::{
     subscribe::{refresh_submission, write_live_guide},
     text::{digest, preview, stamp},
 };
-use dim_agent_capabilities::host::{SessionFiles, StoredSessionFile};
+use dim_agent_capabilities::host::{SessionFilesHost, StoredSessionFile};
 use dim_agent_types::{InputMode, markup::escaped};
 use futures_util::{StreamExt, stream};
 use jiff::Timestamp;
@@ -536,7 +536,7 @@ async fn overflow_files(
             sessions.push(plan.session_id.clone());
         }
     }
-    let Some(service) = shared.ctx.get::<SessionFiles>() else {
+    let Some(service) = shared.ctx.get::<SessionFilesHost>() else {
         // No native store: the markers carry `truncated="true"` (design §3.2).
         return sessions
             .into_iter()
@@ -557,7 +557,6 @@ async fn overflow_files(
                     return (session_id, Some(file));
                 }
                 let stored = service
-                    .0
                     .put(
                         session_id.clone(),
                         EVENT_FILE.to_owned(),

@@ -1161,20 +1161,22 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                 names,
             )?))
         })?);
+        dim_agent_runtime::names::register::<
+            dyn dim_agent_capabilities::prompt_suggestion::PromptSuggestionSettingsRead,
+        >(builder.catalog_mut(), None);
         builder
             .catalog_mut()
-            .register_shared(dim_agent_runtime::names::name_of::<
-                dim_agent_capabilities::prompt_suggestion::PromptSuggestionSettingsHost,
-            >());
-        builder
-            .catalog_mut()
-            .register_shared("basePromptSettingsHost");
-        builder
-            .catalog_mut()
-            .register_shared("skillsInstructionsSettingsHost");
-        builder
-            .catalog_mut()
-            .register_shared("summaryPromptSettingsHost");
+            .register_shared("promptSuggestionSettings");
+        dim_agent_runtime::names::register::<
+            dyn dim_agent_capabilities::prompt_sources::BasePromptSettings,
+        >(builder.catalog_mut(), None);
+        dim_agent_runtime::names::register::<
+            dyn dim_agent_capabilities::skills::SkillsInstructionsSettings,
+        >(builder.catalog_mut(), None);
+        dim_agent_runtime::names::register::<
+            dyn dim_agent_capabilities::summary_strategy::SummaryPromptSettings,
+        >(builder.catalog_mut(), None);
+        builder.catalog_mut().register_shared("promptSettings");
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
             Ok(Box::new(
                 prompt_suggestion_settings::PromptSuggestionSettingsPlugin::new(names)?,
@@ -1662,7 +1664,6 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
     register::<storage::SqliteStorage>(catalog, None);
     catalog.register_shared("sqliteStorage");
     register::<storage::SessionStore>(catalog, None);
-    register::<storage::Store>(catalog, None);
     catalog.register_shared("store");
     register::<worktrees::ManagedWorktrees>(catalog, None);
     register::<AgentIndex>(catalog, None);
@@ -1675,9 +1676,7 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
     register::<ui_host::UiHost>(catalog, None);
     register::<ui_extensions::UiExtensions>(catalog, None);
     register::<ui_extensions::UiResources>(catalog, Some(SESSION_GROUP));
-    register::<settings::SettingsService>(catalog, None);
     register::<settings::Settings>(catalog, None);
-    register::<storage::SessionMetadataService>(catalog, None);
     register::<managed_provider::ManagedSearch>(catalog, None);
     register::<dyn managed_provider::ManagedProvider>(catalog, None);
     register::<codex_oauth::OpenAICodexOAuthService>(catalog, None);
@@ -1695,16 +1694,17 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
     register::<runtime_manager::RuntimeService>(catalog, None);
     catalog.register_shared_instance("collaborationSession", SESSION_GROUP);
     register::<mcp::McpSession>(catalog, Some(SESSION_GROUP));
+    register::<plugin_files::PluginFiles>(catalog, None);
     for name in [
         "callChannel",
         "pluginFiles",
         "processActivity",
         "sessions",
-        "sessionMetadata",
         "sessionFiles",
         "managedSearch",
         "auxiliaryModel",
         "settings",
+        "executionSettings",
         "ocrHelper",
     ] {
         catalog.register_shared(name);
@@ -1715,6 +1715,14 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
 pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
     for (name, reason) in [
         ("promptSourcesBranch", "hot-path"),
+        // The prompt, execution and command-rule ports are Rust traits the App
+        // Server resolves in-process; the data faces are `promptSettings`,
+        // `executionSettings`, `promptSuggestionSettings` and `permissionRules`.
+        ("basePromptSettings", "owner-api"),
+        ("skillsInstructionsSettings", "owner-api"),
+        ("summaryPromptSettings", "owner-api"),
+        ("promptSuggestionSettingsRead", "owner-api"),
+        ("readCommandRules", "owner-api"),
         ("agentIndex", "owner-api"),
         ("compactionStrategyHost", "hot-path"),
         ("configurationPublisher", "hot-path"),
@@ -1724,7 +1732,6 @@ pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
         ("contextPreparationOwner", "owner-api"),
         ("contextUsage", "hot-path"),
         ("fileReads", "hot-path"),
-        ("fileStorage", "object"),
         ("grokOAuthService", "secret"),
         ("historyRenderer", "hot-path"),
         ("loader", "owner-api"),
@@ -1740,7 +1747,6 @@ pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
         ("providerService", "secret"),
         ("serverControl", "control"),
         ("sessionStore", "owner-api"),
-        ("settingsService", "owner-api"),
         ("timelineFactory", "control"),
         ("toolBinding", "hot-path"),
         ("toolExecutor", "hot-path"),

@@ -288,7 +288,7 @@ impl DynPlugin for TimelineProbePart {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let timeline = ctx.require_at(&self.timeline)?;
-            let branch = ctx.require_at(&self.identity)?.branch_id().clone();
+            let branch = ctx.require_at(&self.identity)?.identity().branch_id;
             self.probe.lock().unwrap().insert(branch, timeline);
             Ok(Effect::Done)
         })
@@ -435,11 +435,11 @@ impl DynPlugin for HoldDispatchPart {
         Box::pin(async move {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let gate = self.gate.clone();
-            dispatcher.subscribe(
+            dispatcher.listen(
                 ctx,
-                "HoldDispatch",
-                &["context/configured", "prompt/changed"],
-                move |_| {
+                "HoldDispatch".to_owned(),
+                vec!["context/configured".to_owned(), "prompt/changed".to_owned()],
+                Arc::new(move |_| {
                     let gate = gate.clone();
                     Box::pin(async move {
                         if gate.armed.swap(false, Ordering::SeqCst) {
@@ -453,7 +453,7 @@ impl DynPlugin for HoldDispatchPart {
                         }
                         Ok(())
                     })
-                },
+                }),
             )?;
             Ok(Effect::Done)
         })
@@ -520,7 +520,11 @@ async fn a_live_read_answers_the_adoption_it_reports_as_its_cutoff() {
     let cutoff = adopted.last().unwrap().sequence;
     // Let the owner apply the adoption, so the read meets it whatever it does
     // next instead of racing the Dispatcher.
-    let mut snapshot = session.on::<PromptSnapshot>("main").unwrap().unwrap();
+    let mut snapshot = session
+        .line("main")
+        .map(|owner| owner.on::<PromptSnapshot>())
+        .unwrap()
+        .unwrap();
     while snapshot
         .borrow()
         .configuration
@@ -1149,17 +1153,9 @@ async fn a_rebuild_cancelled_by_shutdown_is_not_an_error() {
     // provider start the gate holds, so the fact must be durable before the
     // gate opens; publication is what the restore's replay reads.
     let change = pending_prompt_change(&timeline, "main");
-    let mut publication = timeline.watch();
-    if tokio::time::timeout(FLOW_GUARD, async {
-        while publication.borrow_and_update().0 < change.sequence {
-            publication
-                .changed()
-                .await
-                .expect("the line's publication feed");
-        }
-    })
-    .await
-    .is_err()
+    if tokio::time::timeout(FLOW_GUARD, timeline.published(change.sequence))
+        .await
+        .is_err()
     {
         gate.notify_one();
         held.release();

@@ -24,7 +24,7 @@ use dim_app_server::{
         self, McpAppError, McpChange, McpPlugin, McpPublication, McpService, McpSession, McpSource,
         McpSourceState,
     },
-    settings::{SettingsPlugin, SettingsScope, SettingsService},
+    settings::{Settings, SettingsPlugin, SettingsScope},
 };
 use rutis::Ctx;
 use rutis::host::diagnostics::RuntimeDiagnostics;
@@ -524,12 +524,14 @@ fn mcp_host_rows(builder: &mut AgentBuilder, home: &Path) {
 }
 /// Authorizes `home`'s project in the host's Settings.
 async fn authorize_project(host: &MinimalHost, home: &Path) {
-    host.root()
-        .get::<SettingsService>()
-        .unwrap()
-        .authorize_project(home.join("project"), &CancellationToken::new())
-        .await
-        .unwrap();
+    let settings = host.root().get::<Settings>().unwrap();
+    dim_app_server::settings::authorize_project(
+        &settings,
+        home.join("project"),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
 }
 /// The credential variable names a test host reports to MCP.
 fn credentials_host(names: BTreeSet<String>) -> CredentialVariablesHost {
@@ -2598,9 +2600,7 @@ async fn mcp_image_tool_results_reach_the_model_and_the_session_keeps_working() 
                     },
                 )),
             ))
-            .session_data_value(Arc::new(dim_agent_capabilities::permission::CommandRules(
-                Arc::new(dim_agent_capabilities::permission::NoCommandRules),
-            )));
+            .session_value(Arc::new(dim_agent_capabilities::permission::NoCommandRules) as Arc<dyn dim_agent_capabilities::permission::ReadCommandRules>);
         dim_agent_aimux::install(&mut builder);
         mcp::install(&mut builder);
         mcp_host_rows(&mut builder, &home);

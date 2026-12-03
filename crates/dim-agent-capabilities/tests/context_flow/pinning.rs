@@ -495,7 +495,8 @@ async fn a_compaction_with_no_running_turn_pins_nothing() {
     }
     let command = dim_agent_capabilities::agent_loop::compact(
         &session
-            .service::<dim_agent_capabilities::agent_loop::AgentLoop>("main")
+            .line("main")
+            .and_then(|owner| owner.service::<dim_agent_capabilities::agent_loop::AgentLoop>())
             .unwrap(),
     )
     .unwrap();

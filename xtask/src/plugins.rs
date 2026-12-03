@@ -1,17 +1,17 @@
 //! Local execution profile diagnostics for graph generation and plugin documentation checks.
 use dim_agent_capabilities::{
     defaults,
-    execution_settings::ExecutionSettingsHost,
+    execution_settings::ExecutionSettingsRead,
     file_storage::FileStorage,
     file_storage::FileStoragePlugin,
     hooks::{HookSourcesHost, NoHookSources},
     host::{
-        SessionFileError, SessionFileErrorCode, SessionFiles, SessionFilesService,
+        SessionFileError, SessionFileErrorCode, SessionFileHost, SessionFilesHost,
         StoredSessionFile,
     },
     host_platform::{HostFacts, HostPlatform, ShellStatus},
     model_provider::ModelProviderPlugin,
-    permission::{CommandRules, NoCommandRules},
+    permission::{NoCommandRules, ReadCommandRules},
     skill_settings::SkillSettingsHost,
     skills::{MemorySkillSettings, SkillsCatalogPlugin},
     toolchain::ToolchainSourceHost,
@@ -38,7 +38,7 @@ const TOOLS: [&str; 8] = [
 struct GraphPlatform {
     home: PathBuf,
     storage: Key<FileStorage>,
-    execution: Key<ExecutionSettingsHost>,
+    execution: Key<dyn ExecutionSettingsRead>,
     toolchain: Key<ToolchainSourceHost>,
 }
 impl DynPlugin for GraphPlatform {
@@ -60,7 +60,7 @@ impl DynPlugin for GraphPlatform {
                 reason: "Graph generation does not execute commands".into(),
             })
             .map_err(|error| rutis::Error::from(ErrorKind::PluginFailed(error.into())))?;
-            facts.execution = Some((*execution).clone());
+            facts.execution = Some(execution.clone());
             facts.toolchain = Some((*ctx.require_at(&self.toolchain)?).clone());
             facts.home = self.home.clone();
             let platform = HostPlatform::from_facts(facts)
@@ -74,7 +74,7 @@ impl DynPlugin for GraphPlatform {
 /// Graph-only `sessionFiles`, which SessionStore provides in a host with
 /// native storage. The graph stores no files.
 struct GraphFiles;
-impl SessionFilesService for GraphFiles {
+impl SessionFileHost for GraphFiles {
     fn put(
         &self,
         _: String,
@@ -170,7 +170,7 @@ pub async fn local_graph() -> Result<BTreeMap<&'static str, Value>> {
         }))
     });
     defaults::mock_model_hosts(&mut builder);
-    builder.session_data_value(Arc::new(CommandRules(Arc::new(NoCommandRules))));
+    builder.session_value(Arc::new(NoCommandRules) as Arc<dyn ReadCommandRules>);
     builder.session_value(Arc::new(HookSourcesHost(Arc::new(NoHookSources))));
     defaults::install_local_execution(
         &mut builder,
@@ -190,10 +190,11 @@ pub async fn local_graph() -> Result<BTreeMap<&'static str, Value>> {
         root.provide_as::<SkillSettingsHost>(Arc::new(SkillSettingsHost(Arc::new(
             MemorySkillSettings::default(),
         ))))?;
-        root.provide_as::<SessionFiles>(Arc::new(SessionFiles(Arc::new(GraphFiles))))?;
-        root.provide_as::<ExecutionSettingsHost>(Arc::new(ExecutionSettingsHost::fixed(
-            Default::default(),
-        )))?;
+        root.provide_as::<SessionFilesHost>(Arc::new(SessionFilesHost::new(Arc::new(GraphFiles))))?;
+        root.provide_at::<dyn ExecutionSettingsRead>(
+            Key::of(),
+            dim_agent_capabilities::execution_settings::fixed(Default::default()),
+        )?;
         root.provide_as::<ToolchainSourceHost>(Arc::new(ToolchainSourceHost::fixed(vec![])))?;
         Ok(())
     })

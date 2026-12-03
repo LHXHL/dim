@@ -535,11 +535,11 @@ impl rutis::host::DynPlugin for BatchProbePlugin {
         Box::pin(async move {
             *self.0.timeline.lock().unwrap() = Some(ctx.require_at(&self.1)?.clone());
             let probe = self.0.clone();
-            ctx.require_at(&self.2)?.subscribe(
+            ctx.require_at(&self.2)?.listen(
                 ctx,
-                "history-window-dispatch-gate",
-                &["step/thinking"],
-                move |_| {
+                "history-window-dispatch-gate".to_owned(),
+                vec!["step/thinking".to_owned()],
+                Arc::new(move |_| {
                     let probe = probe.clone();
                     Box::pin(async move {
                         if probe.hold.swap(false, Ordering::SeqCst) {
@@ -548,7 +548,7 @@ impl rutis::host::DynPlugin for BatchProbePlugin {
                         }
                         Ok(())
                     })
-                },
+                }),
             )?;
             Ok(rutis::host::Effect::Done)
         })

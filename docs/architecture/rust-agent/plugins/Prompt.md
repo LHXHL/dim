@@ -20,12 +20,12 @@ The publisher receives explicit adopted state instead of rebuilding history.
 | `B:ConfigurationPublisher` | Atomically publish configuration and final input content. |
 | `S:PromptHost` | Load named prompt sources. |
 | `S:InitialPromptConfiguration` | Initial source/model selection. |
-| `B:BranchLifecycle` | This branch\'s phase, and its `session_id`/`branch_id` for Rust-only reads.
+| `B:BranchLifecycle` | This branch's phase, and its identity as one value (`identity()` carries `session_id` and `branch_id`). |
 | `B:BranchOpening` | Queue the initial adoption receipt the opening waits for. |
-| `B:BranchLifecycle` | This branch\'s phase, and its `session_id`/`branch_id` for Rust-only reads.
+| `B:BranchLifecycle` | This branch's phase, and its identity as one value (`identity()` carries `session_id` and `branch_id`). |
 | `B:Dispatcher` | Order configuration adoption and state projection. |
 | `B:Timeline` | Write controls and query adopted prompt/configuration properties. |
-| `S:SessionLifecycle` | Report owned work failures. |
+| `S:SessionScope` | Report owned work failures through `report_fault`. |
 | `S:GuideEntries` | The entries whose load or unload moves this branch's composition. |
 
 ## Events and lifetime

@@ -5,7 +5,9 @@ mod evidence;
 mod render;
 
 use dim_agent_capabilities::{methods::SessionMethods, timeline_tree::TimelineTree};
-use dim_agent_runtime::{AgentBuilder, Names, PartRegistry, PartScope, SessionLifecycle};
+use dim_agent_runtime::{
+    AgentBuilder, Names, PartRegistry, PartScope, SessionLifecycle, SessionScope,
+};
 use dim_app_server::methods::ManagementMethods;
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
@@ -50,6 +52,7 @@ impl DynPlugin for Report {
 struct ReportSession {
     methods: Key<SessionMethods>,
     lifecycle: Key<SessionLifecycle>,
+    scope: Key<SessionScope>,
     tree: Key<TimelineTree>,
 }
 
@@ -58,6 +61,7 @@ impl ReportSession {
         Ok(Self {
             methods: names.key()?,
             lifecycle: names.key()?,
+            scope: names.key()?,
             tree: names.key()?,
         })
     }
@@ -72,6 +76,7 @@ impl DynPlugin for ReportSession {
         vec![
             self.methods.erase(),
             self.lifecycle.erase(),
+            self.scope.erase(),
             self.tree.erase(),
         ]
     }
@@ -81,6 +86,7 @@ impl DynPlugin for ReportSession {
             let methods = ctx.require_at(&self.methods)?;
             let session = draft::Session {
                 lifecycle: ctx.require_at(&self.lifecycle)?,
+                scope: ctx.require_at(&self.scope)?,
                 tree: ctx.require_at(&self.tree)?,
             };
             draft::register(ctx, &methods, "session.report", Some(session))?;

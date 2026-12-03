@@ -57,7 +57,7 @@
 | branch 范围 `stop/interrupt` | 所有者取消本分支的脱离工作，资源释放后写入自己的终态；不产生自动输入 |
 | 自动唤醒 | 所有者在结果事件的 Dispatcher 消费位置决定是否唤醒，并提交一个 `mode=steer` 的 `input/message`。唤醒输入与其他输入一样处理：写在 `stop/interrupt` 之后的照常开始 turn，见[中断](interrupt.md#2-事件契约) |
 | 卸载与关闭 | 所有者登记的 rutis effect 取消并等待仍在运行的工作；卸载前置条件见[生命周期](lifecycle.md#5-stop-与-close) |
-| 在途工作识别 | 所有者为每项已接纳的脱离工作取得 Session 活动持有（`SessionLifecycle::take_hold()`），最后一个事实提交后释放；有持有时空闲卸载拒绝，关闭不理会持有，见[生命周期 §5](lifecycle.md#5-stop-与-close)。持有不报告也不取消工作；`Session::idle`、`session.idle` 仍只看 Loop idle，不包含脱离工作 |
+| 在途工作识别 | 所有者为每项已接纳的脱离工作取得 Session 活动持有（`sessionScope.hold(ctx)`），最后一个事实提交后释放；有持有时空闲卸载拒绝，关闭不理会持有，见[生命周期 §5](lifecycle.md#5-stop-与-close)。持有不报告也不取消工作；`Session::idle`、`session.idle` 仍只看 Loop idle，不包含脱离工作 |
 
 ## 4. 分支创建
 
@@ -135,7 +135,7 @@ sequenceDiagram
 
 | 对象 | 约定 |
 | --- | --- |
-| SessionBroadcast | `dim-agent-capabilities` 的 Timeline 级 rutis 插件，每分支一个；以 `Dispatcher::subscribe_all` 订阅本分支全部事件，不过滤；调用 `emit(ctx, &session_channel(session_id), Arc::new(event))`，核对接纳结果后返回 |
+| SessionBroadcast | `dim-agent-capabilities` 的 Timeline 级 rutis 插件，每分支一个；以 `Dispatcher::listen` 订阅本分支全部事件（键为 `*`），不过滤；调用 `emit(ctx, &session_channel(session_id), Arc::new(event))`，核对接纳结果后返回 |
 | SessionBroadcastEnd | 同模块的 Session 级插件；卸载时在通道上发出 `SessionBroadcastEvent::Closed`。Session 能力在全部分支关闭后才卸载，因此结束后没有 `Event` 记录；宿主观察屏障和与关闭竞争的通知可晚于结束记录 |
 | 广播事件 | `SessionBroadcastEvent::Event { branch_id, event: Arc<AgentEvent> }`、通知 `Notice(Arc<SessionNotice>)`、结束记录 `Closed`、宿主观察记录 `Fence { recipient, token }`，与 SessionBroadcast 同在 `dim-agent-capabilities`，实现 rutis `Event`；不复制事件或通知正文。Fence 不进入 Timeline，不携带 RPC 对象或执行语义 |
 | 通知 | `SessionNotice { source, kind, data }`：进程级状态的所有者在变更提交后调用同模块的 `notify(ctx, session_id, notice)` 发出，不经 SessionBroadcast 插件，不需要依赖；字段含义归所有者，广播不解释。没有序号，不排队，不重放：发出时没有监听方（Session 未加载或无人观察）即丢弃。合同与 Rpc 转发见 [Session 广播通知](../../design/appserver/session-notices.md) |

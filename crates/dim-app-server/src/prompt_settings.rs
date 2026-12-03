@@ -7,12 +7,12 @@
 //! candidate assembly keeps the text it was built with.
 use crate::settings::{Settings, SettingsScope, SourceDeclaration};
 use dim_agent_capabilities::{
-    host::{HostError, HostFuture},
-    prompt_sources::{BasePromptSettings, BasePromptSettingsHost},
-    skills::{SkillsInstructionsSettings, SkillsInstructionsSettingsHost},
-    summary_strategy::{SummaryPromptSettings, SummaryPromptSettingsHost},
+    host::{CancelledFn, HostError, HostFuture, call_until_cancelled},
+    prompt_sources::BasePromptSettings,
+    skills::SkillsInstructionsSettings,
+    summary_strategy::SummaryPromptSettings,
 };
-use dim_agent_runtime::Names;
+use dim_agent_runtime::{Names, PublicService};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde::Deserialize;
@@ -34,17 +34,16 @@ struct PromptDocument {
     skills: Option<String>,
 }
 
-struct Storage {
+pub struct Storage {
     settings: Arc<Settings>,
 }
 
 impl Storage {
     async fn read(&self, cancel: &CancellationToken) -> Result<PromptDocument, HostError> {
-        let snapshot = self
-            .settings
-            .read(SOURCE, SettingsScope::User, cancel)
-            .await
-            .map_err(|error| HostError::failed(format!("prompts settings: {error}")))?;
+        let snapshot =
+            crate::settings::read_declared(&self.settings, SOURCE, SettingsScope::User, cancel)
+                .await
+                .map_err(|error| HostError::failed(format!("prompts settings: {error}")))?;
         serde_json::from_value(snapshot.document)
             .map_err(|error| HostError::failed(format!("prompts settings: {error}")))
     }
@@ -90,7 +89,8 @@ impl DynPlugin for PromptSettingsPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
-            settings.register(
+            crate::settings::register_declared(
+                &settings,
                 ctx,
                 SourceDeclaration {
                     source: SOURCE.into(),
@@ -124,28 +124,85 @@ impl DynPlugin for PromptSettingsPlugin {
                 },
             )?;
             let storage = Arc::new(Storage { settings });
-            let base: Arc<dyn BasePromptSettings> = storage.clone();
-            let instructions: Arc<dyn SkillsInstructionsSettings> = storage.clone();
-            let summary: Arc<dyn SummaryPromptSettings> = storage;
-            let base = Arc::new(BasePromptSettingsHost(base));
-            ctx.provide_as::<BasePromptSettingsHost>(base.clone())?;
-            ctx.provide_at::<dyn rutis_bridge::session::HostDispatch>(
-                rutis_bridge::session::host_key("basePromptSettingsHost"),
-                base,
-            )?;
-            let instructions = Arc::new(SkillsInstructionsSettingsHost(instructions));
-            ctx.provide_as::<SkillsInstructionsSettingsHost>(instructions.clone())?;
-            ctx.provide_at::<dyn rutis_bridge::session::HostDispatch>(
-                rutis_bridge::session::host_key("skillsInstructionsSettingsHost"),
-                instructions,
-            )?;
-            let summary = Arc::new(SummaryPromptSettingsHost(summary));
-            ctx.provide_as::<SummaryPromptSettingsHost>(summary.clone())?;
-            ctx.provide_at::<dyn rutis_bridge::session::HostDispatch>(
-                rutis_bridge::session::host_key("summaryPromptSettingsHost"),
-                summary,
-            )?;
+            ctx.provide_at::<dyn BasePromptSettings>(Key::of(), storage.clone())?;
+            ctx.provide_at::<dyn SkillsInstructionsSettings>(Key::of(), storage.clone())?;
+            ctx.provide_at::<dyn SummaryPromptSettings>(Key::of(), storage)?;
             Ok(Effect::Done)
         })
+    }
+}
+
+/// The `read` reply: the text in force, or none when the user set no
+/// override for it.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PromptText {
+    pub text: Option<String>,
+}
+
+/// What `promptSettings` fails with: `{code, message}`.
+#[derive(Debug, serde::Serialize, thiserror::Error)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum PromptSettingsError {
+    #[error("{message}")]
+    Failed { message: String },
+}
+
+impl PublicService for Storage {}
+
+#[rutis::service(name = "promptSettings")]
+impl Storage {
+    /// The user's replacement of `dim/base`, when set.
+    pub async fn base(
+        &self,
+        cancelled: CancelledFn,
+    ) -> std::result::Result<PromptText, PromptSettingsError> {
+        let cancel = CancellationToken::new();
+        let text = call_until_cancelled(cancelled, cancel.clone(), async {
+            self.read(&cancel)
+                .await
+                .map(|document| document.base)
+                .map_err(|error| PromptSettingsError::Failed {
+                    message: error.to_string(),
+                })
+        })
+        .await?;
+        Ok(PromptText { text })
+    }
+
+    /// The user's replacement of the compaction summary prompt, when set.
+    pub async fn summary(
+        &self,
+        cancelled: CancelledFn,
+    ) -> std::result::Result<PromptText, PromptSettingsError> {
+        let cancel = CancellationToken::new();
+        let text = call_until_cancelled(cancelled, cancel.clone(), async {
+            self.read(&cancel)
+                .await
+                .map(|document| document.summary)
+                .map_err(|error| PromptSettingsError::Failed {
+                    message: error.to_string(),
+                })
+        })
+        .await?;
+        Ok(PromptText { text })
+    }
+
+    /// The user's replacement of the Skills instructions, when set.
+    pub async fn skills(
+        &self,
+        cancelled: CancelledFn,
+    ) -> std::result::Result<PromptText, PromptSettingsError> {
+        let cancel = CancellationToken::new();
+        let text = call_until_cancelled(cancelled, cancel.clone(), async {
+            self.read(&cancel)
+                .await
+                .map(|document| document.skills)
+                .map_err(|error| PromptSettingsError::Failed {
+                    message: error.to_string(),
+                })
+        })
+        .await?;
+        Ok(PromptText { text })
     }
 }

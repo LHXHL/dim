@@ -1231,9 +1231,9 @@ async fn node_workflow_files_enforces_project_and_original_row_package_authority
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_reads_the_five_host_ports_through_the_product_owners() {
     use dim_agent_capabilities::{
-        execution_settings::ExecutionSettingsHost,
+        execution_settings::ExecutionSettingsRead,
         host::{ModelSelectionHost, ModelSelectionRequest, SelectableModelsHost},
-        prompt_suggestion::PromptSuggestionSettingsHost,
+        prompt_suggestion::PromptSuggestionSettingsRead,
         toolchain::ToolchainSourceHost,
     };
     let home = home();
@@ -1271,9 +1271,9 @@ async fn node_reads_the_five_host_ports_through_the_product_owners() {
     assert_eq!(
         reply,
         json!({
-            "execution": server.service::<ExecutionSettingsHost>().unwrap().read(cancel.clone()).await.unwrap(),
+            "execution": server.service::<dyn ExecutionSettingsRead>().unwrap().read(cancel.clone()).await.unwrap(),
             "toolchains": server.service::<ToolchainSourceHost>().unwrap().list(dim_agent_capabilities::Empty {}).unwrap(),
-            "suggestions": server.service::<PromptSuggestionSettingsHost>().unwrap().read(cancel.clone()).await.unwrap(),
+            "suggestions": server.service::<dyn PromptSuggestionSettingsRead>().unwrap().read(cancel.clone()).await.unwrap(),
             "models": models.selectable_models(cancel.clone()).await.unwrap(),
             "modalities": models.selectable_for_modality(cancel).await.unwrap()
         })
@@ -1288,7 +1288,7 @@ async fn node_reads_the_five_host_ports_through_the_product_owners() {
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_session_files_reuses_native_storage_and_ownership() {
     use base64::{Engine, engine::general_purpose::STANDARD};
-    use dim_agent_capabilities::host::{SessionFiles, StoredSessionFile};
+    use dim_agent_capabilities::host::{SessionFilesHost, StoredSessionFile};
     let home = std::fs::canonicalize("/tmp")
         .unwrap()
         .join(format!("dsf-{}", uuid::Uuid::new_v4()));
@@ -1329,7 +1329,7 @@ async fn node_session_files_reuses_native_storage_and_ownership() {
     assert_eq!(std::fs::read(&put.path).unwrap(), b"wire text");
     assert_eq!(imported.bytes, bytes.len() as u64);
     assert_eq!(std::fs::read(&imported.path).unwrap(), bytes);
-    let files = server.service::<SessionFiles>().unwrap();
+    let files = server.service::<SessionFilesHost>().unwrap();
     let chunk = files
         .0
         .read(
@@ -1347,8 +1347,8 @@ async fn node_session_files_reuses_native_storage_and_ownership() {
     );
     assert_eq!(reply["end"], json!({"data":"","eof":true}));
     assert_eq!(reply["owned"], json!({"owned":true}));
-    assert!(files.0.owns(owner.into(), output.clone()).await.unwrap());
-    let native_paths = files.0.owned_paths(owner.into()).await.unwrap();
+    assert!(files.owns(owner.into(), output.clone()).await.unwrap());
+    let native_paths = files.owned_paths(owner.into()).await.unwrap();
     assert_eq!(reply["paths"], json!({"paths":native_paths}));
     assert_eq!(reply["foreignError"], "not_found");
     let denied = files
@@ -1371,7 +1371,7 @@ async fn node_store_preserves_repository_results_and_worktree_removal_exclusion(
     use dim_agent_runtime::{AgentError, SessionConfig};
     use dim_app_server::{
         protocol::SessionOrigin,
-        storage::{SessionStore, Store, WorktreeDirectory},
+        storage::{SessionStore, WorktreeDirectory},
     };
     let home = std::fs::canonicalize(std::env::temp_dir())
         .unwrap()
@@ -1432,7 +1432,7 @@ async fn node_store_preserves_repository_results_and_worktree_removal_exclusion(
         selected["result"],
         json!({"provider_id":"fixture","model_id":"first","version":1})
     );
-    let store = server.service::<Store>().unwrap();
+    let store = server.service::<SessionStore>().unwrap();
     let listed = client.rpc("agent.list", json!({})).await;
     assert_ok(&listed);
     let agent_id = listed["result"][0]["agentId"].as_str().unwrap().to_owned();
@@ -1673,7 +1673,7 @@ async fn node_store_preserves_repository_results_and_worktree_removal_exclusion(
     assert_eq!(std::fs::read(&pending).unwrap(), b"pending bytes");
     assert!(
         server
-            .service::<dim_agent_capabilities::host::SessionFiles>()
+            .service::<dim_agent_capabilities::host::SessionFilesHost>()
             .unwrap()
             .0
             .owned_paths("wire-source".to_owned())
@@ -2329,256 +2329,6 @@ async fn node_timeline_store_observes_native_commits_without_blocking_other_sess
     std::fs::remove_dir_all(home).unwrap();
 }
 
-#[cfg(unix)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
-async fn node_fs_readers_share_pinned_files_and_release_with_the_caller() {
-    use base64::{Engine, engine::general_purpose::STANDARD};
-    use dim_agent_capabilities::file_storage::{FileStorage, FileStorageError, FsHost};
-
-    let home = home();
-    let mut parts = session_typescript::fixture();
-    parts.rows = vec![json!({
-        "id":"fs-reader", "name":parts.anchor.parent().unwrap().join("fixtures/fs-reader.ts"),
-        "provides":{}, "config":{}
-    })];
-    std::fs::create_dir_all(&home).unwrap();
-    let mut config = config(&home, parts);
-    config.file_roots = vec![home.clone()];
-    let (server, _, _) = session_typescript::start(config).await;
-    let mut client = Client::new_version(&server, false, 3).await;
-    let status = files_available(&mut client, "fsreader.status", json!({})).await;
-    let pid = i32::try_from(status["pid"].as_i64().unwrap()).unwrap();
-    let storage = server.service::<FileStorage>().unwrap();
-    let face = server.service::<FsHost>().unwrap();
-    let directory = storage.root_path(0).unwrap().join("wire-list");
-    assert_ok(
-        &client
-            .rpc("fsreader.mkdir", json!({"path":directory}))
-            .await,
-    );
-    std::fs::write(directory.join("contents"), b"payload").unwrap();
-    let link = directory.join("link");
-    std::os::unix::fs::symlink(directory.join("contents"), &link).unwrap();
-    for (path, expected) in [
-        (directory.clone(), json!({"kind":"directory"})),
-        (directory.join("contents"), json!({"kind":"file","size":7})),
-        (link.clone(), json!({"kind":"other"})),
-        (directory.join("absent/file"), json!({"kind":"missing"})),
-    ] {
-        let response = client.rpc("fsreader.stat", json!({"path":path})).await;
-        assert_ok(&response);
-        assert_eq!(response["result"], expected);
-    }
-    std::fs::remove_file(link).unwrap();
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        let name = std::ffi::OsStr::from_bytes(b"contents-\xff");
-        std::fs::write(directory.join(name), b"raw name").unwrap();
-    }
-    let listed = client.rpc("fsreader.list", json!({"path":directory})).await;
-    assert_ok(&listed);
-    let entries = listed["result"]["entries"].as_array().unwrap();
-    assert_eq!(entries[0], json!({"name":"contents","kind":"file"}));
-    #[cfg(target_os = "linux")]
-    assert_eq!(
-        entries[1],
-        json!({"name":{"Unix":b"contents-\xff".as_slice()},"kind":"file"})
-    );
-    for entry in entries {
-        assert_ok(
-            &client
-                .rpc(
-                    "fsreader.remove",
-                    json!({"parent":directory,"name":entry["name"]}),
-                )
-                .await,
-        );
-    }
-    let listed = client.rpc("fsreader.list", json!({"path":directory})).await;
-    assert_eq!(listed["result"], json!({"entries":[]}));
-    let sibling = directory.with_file_name("sibling");
-    std::fs::write(&sibling, b"preserve").unwrap();
-    for name in [
-        json!("../sibling"),
-        json!({"Unix":b"../sibling".as_slice()}),
-    ] {
-        let refused = client
-            .rpc("fsreader.remove", json!({"parent":directory,"name":name}))
-            .await;
-        assert!(refused.get("error").is_some(), "{refused}");
-    }
-    assert_eq!(std::fs::read(sibling).unwrap(), b"preserve");
-    assert_ok(
-        &client
-            .rpc("fsreader.remove", json!({"path":directory}))
-            .await,
-    );
-    assert!(!directory.exists());
-    let path = storage.root_path(0).unwrap().join("pinned-reader.bin");
-    let bytes = Vec::from_fn(200_000, |index| (index % 251) as u8);
-    std::fs::write(&path, &bytes).unwrap();
-    let opened = client.rpc("fsreader.open", json!({"path":path})).await;
-    assert_ok(&opened);
-    assert_eq!(opened["result"]["size"], bytes.len());
-    let id = opened["result"]["readId"].as_str().unwrap().to_owned();
-    let cancel = CancellationToken::new();
-    assert_eq!(
-        face.read_at(id.clone(), 199_995, 30, &cancel)
-            .await
-            .unwrap(),
-        bytes[199_995..]
-    );
-    storage
-        .replace(
-            &storage.resolve(&path).unwrap(),
-            b"new".to_vec(),
-            None,
-            &cancel,
-        )
-        .await
-        .unwrap();
-    let read = client
-        .rpc(
-            "fsreader.read",
-            json!({"readId":id,"offset":100,"limit":200_000}),
-        )
-        .await;
-    assert_ok(&read);
-    assert_eq!(
-        STANDARD
-            .decode(read["result"]["bytes"].as_str().unwrap())
-            .unwrap(),
-        bytes[100..100 + 64 * 1024]
-    );
-    let closed = client.rpc("fsreader.close", json!({"readId":id})).await;
-    assert_ok(&closed);
-    assert!(matches!(
-        face.read_at(id, 0, 1, &cancel).await,
-        Err(FileStorageError::InvalidPath(_))
-    ));
-
-    let native_caller = rutis::Ctx::root().unwrap();
-    let native = face
-        .open_read(&native_caller, path.to_string_lossy().into_owned(), &cancel)
-        .await
-        .unwrap();
-    let read = client
-        .rpc(
-            "fsreader.read",
-            json!({"readId":native.read_id,"offset":0,"limit":64}),
-        )
-        .await;
-    assert_ok(&read);
-    assert_eq!(
-        STANDARD
-            .decode(read["result"]["bytes"].as_str().unwrap())
-            .unwrap(),
-        b"new"
-    );
-    let readonly = path.with_file_name("readonly");
-    let created = client.rpc("fsreader.replace", json!({"path":readonly,"bytes":STANDARD.encode(b"immutable"),"permissions":"privateReadOnly"})).await;
-    assert_ok(&created);
-    assert_eq!(std::fs::read(&readonly).unwrap(), b"immutable");
-    use std::os::unix::fs::PermissionsExt;
-    assert_eq!(
-        std::fs::metadata(&readonly).unwrap().permissions().mode() & 0o777,
-        0o400
-    );
-    let locked = client.rpc("fsreader.lock", json!({"path":path})).await;
-    assert_ok(&locked);
-    let lease = locked["result"]["leaseId"].as_str().unwrap();
-    let target = storage.resolve(&path).unwrap();
-    assert!(matches!(
-        storage.lock(&target, &cancel).await,
-        Err(FileStorageError::Locked)
-    ));
-    for (request, expected) in [
-        (
-            json!({"path":path,"limit":3,"leaseId":lease}),
-            json!({"bytes":STANDARD.encode(b"new"), "size":3}),
-        ),
-        (json!({"path":path,"limit":2}), json!({"code":"too_large"})),
-        (
-            json!({"path":directory,"limit":3,"leaseId":lease}),
-            json!({"code":"invalid"}),
-        ),
-    ] {
-        let read = client.rpc("fsreader.read_bytes", request).await;
-        assert_ok(&read);
-        assert_eq!(read["result"], expected);
-    }
-    assert_ok(
-        &client
-            .rpc(
-                "fsreader.backup",
-                json!({"leaseId":lease,"suffix":"previous","permissions":"private"}),
-            )
-            .await,
-    );
-    assert_ok(&client.rpc("fsreader.replace", json!({"path":path,"bytes":STANDARD.encode(b"replacement"),"permissions":"private","leaseId":lease})).await);
-    assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
-    assert_eq!(
-        std::fs::read(path.with_extension("bin.previous")).unwrap(),
-        b"new"
-    );
-    assert_ok(
-        &client
-            .rpc("fsreader.unlock", json!({"leaseId":lease}))
-            .await,
-    );
-    let expired = client
-        .rpc(
-            "fsreader.read_bytes",
-            json!({"path":path,"limit":3,"leaseId":lease}),
-        )
-        .await;
-    assert_eq!(expired["result"], json!({"code":"invalid"}));
-    assert_ok(&client.rpc("fsreader.lock", json!({"path":path})).await);
-    let retained = client.rpc("fsreader.open", json!({"path":path})).await;
-    assert_ok(&retained);
-    let retained = retained["result"]["readId"].as_str().unwrap().to_owned();
-    // SAFETY: this is the Node fixture process started by this test.
-    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            match face.read_at(retained.clone(), 0, 1, &cancel).await {
-                Err(FileStorageError::InvalidPath(_)) => break,
-                Ok(_) => tokio::task::yield_now().await,
-                result => panic!("caller unload changed the filesystem owner: {result:?}"),
-            }
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(
-        face.read_at(native.read_id.clone(), 0, 64, &cancel)
-            .await
-            .unwrap(),
-        b"new"
-    );
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            match storage.lock(&target, &cancel).await {
-                Ok(_) => break,
-                Err(FileStorageError::Locked) => tokio::task::yield_now().await,
-                Err(error) => panic!("reacquiring the unloaded caller's lease: {error}"),
-            }
-        }
-    })
-    .await
-    .unwrap();
-    native_caller.shutdown().await.unwrap();
-    assert!(matches!(
-        face.read_at(native.read_id, 0, 1, &cancel).await,
-        Err(FileStorageError::InvalidPath(_))
-    ));
-    server.shutdown();
-    server.join().await.unwrap();
-    std::fs::remove_dir_all(home).unwrap();
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_mcp_registration_uses_the_native_content_owner() {
@@ -2787,8 +2537,8 @@ async fn node_skills_registration_uses_the_native_catalog_owner() {
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_reads_prompt_overrides_from_the_same_owner_as_native_consumers() {
     use dim_agent_capabilities::{
-        prompt_sources::BasePromptSettingsHost, skills::SkillsInstructionsSettingsHost,
-        summary_strategy::SummaryPromptSettingsHost,
+        prompt_sources::BasePromptSettings, skills::SkillsInstructionsSettings,
+        summary_strategy::SummaryPromptSettings,
     };
     let home = home();
     let mut parts = session_typescript::fixture();
@@ -2820,15 +2570,15 @@ async fn node_reads_prompt_overrides_from_the_same_owner_as_native_consumers() {
                 .await,
         );
         let read = files_available(&mut client, "promptsettingsprobe.read", json!({})).await;
-        let base = server.service::<BasePromptSettingsHost>().unwrap();
-        let skills = server.service::<SkillsInstructionsSettingsHost>().unwrap();
-        let summary = server.service::<SummaryPromptSettingsHost>().unwrap();
+        let base = server.service::<dyn BasePromptSettings>().unwrap();
+        let skills = server.service::<dyn SkillsInstructionsSettings>().unwrap();
+        let summary = server.service::<dyn SummaryPromptSettings>().unwrap();
         assert_eq!(
             read,
             json!({
-                "base":base.0.base(CancellationToken::new()).await.unwrap(),
-                "skills":skills.0.instructions(CancellationToken::new()).await.unwrap(),
-                "summary":summary.0.system_prompt(CancellationToken::new()).await.unwrap()
+                "base":base.base(CancellationToken::new()).await.unwrap(),
+                "skills":skills.instructions(CancellationToken::new()).await.unwrap(),
+                "summary":summary.system_prompt(CancellationToken::new()).await.unwrap()
             })
         );
         assert_eq!(

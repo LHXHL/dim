@@ -50,22 +50,11 @@ pub(crate) async fn append_own_dispatched(
     data: InputMessageData,
 ) -> Result<Arc<AgentEvent>> {
     let event = append_own(timeline, data, Vec::new())?;
-    let mut dispatched = dispatcher.watch();
-    loop {
-        {
-            let state = dispatched.borrow_and_update();
-            if let Some(error) = state.failure.clone() {
-                return Err(error);
-            }
-            if state.sequence >= event.sequence {
-                return Ok(event);
-            }
-        }
-        dispatched
-            .changed()
-            .await
-            .map_err(|_| AgentError::Closed("branch dispatch".into()))?;
-    }
+    dispatcher
+        .reached(event.sequence)
+        .await
+        .map_err(AgentError::from)?;
+    Ok(event)
 }
 
 #[cfg(test)]

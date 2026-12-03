@@ -91,11 +91,13 @@ not add automatic retry or recovery. See the [CLI submission contract](../../doc
 
 ### Business settings
 
-SettingsService reads and updates generic `BusinessDocument` values with per-source
-CAS. Business owners define and validate their payloads: MCP types live in
+Settings serves one `settings` face over its documents (`register`, `read`,
+`change`, the client's `read_user`/`replace_user`, the agent's `agent_read`/
+`agent_set`, and the project table's `authorize_project`/`authorized_projects`).
+Business owners define and validate their payloads: MCP types live in
 `mcp/config.rs`, and the Skills owner supplies the existing `SkillSettingsHost`.
-Each owner registers its sources in its `apply` (`SettingsService::register`, or
-`register` on the named `settings` service); a source is served only while its
+Each owner registers its sources in its `apply` through the Rust binding
+(`register_typed`, `register_declared`); a source is served only while its
 owner is loaded, and its stored document stays when the owner unloads.
 Settings owns source persistence, not approvals or business management methods.
 There is no `configuration.*` RPC namespace.

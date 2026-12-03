@@ -2187,23 +2187,7 @@ impl TimelineTree {
     /// close takes here: it ends a publication channel that stops (design §5,
     /// §20.21).
     async fn published(timeline: &Timeline, sequence: u64) -> Result<()> {
-        let mut published = timeline.watch();
-        loop {
-            let (tail, closed) = *published.borrow_and_update();
-            if tail >= sequence {
-                return Ok(());
-            }
-            if let Some(error) = timeline.failure() {
-                return Err(error);
-            }
-            if closed {
-                return Err(AgentError::Closed("branch/default publication".into()));
-            }
-            published
-                .changed()
-                .await
-                .map_err(|_| AgentError::Closed("branch/default publication".into()))?;
-        }
+        timeline.published(sequence).await.map_err(AgentError::from)
     }
     /// The move in force after its fact committed: the tree's answer, and the
     /// transition both participants owe a note, queued under the same lock that
@@ -3412,7 +3396,7 @@ impl DynPlugin for TreeTimelinePlugin {
             let tree = Arc::downgrade(&ctx.require_at(&self.tree)?);
             let lifecycle = ctx.require_at(&self.lifecycle)?;
             let cleanup = tree.clone();
-            let parent = lifecycle.branch_id();
+            let parent = lifecycle.identity().branch_id;
             ctx.effect(move || async move {
                 if let Some(tree) = cleanup.upgrade() {
                     let cancelled = TimelineTree::cancel_pending(
@@ -3423,12 +3407,16 @@ impl DynPlugin for TreeTimelinePlugin {
                 }
                 Ok(())
             })?;
-            dispatcher.subscribe(
+            dispatcher.listen(
                 ctx,
-                "TreeTimeline",
-                &["branch/create", "branch/end", "turn/end"],
-                move |event| {
-                    let branch = &lifecycle.branch_id();
+                "TreeTimeline".to_owned(),
+                vec![
+                    "branch/create".to_owned(),
+                    "branch/end".to_owned(),
+                    "turn/end".to_owned(),
+                ],
+                Arc::new(move |event| {
+                    let branch = &lifecycle.identity().branch_id;
                     let closed = || AgentError::Closed("TimelineTree".into());
                     let result = match &event.kind {
                         EventKind::BranchCreate(_) => tree
@@ -3445,8 +3433,8 @@ impl DynPlugin for TreeTimelinePlugin {
                             .map(|tree| tree.on_turn_end(branch, event.sequence)),
                         _ => Ok(()),
                     };
-                    Box::pin(async move { result })
-                },
+                    Box::pin(async move { result.map_err(Into::into) })
+                }),
             )?;
             Ok(Effect::Done)
         })
@@ -3510,8 +3498,7 @@ impl DynPlugin for TimelineTreePlugin {
                     text: PARENT_ENTRY.into(),
                 },
             )?;
-            let tree =
-                TimelineTree::new(factory, store, lifecycle.session_id().clone(), ctx.clone());
+            let tree = TimelineTree::new(factory, store, lifecycle.session_id(), ctx.clone());
             let owner = tree.clone();
             ctx.effect(move || async move { owner.close().await.map_err(Into::into) })?;
             ctx.provide_at(self.tree.clone(), tree.clone())?;
@@ -3811,7 +3798,7 @@ impl DynPlugin for BranchLinePlugin {
             let tree = Arc::downgrade(&ctx.require_at(&self.tree)?);
             let scope = ctx.require_at(&self.scope)?;
             let guide = ctx.require_at(&self.guide)?;
-            let guide_scope = GuideScope::Branch(lifecycle.branch_id().clone());
+            let guide_scope = GuideScope::Branch(lifecycle.identity().branch_id);
             for (markers, order, text) in [
                 (vec!["dim-branch-lines"], 40, ROSTER_ENTRY),
                 (
@@ -3832,7 +3819,7 @@ impl DynPlugin for BranchLinePlugin {
             }
             let lifecycle_handle = ctx.require_at(&self.lifecycle)?;
             let line = Arc::new(BranchLine {
-                own: lifecycle.branch_id().clone(),
+                own: lifecycle.identity().branch_id,
                 lifecycle: lifecycle_handle,
                 tree,
                 scope,
@@ -3895,7 +3882,11 @@ impl DynPlugin for BranchLinePlugin {
                     return;
                 }
                 #[cfg(feature = "testing")]
-                testing::writers(&lifecycle.session_id(), &lifecycle.branch_id()).await;
+                testing::writers(
+                    &lifecycle.identity().session_id,
+                    &lifecycle.identity().branch_id,
+                )
+                .await;
                 writer.run().await;
             });
             let stop = line.stop.clone();

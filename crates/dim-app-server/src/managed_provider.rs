@@ -901,13 +901,12 @@ impl DynPlugin for ManagedProvidersPlugin {
         Box::pin(async move {
             let chatgpt = match &self.chatgpt {
                 Some((files, root)) => {
-                    let owner =
-                        chatgpt::ChatGpt::new(ctx.require_at(files)?, *root).map_err(|error| {
-                            rutis::Error::from(ErrorKind::PluginFailed(
-                                std::io::Error::other(ManagedProviderError::from(error).message)
-                                    .into(),
-                            ))
-                        })?;
+                    let owner = chatgpt::ChatGpt::new(ctx.require_at(files)?, ctx.clone(), *root)
+                        .map_err(|error| {
+                        rutis::Error::from(ErrorKind::PluginFailed(
+                            std::io::Error::other(ManagedProviderError::from(error).message).into(),
+                        ))
+                    })?;
                     Some((
                         NEXT_BINDING.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                         owner,

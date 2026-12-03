@@ -14,8 +14,11 @@
 //! row was deleted.
 use super::{SqliteStorage, sqlite::error};
 use dim_agent_capabilities::{
-    file_storage::{FileStorage, FileStorageError},
-    host::{SessionFileError, SessionFileErrorCode, SessionFilesService, StoredSessionFile},
+    file_storage::{
+        Bytes, FileError, FileStorage, ImportRequest, PathRequest, Permissions, ReadRequest,
+        RootRef, WriteRequest,
+    },
+    host::{SessionFileError, SessionFileErrorCode, SessionFileHost, StoredSessionFile},
     host_platform::{HostPlatform, HostPlatformError, RemoveOutputDirectoryRequest},
 };
 use rusqlite::{Connection, TransactionBehavior, params};
@@ -23,7 +26,6 @@ use rutis::Ctx;
 use std::{
     collections::BTreeSet,
     ffi::OsString,
-    fs::Permissions,
     future::Future,
     ops::ControlFlow,
     path::{Component, Path, PathBuf},
@@ -86,10 +88,10 @@ fn node_unavailable() -> SessionFileError {
     )
 }
 /// A FileStorage failure while the file is written.
-fn storage_failure(failure: FileStorageError) -> SessionFileError {
+fn storage_failure(failure: FileError) -> SessionFileError {
     match failure {
-        FileStorageError::Closed => node_unavailable(),
-        FileStorageError::Cancelled => cancelled(),
+        FileError::Closed { .. } => node_unavailable(),
+        FileError::Cancelled { .. } => cancelled(),
         other => file_error(SessionFileErrorCode::Storage, other),
     }
 }
@@ -109,19 +111,6 @@ pub(super) fn valid_name(name: &str) -> bool {
 
 /// Written once, read-only: a guard against `write` and `edit`, not isolation.
 #[cfg(unix)]
-fn read_only(_: &Path) -> std::io::Result<Permissions> {
-    use std::os::unix::fs::PermissionsExt;
-    Ok(Permissions::from_mode(0o400))
-}
-/// Windows permissions carry file attributes and come only from metadata; the
-/// database file is a regular file in the same root.
-#[cfg(not(unix))]
-fn read_only(database: &Path) -> std::io::Result<Permissions> {
-    let mut permissions = std::fs::metadata(database)?.permissions();
-    permissions.set_readonly(true);
-    Ok(permissions)
-}
-
 fn session_exists(connection: &Connection, session_id: &str) -> rusqlite::Result<bool> {
     connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM agent_sessions WHERE session_id = ?1)",
@@ -376,14 +365,19 @@ impl SessionFiles {
                     Err(failure) => return Err(error(failure.to_string())),
                 }
             }
-            let relative = candidate
-                .strip_prefix(storage.root_path(self.0.root).map_err(error)?)
-                .map_err(|_| {
-                    error(format!(
-                        "output directory {} is outside the resource node's roots",
-                        candidate.display()
-                    ))
-                })?;
+            let root_path = PathBuf::from(
+                storage
+                    .root_path(RootRef { root: self.0.root })
+                    .await
+                    .map_err(|failure| error(storage_failure(failure)))?
+                    .path,
+            );
+            let relative = candidate.strip_prefix(&root_path).map_err(|_| {
+                error(format!(
+                    "output directory {} is outside the resource node's roots",
+                    candidate.display()
+                ))
+            })?;
             if !relative.starts_with(super::COMMAND_OUTPUT_DIRECTORY)
                 || relative == Path::new(super::COMMAND_OUTPUT_DIRECTORY)
             {
@@ -392,11 +386,12 @@ impl SessionFiles {
                     candidate.display()
                 )));
             }
-            let path = storage.path(self.0.root, relative).map_err(error)?;
             storage
-                .remove(&path, &self.0.stopping)
+                .remove(dim_agent_capabilities::file_storage::RemoveTarget::Path {
+                    path: candidate.to_string_lossy().into_owned(),
+                })
                 .await
-                .map_err(error)?;
+                .map_err(|failure| error(storage_failure(failure)))?;
         }
         #[cfg(test)]
         tests::after_output_removal(session_id).await?;
@@ -466,10 +461,14 @@ impl SessionFiles {
             .ctx
             .get::<FileStorage>()
             .ok_or_else(node_unavailable)?;
-        let directory = storage
-            .root_path(self.0.root)
-            .map_err(storage_failure)?
-            .join(&self.0.directory);
+        let directory = PathBuf::from(
+            storage
+                .root_path(RootRef { root: self.0.root })
+                .await
+                .map_err(storage_failure)?
+                .path,
+        )
+        .join(&self.0.directory);
         let directory = match tokio::fs::canonicalize(&directory).await {
             Ok(directory) => directory,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -511,12 +510,12 @@ impl SessionFiles {
             .collect())
     }
 
-    async fn open_owned(
+    async fn owned_file(
         &self,
         session_id: String,
         file_id: String,
         cancel: &CancellationToken,
-    ) -> Result<dim_agent_capabilities::file_storage::FileReader, SessionFileError> {
+    ) -> Result<(String, u64), SessionFileError> {
         if self.0.stopping.is_cancelled() || cancel.is_cancelled() {
             return Err(cancelled());
         }
@@ -540,25 +539,41 @@ impl SessionFiles {
             .ctx
             .get::<FileStorage>()
             .ok_or_else(node_unavailable)?;
-        let relative = Path::new(&self.0.directory).join(file_id);
-        let directory = storage
-            .path(self.0.root, &relative)
-            .map_err(storage_failure)?;
+        let directory = PathBuf::from(
+            storage
+                .root_path(RootRef { root: self.0.root })
+                .await
+                .map_err(storage_failure)?
+                .path,
+        )
+        .join(&self.0.directory)
+        .join(&file_id);
         let entries = storage
-            .list(&directory, cancel)
+            .list(PathRequest {
+                path: directory.to_string_lossy().into_owned(),
+            })
             .await
-            .map_err(storage_failure)?;
+            .map_err(storage_failure)?
+            .entries;
         let entry = entries
             .into_iter()
             .find(|entry| entry.kind == dim_agent_capabilities::file_storage::EntryKind::File)
             .ok_or_else(|| file_error(SessionFileErrorCode::Storage, "Session file is missing"))?;
-        let path = storage
-            .path(self.0.root, relative.join(entry.name))
-            .map_err(storage_failure)?;
-        storage
-            .open_read(&path, cancel)
+        let path = directory.join(entry.name.as_os());
+        let stat = storage
+            .stat(PathRequest {
+                path: path.to_string_lossy().into_owned(),
+            })
             .await
-            .map_err(storage_failure)
+            .map_err(storage_failure)?;
+        if stat.kind != dim_agent_capabilities::file_storage::StatKind::File {
+            return Err(file_error(
+                SessionFileErrorCode::Storage,
+                "Session file is missing",
+            ));
+        }
+        let _ = cancel;
+        Ok((path.to_string_lossy().into_owned(), stat.size))
     }
 
     fn session_files_directory(&self) -> PathBuf {
@@ -566,7 +581,7 @@ impl SessionFiles {
     }
 }
 
-impl SessionFilesService for SessionFiles {
+impl SessionFileHost for SessionFiles {
     fn import(
         &self,
         session_id: String,
@@ -622,7 +637,7 @@ impl SessionFilesService for SessionFiles {
         file_id: String,
         cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<u64, SessionFileError>> + Send + '_>> {
-        Box::pin(async move { Ok(self.open_owned(session_id, file_id, &cancel).await?.len()) })
+        Box::pin(async move { Ok(self.owned_file(session_id, file_id, &cancel).await?.1) })
     }
 
     fn read(
@@ -633,11 +648,24 @@ impl SessionFilesService for SessionFiles {
         cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, SessionFileError>> + Send + '_>> {
         Box::pin(async move {
-            let reader = self.open_owned(session_id, file_id, &cancel).await?;
-            reader
-                .read_at(offset, 64 * 1024, &cancel)
+            let storage = self
+                .0
+                .ctx
+                .get::<FileStorage>()
+                .ok_or_else(node_unavailable)?;
+            let (path, _) = self.owned_file(session_id, file_id, &cancel).await?;
+            let reply = storage
+                .read(ReadRequest {
+                    path,
+                    offset: Some(offset),
+                    length: Some(dim_agent_capabilities::file_storage::PAGE_LIMIT),
+                })
                 .await
-                .map_err(storage_failure)
+                .map_err(storage_failure)?;
+            let data = reply.data.ok_or_else(|| {
+                file_error(SessionFileErrorCode::NotFound, "Session file not found")
+            })?;
+            data.decode().map_err(storage_failure)
         })
     }
 
@@ -729,21 +757,14 @@ impl Files {
         let storage = self.ctx.get::<FileStorage>().ok_or_else(node_unavailable)?;
         let file_id = uuid::Uuid::new_v4().to_string();
         let file_directory = Path::new(&self.directory).join(&file_id);
-        let paths = (|| {
-            Ok::<_, FileStorageError>((
-                storage.path(self.root, &self.directory)?,
-                storage.path(self.root, &file_directory)?,
-                storage.path(self.root, file_directory.join(&name))?,
-                storage.root_path(self.root)?,
-            ))
-        })();
-        let (directory, file_path, file, root) = match paths {
-            Ok(paths) => paths,
-            Err(FileStorageError::Closed) => return Err(node_unavailable()),
-            Err(other) => return Err(file_error(SessionFileErrorCode::Invalid, other)),
+        let root = match storage.root_path(RootRef { root: self.root }).await {
+            Ok(reply) => PathBuf::from(reply.path),
+            Err(FileError::Closed { .. }) => return Err(node_unavailable()),
+            Err(other) => return Err(storage_failure(other)),
         };
-        let permissions = read_only(&self.db.path)
-            .map_err(|failure| file_error(SessionFileErrorCode::Storage, failure))?;
+        let directory = root.join(&self.directory);
+        let file_path = root.join(&file_directory);
+        let file = file_path.join(&name).to_string_lossy().into_owned();
 
         let pending = self
             .db
@@ -755,21 +776,55 @@ impl Files {
         }
 
         let written = async {
-            storage.create_directory(&directory, &cancel).await?;
-            storage.create_directory(&file_path, &cancel).await?;
+            storage
+                .create_directory(PathRequest {
+                    path: directory.to_string_lossy().into_owned(),
+                })
+                .await?;
+            storage
+                .create_directory(PathRequest {
+                    path: file_path.to_string_lossy().into_owned(),
+                })
+                .await?;
             match content {
                 ImportContent::Bytes(content) => {
                     let bytes = content.len() as u64;
+                    let content = std::sync::Arc::new(std::sync::Mutex::new(content));
+                    let offset = std::sync::Arc::new(std::sync::Mutex::new(0usize));
                     storage
-                        .replace(&file, content, Some(permissions), &cancel)
+                        .write(
+                            WriteRequest {
+                                path: file.clone(),
+                                permissions: Permissions::PrivateReadOnly,
+                            },
+                            move || {
+                                let content = content.clone();
+                                let offset = offset.clone();
+                                Box::pin(async move {
+                                    let content = content.lock().unwrap();
+                                    let mut offset = offset.lock().unwrap();
+                                    if *offset >= content.len() {
+                                        return Ok(None);
+                                    }
+                                    let end = (*offset + 64 * 1024).min(content.len());
+                                    let chunk = Bytes::new(&content[*offset..end]);
+                                    *offset = end;
+                                    Ok(Some(chunk))
+                                })
+                            },
+                        )
                         .await?;
                     Ok(bytes)
                 }
-                ImportContent::Path(source) => {
-                    storage
-                        .import(&file, source, MAX_BYTES as u64, Some(permissions), &cancel)
-                        .await
-                }
+                ImportContent::Path(source) => Ok(storage
+                    .import(ImportRequest {
+                        path: file.clone(),
+                        source: source.to_string_lossy().into_owned(),
+                        max_bytes: MAX_BYTES as u64,
+                        permissions: Permissions::PrivateReadOnly,
+                    })
+                    .await?
+                    .size),
             }
         }
         .await;
@@ -899,14 +954,19 @@ impl Files {
             }
         }
 
-        let directory = match storage.path(self.root, &self.directory) {
-            Ok(directory) => directory,
+        let directory = match storage.root_path(RootRef { root: self.root }).await {
+            Ok(reply) => PathBuf::from(reply.path).join(&self.directory),
             Err(_) => return false,
         };
-        let entries = match storage.list(&directory, cancel).await {
-            Ok(entries) => entries,
-            Err(FileStorageError::Io(failure))
-                if failure.kind() == std::io::ErrorKind::NotFound =>
+        let entries = match storage
+            .list(PathRequest {
+                path: directory.to_string_lossy().into_owned(),
+            })
+            .await
+        {
+            Ok(listing) => listing.entries,
+            Err(FileError::Io { ref message, .. })
+                if message.contains("No such file or directory") =>
             {
                 return true;
             }
@@ -915,7 +975,10 @@ impl Files {
                 return false;
             }
         };
-        let names: Vec<OsString> = entries.into_iter().map(|entry| entry.name).collect();
+        let names: Vec<OsString> = entries
+            .into_iter()
+            .map(|entry| entry.name.into_os())
+            .collect();
         let listed = names.clone();
         let recorded = self
             .db
@@ -960,15 +1023,24 @@ impl Files {
         &self,
         storage: &Arc<FileStorage>,
         name: &Path,
-        cancel: &CancellationToken,
+        _cancel: &CancellationToken,
     ) -> ControlFlow<()> {
-        let removed = match storage.path(self.root, Path::new(&self.directory).join(name)) {
-            Ok(path) => storage.remove(&path, cancel).await,
-            Err(failure) => Err(failure),
+        let base = match storage.root_path(RootRef { root: self.root }).await {
+            Ok(reply) => PathBuf::from(reply.path),
+            Err(_) => return ControlFlow::Break(()),
         };
+        let removed = storage
+            .remove(dim_agent_capabilities::file_storage::RemoveTarget::Path {
+                path: base
+                    .join(&self.directory)
+                    .join(name)
+                    .to_string_lossy()
+                    .into_owned(),
+            })
+            .await;
         match removed {
             Ok(()) => ControlFlow::Continue(()),
-            Err(FileStorageError::Closed | FileStorageError::Cancelled) => ControlFlow::Break(()),
+            Err(FileError::Closed { .. } | FileError::Cancelled { .. }) => ControlFlow::Break(()),
             Err(failure) => {
                 tracing::warn!(entry = %name.display(), error = %failure, "Session file kept for the next sweep");
                 ControlFlow::Continue(())

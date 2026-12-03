@@ -12,14 +12,14 @@ The feature is one plugin with two parts, split by the owner of their state:
 
 | Part | Scope | State it owns | Depends on | Provides |
 | --- | --- | --- | --- | --- |
-| `PromptSuggestionSettings` | Process (App Server) | The `prompt-suggestion` Settings source | `P:Settings` | `P:PromptSuggestionSettingsHost` |
-| `PromptSuggestion` | Session | The latest completed turn's request and content, the offer in flight, the shown offer, the unused count | `S:SessionIdentity`, `S:SessionConfig`, `S:SessionLifecycle`, `S:SessionMethods`, `S:TimelineTree`, `P:ModelHost`, `P:ProviderConnectionResolver` in the product's process-model mode, and, when the assembly binds it, `P:PromptSuggestionSettingsHost` | `session.suggestion` with `sessionMethods` |
+| `PromptSuggestionSettings` | Process (App Server) | The `prompt-suggestion` Settings source | `P:Settings` | `promptSuggestionSettings` on the wire, `PromptSuggestionSettingsRead` to Rust consumers |
+| `PromptSuggestion` | Session | The latest completed turn's request and content, the offer in flight, the shown offer, the unused count | `S:SessionIdentity`, `S:SessionConfig`, `S:SessionLifecycle`, `S:SessionMethods`, `S:TimelineTree`, `P:ModelHost`, `P:ProviderConnectionResolver` in the product's process-model mode, and, when the assembly binds it, the `PromptSuggestionSettingsRead` port | `session.suggestion` with `sessionMethods` |
 
-The process part declares the source where every other business source of this daemon lives, next to `ExecutionSettings` and `ModelLog`; the source is process state shared by Sessions, so it is not a Session part ([ADR 002 D1](../../adr/002-plugin-scope.md)). The source itself is read by the Session part through the host port at each decision ([ADR 002 D4](../../adr/002-plugin-scope.md)): changing `enabled` or `maxChars` never reloads a part.
+The process part declares the source where every other business source of this daemon lives, next to `ExecutionSettings` and `ModelLog`; the source is process state shared by Sessions, so it is not a Session part ([ADR 002 D1](../../adr/002-plugin-scope.md)). The source itself is read by the Session part through the owner's `promptSuggestionSettings` read at each decision ([ADR 002 D4](../../adr/002-plugin-scope.md)): changing `enabled` or `maxChars` never reloads a part.
 
 The part is installed where the connection mode is known, never inferred. `prompt_suggestion::install` requires the process `ProviderConnectionResolver`; the product root calls it beside `install_compaction` ([`crates/dim-app-server/src/cli.rs`](../../../crates/dim-app-server/src/cli.rs)), and so does every other assembly whose model is the process one. An assembly whose model is local calls `prompt_suggestion::install_local` instead, which sends `ModelConnection::Local` as `ModelProviderPlugin::new` does; the in-process transport fixtures and the architecture graph are that kind of assembly. `defaults::install_local_execution` installs no part, so a root that forgets the call has no suggestion rather than one sent over a connection that was never resolved. It stays idle while the setting is off: no request is started and no model call is made.
 
-An assembly that binds no `PromptSuggestionSettingsHost` (an evaluation, the architecture graph) has the feature off.
+An assembly that binds no `PromptSuggestionSettingsRead` port (an evaluation, the architecture graph) has the feature off.
 
 ## 2. Structure
 
