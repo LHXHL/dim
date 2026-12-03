@@ -425,10 +425,7 @@ async fn a_caller_unload_interrupts_report_calls_and_an_inactive_provider_is_iso
 #[tokio::test]
 async fn namespace_validation_and_nested_ownership_follow_the_longest_provided_namespace() {
     let root = Ctx::root().unwrap();
-    let table = root.plugin(ManagementMethodsPlugin {
-        table: Key::of(),
-        loader: Key::of(),
-    });
+    let table = root.plugin(ManagementMethodsPlugin { table: Key::of() });
     let cancellation = CancellationToken::new();
     wait_active(&root, &[table], Duration::from_secs(5), &cancellation)
         .await

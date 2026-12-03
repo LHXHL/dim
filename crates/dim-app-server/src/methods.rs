@@ -137,13 +137,11 @@ impl ManagementMethods {
 /// other languages, at its dispatcher key.
 pub struct ManagementMethodsPlugin {
     table: Key<ManagementMethods>,
-    loader: Key<Loader>,
 }
 impl ManagementMethodsPlugin {
     pub fn new(names: &dim_agent_runtime::Names<'_>) -> Result<Self, rutis::Error> {
         Ok(Self {
             table: names.key()?,
-            loader: names.key()?,
         })
     }
     /// This part keyed from `catalog`, to mount it directly.
