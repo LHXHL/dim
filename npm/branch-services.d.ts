@@ -3990,6 +3990,37 @@ export interface UiResources {
   withdraw(reference: ResourceRef): Promise<void>
 }
 
+/**
+ * One program to run on this line: the outer call it belongs to, the program
+ * text and the execution context whose request pins the tools.
+ */
+export type RunProgram = {
+  outerCallId: string
+  code: string
+  context: ToolExecutionContext
+}
+
+/** A run owner's refusal as `{code, message}`. */
+export type ServiceError = {
+  code: string
+  message: string
+}
+
+/**
+ * The line's run owner: one fresh QuickJS context per call, over the tools the
+ * request pinned. The process slot stays with its owner, and the child gate is
+ * ToolExecutor's.
+ */
+export interface CodeModeLine {
+  /**
+   * Runs one program in this line's scope; the gate is ToolExecutor's. The
+   * run's own token is cancelled when this call is dropped, so a caller
+   * that stops waiting interrupts the program.
+   * @throws {ServiceErrorThrown}
+   */
+  run(request: RunProgram): Promise<import('./plugin.js').ToolResult>
+}
+
 /** What a method returning `Err(AccountError)` throws. */
 export type AccountErrorThrown = RustError<"AccountError", string, AccountError>
 
@@ -4055,6 +4086,9 @@ export type ResourceErrorThrown = RustError<"ResourceError", string, ResourceErr
 
 /** What a method returning `Err(RouteError)` throws. */
 export type RouteErrorThrown = RustError<"RouteError", "noSession" | "sessionClosing" | "sessionReloading" | "sessionUnavailable" | "noLine" | "lineEnded" | "noService" | "notDataFace" | "methodNotRoutable" | "wrongScope" | "owner", RouteError>
+
+/** What a method returning `Err(ServiceError)` throws. */
+export type ServiceErrorThrown = RustError<"ServiceError", string, ServiceError>
 
 /** What a method returning `Err(SessionFault)` throws. */
 export type SessionFaultThrown = RustError<"SessionFault", "invalidInput" | "inputBlocked" | "closed" | "unknownBranch" | "branchEnded" | "branchRefused" | "storage" | "publicationUnknown" | "build" | "cancelled" | "reloading" | "ambiguousSubmission" | "partialSubmission" | "fault" | "framework" | "multiple", SessionFault>
@@ -4144,6 +4178,7 @@ export interface Services {
   workflowFiles: WorkflowFiles
   listenAddresses: ListenAddresses
   uiResources: UiResources
+  codeModeLine: CodeModeLine
 }
 
 /** The data faces a line reaches. */
@@ -4152,6 +4187,7 @@ export type LineFaces = {
   approval: Approval
   backgroundExec: BackgroundExec
   branchLine: BranchLine
+  codeModeLine: CodeModeLine
   contextPreparation: ContextPreparation
   dispatcher: Omit<Dispatcher, 'consume' | 'listen'>
   inputQueue: InputQueue

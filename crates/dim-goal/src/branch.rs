@@ -18,8 +18,7 @@ use dim_agent_types::{
 };
 use dim_app_server::settings::{Settings, SettingsScope, read_declared};
 use rutis::Ctx;
-use rutis::host::{CtxHost, DynPlugin, Effect, InstanceId, Key, TypeKey};
-use rutis_bridge::session::{HostDispatch, host_key_in};
+use rutis::host::{CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde::{Deserialize, Deserializer};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -52,36 +51,6 @@ impl GoalLine {
     /// The goal of this line now, once the fold has reached the head it read.
     pub async fn read(&self) -> std::result::Result<GoalRead, AgentError> {
         self.owner.current().await
-    }
-}
-
-impl HostDispatch for GoalLine {
-    fn methods(&self) -> Option<serde_json::Value> {
-        Some(serde_json::json!({"read": "async"}))
-    }
-
-    fn invoke(
-        &self,
-        method: &str,
-        args: rutis_bridge::session::Value,
-    ) -> rutis_bridge::session::Reply {
-        if method != "read" || !args.list()?.is_empty() {
-            return Err(rutis_bridge::session::Error::value(format!(
-                "unknown goalLine call {method}"
-            )));
-        }
-        let line = self.clone();
-        Ok(rutis_bridge::session::Value::future(async move {
-            match line.read().await {
-                Ok(value) => rutis_bridge::session::arg(&value),
-                Err(error) => Err(rutis_bridge::exports::failure(
-                    "goalLine",
-                    "closed",
-                    error.to_string(),
-                    None,
-                )),
-            }
-        }))
     }
 }
 
@@ -133,7 +102,6 @@ pub struct GoalBranch {
     phase: Key<BranchLifecycle>,
     session: Key<SessionLifecycle>,
     goal: Key<GoalLine>,
-    instance: InstanceId,
     texts: Arc<GoalTexts>,
 }
 
@@ -149,7 +117,6 @@ impl GoalBranch {
             phase: names.key()?,
             session: names.key()?,
             goal: names.key()?,
-            instance: names.instance(dim_agent_runtime::BRANCH_GROUP)?,
             texts,
         })
     }
@@ -213,7 +180,6 @@ impl DynPlugin for GoalBranch {
                 owner: owner.clone(),
             });
             ctx.provide_at(self.goal.clone(), goal.clone())?;
-            ctx.provide_at::<dyn HostDispatch>(host_key_in("goalLine", self.instance), goal)?;
             let cleanup = owner.clone();
             ctx.effect(move || async move {
                 cleanup.stop.cancel();

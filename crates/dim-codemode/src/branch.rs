@@ -8,7 +8,7 @@ use dim_agent_capabilities::{
 };
 use dim_agent_runtime::{Names, PublicService};
 use dim_agent_types::ToolResult;
-use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, InstanceId, Key, TypeKey};
+use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -81,52 +81,10 @@ impl CodeModeLine {
 
 impl PublicService for CodeModeLine {}
 
-impl rutis_bridge::session::HostDispatch for CodeModeLine {
-    fn methods(&self) -> Option<serde_json::Value> {
-        Some(serde_json::json!({"run": "async"}))
-    }
-
-    fn invoke(
-        &self,
-        method: &str,
-        args: rutis_bridge::session::Value,
-    ) -> rutis_bridge::session::Reply {
-        if method != "run" {
-            return Err(rutis_bridge::session::Error::value(format!(
-                "unknown codeModeLine method {method}"
-            )));
-        }
-        let request = args
-            .list()?
-            .into_iter()
-            .next()
-            .ok_or_else(|| rutis_bridge::session::Error::value("missing run request"))?;
-        let request: RunProgram = serde_json::from_value(
-            request
-                .json()
-                .map_err(|error| rutis_bridge::session::Error::value(error.to_string()))?,
-        )
-        .map_err(|error| rutis_bridge::session::Error::value(error.to_string()))?;
-        let line = self.clone();
-        Ok(rutis_bridge::session::Value::future(async move {
-            match line.run(request).await {
-                Ok(result) => rutis_bridge::session::arg(&result),
-                Err(error) => Err(rutis_bridge::exports::failure(
-                    "codeModeLine",
-                    &error.code,
-                    error.message,
-                    None,
-                )),
-            }
-        }))
-    }
-}
-
 pub struct CodeModeBranchPlugin {
     executor: Key<ToolExecutor>,
     binding: Key<ToolBinding>,
     line: Key<CodeModeLine>,
-    instance: InstanceId,
     config: Arc<CodeModeConfig>,
     slots: Arc<ProgramSlots>,
 }
@@ -141,7 +99,6 @@ impl CodeModeBranchPlugin {
             executor: names.key()?,
             binding: names.key()?,
             line: names.key()?,
-            instance: names.instance(dim_agent_runtime::BRANCH_GROUP)?,
             config,
             slots,
         })
@@ -168,10 +125,6 @@ impl DynPlugin for CodeModeBranchPlugin {
                 config: self.config.clone(),
             });
             ctx.provide_at(self.line.clone(), line.clone())?;
-            ctx.provide_at::<dyn rutis_bridge::session::HostDispatch>(
-                rutis_bridge::session::host_key_in("codeModeLine", self.instance),
-                line,
-            )?;
             Ok(Effect::Done)
         })
     }
