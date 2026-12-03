@@ -373,7 +373,7 @@ describe('TimelineToolCallItem header', () => {
     expect(rows[0]!.querySelector<HTMLElement>('[data-testid="timeline-tool-summary"]')?.dataset.rawTool).toBe('read')
   })
 
-  it('previews multi-replacement edits in the collapsed row', async () => {
+  it('keeps multi-replacement edits out of the collapsed row', async () => {
     const { host } = mount(block({
       toolName: 'edit',
       toolParams: {
@@ -386,12 +386,8 @@ describe('TimelineToolCallItem header', () => {
     }))
     await nextTick()
 
-    const preview = byTestId(host, 'timeline-tool-edit-preview')!
-    expect(preview.textContent).toContain('- old-one')
-    expect(preview.textContent).toContain('+ new-one')
-    expect(preview.textContent).toContain('- old-two')
-    expect(preview.textContent).toContain('+ new-two')
-    expect(preview.textContent).toContain('replaceAll')
+    expect(byTestId(host, 'timeline-tool-edit-preview')).toBeNull()
+    expect(byTestId(host, 'timeline-tool-file-panel')).toBeNull()
   })
 })
 

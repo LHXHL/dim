@@ -2,7 +2,7 @@
 import { inject, computed, ref, watch, type Component } from 'vue'
 import { useOptionalChatUiHost } from '../contracts'
 import { CHAT_UI_TIMELINE_RESTORE_ACTIVE } from '../presentation'
-import { buildTimelineToolTrace, buildToolInputPreview } from '../timeline/tool-trace'
+import { buildTimelineToolTrace } from '../timeline/tool-trace'
 import { extractCuaVisualResults } from '../timeline/generated-image-results'
 import { classifyTimelineToolCategory } from '../timeline/tool-summary'
 import { formatWorkDuration } from '../timeline/duration'
@@ -603,22 +603,6 @@ const searchOutput = computed(() => formatOutput(props.block.toolResult))
 // --- file panel ---
 const filePanel = computed(() => buildFilePanel(props.block))
 
-// Collapsed edit calls show the same params-only preview the renderer registry
-// produces for the permission prompt. Multi-replacement calls would otherwise
-// collapse to just the path plus approximate line counts.
-const collapsedEditPreview = computed(() => {
-  if (!isFile.value || expanded.value) return []
-  const params = asRecord(props.block.toolParams)
-  const edit = readEditReplacements(params)
-  if (edit.replacements.length === 0) return []
-  if (edit.replacements.length === 1 && !edit.replacements[0]!.replaceAll) return []
-  return buildToolInputPreview(props.block.toolName, params).slice(1, 9)
-})
-const collapsedEditPreviewMore = computed(() => {
-  if (collapsedEditPreview.value.length === 0) return false
-  const params = asRecord(props.block.toolParams)
-  return buildToolInputPreview(props.block.toolName, params).length > collapsedEditPreview.value.length + 1
-})
 // Sticky path line of the file panel; the edit variant is clickable and adds
 // the affordances that signal it.
 const FILE_PANEL_PATH_CLASS = 'sticky top-0 z-10 truncate bg-card px-3 pt-2 pb-1 text-[11px] text-muted-foreground'
@@ -945,20 +929,6 @@ function buildFilePanel(block: ChatUiTimelineToolCallBlock): {
           @click.stop="toggleExpanded"
         />
       </component>
-    </div>
-
-    <div
-      v-if="collapsedEditPreview.length > 0"
-      class="ml-5 mt-0.5 space-y-0.5 overflow-hidden font-mono text-[11px] leading-4 text-muted-foreground"
-      data-testid="timeline-tool-edit-preview"
-    >
-      <div
-        v-for="(line, index) in collapsedEditPreview"
-        :key="index"
-        class="truncate"
-        :class="line.startsWith('+') ? 'text-activity-success' : line.startsWith('-') ? 'text-destructive' : ''"
-      >{{ line }}</div>
-      <div v-if="collapsedEditPreviewMore" class="text-muted-foreground/60">…</div>
     </div>
 
     <div class="collapse-grid" :class="{ 'collapse-grid-open': expanded && hasDetails }">
