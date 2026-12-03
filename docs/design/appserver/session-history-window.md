@@ -248,7 +248,7 @@ the existing `-32602 invalid_params`.
 | 6 | `latestTurn` or `before` is present and the host has no native Session store | `invalid`: the window requires the store; the feature is advertised only with one (§7) |
 | 7 | Session or branch resolution | `session_closed` for a missing or closed Session; `session_invalid_input` for a branch the line does not have (both unchanged) |
 | 8 | `through` is above the dispatched position | `invalid` (unchanged); otherwise the call waits for dispatch up to `through` |
-| 9 | `through` is inside a batch | storage error (unchanged) |
+| 9 | `through` is inside a batch | `invalid`: choose a batch boundary |
 | 10 | `after` is above `through`, or `after` is inside a batch | `invalid` (unchanged) |
 | 11 | `before` is above `through` | `invalid` |
 | 12 | the first batch of a history page — the newest of a window, the oldest of a forward read — encodes to more than the transport frame minus 64 KiB | `-32000 history_too_large`: the reply cannot be framed |
@@ -269,7 +269,9 @@ The method's error contract, including the new `history_too_large`:
 | `service_reloading` | -32000 | the Agents index, or a capability the restore needs, is reloading | retry |
 | `session_invalid_input` | -32000 | the branch does not exist | correct the branch |
 | `history_too_large` | -32000 | the first batch of a history page alone encodes to more than the transport frame minus 64 KiB, so the reply cannot be framed | read the batch's own resource (for terminal output, `session.exec.output.page`) or the export; a forward walk cannot get past the batch, and every retry from the same `after` answers `history_too_large` again — but the connection stays open, unlike an over-frame reply |
-| none | -32603 | a storage failure or a reply encoding failure; opaque, with a server message | retry, and report if it repeats |
+| `session_busy` | -32000 | the history read itself was cancelled or SQLite returned `BUSY` or `LOCKED` while reading | retry the same read with its original branch and cursors |
+| `session_read_failed` | -32000 | a storage or runtime fault prevented the read, including damaged records, an unavailable store or a failed dispatcher | report the fault and wait for its cause to be resolved |
+| none | -32603 | the reply could not be encoded | report the encoding failure |
 
 `session.history` returns no other `appError`. The existing `session.submit`
 guarantee set and the `sessions` service error table

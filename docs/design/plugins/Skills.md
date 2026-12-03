@@ -208,8 +208,16 @@ concurrent change to the same instance. For that conflict, or a missing or repla
 on an unconditional update, the existing `skills_install_unknown` result applies.
 
 A client tracking its own installation retains the returned identity and refreshes its list on
-stale. It stops if a server omits the identity or rejects the condition. Desktop can disable
-its copy with conditional removal. Per-Skill enablement still uses the existing Skill id.
+stale. It stops if a server omits the identity or rejects the condition.
+
+`skills.set_enabled` takes a catalog Skill `id`, `enabled`, optional `cwd` and optional string
+`expectedInstanceId`. Clients can use the Skill `id` and installation `instanceId` returned by
+`skills.installations`. Under the installation lock the owner checks that the record both has
+that identity and lists that exact Skill, then writes the disabled set against the checked
+settings revision. A removed, replaced or unrelated installation returns `skills_install_stale`
+and leaves settings and files intact. Success returns the catalog `version`. Omitting the
+condition preserves ordinary per-Skill enablement for user, project and plugin Skills.
+
 These guarantees cover clients using the same catalog owner. The local product daemon holds
 exclusive admission to its database; independent stores pointed at the same file tree do not
 share an installation owner.
@@ -250,7 +258,7 @@ Plugin packages that carry Skills stay visible in the same settings page and kee
 | `skills_selection_invalid` | an install id that is not `[a-z0-9_-]{1,64}`, an empty or repeated selection, a path the scan did not find, a repeated name in the selection, a link inside a selected Skill, or a Skill file larger than the digest limit | correct the request |
 | `skills_install_exists` | the id is recorded and `overwrite` is false | confirm overwrite or choose another id |
 | `skills_install_unknown` | an unconditional request targets a missing or replaced record, or an update's captured record changed within the same instance | refresh `skills.installations` and retry |
-| `skills_install_stale` | a conditional update or removal names a missing or different installation instance | stop the mutation and refresh `skills.installations` |
+| `skills_install_stale` | a conditional update, removal or enablement names a missing or different instance, or the instance does not own the Skill being toggled | stop the mutation and refresh `skills.installations` |
 | `skills_install_unmanaged` | `<user skills root>/<id>` exists but no record owns it; the reply names the Skills found there | choose another id, or move that directory |
 | `skills_install_conflict` | a selected name is already provided by a user-root Skill outside this installation | remove or rename the other Skill, or drop the selection |
 | `skills_install_failed` | copying or swapping the files failed; the previous state was restored | retry |
@@ -455,8 +463,9 @@ and a path source's preview write nothing outside the expected places; the stagi
 abnormal end leaves behind is gone after a restart; `skills.json` keeps unrelated fields and a
 document written before this field existed still loads. A legacy installation receives the same
 persisted `instanceId` across restarts. Install, update and list agree on identity. Explicit
-overwrite and removal followed by identical reinstall each change it. Stale updates and removes
-preserve the replacement's files, record and enablement.
+overwrite and removal followed by identical reinstall each change it. A current identity can
+toggle a selected Skill and observe the returned catalog version. Stale updates, removes and
+enablement changes preserve the replacement's files, record and enablement.
 
 Rendered verification follows the [Web workspace's Skills interaction](../web-workspace.md#skills-interaction):
 desktop and compact layouts, installed catalog, search, scope, collapsed details, enablement,

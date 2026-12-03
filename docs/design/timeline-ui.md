@@ -130,7 +130,7 @@ The Timeline's points are its user messages. Tab walks them one at a time from t
 
 A resume draws up to 100 messages from the latest window. The paging hint appears only above the oldest drawn message. In scrollback, each `/earlier` reveals one preceding page above the messages already shown, using the [same-terminal redraw](cli-commands.md#loading-earlier-conversation). At the beginning the command reports that there is no older conversation instead of redrawing. Live output continues below. This does not reattach the Session or submit the draft.
 
-In fullscreen, `/earlier` reveals the preceding page at the join, using loaded messages before requesting older ones. Scrolling up or pressing PageUp at the drawn top loads another page. At the start, requesting another page reports that there is no older conversation.
+In fullscreen, `/earlier` reveals the preceding page at the join, using loaded messages before requesting older ones. Scrolling up or pressing PageUp at the drawn top loads another page. Feedback at the actual conversation start follows the [earlier-conversation controls](cli-commands.md#loading-earlier-conversation).
 
 ### 4.7 `/branch <prompt>` and the side panel
 

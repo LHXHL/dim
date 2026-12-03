@@ -762,8 +762,14 @@ fn markers(connection: &Connection) -> Result<Vec<i64>> {
         .map_err(storage)
 }
 
-fn storage(error: impl std::fmt::Display) -> AgentError {
-    AgentError::Storage(error.to_string())
+pub(super) fn storage(error: impl std::fmt::Display + 'static) -> AgentError {
+    let sqlite = (&error as &dyn std::any::Any).downcast_ref::<rusqlite::Error>();
+    match sqlite.and_then(rusqlite::Error::sqlite_error_code) {
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
+            AgentError::StorageBusy(error.to_string())
+        }
+        _ => AgentError::Storage(error.to_string()),
+    }
 }
 
 /// The rows `PRAGMA foreign_key_check` reports, counted by `(table, parent)`.
@@ -3380,6 +3386,4 @@ impl Plugin for SqliteStoragePlugin {
     }
 }
 
-pub(super) fn error(error: impl std::fmt::Display) -> AgentError {
-    storage(error)
-}
+pub(super) use storage as error;

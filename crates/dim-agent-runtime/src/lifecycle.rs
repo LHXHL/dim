@@ -73,9 +73,7 @@ impl FaultReporter {
         let mut current = self.0.current.lock().unwrap();
         let taken = match &*current {
             None => true,
-            Some(held) => {
-                matches!(&error, AgentError::Storage(_)) && !matches!(held, AgentError::Storage(_))
-            }
+            Some(held) => error.is_storage() && !held.is_storage(),
         };
         if !taken {
             return;

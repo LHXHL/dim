@@ -1845,7 +1845,7 @@ impl Worker {
                 None,
                 "The centre moved before /usage ran; no report was printed",
             ),
-            Command::Earlier { line, session } => (
+            Command::Earlier { line, session, .. } => (
                 session,
                 Some(line),
                 None,
@@ -2319,8 +2319,10 @@ impl Worker {
                 }
             }
             Command::Rename(title) => self.rename(title).await,
-            Command::Earlier { line, .. } => {
-                self.earlier(&line);
+            Command::Earlier {
+                line, report_start, ..
+            } => {
+                self.earlier(&line, report_start);
                 if self.earlier_view() == Earlier::Reading {
                     self.publish();
                 }

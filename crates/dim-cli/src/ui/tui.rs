@@ -721,7 +721,7 @@ fn run_terminal(
                     MouseOutcome::Redraw => dirty = true,
                     MouseOutcome::Earlier => {
                         if app.keyboard_free() && !app.shows_member() {
-                            app.show_earlier();
+                            app.show_earlier(false);
                         }
                         dirty = true;
                     }
@@ -896,7 +896,7 @@ fn run_terminal(
             {
                 if let Some(full) = &mut full {
                     if key.code == KeyCode::PageUp && full.at_top() && !app.shows_member() {
-                        app.show_earlier();
+                        app.show_earlier(false);
                     } else {
                         match key.code {
                             KeyCode::Home => full.scroll_to_top(),
@@ -6663,7 +6663,7 @@ impl App {
                 Outcome::Continue
             }
             "earlier" => {
-                self.show_earlier();
+                self.show_earlier(true);
                 Outcome::Continue
             }
             "export" => {
@@ -8774,7 +8774,7 @@ impl App {
         true
     }
 
-    fn show_earlier(&mut self) {
+    fn show_earlier(&mut self, report_start: bool) {
         if self.history_request.is_some() || self.reveal_earlier() {
             return;
         }
@@ -8786,11 +8786,16 @@ impl App {
                 self.host.send(Command::Earlier {
                     line: self.target_line(),
                     session: self.target_session(),
+                    report_start,
                 });
                 self.reveal_pending = true;
             }
             Earlier::Reading => self.reveal_pending = true,
-            Earlier::AtStart => self.set_notice(t("Beginning of conversation")),
+            Earlier::AtStart => {
+                if report_start {
+                    self.set_notice(t("Beginning of conversation"));
+                }
+            }
         }
     }
 
@@ -9425,7 +9430,7 @@ impl App {
     /// member, or the line a marker opened.
     fn open_card(&mut self, request_event_id: &str) {
         if request_event_id == LOAD_MORE {
-            self.show_earlier();
+            self.show_earlier(true);
             return;
         }
         let Some(snapshot) = &self.snapshot else {
@@ -25770,9 +25775,23 @@ mod tests {
         drawn.draw();
         assert_eq!(drawn.app.hidden_messages(), 0);
         let before = drawn.transcript();
-        drawn.app.show_earlier();
+        drawn.app.show_earlier(false);
         assert_eq!(sent.borrow().len(), 1, "an unread prefix is requested");
-        assert!(matches!(sent.borrow()[0], Command::Earlier { .. }));
+        assert!(matches!(
+            sent.borrow()[0],
+            Command::Earlier {
+                report_start: false,
+                ..
+            }
+        ));
+        drawn.app.show_earlier(true);
+        assert!(matches!(
+            sent.borrow()[1],
+            Command::Earlier {
+                report_start: true,
+                ..
+            }
+        ));
         drawn.draw();
         assert_eq!(drawn.transcript(), before, "the request draws nothing");
         let queued = drawn.app.snapshot.as_ref().unwrap().clone();
@@ -25823,14 +25842,17 @@ mod tests {
         assert_eq!(drawn.app.jump, Some(Jump::Before(join)));
         sent.borrow_mut().clear();
         drawn.app.snapshot.as_mut().unwrap().earlier = Earlier::Reading;
-        drawn.app.show_earlier();
+        drawn.app.show_earlier(false);
         assert!(sent.borrow().is_empty(), "a read in flight is not repeated");
 
         let mut drawn = Drawn::new((80, 40), None, true);
         let (app, sent) = fullscreen_app();
         drawn.app = app;
-        drawn.app.show_earlier();
+        drawn.app.show_earlier(false);
         assert!(sent.borrow().is_empty(), "AtStart sends nothing");
+        drawn.draw();
+        assert!(!drawn.transcript().contains("Beginning of conversation"));
+        drawn.app.show_earlier(true);
         drawn.draw();
         assert!(drawn.transcript().contains("Beginning of conversation"));
 
@@ -25851,7 +25873,7 @@ mod tests {
     fn a_page_longer_than_one_window_leaves_the_rest_behind_the_load_more_row() {
         let (mut app, sent) = fullscreen_app();
         app.snapshot.as_mut().unwrap().earlier = Earlier::Unread;
-        app.show_earlier();
+        app.show_earlier(false);
         assert_eq!(sent.borrow().len(), 1);
         // A page of one window plus ten messages lands.
         let mut rows = older_rows(HISTORY_WINDOW + 10);
@@ -25879,7 +25901,7 @@ mod tests {
             matches!(&app.history[at + 1], Block::User { text, .. } if text == "older 10"),
             "the page is drawn from the first row the window does not hide"
         );
-        app.show_earlier();
+        app.show_earlier(false);
         assert_eq!(sent.borrow().len(), 1, "no second read is requested");
         assert_eq!(app.hidden_messages(), 0, "the rest of the page is drawn");
     }

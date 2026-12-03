@@ -1,3 +1,4 @@
+// Modified by dim-agent: account for the full-row end caret in layout (#2471).
 use super::*;
 // crossterm types are intentionally not imported here to avoid unused warnings
 
@@ -1763,14 +1764,15 @@ fn wrapping_element_display_renders_on_correct_lines() {
         let lines = t.wrapped_lines(8);
         assert_eq!(
             lines.len(),
-            2,
-            "Should wrap into 2 lines, got {:?}",
+            3,
+            "two content rows and an empty end-caret row: {:?}",
             &*lines
         );
+        assert_eq!(lines[2], 8..8);
     }
 
     // Render and verify
-    let area = Rect::new(0, 0, 8, 2);
+    let area = Rect::new(0, 0, 8, 3);
     let mut buf = Buffer::empty(area);
     ratatui::widgets::WidgetRef::render_ref(&(&t), area, &mut buf);
 
@@ -1786,6 +1788,8 @@ fn wrapping_element_display_renders_on_correct_lines() {
     assert_eq!(buf.cell((5, 1)).unwrap().symbol(), "]");
     assert_eq!(buf.cell((6, 1)).unwrap().symbol(), " ");
     assert_eq!(buf.cell((7, 1)).unwrap().symbol(), "d");
+    assert_eq!(buf.cell((0, 2)).unwrap().symbol(), " ");
+    assert_eq!(t.cursor_pos(area), Some((0, 2)));
 }
 
 #[test]
@@ -6642,7 +6646,7 @@ fn cmd_c_on_zero_width_selection_clears_it() {
     assert_eq!(t.take_clipboard(), None);
 }
 
-/// Wrapped-row index of the cursor; `cursor_pos` would report a phantom row for a full last row.
+/// Wrapped-row index of the cursor.
 fn cursor_row(t: &TextArea, width: u16) -> usize {
     TextArea::wrapped_line_index_by_start(&t.wrapped_lines(width), t.cursor()).unwrap()
 }
@@ -6700,8 +6704,9 @@ fn up_onto_soft_row_closed_by_element_lands_before_the_element() {
     let mut t = TextArea::new();
     t.insert_element("xyz", ElementKind(0), Some(Line::from("[ELEM]")));
     t.insert_str("longword");
-    assert_eq!(vec![0..3, 3..11], *t.wrapped_lines(8));
+    assert_eq!(vec![0..3, 3..11, 11..11], *t.wrapped_lines(8));
 
+    t.set_cursor(10);
     t.move_cursor_up();
     assert_eq!(0, t.cursor());
     assert_eq!(0, cursor_row(&t, 8));

@@ -3991,7 +3991,9 @@ the oldest message. Running `/earlier` from the composer does not ask for confir
 even when the hint is offscreen. At the beginning there is no redraw. Paging does not open another
 window or switch screens. Fullscreen `/earlier` reads a bounded
 older window at the original cutoff and reveals it at the join; scrolling up or pressing
-PageUp at the drawn top does the same.
+PageUp at the drawn top does the same while earlier history remains. At the actual
+conversation start, ordinary fullscreen PageUp and upward wheel scrolling stop silently;
+explicit `/earlier` keeps its beginning-of-conversation feedback.
 Line mode prints a labelled older segment. None changes
 live event/state cutoffs or resubmits an input. Opening uses the separate read-stop
 and whole-page retention budgets in the [client window contract](clients.md#opening-a-conversation-with-a-bounded-window);

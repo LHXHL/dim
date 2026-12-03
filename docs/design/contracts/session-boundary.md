@@ -531,6 +531,10 @@ carry the native event whole, and the frozen fixtures stay unchanged.
 | `report` call interrupted | `-32000`, `operation_interrupted` |
 | Provider error | `-32000`, provider's `appError` |
 
+After acquiring a Session, the App Server classifies failures while reading history, listing its methods, or reading its record and checking its configuration before `session.attach` adopts a temporary route or registers a subscription. A cancelled read or a storage lock conflict in that phase answers `-32000 session_busy`. The client can repeat the request. Other storage and runtime faults answer `-32000 session_read_failed`, including faults preventing acquisition or dispatch that have no more specific public code. The client reports the failure. Both messages omit backend diagnostics. See the [history error table](../appserver/session-history-window.md#45-errors).
+
+Once a write has been admitted, `submission_unknown` directs the client to `session.input_lookup` with the same Session, branch and submission ID. For `publication_unknown` and `operation_interrupted` the client reads the operation's current state before deciding whether any further write is needed.
+
 Native method errors may include owner-defined JSON fields beside `data.appError`.
 The method owner defines and supplies their safe public shape; the method table
 and Rpc preserve them without interpreting them. These fields must not shadow

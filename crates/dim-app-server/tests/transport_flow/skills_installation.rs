@@ -182,6 +182,20 @@ async fn skills_preview_install_update_and_remove_a_repository() {
         manual["result"]["installation"],
         updated["result"]["installation"]
     );
+    let skill_id = &installation["skills"][0]["id"];
+    for enabled in [false, true, false] {
+        let toggled = when_served(
+            &mut client,
+            "skills.set_enabled",
+            json!({"id": skill_id, "enabled": enabled, "expectedInstanceId": instance}),
+        )
+        .await;
+        assert_ok(&toggled);
+        let catalog = when_served(&mut client, "skills.catalog", json!({})).await;
+        assert_eq!(toggled["result"]["version"], catalog["result"]["version"]);
+        assert_eq!(catalog["result"]["entries"][0]["id"], *skill_id);
+        assert_eq!(catalog["result"]["entries"][0]["enabled"], enabled);
+    }
     let removed = when_served(&mut client, "skills.remove", condition.clone()).await;
     assert_ok(&removed);
     assert!(removed["result"]["version"].is_u64(), "{removed}");
@@ -191,6 +205,16 @@ async fn skills_preview_install_update_and_remove_a_repository() {
         !catalog_ids(&catalog).contains(&"user:acme-skills/writing/review".to_owned()),
         "{catalog}"
     );
+    let after_removal = saved_skills(&home);
+    let stale = when_served(
+        &mut client,
+        "skills.set_enabled",
+        json!({"id": skill_id, "enabled": true, "expectedInstanceId": instance}),
+    )
+    .await;
+    assert_eq!(app_error(&stale), "skills_install_stale", "{stale}");
+    assert_eq!(saved_skills(&home), after_removal);
+    assert!(!user_root(&home).join("acme-skills").exists());
     for method in ["skills.update", "skills.remove"] {
         let stale = when_served(&mut client, method, condition.clone()).await;
         assert_eq!(app_error(&stale), "skills_install_stale", "{stale}");
@@ -232,15 +256,29 @@ async fn skills_preview_install_update_and_remove_a_repository() {
     assert_eq!(third["revision"], second["revision"]);
     assert_ne!(third["instanceId"], second["instanceId"]);
 
-    let disabled = when_served(
+    // A locally added sibling is visible in the catalog but absent from the installation receipt.
+    let extra = user_root(&home).join("acme-skills/extra");
+    std::fs::create_dir(&extra).unwrap();
+    std::fs::write(extra.join("SKILL.md"), skill_doc("extra", "local", "EXTRA")).unwrap();
+    assert_ok(&when_served(&mut client, "skills.refresh", json!({})).await);
+    let manual = when_served(
         &mut client,
         "skills.set_enabled",
-        json!({"id": "user:acme-skills/writing/review", "enabled": false}),
+        json!({"id": skill_id, "enabled": true}),
     )
     .await;
-    assert_ok(&disabled);
+    assert_ok(&manual);
     let before = when_served(&mut client, "skills.catalog", json!({})).await;
+    let extra_id = "user:acme-skills/extra";
+    assert!(catalog_ids(&before).iter().any(|id| id == extra_id));
     let saved = saved_skills(&home);
+    let unowned = when_served(
+        &mut client,
+        "skills.set_enabled",
+        json!({"id": extra_id, "enabled": false, "expectedInstanceId": third["instanceId"]}),
+    )
+    .await;
+    assert_eq!(app_error(&unowned), "skills_install_stale", "{unowned}");
     let installed_file = user_root(&home).join("acme-skills/writing/review/checklist.md");
     std::fs::write(&installed_file, "operator edit").unwrap();
     // A stale update must also be recognizable when the source is offline.
@@ -256,6 +294,15 @@ async fn skills_preview_install_update_and_remove_a_repository() {
             .await;
             assert_eq!(app_error(&stale), "skills_install_stale", "{stale}");
         }
+    }
+    for old in [&installation["instanceId"], &second["instanceId"]] {
+        let stale = when_served(
+            &mut client,
+            "skills.set_enabled",
+            json!({"id": skill_id, "enabled": false, "expectedInstanceId": old}),
+        )
+        .await;
+        assert_eq!(app_error(&stale), "skills_install_stale", "{stale}");
     }
     std::fs::rename(offline, &repo).unwrap();
     assert_eq!(saved_skills(&home), saved);

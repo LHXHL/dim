@@ -298,6 +298,8 @@ pub struct SetSkillEnabled {
     pub cwd: Option<String>,
     pub id: String,
     pub enabled: bool,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub expected_instance_id: Option<String>,
 }
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -763,7 +765,12 @@ impl DynPlugin for SkillsCatalogPlugin {
                                     None => None,
                                 };
                                 let (_, version) = catalog
-                                    .set_enabled(&p.id, p.enabled, cwd.as_deref())
+                                    .set_enabled_if(
+                                        &p.id,
+                                        p.enabled,
+                                        cwd.as_deref(),
+                                        p.expected_instance_id.as_deref(),
+                                    )
                                     .await
                                     .map_err(skills_error)?;
                                 reply(SkillsVersion { version })

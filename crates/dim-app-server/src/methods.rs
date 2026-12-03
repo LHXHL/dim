@@ -257,7 +257,8 @@ pub(crate) fn session_listed(
     session: &Session,
 ) -> Result<Vec<MethodDecl>, RpcError> {
     Ok(session
-        .session_service::<SessionMethods>()?
+        .session_service::<SessionMethods>()
+        .map_err(RpcError::from_session_read)?
         .listed()
         .into_iter()
         .filter(|decl| !management.holds(&decl.name))

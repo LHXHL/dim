@@ -37,10 +37,10 @@ function lastTurnText(model) {
   return userText(turn.body);
 }
 
-async function waitForRequest(model, predicate, {timeout = 20_000, describe = 'a fixture request'} = {}) {
+async function waitForRequest(model, predicate, {timeout = 20_000, describe = 'a fixture request', after = 0} = {}) {
   const deadline = Date.now() + timeout;
   for (;;) {
-    const found = model.requests.find((entry) => predicate(entry.body));
+    const found = model.requests.find((entry) => entry.index >= after && predicate(entry.body));
     if (found) return found;
     if (Date.now() >= deadline) {
       throw new Error(
@@ -298,14 +298,16 @@ const scenarios = [
         if (!fullscreen) assert(initial.includes(sentinel), initial);
         assert(!/earlier|\/timeline/i.test(initial.slice(initial.indexOf('resumed '))), initial);
         if (fullscreen) {
-          terminal.send('/earlier');
+          terminal.key('Home');
+          await terminal.waitFor(hint);
+          terminal.key('PPage');
         } else {
           terminal.send('draft stays here');
           terminal.key('C-o');
           await terminal.waitFor('Suggestions');
           terminal.send('earlier');
+          terminal.key('Enter');
         }
-        terminal.key('Enter');
         if (!fullscreen) {
           const turns = (text) => [...text.matchAll(/┃ history-turn-(\d+)/g)].map((m) => Number(m[1]));
           let oldest = turns(initial)[0];
@@ -348,6 +350,15 @@ const scenarios = [
         terminal.key('Home');
         await terminal.waitFor('history-turn-01');
         terminal.key('PPage');
+        await sleep(200);
+        assert(!terminal.capture().includes('Beginning of conversation'), terminal.capture());
+        terminal.bytes(Buffer.from('\x1b[<64;5;5M'));
+        await sleep(200);
+        assert(!terminal.capture().includes('Beginning of conversation'), terminal.capture());
+        terminal.key('NPage');
+        await terminal.waitForAbsent('history-turn-01');
+        terminal.send('/earlier');
+        terminal.key('Enter');
         await terminal.waitFor('Beginning of conversation');
         await exitWith(terminal);
       }
@@ -673,6 +684,72 @@ const scenarios = [
         'the model received the multiline prompt once',
       );
       await exitWith(terminal);
+    },
+  },
+  {
+    name: 'composer_caret_tracks_a_full_final_row',
+    area: 'composer',
+    title: 'An exactly full ASCII or Han row keeps the scrolled caret at the insertion point',
+    async run(tui) {
+      await tui.setup({respond: () => ({text: ANSWER})});
+      for (const [cols, rows, width] of [[28, 18, 20], [80, 24, 72]]) {
+        for (const ending of ['ZZ', '界']) {
+          const terminal = await tui.launch(['--fullscreen'], {cols, rows, waitForComposer: true});
+          const prefix = Array.from({length: 9}, (_, i) => String(i).repeat(width)).join('\n') + '\n';
+          const final = 'BND' + 'Z'.repeat(width - 5) + ending;
+          const draft = prefix + final;
+          for (const [index, line] of draft.split('\n').entries()) {
+            if (index) terminal.key('C-j');
+            terminal.paste(line);
+          }
+          await terminal.waitFor(final);
+          const cursor = () => tui.tmuxRun(['display-message', '-p', '-t', terminal.session, '#{cursor_x},#{cursor_y}']).trim().split(',').map(Number);
+          terminal.key('Left');
+          await sleep(150);
+          const before = cursor();
+          terminal.key('Right');
+          await sleep(150);
+          const after = cursor();
+          assert.deepEqual(after, [3, before[1] + 1], `end caret must occupy the next row: ${before} -> ${after}\n${terminal.capture()}`);
+          terminal.key('BSpace');
+          await sleep(150);
+          const beforeFullRow = tui.model.requests.length;
+          terminal.key('Enter');
+          await waitForRequest(tui.model, (request) => userText(request) === draft.slice(0, -1), {after: beforeFullRow});
+          await terminal.waitFor('deterministic.');
+          terminal.paste('0123456789\nab界cd\n0123456789');
+          await terminal.waitFor('ab界cd');
+          terminal.key('Home', 'Right', 'Right', 'Right');
+          await sleep(150);
+          const bottom = cursor();
+          terminal.key('Up');
+          await sleep(150);
+          assert.deepEqual(cursor(), [bottom[0] - 1, bottom[1] - 1]);
+          terminal.key('Right');
+          await sleep(150);
+          assert.deepEqual(cursor(), [bottom[0] + 1, bottom[1] - 1]);
+          terminal.key('Left');
+          await sleep(150);
+          assert.deepEqual(cursor(), [bottom[0] - 1, bottom[1] - 1]);
+          terminal.key('Down');
+          await sleep(150);
+          assert.deepEqual(cursor(), [bottom[0] - 1, bottom[1]]);
+          terminal.key('Right', 'Up', 'Up');
+          await sleep(150);
+          assert.deepEqual(cursor(), [bottom[0], bottom[1] - 2]);
+          terminal.key('Down', 'Down');
+          await sleep(150);
+          assert.deepEqual(cursor(), bottom);
+          terminal.send('X');
+          const beforeMixed = tui.model.requests.length;
+          terminal.key('Enter');
+          await waitForRequest(tui.model, (request) => userText(request) === '0123456789\nab界cd\n012X3456789', {after: beforeMixed});
+          await terminal.waitFor('deterministic.');
+          terminal.send('/exit');
+          terminal.key('Enter');
+          assert.equal((await terminal.waitForExit()).status, 0);
+        }
+      }
     },
   },
   {

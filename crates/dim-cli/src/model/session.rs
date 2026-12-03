@@ -462,6 +462,7 @@ pub enum Command {
     Earlier {
         line: String,
         session: Origin,
+        report_start: bool,
     },
     Export(crate::export::Format),
     /// `/compact`: ask the line the command was typed on to compact its

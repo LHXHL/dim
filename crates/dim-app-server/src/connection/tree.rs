@@ -354,7 +354,9 @@ impl Connection {
         // its fixed head, which only the tree knows.
         let head = match &line {
             Some(line) => line.sequence(),
-            None => ended_head(&session, branch)?.ok_or_else(RpcError::closed)?,
+            None => ended_head(&session, branch)
+                .map_err(RpcError::from_session_read)?
+                .ok_or_else(RpcError::closed)?,
         };
         let position = dispatched
             .as_ref()
@@ -379,7 +381,8 @@ impl Connection {
             loop {
                 let state = dispatched.borrow().clone();
                 if let Some(error) = state.failure {
-                    return Err(RpcError::from(error));
+                    // Dispatch is already faulted. Retrying the read cannot advance it.
+                    return Err(RpcError::from(error).for_failed_read());
                 }
                 if state.sequence >= through {
                     break;
@@ -392,7 +395,9 @@ impl Connection {
                         if changed.is_err() {
                             // The line ended while the call waited: its stored
                             // head is complete and a read of it serves that.
-                            if ended_head(&session, branch)?.is_none() {
+                            let ended = ended_head(&session, branch)
+                                .map_err(RpcError::from_session_read)?;
+                            if ended.is_none() {
                                 return Err(RpcError::closed());
                             }
                             break;
@@ -417,7 +422,7 @@ impl Connection {
             // The line selected above serves the read, also once it is
             // closing; selecting it again could miss a line that is ending
             // ([#2227]).
-            let open = match ended_head(&session, branch)? {
+            let open = match ended_head(&session, branch).map_err(RpcError::from_session_read)? {
                 Some(_) => None,
                 None => match &line {
                     Some(line) => Some(line.clone()),
@@ -467,7 +472,7 @@ impl Connection {
         let tree = session
             .session_service::<TimelineTree>()
             .map_err(history_error)?;
-        let open = match ended_head(&session, branch)? {
+        let open = match ended_head(&session, branch).map_err(RpcError::from_session_read)? {
             Some(_) => None,
             None => match &line {
                 Some(line) => Some(line.clone()),
@@ -523,7 +528,9 @@ impl Connection {
         // archive of it stays readable ([#2227]).
         let head = match self.line(&session, branch) {
             Ok(line) => line.sequence(),
-            Err(error) => ended_head(&session, branch)?.ok_or(error)?,
+            Err(error) => ended_head(&session, branch)
+                .map_err(RpcError::from_session_read)?
+                .ok_or(error)?,
         };
         if params.sequence > head {
             return Err(RpcError::invalid("Future detail position"));
@@ -657,7 +664,7 @@ impl Connection {
                 {
                     let tree = session
                         .session_service::<TimelineTree>()
-                        .map_err(history_error)?;
+                        .map_err(keys_error)?;
                     scan_keys(
                         &HistoryRead::Ended(&tree, self.protocol_version()),
                         branch,
@@ -670,7 +677,7 @@ impl Connection {
         } else {
             let tree = session
                 .session_service::<TimelineTree>()
-                .map_err(history_error)?;
+                .map_err(keys_error)?;
             scan_keys(
                 &HistoryRead::Ended(&tree, self.protocol_version()),
                 branch,
@@ -990,7 +997,14 @@ const KEYS_ENTRY_LIMIT: usize = 1024;
 fn history_error(error: AgentError) -> RpcError {
     match error {
         AgentError::InvalidInput(message) => RpcError::invalid(message),
-        error => RpcError::from(error),
+        error => RpcError::from_session_read(error),
+    }
+}
+
+fn keys_error(error: AgentError) -> RpcError {
+    match error {
+        AgentError::InvalidInput(message) => RpcError::invalid(message),
+        error => error.into(),
     }
 }
 
@@ -1283,7 +1297,7 @@ async fn scan_keys(
             },
         )
         .await
-        .map_err(history_error)?;
+        .map_err(keys_error)?;
     let QueryOutput::Rows { rows } = opened.result else {
         unreachable!("field selection returns rows")
     };
@@ -1367,7 +1381,7 @@ async fn scan_keys(
                 },
             )
             .await
-            .map_err(history_error)?;
+            .map_err(keys_error)?;
         let QueryOutput::Rows { rows } = page.result else {
             unreachable!("field selection returns rows")
         };

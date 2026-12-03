@@ -2023,12 +2023,7 @@ pub(crate) async fn build_session(
         // (#1955).
         let failure = match (initialize, owner.lifecycle.faults.failure()) {
             (Ok(()), recorded) => recorded,
-            (Err(error), Some(fault))
-                if matches!(fault, AgentError::Storage(_))
-                    || !matches!(error, AgentError::Storage(_)) =>
-            {
-                Some(fault)
-            }
+            (Err(error), Some(fault)) if fault.is_storage() || !error.is_storage() => Some(fault),
             (Err(error), _) => Some(error),
         };
         if let Some(error) = failure {

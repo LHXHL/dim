@@ -17,7 +17,7 @@ permissions:
 jobs:
   prepare:
     if: github.repository == 'arcships/dim' && github.run_attempt == '1' && (github.event_name == 'workflow_dispatch' || (github.event.created && !github.event.deleted))
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 30
     permissions:
       contents: write
@@ -25,6 +25,19 @@ jobs:
       sha: ${{ steps.source.outputs.sha }}
       tag: ${{ steps.source.outputs.tag }}
     steps:
+      - name: Provision GitHub CLI
+        shell: bash
+        run: |
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_WORKFLOW_SHA/scripts/ci-linux-gh.sh" -o "$RUNNER_TEMP/ci-linux-gh.sh"
+          bash "$RUNNER_TEMP/ci-linux-gh.sh"
+      - &clear-git-lock
+        name: Clear stale git config lock
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          script=$(mktemp "$RUNNER_TEMP/ci-clear-git-lock.XXXXXXXX")
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_WORKFLOW_SHA/scripts/ci-clear-git-lock.sh" -o "$script"
+          bash "$script"
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0
@@ -100,18 +113,21 @@ jobs:
       matrix:
         include:
           - platform: darwin-arm64
-            runner: macos-15
+            target: aarch64-apple-darwin
+            runner: [self-hosted, macOS, ARM64]
           - platform: darwin-x64
-            runner: macos-15-intel
+            target: x86_64-apple-darwin
+            runner: [self-hosted, macOS, ARM64]
           - platform: linux-arm64
             runner: ubuntu-22.04-arm
             image: quay.io/pypa/manylinux_2_28_aarch64@sha256:54b271d9562a3686298880df05367909e949ed317e7b1b79b59c696d75f78676
           - platform: linux-x64
-            runner: ubuntu-22.04
+            runner: [self-hosted, Linux, X64, node-1]
             image: quay.io/pypa/manylinux_2_28_x86_64@sha256:7e41b1c7fd64dfc69703a1124b43c404382973ee06ec5d764b85c34d2221fded
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     steps:
+      - *clear-git-lock
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ needs.prepare.outputs.sha }}
@@ -127,6 +143,7 @@ jobs:
       - name: Build native CLI
         shell: bash
         env:
+          DIM_BUILD_TARGET: ${{ matrix.target }}
           IMAGE: ${{ matrix.image }}
           DIM_RELEASE_BUILD: '1'
           DIM_BUILD_ID: ${{ github.run_id }}-${{ matrix.platform }}
@@ -143,25 +160,33 @@ jobs:
               -e DIM_RELEASE_BUILD -e DIM_BUILD_ID -e CARGO_PROFILE_RELEASE_LTO -e CARGO_BUILD_JOBS \
               -e DIM_OAUTH_CLIENT_ID_CN -e DIM_OAUTH_CLIENT_ID_GLOBAL -e DIM_REMOTE_ACCESS_PROFILES "$IMAGE" -ec \
               'export PATH="/opt/rust/bin:$PATH"; cargo build --locked --release -p dimcode; target/release/dimcode --version'
+            echo 'DIM_BIN_DIR=target/release' >> "$GITHUB_ENV"
           else
-            cargo build --locked --release -p dimcode
+            rustup target add "$DIM_BUILD_TARGET"
+            export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/../.dim-nightly-target"
+            cargo build --locked --release --target "$DIM_BUILD_TARGET" -p dimcode
+            echo "DIM_BIN_DIR=$CARGO_TARGET_DIR/$DIM_BUILD_TARGET/release" >> "$GITHUB_ENV"
           fi
       - name: Package and check installed version
         shell: bash
         env:
-          PLATFORM: ${{ matrix.platform }}
+          DIM_BUILD_PLATFORM: ${{ matrix.platform }}
           SOURCE: ${{ needs.prepare.outputs.sha }}
           NIGHTLY_TAG: ${{ needs.prepare.outputs.tag }}
         run: |
-          [[ $(node -p 'process.platform + "-" + process.arch') == "$PLATFORM" ]]
+          host=$DIM_BUILD_PLATFORM
+          if [[ "$host" == darwin-x64 ]]; then host=darwin-arm64; fi
+          [[ $(node -p 'process.platform + "-" + process.arch') == "$host" ]]
           version=${NIGHTLY_TAG#v}
-          node scripts/stage-plugins.mjs staging/plugins
-          node scripts/stage-release.mjs target/release staging/package "$version" "$SOURCE" --account --plugins staging/plugins --rust-notices rust-notices.txt
-          archive="dimcode-$PLATFORM-$version.tar.gz"
+          npm_config_cpu="${DIM_BUILD_PLATFORM##*-}" node scripts/stage-plugins.mjs staging/plugins
+          node scripts/stage-release.mjs "$DIM_BIN_DIR" staging/package "$version" "$SOURCE" --account --plugins staging/plugins --rust-notices rust-notices.txt
+          archive="dimcode-$DIM_BUILD_PLATFORM-$version.tar.gz"
           COPYFILE_DISABLE=1 tar -czf "$archive" -C staging/package .
-          mkdir staging/check
-          tar -xzf "$archive" -C staging/check
-          [[ $(staging/check/bin/dimcode --version) == "dimcode $version" ]]
+          if [[ "$DIM_BUILD_PLATFORM" != darwin-x64 ]]; then
+            mkdir staging/check
+            tar -xzf "$archive" -C staging/check
+            [[ $(staging/check/bin/dimcode --version) == "dimcode $version" ]]
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: archive-${{ matrix.platform }}
@@ -169,10 +194,31 @@ jobs:
           retention-days: 1
           compression-level: 0
           if-no-files-found: error
-  publish:
+  accept-intel:
     needs: [prepare, build]
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: archive-darwin-x64
+          path: ${{ runner.temp }}/nightly-intel
+          digest-mismatch: error
+      - name: Run the nightly archive on Intel hardware
+        env:
+          NIGHTLY_TAG: ${{ needs.prepare.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$(mktemp -d "$RUNNER_TEMP/accept-intel.XXXXXXXX")"
+          [[ $(uname -m) == x86_64 && $(sysctl -in sysctl.proc_translated) != 1 ]]
+          version=${NIGHTLY_TAG#v}
+          tar -xzf "$RUNNER_TEMP/nightly-intel/dimcode-darwin-x64-$version.tar.gz"
+          [[ $(lipo -archs bin/dimcode) == x86_64 && $(bin/dimcode --version) == "dimcode $version" ]]
+  publish:
+    needs: [prepare, build, accept-intel]
     if: github.run_attempt == '1'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 15
     concurrency:
       group: publish-curl-nightly
@@ -180,6 +226,12 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Provision GitHub CLI
+        shell: bash
+        run: |
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_WORKFLOW_SHA/scripts/ci-linux-gh.sh" -o "$RUNNER_TEMP/ci-linux-gh.sh"
+          bash "$RUNNER_TEMP/ci-linux-gh.sh"
+      - *clear-git-lock
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: refs/heads/main

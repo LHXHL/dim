@@ -20,7 +20,7 @@ concurrency:
 jobs:
   preflight:
     if: github.repository == 'arcships/dim' && (github.event_name == 'push' || github.ref == 'refs/heads/main' || (github.ref_type == 'branch' && inputs.tag != ''))
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 30
     outputs:
       preview: ${{ github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main' }}
@@ -30,6 +30,19 @@ jobs:
       stamp: ${{ steps.release.outputs.stamp == 'true' }}
       reused: ${{ steps.main.outputs.reused }}
     steps:
+      - name: Provision GitHub CLI
+        shell: bash
+        run: |
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_WORKFLOW_SHA/scripts/ci-linux-gh.sh" -o "$RUNNER_TEMP/ci-linux-gh.sh"
+          bash "$RUNNER_TEMP/ci-linux-gh.sh"
+      - &clear-git-lock
+        name: Clear stale git config lock
+        if: runner.environment == 'self-hosted' && runner.os != 'Windows'
+        shell: bash
+        run: |
+          script=$(mktemp "$RUNNER_TEMP/ci-clear-git-lock.XXXXXXXX")
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_WORKFLOW_SHA/scripts/ci-clear-git-lock.sh" -o "$script"
+          bash "$script"
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
@@ -143,24 +156,24 @@ jobs:
         include:
           - platform: darwin-arm64
             target: aarch64-apple-darwin
-            runner: macos-15
+            runner: [self-hosted, macOS, ARM64]
           - platform: darwin-x64
             target: x86_64-apple-darwin
-            runner: macos-15-intel
+            runner: [self-hosted, macOS, ARM64]
           - platform: linux-arm64
             target: aarch64-unknown-linux-gnu
             runner: ubuntu-22.04-arm
             linux_image: quay.io/pypa/manylinux_2_28_aarch64@sha256:54b271d9562a3686298880df05367909e949ed317e7b1b79b59c696d75f78676
           - platform: linux-x64
             target: x86_64-unknown-linux-gnu
-            runner: ubuntu-22.04
+            runner: [self-hosted, Linux, X64, node-1]
             linux_image: quay.io/pypa/manylinux_2_28_x86_64@sha256:7e41b1c7fd64dfc69703a1124b43c404382973ee06ec5d764b85c34d2221fded
           - platform: windows-arm64
             target: aarch64-pc-windows-msvc
             runner: windows-11-arm
           - platform: windows-x64
             target: x86_64-pc-windows-msvc
-            runner: windows-2022
+            runner: [self-hosted, Windows, X64]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     env:
@@ -170,6 +183,14 @@ jobs:
       CARGO_BUILD_JOBS: '2'
       CARGO_PROFILE_RELEASE_LTO: ${{ (matrix.platform == 'darwin-arm64' || matrix.platform == 'linux-arm64') && 'thin' || 'fat' }}
     steps:
+      - *clear-git-lock
+      - name: Clear stale git config lock
+        if: runner.environment == 'self-hosted' && runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $script = Join-Path $env:RUNNER_TEMP 'ci-clear-git-lock.ps1'
+          Invoke-WebRequest -UseBasicParsing -ErrorAction Stop -Uri "https://raw.githubusercontent.com/$env:GITHUB_REPOSITORY/$env:GITHUB_WORKFLOW_SHA/scripts/ci-clear-git-lock.ps1" -OutFile $script
+          & $script
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ needs.preflight.outputs.sha }}
@@ -184,14 +205,22 @@ jobs:
         with:
           go-version-file: runtime/native-sharing/go.mod
           cache-dependency-path: runtime/native-sharing/go.sum
-      - name: Check native build host and disk space
+      - name: Locate Git Bash on self-hosted Windows
+        if: matrix.platform == 'windows-x64'
+        shell: powershell
+        run: |
+          $bin = (Resolve-Path (Join-Path (git --exec-path) "../../../bin")).Path
+          if (!(Test-Path (Join-Path $bin "bash.exe"))) { throw "Missing Git Bash in $bin" }
+          $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Check build host and disk space
         shell: bash
         run: |
           node --input-type=module <<'NODEJS'
           import assert from 'node:assert/strict';
           import { statfsSync } from 'node:fs';
           const os = process.platform === 'win32' ? 'windows' : process.platform;
-          assert.equal(os + '-' + process.arch, process.env.DIM_BUILD_PLATFORM, 'Expected a native release runner');
+          const platform = process.env.DIM_BUILD_PLATFORM;
+          assert.equal(os + '-' + process.arch, platform === 'darwin-x64' ? 'darwin-arm64' : platform);
           const { bavail, bsize } = statfsSync('.');
           const gib = bavail * bsize / 2 ** 30;
           console.log(`Available disk: ${gib.toFixed(1)} GiB`);
@@ -204,21 +233,29 @@ jobs:
           arch: ${{ runner.arch == 'ARM64' && 'arm64' || 'amd64' }}
       - name: Select native Windows tools
         if: runner.os == 'Windows'
-        shell: pwsh
+        shell: powershell
         run: |
           $linker = Join-Path $env:VCToolsInstallDir "bin/Host$env:VSCMD_ARG_HOST_ARCH/$env:VSCMD_ARG_TGT_ARCH/link.exe"
           if (!(Test-Path $linker)) { throw "Missing target linker: $linker" }
           $key = 'CARGO_TARGET_' + $env:DIM_BUILD_TARGET.ToUpper().Replace('-', '_') + '_LINKER'
-          "$key=$linker" >> $env:GITHUB_ENV
+          "$key=$linker" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           if ($env:RUNNER_ARCH -eq 'ARM64') {
             Get-Command clang-cl -ErrorAction Stop
-            'CC_aarch64_pc_windows_msvc=clang-cl' >> $env:GITHUB_ENV
-            'CXX_aarch64_pc_windows_msvc=clang-cl' >> $env:GITHUB_ENV
-          } elseif (!(Get-Command nasm -ErrorAction SilentlyContinue)) {
-            choco install nasm --version=2.16.03 -y --no-progress
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            "$env:ProgramFiles/NASM" >> $env:GITHUB_PATH
+            'CC_aarch64_pc_windows_msvc=clang-cl' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            'CXX_aarch64_pc_windows_msvc=clang-cl' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           }
+      - name: Provision portable Windows x64 build tools
+        if: matrix.platform == 'windows-x64'
+        shell: powershell
+        env:
+          CMAKE_VERSION: '3.31.6'
+          CMAKE_SHA256: 'd163cd3ab4959b0a53fa8988f2ddbd2e6c501658201e6a154386bad9dbe4f836'
+          NASM_VERSION: '2.16.03'
+          NASM_SHA256: '3ee4782247bcb874378d02f7eab4e294a84d3d15f3f6ee2de2f47a46aa7226e6'
+        run: |
+          $script = Join-Path $env:RUNNER_TEMP 'ci-windows-native-tools.ps1'
+          Invoke-WebRequest -UseBasicParsing -OutFile $script -Uri "https://raw.githubusercontent.com/$env:GITHUB_REPOSITORY/$env:GITHUB_WORKFLOW_SHA/scripts/ci-windows-native-tools.ps1"
+          & $script
       - name: Stamp the build checkout with the allocated alpha version
         if: needs.preflight.outputs.stamp == 'true'
         env:
@@ -233,6 +270,7 @@ jobs:
           printf 'DIM_BUILD_ID=%s\n' "$stamp" >> "$GITHUB_ENV"
       - name: Build native payload for target architecture
         env:
+          BUILD_ENVIRONMENT: ${{ needs.preflight.outputs.preview == 'true' && 'preview' || 'release' }}
           LINUX_IMAGE: ${{ matrix.linux_image }}
           REQUESTED_TAG: ${{ inputs.tag }}
           DIM_OAUTH_CLIENT_ID_CN: ${{ needs.preflight.outputs.preview == 'true' && 'preview-cn' || secrets.DIM_OAUTH_CLIENT_ID_CN }}
@@ -244,7 +282,12 @@ jobs:
           : "${DIM_OAUTH_CLIENT_ID_CN:?Missing CN OAuth client ID}" "${DIM_OAUTH_CLIENT_ID_GLOBAL:?Missing global OAuth client ID}"
           unset RUSTC_WRAPPER
           rustup target add "$DIM_BUILD_TARGET"
-          bin_dir="target/$DIM_BUILD_TARGET/release"
+          export CARGO_TARGET_DIR=target
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/../.dim-alpha-$BUILD_ENVIRONMENT-target"
+          fi
+          native_dir="$CARGO_TARGET_DIR/$DIM_BUILD_TARGET/release"
+          bin_dir="$native_dir"
           if [[ "$DIM_BUILD_PLATFORM" == linux-x64 ]]; then
             if [[ -n "$REQUESTED_TAG" && ! -f scripts/code-layout/build.py ]]; then
               echo "Rebuilding a tag that predates Linux x64 function ordering"
@@ -276,7 +319,8 @@ jobs:
               cargo build --release --locked --target "$DIM_BUILD_TARGET" -p dim-terminal-transport
             fi
           fi
-          echo "DIM_BIN_DIR=$PWD/$bin_dir" >> "$GITHUB_ENV"
+          echo "DIM_BIN_DIR=$bin_dir" >> "$GITHUB_ENV"
+          echo "DIM_NATIVE_DIR=$native_dir" >> "$GITHUB_ENV"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: rust-notices
@@ -290,12 +334,11 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$RUNNER_OS" == Windows ]]; then export PATH="$(cygpath -u "$WINDIR")/System32:$PATH"; fi
-          node scripts/stage-plugins.mjs "staging/plugins-$DIM_BUILD_PLATFORM"
+          npm_config_cpu="${DIM_BUILD_PLATFORM##*-}" node scripts/stage-plugins.mjs "staging/plugins-$DIM_BUILD_PLATFORM"
           sharing=()
           if [[ -f runtime/native-sharing/go.mod ]]; then
-            sharing_dir="target/$DIM_BUILD_TARGET/release"
-            node scripts/build-sharing.mjs "$sharing_dir"
-            sharing=(--sharing "$sharing_dir")
+            node scripts/build-sharing.mjs "$DIM_NATIVE_DIR"
+            sharing=(--sharing "$DIM_NATIVE_DIR")
           fi
           node scripts/stage-release.mjs "$DIM_BIN_DIR" "staging/$DIM_BUILD_PLATFORM" "$RELEASE_VERSION" "$SOURCE_SHA" --account --plugins "staging/plugins-$DIM_BUILD_PLATFORM" --rust-notices staging/rust-notices.txt "${sharing[@]}"
           node scripts/pack-release.mjs "staging/$DIM_BUILD_PLATFORM" "release/$DIM_BUILD_PLATFORM"
@@ -307,11 +350,33 @@ jobs:
           retention-days: 1
           compression-level: 0
           overwrite: true
-  assemble:
+  accept-intel:
     needs: [preflight, build]
-    runs-on: ubuntu-latest
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-darwin-x64
+          path: ${{ runner.temp }}/release-intel
+          digest-mismatch: error
+      - name: Run the Intel package on Intel hardware
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$(mktemp -d "$RUNNER_TEMP/accept-intel.XXXXXXXX")"
+          [[ $(uname -m) == x86_64 && $(sysctl -in sysctl.proc_translated) != 1 ]]
+          tar -xzf "$RUNNER_TEMP/release-intel/dimcode-darwin-x64-$VERSION.tgz"
+          for exe in package/bin/*; do [[ $(lipo -archs "$exe") == x86_64 ]]; done
+          [[ $(package/bin/dimcode --version) == "dimcode $VERSION" ]]
+  assemble:
+    needs: [preflight, build, accept-intel]
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 30
     steps:
+      - *clear-git-lock
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ needs.preflight.outputs.sha }}
@@ -361,11 +426,17 @@ jobs:
   draft:
     needs: [preflight, assemble]
     if: needs.preflight.outputs.preview == 'false'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 30
     permissions:
       contents: write
     steps:
+      - name: Provision GitHub CLI
+        shell: bash
+        run: |
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_WORKFLOW_SHA/scripts/ci-linux-gh.sh" -o "$RUNNER_TEMP/ci-linux-gh.sh"
+          bash "$RUNNER_TEMP/ci-linux-gh.sh"
+      - *clear-git-lock
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ needs.preflight.outputs.sha }}

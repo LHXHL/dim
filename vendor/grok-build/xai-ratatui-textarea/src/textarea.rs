@@ -1,3 +1,4 @@
+// Modified by dim-agent: include the full-row end caret in wrapped layout (#2471).
 use crate::editor::{
     ApplyEditPlanError, EditBuffer, EditCommand, EditCommandCategory, EditOutcome, EditPlan,
     HorizontalEdge, Movement, WordStyle, classify_key_event, resolve_movement,
@@ -699,9 +700,6 @@ impl TextArea {
         let ls = lines.get(i)?;
         let mut col = self.display_width_of_range(ls.start, self.cursor()) as u16;
 
-        // If the cursor sits at the exact wrap boundary (col == content width), show it at the start of the next visual line
-        // instead of on the invisible right border. When the cursor is at text.len() and the last line is exactly full, there is
-        // no next wrapped line — but we still want the cursor on a new row at column 0.
         if col >= tw {
             i += 1;
             col = 0;
@@ -2895,7 +2893,7 @@ impl TextArea {
                 None => true,
             };
             if needs_recalc {
-                let lines = if self.elements.iter().any(|e| e.display.is_some()) {
+                let mut lines = if self.elements.iter().any(|e| e.display.is_some()) {
                     self.element_aware_wrap_ranges(width as usize)
                 } else {
                     crate::wrapping::wrap_ranges(
@@ -2904,6 +2902,11 @@ impl TextArea {
                             .wrap_algorithm(textwrap::WrapAlgorithm::FirstFit),
                     )
                 };
+                if lines.last().is_some_and(|last| {
+                    self.display_width_of_range(last.start, last.end) == width as usize
+                }) {
+                    lines.push(self.text.len()..self.text.len());
+                }
                 *cache = Some(WrapCache { width, lines });
             }
         }

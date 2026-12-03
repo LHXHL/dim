@@ -132,7 +132,7 @@ Timeline 的点就是它的用户消息。Tab 从最新一条起逐条走；`/ti
 
 重绘会替换终端回滚区，启动 Dim 前的 shell 输出不会保留。清除提示只放在已显示的最早一条消息上方；即使它已滚出视口，从输入框执行 `/earlier` 也不会再要求确认。已到对话开头时只提示，不重绘。见[翻页约定](../../design/cli-commands.md#loading-earlier-conversation)。
 
-Fullscreen 的 `/earlier` 显示上一页，优先使用已经读入的消息，不够再向 daemon 请求，并停在新旧两页的交界处。在顶部继续向上滚动或按 PageUp 可加载上一页。已经到头时，再翻页会提示已到对话开头。
+Fullscreen 的 `/earlier` 显示上一页，优先使用已经读入的消息，不够再向 daemon 请求，并停在新旧两页的交界处。在顶部继续向上滚动或按 PageUp 可加载上一页。实际到达对话开头时的反馈遵循[翻页约定](../../design/cli-commands.md#loading-earlier-conversation)。
 
 ### 4.7 `/branch <prompt>` 与侧面板
 

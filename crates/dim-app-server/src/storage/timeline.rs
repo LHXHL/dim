@@ -307,6 +307,8 @@ pub struct SqliteTimelineStore {
     #[cfg(feature = "testing")]
     query_statistics: Arc<Mutex<Option<Vec<super::query::QueryStatementStats>>>>,
     #[cfg(feature = "testing")]
+    query_failure: Mutex<Option<(u64, rusqlite::Error)>>,
+    #[cfg(feature = "testing")]
     round_deadlines: Mutex<Vec<Option<Instant>>>,
 }
 struct Admission {
@@ -383,6 +385,11 @@ impl SqliteTimelineStore {
     pub fn take_node_loads(&self) -> codec::NodeLoads {
         std::mem::take(&mut *self.node_loads.lock().unwrap())
     }
+    /// Makes the next query pinned at `through` encounter this driver error.
+    #[cfg(feature = "testing")]
+    pub fn fail_query_at(&self, through: u64, failure: rusqlite::Error) {
+        *self.query_failure.lock().unwrap() = Some((through, failure));
+    }
     /// Starts SQL selection diagnostics on this store; feature `testing` only.
     /// Records actual statement counters and plans, without bound parameter values.
     #[cfg(feature = "testing")]
@@ -441,6 +448,8 @@ impl SqliteTimelineStore {
             node_loads: Mutex::default(),
             #[cfg(feature = "testing")]
             query_statistics: Arc::default(),
+            #[cfg(feature = "testing")]
+            query_failure: Mutex::default(),
             #[cfg(feature = "testing")]
             round_deadlines: Mutex::default(),
         });
@@ -4682,6 +4691,15 @@ impl TimelineStore for SqliteTimelineStore {
         page: Option<&'a dim_agent_runtime::QueryPage>,
     ) -> BoxFuture<'a, Result<dim_agent_runtime::QueryResult>> {
         Box::pin(async move {
+            #[cfg(feature = "testing")]
+            if let Some((_, failure)) = self
+                .query_failure
+                .lock()
+                .unwrap()
+                .take_if(|(through, _)| *through == scope.through)
+            {
+                return Err(error(failure));
+            }
             let scope = scope.clone();
             let query = query.clone();
             let page = page.cloned();

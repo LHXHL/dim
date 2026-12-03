@@ -2637,7 +2637,7 @@ impl AgentIndex {
                 branch_id: ROOT_BRANCH_ID.into(),
                 sequence: at,
             };
-            check_configuration(session, &config, &line, expected).await?;
+            check_configuration(session, &config, &line, expected, RpcError::from).await?;
         }
         if let Some((provider, scope)) = scope {
             let adopted = session

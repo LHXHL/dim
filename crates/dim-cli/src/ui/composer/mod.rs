@@ -2743,6 +2743,22 @@ mod tests {
         let (rows, cursor) = c.render_rows(40, MAX_INPUT_ROWS, &theme.palette);
         assert_eq!(rows.len(), MAX_INPUT_ROWS);
         assert!((cursor.1 as usize) < rows.len());
+
+        for (ending, column) in [("ZZ", 19), ("界", 18)] {
+            let final_line = format!("BND{}{}", "Z".repeat(15), ending);
+            let draft = format!("{}{final_line}", "0123456789\n".repeat(9));
+            c.set_draft(&draft);
+            let (rows, cursor) = c.render_rows(21, MAX_INPUT_ROWS, &theme.palette);
+            assert_eq!(cursor, (0, MAX_INPUT_ROWS as u16 - 1));
+            assert!(drawn_token(&rows).0.contains(&final_line));
+            c.handle_key(key(KeyCode::Backspace));
+            let (_, cursor) = c.render_rows(21, MAX_INPUT_ROWS, &theme.palette);
+            assert_eq!(cursor, (column, MAX_INPUT_ROWS as u16 - 1));
+            assert_eq!(
+                c.text(),
+                &draft[..draft.len() - ending.chars().last().unwrap().len_utf8()]
+            );
+        }
     }
 
     #[test]

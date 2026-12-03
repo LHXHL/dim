@@ -119,8 +119,16 @@ Selection never submits the draft. A missing or unreadable directory produces an
 Text wraps at the available width; long labels truncate for display without changing paths.
 When the draft exceeds the available rows, the input scrolls to keep its cursor visible and
 leaves room for status. Resize recomputes that viewport. Cursor movement and deletion respect
-Unicode grapheme boundaries and display widths. Terminal control characters are escaped at
+Unicode grapheme boundaries and display widths. An exactly full final display row reserves
+the next empty row for its end caret, including that row in viewport scrolling.
+Terminal control characters are escaped at
 display, while the submitted text and file bytes retain their original values.
+
+```text
+Exactly full final row       End caret (viewport follows)
+| BNDZZZZZZZZZZZZZZZ界 |     | BNDZZZZZZZZZZZZZZZ界 |
+                            | ^                    |
+```
 
 ## Editing and insertion
 

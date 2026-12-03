@@ -280,8 +280,8 @@ impl Worker {
         self.changed();
     }
 
-    pub(super) fn earlier(&mut self, line: &str) {
-        if self.earlier_member() {
+    pub(super) fn earlier(&mut self, line: &str, report_start: bool) {
+        if self.earlier_member(report_start) {
             return;
         }
         let Some(history) = self.task_history.get_mut(line) else {
@@ -291,7 +291,9 @@ impl Worker {
             return;
         }
         if history.window.before.is_none() {
-            self.send(Update::Notice("Beginning of conversation".into()));
+            if report_start {
+                self.send(Update::Notice("Beginning of conversation".into()));
+            }
             return;
         }
         history.earlier = EarlierRead::Reading;
@@ -1140,7 +1142,7 @@ mod tests {
             "the loaded window has older history"
         );
 
-        worker.earlier("main");
+        worker.earlier("main", false);
         assert_eq!(
             worker.earlier_view(),
             Earlier::Reading,
@@ -1154,7 +1156,7 @@ mod tests {
             Earlier::Unread,
             "a failed earlier read leaves the older history to read"
         );
-        worker.earlier("main");
+        worker.earlier("main", false);
         assert_eq!(
             worker.task_history["main"].earlier,
             EarlierRead::Reading,
@@ -1189,7 +1191,7 @@ mod tests {
         }
         worker.apply("b-7c", event(300, "r-loaded", "the answer loaded first"));
 
-        worker.earlier("b-7c");
+        worker.earlier("b-7c", false);
         worker.poll_task_history().await.unwrap();
         fail(&mut worker, "the earlier read").await;
 
@@ -1265,7 +1267,7 @@ mod tests {
             history.window.before = Some(200);
             history.window.through = Some(300);
         }
-        worker.earlier("b-7c");
+        worker.earlier("b-7c", false);
         worker.poll_task_history().await.unwrap();
         {
             let history = worker.task_history.get_mut("b-7c").unwrap();
@@ -1343,7 +1345,7 @@ mod tests {
             history.window.before = Some(7);
             history.window.through = Some(9);
         }
-        worker.earlier("main");
+        worker.earlier("main", false);
         worker.poll_task_history().await.unwrap();
         fail(&mut worker, "the earlier read").await;
 
@@ -1359,7 +1361,7 @@ mod tests {
             "the retried read is the earlier read the window still holds"
         );
         worker.task_history_queue.clear();
-        worker.earlier("main");
+        worker.earlier("main", false);
         assert!(
             worker.task_history_queue.is_empty(),
             "a press during the retried read queues nothing"
@@ -1518,7 +1520,7 @@ mod tests {
             "the line's window starts after its start, so the cut counts nothing"
         );
 
-        worker.earlier("b-7c");
+        worker.earlier("b-7c", false);
         assert_eq!(worker.earlier_view(), Earlier::Reading);
         worker.poll_task_history().await.unwrap();
         answer(
@@ -1692,7 +1694,7 @@ mod tests {
         );
 
         worker.task_history.get_mut("b-7c").unwrap().done = true;
-        worker.earlier("b-7c");
+        worker.earlier("b-7c", false);
         assert_eq!(worker.earlier_view(), Earlier::Reading);
         worker.poll_task_history().await.unwrap();
         answer(
@@ -1793,7 +1795,7 @@ mod tests {
         );
 
         worker.task_history.get_mut("b-7c").unwrap().done = true;
-        worker.earlier("b-7c");
+        worker.earlier("b-7c", false);
         worker.poll_task_history().await.unwrap();
         answer(
             &mut worker,
@@ -1935,7 +1937,7 @@ mod tests {
         worker.task_history_queue.clear();
         worker.task_history.get_mut("b-7c").unwrap().done = true;
 
-        worker.earlier("b-7c");
+        worker.earlier("b-7c", false);
         for (first, count) in [(321, 10), (301, 20), (271, 30)] {
             worker.poll_task_history().await.unwrap();
             answer(
@@ -1972,7 +1974,7 @@ mod tests {
             Earlier::Unread,
             "the dropped page is the earlier history left to read"
         );
-        worker.earlier("b-7c");
+        worker.earlier("b-7c", false);
         worker.poll_task_history().await.unwrap();
         answer(&mut worker, transcript_page(asked_page(11, 250), 11, true)).await;
         assert_eq!(

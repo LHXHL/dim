@@ -779,6 +779,66 @@ async fn the_latest_turn_window_carries_the_prompt_and_folds_like_forward_paging
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_during_stop_distinguishes_contention_from_a_storage_fault() {
+    let directory = new_directory("busy");
+    let model = Arc::new(StreamingModel::default());
+    let (server, _) = serve_streaming(&directory, model.clone()).await;
+    let mut control = Client::new_version(&server, false, 4).await;
+    let mut reader = Client::new_version(&server, false, 4).await;
+    let created = control.rpc("session.create", create(json!([]))).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap();
+    turn(&mut control, &model, id, "read this turn", Plan::Chunks(1)).await;
+    let mut params = json!({"sessionId":id,"branchId":"main","latestTurn":true});
+    let baseline = reader.rpc("session.history", params.clone()).await;
+    assert_ok(&baseline);
+    let through = baseline["result"]["through"].as_u64().unwrap();
+    params["through"] = json!(through);
+
+    let mut interrupt =
+        dim_app_server::storage::timeline_testing::hold_publication(id, "main", "stop/interrupt");
+    let stop = control
+        .send("session.stop", json!({"sessionId":id,"branchId":"main"}))
+        .await;
+    tokio::time::timeout(Duration::from_secs(10), interrupt.arrived())
+        .await
+        .expect("interrupt reached publication");
+    let storage = server
+        .service::<dim_app_server::storage::SessionStore>()
+        .unwrap();
+    let inject = |code| {
+        storage.timeline_diagnostics().fail_query_at(
+            through,
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(code),
+                Some(directory.display().to_string()),
+            ),
+        )
+    };
+    inject(rusqlite::ffi::SQLITE_BUSY);
+    let busy = reader.rpc("session.history", params.clone()).await;
+    assert_eq!(busy["error"]["code"], -32000, "{busy}");
+    assert_eq!(busy["error"]["data"]["appError"], "session_busy", "{busy}");
+    assert!(!busy.to_string().contains(directory.to_str().unwrap()));
+    interrupt.release();
+    assert_ok(&control.response(stop).await);
+    let recovered = reader.rpc("session.history", params.clone()).await;
+    assert_eq!(recovered["result"], baseline["result"], "{recovered}");
+
+    inject(rusqlite::ffi::SQLITE_CORRUPT);
+    let failed = reader.rpc("session.history", params).await;
+    assert_eq!(failed["error"]["code"], -32000, "{failed}");
+    assert_eq!(
+        failed["error"]["data"]["appError"], "session_read_failed",
+        "{failed}"
+    );
+    assert!(!failed.to_string().contains(directory.to_str().unwrap()));
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_latest_turn_waiting_for_dispatch_survives_the_line_ending() {
     let directory = new_directory("ended");
     let model = Arc::new(StreamingModel::default());

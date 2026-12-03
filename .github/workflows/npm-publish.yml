@@ -30,13 +30,25 @@ concurrency:
 jobs:
   verify:
     if: github.repository == 'arcships/dim' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 15
     outputs:
       sha: ${{ steps.release.outputs.sha }}
       id: ${{ steps.release.outputs.id }}
       repair: ${{ steps.release.outputs.repair }}
     steps:
+      - name: Provision GitHub CLI
+        shell: bash
+        run: |
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_WORKFLOW_SHA/scripts/ci-linux-gh.sh" -o "$RUNNER_TEMP/ci-linux-gh.sh"
+          bash "$RUNNER_TEMP/ci-linux-gh.sh"
+      - &clear-git-lock
+        name: Clear stale git config lock
+        shell: bash
+        run: |
+          script=$(mktemp "$RUNNER_TEMP/ci-clear-git-lock.XXXXXXXX")
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_WORKFLOW_SHA/scripts/ci-clear-git-lock.sh" -o "$script"
+          bash "$script"
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
@@ -171,9 +183,10 @@ jobs:
           retention-days: 1
   acceptance:
     needs: [verify, publish]
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 50
     steps:
+      - *clear-git-lock
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
