@@ -841,17 +841,6 @@ impl Fold {
                 .any(|input| input.sequence == sequence)
     }
 
-    /// The goal state this fold states after `op` with `attrs`, as the change
-    /// trigger would leave it: the record that commits with the trigger states
-    /// it before the trigger is folded (R5).
-    pub fn after_change(&self, op: &str, attrs: &Marker) -> (Option<String>, text::State, Judge) {
-        let mut objective = self.objective.clone();
-        let mut state = self.state.clone();
-        let mut judge = self.judge;
-        apply_change(op, attrs, &mut objective, &mut state, &mut judge);
-        (objective, state, judge)
-    }
-
     /// A goal exists and is active (C1).
     pub fn running(&self) -> bool {
         self.objective.is_some() && self.state == text::State::Active

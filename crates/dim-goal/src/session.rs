@@ -8,13 +8,14 @@ use crate::branch::GoalLine;
 use crate::text::{self, OBJECTIVE_LIMIT, SUMMARY_LIMIT};
 use dim_agent_capabilities::{
     host::{HostFuture, ToolExecutionContext},
-    input_queue::InputQueue,
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, reply},
     prompt_guide::{GuideEntries, GuideEntry, GuideScope},
     timeline_tree::TimelineTree,
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry},
 };
-use dim_agent_runtime::{BranchDirectoryState, Names, RouteError, SessionScope, line_owner};
+use dim_agent_runtime::{
+    BranchDirectoryState, Names, RouteError, SessionScope, TimelineContext, line_owner,
+};
 use dim_agent_types::{InputMessageData, ToolCall, ToolDefinition, ToolResult, ToolSource};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
@@ -170,9 +171,9 @@ impl Owner {
             return Err(branch_ended(&line));
         }
         let input = command(method, &line, &params)?;
-        let queue = line_owner::<InputQueue>(&self.identity, &line)
+        let context = line_owner::<TimelineContext>(&self.identity, &line)
             .map_err(|error| write_error(&line, error))?;
-        queue.submit(input).await.map_err(RpcError::from)?;
+        context.input(input).await.map_err(RpcError::from)?;
         reply(json!({}))
     }
 }
@@ -262,8 +263,12 @@ impl ToolHandler for GoalUpdate {
             }
             let line = context.branch_id;
             let input = text::report(&line, status, &summary);
-            let written = match line_owner::<InputQueue>(&self.identity, &line) {
-                Ok(queue) => queue.submit(input).await.map_err(|error| error.to_string()),
+            let written = match line_owner::<TimelineContext>(&self.identity, &line) {
+                Ok(context) => context
+                    .input(input)
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| error.to_string()),
                 Err(error) => Err(error.to_string()),
             };
             match written {

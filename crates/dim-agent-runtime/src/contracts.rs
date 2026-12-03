@@ -3,7 +3,6 @@ use dim_agent_types::{ModelFailureKind, ModelSelection, PromptScope};
 use rutis::host::BoxFuture;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use std::sync::Arc;
 use tokio::sync::watch;
 
 /// Inputs admitted and not yet consumed by Loop, except one addressed to a

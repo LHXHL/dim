@@ -5,19 +5,18 @@
 
 use crate::fold::{self, Conclusion, ConclusionAction, Decision, Fold, TurnEnd};
 use crate::text::{self, GoalTexts, Live};
-use dim_agent_capabilities::input_queue::InputQueue;
 use dim_agent_capabilities::timeline_tree::TimelineTree;
 use dim_agent_runtime::{
     AgentError, BoxFuture, BranchLifecycle, BranchOptions, Dispatcher, Names, QueryComparison,
     QueryFilter, QueryOperand, QueryOrder, QueryOrderKey, QueryOutput, QueryPage, QueryPick,
-    QuerySelect, QuerySpec, QueryValue, RouteError, SessionLifecycle, Timeline, TimelineQuery,
-    TimelineQueryDirection, TimelineQueryScope, line_owner,
+    QuerySelect, QuerySpec, QueryValue, RouteError, SessionLifecycle, Timeline, TimelineContext,
+    TimelineQuery, TimelineQueryDirection, TimelineQueryScope, line_owner,
 };
 use dim_agent_types::{
     AgentEvent, BranchSource, EventDraft, EventKind, ExecStatus, GoalRead, InputBlock,
     InputMessageData, InterruptScope, TurnEndData, TurnOutcome,
 };
-use dim_app_server::settings::{Settings, SettingsScope};
+use dim_app_server::settings::{Settings, SettingsScope, read_declared};
 use rutis::Ctx;
 use rutis::host::{CtxHost, DynPlugin, Effect, InstanceId, Key, TypeKey};
 use rutis_bridge::session::{HostDispatch, host_key_in};
@@ -43,6 +42,7 @@ const CLOSING_GRACE: Duration = Duration::from_millis(250);
 
 /// The goal of one line, published to callers that name the line
 /// (`goalLine`, Goal.md "Own contract").
+#[derive(Clone)]
 pub struct GoalLine {
     owner: Arc<Owner>,
 }
@@ -52,6 +52,36 @@ impl GoalLine {
     /// The goal of this line now, once the fold has reached the head it read.
     pub async fn read(&self) -> std::result::Result<GoalRead, AgentError> {
         self.owner.current().await
+    }
+}
+
+impl HostDispatch for GoalLine {
+    fn methods(&self) -> Option<serde_json::Value> {
+        Some(serde_json::json!({"read": "async"}))
+    }
+
+    fn invoke(
+        &self,
+        method: &str,
+        args: rutis_bridge::session::Value,
+    ) -> rutis_bridge::session::Reply {
+        if method != "read" || !args.list()?.is_empty() {
+            return Err(rutis_bridge::session::Error::value(format!(
+                "unknown goalLine call {method}"
+            )));
+        }
+        let line = self.clone();
+        Ok(rutis_bridge::session::Value::future(async move {
+            match line.read().await {
+                Ok(value) => rutis_bridge::session::arg(&value),
+                Err(error) => Err(rutis_bridge::exports::failure(
+                    "goalLine",
+                    "closed",
+                    error.to_string(),
+                    None,
+                )),
+            }
+        }))
     }
 }
 
@@ -102,7 +132,6 @@ pub struct GoalBranch {
     lifecycle: Key<BranchLifecycle>,
     phase: Key<BranchLifecycle>,
     session: Key<SessionLifecycle>,
-    queue: Key<InputQueue>,
     goal: Key<GoalLine>,
     instance: InstanceId,
     texts: Arc<GoalTexts>,
@@ -119,7 +148,6 @@ impl GoalBranch {
             lifecycle: names.key()?,
             phase: names.key()?,
             session: names.key()?,
-            queue: names.key()?,
             goal: names.key()?,
             instance: names.instance(dim_agent_runtime::BRANCH_GROUP)?,
             texts,
@@ -141,7 +169,6 @@ impl DynPlugin for GoalBranch {
             self.phase.erase(),
             self.session.erase(),
             self.scope.erase(),
-            self.queue.erase(),
         ]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
@@ -154,7 +181,7 @@ impl DynPlugin for GoalBranch {
             let lifecycle = ctx.require_at(&self.lifecycle)?;
             let phase = ctx.require_at(&self.phase)?;
             let session = ctx.require_at(&self.session)?;
-            let queue = ctx.require_at(&self.queue)?;
+            let identity = lifecycle.identity();
             let stop = CancellationToken::new();
             let (resolved, _) = watch::channel(false);
             let (stepped, _) = watch::channel(0);
@@ -162,14 +189,13 @@ impl DynPlugin for GoalBranch {
             let (write_status, _) = watch::channel(Ok(()));
             let owner = Arc::new(Owner {
                 scope,
-                branch_id: lifecycle.branch_id().clone(),
+                branch_id: identity.branch_id.clone(),
                 #[cfg(feature = "testing")]
-                session_id: lifecycle.session_id().clone(),
+                session_id: identity.session_id.clone(),
                 timeline,
                 dispatcher: dispatcher.clone(),
                 tree,
                 settings,
-                queue,
                 texts: self.texts.clone(),
                 phase: phase.clone(),
                 session: session.clone(),
@@ -208,7 +234,7 @@ impl DynPlugin for GoalBranch {
                         closing.work.close();
                         closing.work.wait().await;
                         if let Err(error) = closing.pause_closing().await {
-                            closing.dispatcher.fail(error);
+                            closing.dispatcher.fail(error.into());
                         }
                     },
                     _ = closing.stop.cancelled() => {},
@@ -416,7 +442,6 @@ struct Owner {
     tree: Arc<TimelineTree>,
     scope: Arc<dim_agent_runtime::SessionScope>,
     settings: Arc<Settings>,
-    queue: Arc<InputQueue>,
     texts: Arc<GoalTexts>,
     phase: Arc<BranchLifecycle>,
     session: Arc<SessionLifecycle>,
@@ -457,10 +482,10 @@ impl Owner {
     /// id (ADR 027 D1, D2). Goal never holds the owner: `line_owner` resolves
     /// the line's instance for this call and hands out only its data face.
     async fn submit_to(&self, line: &str, input: InputMessageData) -> Result<u64, AgentError> {
-        let queue =
-            line_owner::<InputQueue>(&self.scope, line).map_err(|error| self.route(error))?;
-        let receipt = queue.submit(input).await?;
-        Ok(receipt.sequence)
+        let context =
+            line_owner::<TimelineContext>(&self.scope, line).map_err(|error| self.route(error))?;
+        let write = context.input(input).await?;
+        Ok(write.event.sequence)
     }
 
     /// What a routed call's refusal means to a Goal writer: a line that is not
@@ -637,17 +662,14 @@ impl Owner {
     /// unreadable document is logged and `Err(())`: the decision stops without
     /// an automatic input.
     async fn limit(&self) -> Result<Option<u64>, ()> {
-        let snapshot = match self
-            .settings
-            .read(SOURCE, SettingsScope::User, &self.stop)
-            .await
-        {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                tracing::warn!(%error, "Goal settings read failed");
-                return Err(());
-            }
-        };
+        let snapshot =
+            match read_declared(&self.settings, SOURCE, SettingsScope::User, &self.stop).await {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    tracing::warn!(%error, "Goal settings read failed");
+                    return Err(());
+                }
+            };
         match serde_json::from_value::<Document>(snapshot.document) {
             Ok(document) => Ok(document.max_continuations),
             Err(error) => {
@@ -723,7 +745,7 @@ impl Owner {
                 if let Err(error) = result
                     && !matches!(error, AgentError::BranchEnded(_))
                 {
-                    previous.dispatcher.fail(error);
+                    previous.dispatcher.fail(error.into());
                     return;
                 }
             }
@@ -735,31 +757,22 @@ impl Owner {
     }
 
     async fn publication(&self, through: u64) -> Result<(), AgentError> {
-        let mut published = self.timeline.watch();
-        while published.borrow_and_update().0 < through {
-            if let Some(error) = self.timeline.failure() {
-                return Err(error);
-            }
-            published
-                .changed()
-                .await
-                .map_err(|_| AgentError::Closed("Goal".into()))?;
-        }
-        Ok(())
+        self.timeline
+            .published(through)
+            .await
+            .map_err(AgentError::from)
     }
 
     pub(super) async fn current(&self) -> Result<GoalRead, AgentError> {
         self.await_ready().await?;
         self.await_fold().await?;
         let through = self.timeline.committed();
-        let mut dispatched = self.dispatcher.watch();
         let mut write_status = self.write_status.subscribe();
         loop {
-            if let Some(error) = self
-                .dispatcher
-                .failure()
-                .or_else(|| self.timeline.failure())
-            {
+            if let Some(fault) = self.dispatcher.dispatch().failure {
+                return Err(fault.into());
+            }
+            if let Some(error) = self.timeline.failure().map(AgentError::from) {
                 return Err(error);
             }
             write_status.borrow_and_update().clone()?;
@@ -771,7 +784,7 @@ impl Owner {
                 ));
             }
             tokio::select! {
-                result=dispatched.changed()=>result.map_err(|_|AgentError::Closed("Goal".into()))?,
+                result=self.dispatcher.reached(through)=>result.map_err(AgentError::from)?,
                 result=write_status.changed()=>result.map_err(|_|AgentError::Closed("Goal".into()))?,
                 _=self.stop.cancelled()=>return Err(AgentError::Closed("Goal".into())),
             }
@@ -787,7 +800,7 @@ impl Owner {
     fn append_state(
         &self,
         mut business: recovery::BusinessState,
-        mut record: InputMessageData,
+        record: InputMessageData,
     ) -> Result<Arc<AgentEvent>, AgentError> {
         record
             .validate()
@@ -857,7 +870,7 @@ impl Owner {
         // The pause is the fact that makes the evaluations unwanted, so their
         // lines end only once it committed (Pursuit §13 E2).
         for branch in evaluations {
-            if self.session.phase() >= dim_agent_runtime::SessionPhase::Closing {
+            if self.scope.phase() >= dim_agent_runtime::SessionPhase::Closing {
                 break;
             }
             match self
@@ -1420,17 +1433,11 @@ impl Owner {
             return Ok((self.dispatcher.sequence() >= through).then_some(through));
         }
         let through = self.timeline.committed();
-        let mut dispatched = self.dispatcher.watch();
         let stepped = async {
-            while self.dispatcher.sequence() < through {
-                if let Some(error) = self.dispatcher.failure() {
-                    return Err(error);
-                }
-                if dispatched.changed().await.is_err() {
-                    return Ok(None);
-                }
+            match self.dispatcher.reached(through).await {
+                Ok(()) => Ok((self.timeline.committed() == through).then_some(through)),
+                Err(fault) => Err(fault.into()),
             }
-            Ok((self.timeline.committed() == through).then_some(through))
         };
         let result = tokio::time::timeout(CLOSING_GRACE, stepped)
             .await

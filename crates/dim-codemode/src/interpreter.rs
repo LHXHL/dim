@@ -2,7 +2,7 @@ use crate::config::CodeModeConfig;
 use dim_agent_capabilities::{
     host::{HostError, ToolExecutionContext},
     tool_binding::ToolBinding,
-    tool_executor::{CloseGate, GateCall, OpenGate, ToolExecutor},
+    tool_executor::{NestedGate, ToolExecutor},
 };
 use dim_agent_types::{JsonObject, ToolCall, ToolEffect, ToolResult};
 use rquickjs::{AsyncContext, AsyncRuntime, Function, Object, Promise, prelude::*};
@@ -80,13 +80,12 @@ pub(crate) async fn run_program(
     let max_calls = config.max_calls;
     let deadline = Instant::now() + timeout;
 
-    let definitions = match binding.adopted(context.request_id.clone()) {
-        Ok(adopted) => adopted
-            .tools
+    let definitions = match binding.definitions(&context.request_id) {
+        Ok(definitions) => definitions
             .into_iter()
             .filter(|tool| tool.name != CODEMODE_TOOL)
             .collect::<Vec<_>>(),
-        Err(error) => return Ok(ToolResult::error(error.message)),
+        Err(message) => return Ok(ToolResult::error(message)),
     };
     let allowed = Arc::new(
         definitions
@@ -98,18 +97,14 @@ pub(crate) async fn run_program(
     let calls = Arc::new(AtomicU64::new(0));
     let parallel = Arc::new(Semaphore::new(config.max_parallel_calls.max(1)));
     let child_cancel = cancel.child_token();
-    let gate_id = match executor
-        .open(
-            OpenGate {
-                parent_call_id: outer_call_id,
-                context: context.clone(),
-            },
-            child_cancel.clone(),
-        )
-        .await
-    {
-        Ok(opened) => opened.gate_id,
-        Err(error) => return Ok(ToolResult::error(error.message)),
+    let gate = match ToolExecutor::open(
+        &executor,
+        outer_call_id,
+        context.clone(),
+        child_cancel.clone(),
+    ) {
+        Ok(gate) => gate,
+        Err(error) => return Ok(ToolResult::error(error.to_string())),
     };
 
     let runtime =
@@ -128,8 +123,7 @@ pub(crate) async fn run_program(
     let output_limit = config.max_output_bytes;
     let cancel_after = cancel.clone();
     let calls_after = calls.clone();
-    let executor_after = executor.clone();
-    let gate_after = gate_id.clone();
+    let gate_after = gate.clone();
     let child_cancel_after = child_cancel.clone();
     let run = context_handle.async_with(async move |ctx| {
         let host_tools = Object::new(ctx.clone()).map_err(js_error)?;
@@ -159,8 +153,7 @@ pub(crate) async fn run_program(
         host_tools.set("describe", describe).map_err(js_error)?;
 
         let call_scope = CallScope {
-            executor: executor.clone(),
-            gate_id: gate_id.clone(),
+            gate: gate.clone(),
             cancel: child_cancel.clone(),
             count: calls.clone(),
             parallel: parallel.clone(),
@@ -206,13 +199,8 @@ pub(crate) async fn run_program(
         result = timeout_at(deadline, run) => result.ok(),
     };
     child_cancel_after.cancel();
-    let effects = executor_after
-        .close(CloseGate {
-            gate_id: gate_after,
-        })
-        .await
-        .map(|closed| closed.effects)
-        .unwrap_or_default();
+    gate_after.close().await;
+    let effects = gate_after.effects();
 
     match result {
         Some(Ok(output)) => Ok(if output.len() > output_limit {
@@ -252,8 +240,7 @@ pub(crate) async fn run_program(
 
 #[derive(Clone)]
 struct CallScope {
-    executor: Arc<ToolExecutor>,
-    gate_id: String,
+    gate: Arc<dyn NestedGate>,
     cancel: CancellationToken,
     count: Arc<AtomicU64>,
     parallel: Arc<Semaphore>,
@@ -308,16 +295,7 @@ async fn call_nested_tool(
         name,
         input,
     };
-    let result = scope
-        .executor
-        .invoke(
-            GateCall {
-                gate_id: scope.gate_id.clone(),
-                call,
-            },
-            scope.cancel.clone(),
-        )
-        .await;
+    let result = scope.gate.invoke(call).await;
     drop(permit);
     match result {
         Ok(result) => {

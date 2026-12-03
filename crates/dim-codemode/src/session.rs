@@ -111,7 +111,7 @@ impl ToolHandler for CodeModeTool {
         &self,
         call: ToolCall,
         context: ToolExecutionContext,
-        cancel: CancellationToken,
+        _cancel: CancellationToken,
     ) -> HostFuture<'_, ToolResult> {
         Box::pin(async move {
             let input: CodeModeInput =
@@ -121,14 +121,11 @@ impl ToolHandler for CodeModeTool {
             let line = context.branch_id.clone();
             let run =
                 line_owner::<CodeModeLine>(&self.identity, &line).map_err(|error| routed(error))?;
-            run.run(
-                RunProgram {
-                    outer_call_id: call.id,
-                    code: input.code,
-                    context,
-                },
-                cancel,
-            )
+            run.run(RunProgram {
+                outer_call_id: call.id,
+                code: input.code,
+                context,
+            })
             .await
             .map_err(|error| HostError::failed(error.message))
         })

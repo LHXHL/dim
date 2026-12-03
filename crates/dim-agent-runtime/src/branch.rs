@@ -1,6 +1,4 @@
-use crate::*;
 use serde::{Deserialize, Serialize};
-use tokio::sync::watch;
 
 /// Facade view of one branch, read on query: Loop's execution phase plus
 /// branch lifecycle.
@@ -10,24 +8,6 @@ pub struct BranchStatus {
     pub stopping: bool,
     pub closed: bool,
     pub failure: Option<String>,
-}
-
-/// Read-only publication progress for durable receipt and lifecycle observation.
-#[derive(Clone)]
-pub struct Publication(pub(crate) Timeline);
-impl Publication {
-    pub fn sequence(&self) -> u64 {
-        self.0.sequence()
-    }
-    pub fn watch(&self) -> watch::Receiver<(u64, bool)> {
-        self.0.watch()
-    }
-    pub fn failure(&self) -> Option<AgentError> {
-        self.0.failure()
-    }
-    pub fn has_pending(&self) -> bool {
-        self.0.has_pending()
-    }
 }
 
 /// What one input call did, from the append that decided it: an input with a

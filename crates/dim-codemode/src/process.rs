@@ -13,14 +13,21 @@ pub type WorkFn = Arc<
     dyn Fn(CancellationToken) -> BoxFuture<'static, Result<ToolResult, ServiceError>> + Send + Sync,
 >;
 
-/// A data face's refusal as `{code, message}`.
-#[derive(Debug, Clone, thiserror::Error, serde::Serialize, serde::Deserialize)]
+/// A run owner's refusal as `{code, message}`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[error("{message}")]
 pub struct ServiceError {
     pub code: String,
     pub message: String,
 }
+
+impl std::fmt::Display for ServiceError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ServiceError {}
 
 impl ServiceError {
     fn closed() -> Self {
@@ -38,7 +45,8 @@ impl ServiceError {
 }
 
 /// The process's program slots: at most `max_programs` programs run at once.
-/// The slot belongs to the owner; a caller receives none.
+/// The slot belongs to the owner; a caller receives none. The process row
+/// hands this value to each line's run owner, and its unload closes the slots.
 pub struct ProgramSlots {
     programs: Semaphore,
     closing: CancellationToken,
@@ -51,33 +59,18 @@ impl ProgramSlots {
             closing: CancellationToken::new(),
         }
     }
-}
-
-#[rutis::service(name = "codeMode")]
-impl ProgramSlots {
-    /// Runs `work` while holding one program slot. `caller` binds the slot to
-    /// the calling row: that row's unload cancels the work, and the owner
-    /// releases the slot when the work ends. Cancellation wins over the wait.
+    /// Runs `work` while holding one program slot. Cancellation wins over the
+    /// wait; the slot is released when the work ends. The process row's unload
+    /// cancels `closing` and refuses new slots.
     pub async fn with_slot(
         &self,
-        caller: &Ctx,
-        work: WorkFn,
         cancelled: CancellationToken,
+        work: WorkFn,
     ) -> Result<ToolResult, ServiceError> {
         if self.closing.is_cancelled() {
             return Err(ServiceError::closed());
         }
         let cancel = cancelled.child_token();
-        let unload = cancel.clone();
-        caller
-            .effect(move || async move {
-                unload.cancel();
-                Ok(())
-            })
-            .map_err(|error| ServiceError {
-                code: "closed".into(),
-                message: error.to_string(),
-            })?;
         let permit = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(ServiceError::cancelled()),
@@ -90,13 +83,17 @@ impl ProgramSlots {
         drop(permit);
         result
     }
+    /// The process row's unload: new slots are refused and held work is
+    /// cancelled by the owner that started it.
+    pub fn close(&self) {
+        self.closing.cancel();
+    }
 }
 
-/// The process row: provides the program slots and registers the Session tool
-/// with the branch run.
+/// The process row: owns the program slots and registers the Session tool with
+/// the branch run.
 pub struct CodeModeProcessPlugin {
     registry: Key<PartRegistry>,
-    slots: Key<ProgramSlots>,
     config: Arc<CodeModeConfig>,
 }
 
@@ -104,7 +101,6 @@ impl CodeModeProcessPlugin {
     pub fn new(names: &Names<'_>) -> Result<Self, Error> {
         Ok(Self {
             registry: names.key()?,
-            slots: names.key()?,
             config: Arc::new(CodeModeConfig::default()),
         })
     }
@@ -122,10 +118,12 @@ impl DynPlugin for CodeModeProcessPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let registry = ctx.require_at(&self.registry)?;
-            ctx.provide_at(
-                self.slots.clone(),
-                Arc::new(ProgramSlots::new(self.config.max_programs)),
-            )?;
+            let slots = Arc::new(ProgramSlots::new(self.config.max_programs));
+            let closing = slots.clone();
+            ctx.effect(move || async move {
+                closing.close();
+                Ok(())
+            })?;
 
             registry.register(ctx, PartScope::Session, "CodeModeSession", move |mount| {
                 Ok(Some(Box::new(CodeModeSessionPlugin::new(mount.names)?)))
@@ -136,6 +134,7 @@ impl DynPlugin for CodeModeProcessPlugin {
                 Ok(Some(Box::new(CodeModeBranchPlugin::with_config(
                     mount.names,
                     branch_config.clone(),
+                    slots.clone(),
                 )?)))
             })?;
             Ok(Effect::Done)

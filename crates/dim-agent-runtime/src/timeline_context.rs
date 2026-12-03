@@ -424,13 +424,6 @@ impl BranchRuntime {
             .ok_or_else(|| AgentError::Build("ConfigureControl is not installed".into()))?;
         control.configure(update).await
     }
-    /// Validates input from outside the branch and appends it. Whether it
-    /// starts a turn is Loop's decision when the input is dispatched. An
-    /// input whose submission id the branch already holds writes nothing and
-    /// returns the committed input.
-    pub(crate) async fn input(&self, data: InputMessageData) -> Result<Arc<AgentEvent>> {
-        self.input_commit(data).await.map(|(event, _)| event)
-    }
     /// The checks every externally committed input passes before it reaches
     /// the Timeline: the Dispatcher and the Session generation are healthy,
     /// and the input carries well-formed blocks.

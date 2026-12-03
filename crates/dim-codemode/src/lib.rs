@@ -15,8 +15,6 @@ pub const CODEMODE_TOOL: &str = "codemode";
 /// Adds the process row and its parts as optional parts. A host that wants
 /// the `codemode` tool to gate Session publication uses [`install_required`].
 pub fn install(builder: &mut AgentBuilder) {
-    register::<ProgramSlots>(builder.catalog_mut(), None);
-    builder.catalog_mut().register_shared("codeMode");
     register::<CodeModeLine>(builder.catalog_mut(), Some(BRANCH_GROUP));
     builder
         .catalog_mut()

@@ -206,21 +206,18 @@ fn result_sentence(branch: &str, state: &State, judge: Judge) -> String {
     }
 }
 
-/// The fact a state record answers (D3, R5): the change trigger it states,
-/// named by submission id when the record commits in the trigger's atomic
-/// batch, or the sequence of the fact it answers.
+/// The fact a state record answers (D3, R5): the sequence of the fact it
+/// answers.
 #[derive(Clone, Copy)]
-pub enum Answered<'a> {
+pub enum Answered {
     Sequence(u64),
-    Trigger(&'a str),
 }
 
-impl Answered<'_> {
+impl Answered {
     /// The record's attributes identifying the answered fact.
     fn attributes(&self) -> Vec<(&'static str, String)> {
         match self {
             Self::Sequence(after) => vec![("after", after.to_string())],
-            Self::Trigger(trigger) => vec![("trigger", (*trigger).to_owned())],
         }
     }
 }
