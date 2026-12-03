@@ -374,19 +374,20 @@ button.rw-sent-citation-card:focus-visible { outline: 2px solid var(--primary); 
 :is(.rw-reasoning, .rw-execution, .rw-tool) > summary:focus-visible {
   outline: none;
 }
-:is(.rw-reasoning, .rw-execution, .rw-tool) > summary:focus-visible > span:first-child {
+:is(.rw-reasoning, .rw-execution, .rw-tool) > summary:focus-visible > span:first-of-type {
   text-decoration: underline var(--primary);
   text-underline-offset: .22em;
 }
-.rw-reasoning > summary { gap: .55rem; padding-block: .2rem; font-size: .85rem; }
+.rw-reasoning > summary { padding: .2rem .65rem; font-size: .85rem; }
+.rw-execution-body .rw-reasoning > summary { padding-inline: .35rem; }
 .rw-reasoning > summary:hover { color: var(--rw-ink); }
 .rw-execution > summary { padding: .42rem .65rem; font-size: .92rem; }
 .rw-tool > summary { padding: .29rem .35rem; border-radius: .3rem; font-size: .88rem; }
 .rw-tool > summary:hover, .rw-tool[open] > summary { background: var(--rw-wash); }
 @media (hover: hover) and (pointer: fine) {
-  .rw-tool:not([open]) > summary:not(:hover):not(:focus-visible) > svg { opacity: 0; }
+  .rw-tool:not([open]) > summary:not(:hover):not(:focus-visible) > .rw-disclosure-chevron { opacity: 0; }
 }
-.rw-reasoning[open] > summary > svg, .rw-execution[open] > summary > svg, .rw-tool[open] > summary > svg { transform: rotate(90deg); }
+details[open] > summary > .rw-disclosure-chevron { transform: rotate(90deg); }
 .rw-reasoning > summary > :is(svg, small), .rw-execution > summary > :is(svg, small), .rw-tool > summary > :is(svg, small) { flex: none; }
 .rw-activity-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rw-tool-target, .rw-execution .rw-activity-label { color: var(--rw-ink); }

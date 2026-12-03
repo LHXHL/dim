@@ -1425,15 +1425,16 @@ Archived / Settings    |
 Reasoning and consecutive tool calls have separate disclosures. The reasoning
 row shows an excerpt and elapsed time when available. The tool group shows
 counts by operation. Expanding it pushes subsequent messages down and reveals compact rows in timeline order
-with the operation and its target. Open an individual row to see its input,
-output, images or diff.
+with the operation and its target. A leading icon distinguishes reasoning,
+tool categories and mixed groups without hovering; the trailing chevron is the
+disclosure indicator. Open an individual row to see its input, output, images or diff.
 
 ```text
---- Inspect the workspace · 4 seconds > ---
-Ran 1 search, ran 1 command, read 1 file v
-  | Search source
-  | Run git status --short
-  | Read src/workspace.ts    L12-27
+[brain] Inspect the workspace · 4 seconds >
+[hammer] Ran 1 search, ran 1 command, read 1 file v
+  | [search]   Search source
+  | [terminal] Run git status --short
+  | [eye]      Read src/workspace.ts    L12-27
 ```
 
 The queue chip sits above the composer with a gap between them. When expanded,

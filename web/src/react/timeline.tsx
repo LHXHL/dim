@@ -1,6 +1,6 @@
 import { Button, Popover } from "@heroui/react"
 import { useVirtualizer } from "@tanstack/react-virtual"
-import { ArrowDown, Check, ChevronDown, ChevronRight, ChevronUp, Copy, GitBranch, GitFork, List, Quote, RefreshCw, X } from "lucide-react"
+import { ArrowDown, Brain, Check, ChevronDown, ChevronRight, ChevronUp, Copy, Eye, GitBranch, GitFork, Globe, Hammer, List, Quote, RefreshCw, Search, SquarePen, Terminal, Wrench, X } from "lucide-react"
 import { lazy, Suspense, type ReactNode, type Ref, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { copyText } from "../clipboard"
 import { resolveToolDisplay } from "../features/chat/tool-display"
@@ -527,9 +527,10 @@ function Reasoning({ row, open, onToggle }: {
   const time = seconds === undefined ? null : seconds === 0 ? "<1 second" : `${seconds} ${seconds === 1 ? "second" : "seconds"}`
   return <details className="rw-reasoning" open={open} onToggle={(event) => onToggle(event.currentTarget.open)}>
     <summary>
+      <Brain size={16} aria-hidden="true" />
       <span className="rw-activity-label" title={excerpt}>{excerpt || "Reasoning"}</span>
       {(row.streaming || time) && <small>· {row.streaming ? "Thinking" : time}</small>}
-      <ChevronRight size={14} />
+      <ChevronRight className="rw-disclosure-chevron" size={14} aria-hidden="true" />
     </summary>
     {open && <div className="rw-reasoning-body"><Markdown text={row.text} streaming={row.streaming} /></div>}
   </details>
@@ -556,6 +557,8 @@ const activityVerbs: Partial<Record<TranslationKey, string>> = {
   "tool.webFetch": "Fetch",
 }
 
+const toolIcons = { command: Terminal, search: Search, file: SquarePen, web: Globe, generic: Wrench }
+
 function describeTool(step: ToolRow) {
   const { renderer, labelKey } = resolveToolDisplay(step.name, step.input)
   const read = labelKey === "tool.read"
@@ -576,7 +579,7 @@ function describeTool(step: ToolRow) {
       : offset !== undefined ? `L${offset}+` : null
     : null
   const verb = labelKey === "tool.run" && !step.pending ? "Ran" : activityVerbs[labelKey] ?? step.name
-  return { category, verb, target, range, command, title }
+  return { category, icon: read ? Eye : toolIcons[renderer], verb, target, range, command, title }
 }
 
 function CommandText({ label, copyLabel, text, preview, children }: {
@@ -643,26 +646,30 @@ function Execution({ item, sessionId, expanded, toggle }: {
     const step = item.steps[0]
     return <Reasoning row={step} open={expanded.has(step.key)} onToggle={(open) => toggle(step.key, open)} />
   }
+  const firstToolIcon = descriptions[0]?.icon
+  const GroupIcon = !firstToolIcon ? Brain : thoughts === 0 && descriptions.every(({ icon }) => icon === firstToolIcon) ? firstToolIcon : Hammer
   return <details className="rw-execution" open={open} onToggle={(event) => toggle(item.key, event.currentTarget.open)}>
     <summary>
+      <GroupIcon size={16} aria-hidden="true" />
       <span className="rw-activity-label">{[thoughts > 0 && "Reasoning", summary].filter(Boolean).join(" · ")}</span>
-      <ChevronRight size={15} />
+      <ChevronRight className="rw-disclosure-chevron" size={15} aria-hidden="true" />
       {running ? <small>Running</small> : failed && <small className="rw-error">Failed</small>}
     </summary>
     {open && <ol className="rw-execution-body">
       {item.steps.map((step) => {
         if (step.kind === "thinking") return <li key={step.key}><Reasoning row={step} open={expanded.has(step.key)} onToggle={(open) => toggle(step.key, open)} /></li>
-        const { verb, target, range, command, title } = describeTool(step)
+        const { icon: ToolIcon, verb, target, range, command, title } = describeTool(step)
         return <li key={step.key}>
         <details className="rw-tool" open={expanded.has(step.key)} onToggle={(event) => toggle(step.key, event.currentTarget.open)}>
           <summary>
+            <ToolIcon size={16} aria-hidden="true" />
             {(!title || step.input.runInBackground === true) && <span>{verb}</span>}
             {target && (command && !title
               ? <code className="rw-activity-label rw-tool-target" title={target}>{target}</code>
               : <span className="rw-activity-label rw-tool-target" title={target}>{target}</span>)}
             {range && <small>{range}</small>}
             {step.pending ? <small>Running</small> : step.result?.isError && <small className="rw-error">Failed</small>}
-            <ChevronRight size={13} />
+            <ChevronRight className="rw-disclosure-chevron" size={13} aria-hidden="true" />
           </summary>
           {expanded.has(step.key) && <div className="rw-tool-output">
             {command ? <CommandDetails step={step} command={command} /> : <>
