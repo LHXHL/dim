@@ -173,8 +173,8 @@ impl Owner {
         let input = command(method, &line, &params)?;
         let context = line_owner::<TimelineContext>(&self.identity, &line)
             .map_err(|error| write_error(&line, error))?;
-        context.input(input).await.map_err(RpcError::from)?;
-        reply(json!({}))
+        let write = context.input(input).await.map_err(RpcError::from)?;
+        reply(json!({"sequence": write.event.sequence}))
     }
 }
 

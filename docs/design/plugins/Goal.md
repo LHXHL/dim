@@ -121,7 +121,7 @@ guide 和 active 文本不能把历史 active 解释为当前实例的运行授�
 
 ## 6. Interfaces (summary)
 
-公开入口仍为 session.goal.set/edit/pause/resume/clear/get 和工具 goal_update；参数与 GoalRead 保持原接口，写回不再带 sequence（没有调用方读取）。[Appendix A](#appendix-a-interface-details)列出合同。无 Goal 数据库或专用查询机制。
+公开入口仍为 session.goal.set/edit/pause/resume/clear/get 和工具 goal_update；参数、GoalRead 与命令 sequence 返回保持原接口（sequence 是所提交命令输入的位置）。[Appendix A](#appendix-a-interface-details)列出合同。无 Goal 数据库或专用查询机制。
 
 ## 7. Security
 
@@ -164,14 +164,14 @@ namespace 为 session.goal，mutating 方法 interruption=report、progress=fals
 
 | 方法 | 参数 | 结果 / 行为 |
 | --- | --- | --- |
-| set | sessionId、branchId?、objective、judge? | {}；judge=model（默认）或 evaluator，目标 1..=4000 字符。 |
-| edit | sessionId、branchId?、objective | {}；保留当前有效状态及 judge，不启动暂停目标。 |
-| pause | sessionId、branchId? | {}；用户暂停，Append。 |
-| resume | sessionId、branchId? | {}；Queue，新的执行、次数归零。 |
-| clear | sessionId、branchId? | {}；清除并终止当前执行。 |
+| set | sessionId、branchId?、objective、judge? | {sequence}；judge=model（默认）或 evaluator，目标 1..=4000 字符。 |
+| edit | sessionId、branchId?、objective | {sequence}；保留当前有效状态及 judge，不启动暂停目标。 |
+| pause | sessionId、branchId? | {sequence}；用户暂停，Append。 |
+| resume | sessionId、branchId? | {sequence}；Queue，新的执行、次数归零。 |
+| clear | sessionId、branchId? | {sequence}；清除并终止当前执行。 |
 | get | sessionId、branchId? | 原 GoalRead，见 A.3；读分支部件发布的值。 |
 
-Session 入口校验参数和行 id，把一条命令输入写到该行的输入所有者；GoalBranch 消费后决定状态，先写业务事实、再写状态记录。没有目标时保持原命令的空目标结果，不凭空创建目标；没有生效变化不写伪造的业务状态。写回不再带 sequence（没有调用方读取）；入口不自己查时间线，已结束的行没有活的 goal 所有者，`get` 以 `service_reloading` 回答，客户端从该行的事实读历史。
+Session 入口校验参数和行 id，把一条命令输入写到该行的输入所有者；GoalBranch 消费后决定状态，先写业务事实、再写状态记录。没有目标时保持原命令的空目标结果，不凭空创建目标；没有生效变化不写伪造的业务状态。写回带命令输入的 sequence；入口不自己查时间线，已结束的行没有活的 goal 所有者，`get` 以 `service_reloading` 回答，客户端从该行的事实读历史。
 
 ### A.3 Reading the goal
 
