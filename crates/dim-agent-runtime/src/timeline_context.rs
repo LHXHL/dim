@@ -41,6 +41,9 @@ pub struct BranchRuntime {
     scope: BranchScope,
     timeline: Timeline,
     dispatcher: Dispatcher,
+    /// How far dispatch reached and the failure that stopped it, shared with
+    /// the dispatcher that advances it.
+    progress: crate::core::DispatchProgress,
     lifecycle: BranchLifecycle,
     opening: BranchOpening,
     /// Signals a possible change of [`BranchStatus`]; the status itself is
@@ -81,7 +84,7 @@ impl BranchRuntime {
         progress
             .wait(
                 async {
-                    let mut dispatch = self.dispatcher.watch();
+                    let mut dispatch = self.progress.watch();
                     loop {
                         let state = dispatch.borrow_and_update().clone();
                         if let Some(error) = state.failure {
@@ -145,6 +148,7 @@ impl BranchRuntime {
         scope: BranchScope,
         timeline: Timeline,
         dispatcher: Dispatcher,
+        progress: crate::core::DispatchProgress,
         ended: Arc<AtomicU64>,
         lifecycle: BranchLifecycle,
         opening: BranchOpening,
@@ -165,6 +169,7 @@ impl BranchRuntime {
             scope,
             timeline,
             dispatcher,
+            progress,
             lifecycle,
             opening,
             changed: watch::channel(()).0,
@@ -177,33 +182,34 @@ impl BranchRuntime {
             stop_operation: Mutex::new(None),
         });
         let dispatcher = this.dispatcher.clone();
+        let progress = this.progress.clone();
         let timeline = this.timeline.clone();
         let ctx = this.ctx.clone();
         let stop = this.stop.clone();
         let driver = tokio::spawn(async move {
             dispatcher.run(timeline, ctx, stop).await;
-            if let Some(error) = dispatcher.failure() {
+            if let Some(error) = progress.failure() {
                 faults.report(error);
             }
         });
         let weak = Arc::downgrade(&this);
         let stop = this.stop.clone();
-        let mut dispatcher = this.dispatcher.watch();
+        let mut progress = this.progress.watch();
         let monitor = tokio::spawn(async move {
             let mut phase: Option<watch::Receiver<LoopSnapshot>> = None;
             let mut signal = true;
-            let mut sequence = dispatcher.borrow().sequence;
+            let mut sequence = progress.borrow().sequence;
             loop {
                 let Some(inner) = weak.upgrade() else {
                     return;
                 };
-                let dispatched = dispatcher.borrow().sequence;
+                let dispatched = progress.borrow().sequence;
                 if dispatched > sequence {
                     sequence = dispatched;
                     if inner.lifecycle.phase() == BranchPhase::Loading
                         && let Err(error) = inner.ctx.emit(OpeningAdvanced::Plugin(inner.view.id))
                     {
-                        inner.dispatcher.fail(error.into());
+                        inner.progress.fail(error.into());
                     }
                 }
                 let had = phase.is_some();
@@ -222,13 +228,13 @@ impl BranchRuntime {
                         tokio::select! {
                             _ = stop.cancelled() => return,
                             _ = rx.changed() => true,
-                            _ = dispatcher.changed() => true,
+                            _ = progress.changed() => true,
                         }
                     }
                     None => {
                         tokio::select! {
                             _ = stop.cancelled() => return,
-                            _ = dispatcher.changed() => true,
+                            _ = progress.changed() => true,
                             _ = tokio::time::sleep(LOOP_RETURN_POLL) => false,
                         }
                     }
@@ -297,8 +303,9 @@ impl BranchRuntime {
     pub(crate) fn state(&self) -> Result<BranchStatus> {
         let failure = self
             .dispatcher
-            .failure()
-            .map(|error| error.to_string())
+            .dispatch()
+            .failure
+            .map(|error| crate::AgentError::from(error).to_string())
             .or_else(|| self.failure.lock().unwrap().clone());
         let lifecycle = self.lifecycle.phase();
         if lifecycle == BranchPhase::Closed {
@@ -324,8 +331,36 @@ impl BranchRuntime {
     pub(crate) fn watch(&self) -> watch::Receiver<()> {
         self.changed.subscribe()
     }
+    pub(crate) fn dispatch(&self) -> crate::core::DispatchSnapshot {
+        self.progress.snapshot()
+    }
+
+    /// The flow-test fixture's own observation of dispatch progress; a caller
+    /// outside the runtime reads [`Self::dispatch`] and [`Self::reached`].
+    #[cfg(feature = "testing")]
     pub(crate) fn dispatch_watch(&self) -> watch::Receiver<crate::core::DispatchState> {
-        self.dispatcher.watch()
+        self.progress.watch()
+    }
+
+    pub(crate) async fn reached(
+        &self,
+        sequence: u64,
+    ) -> std::result::Result<(), crate::SessionFault> {
+        let mut state = self.progress.watch();
+        loop {
+            {
+                let current = state.borrow_and_update();
+                if let Some(failure) = &current.failure {
+                    return Err(failure.clone().into());
+                }
+                if current.sequence >= sequence {
+                    return Ok(());
+                }
+            }
+            if state.changed().await.is_err() {
+                return Err(crate::AgentError::Closed("branch dispatch".into()).into());
+            }
+        }
     }
     fn loop_state(&self) -> Result<Arc<dyn LoopState>> {
         self.port::<dyn LoopState>("Loop")
@@ -404,7 +439,7 @@ impl BranchRuntime {
     /// the Timeline: the Dispatcher and the Session generation are healthy,
     /// and the input carries well-formed blocks.
     fn check_input(&self, data: &InputMessageData) -> Result<()> {
-        if let Some(error) = self.dispatcher.failure() {
+        if let Some(error) = self.progress.failure() {
             return Err(error);
         }
         if self.close.started() {
@@ -480,7 +515,7 @@ impl BranchRuntime {
         &self,
         inputs: Vec<InputMessageData>,
     ) -> Result<Vec<Arc<AgentEvent>>> {
-        if let Some(error) = self.dispatcher.failure() {
+        if let Some(error) = self.progress.failure() {
             return Err(error);
         }
         if self.close.started() {
@@ -527,15 +562,12 @@ impl BranchRuntime {
         else {
             return Ok(None);
         };
-        let _ = self
-            .timeline
-            .watch()
-            .wait_for(|&(published, closed)| published >= input.sequence || closed)
-            .await;
+        let _ = self.timeline.published(input.sequence).await;
         if self.timeline.sequence() < input.sequence {
             return Err(self
                 .timeline
                 .failure()
+                .map(AgentError::from)
                 .unwrap_or_else(|| AgentError::Closed(self.id().into())));
         }
         let reply = self
@@ -622,16 +654,18 @@ impl BranchRuntime {
     /// [027]: ../../../docs/adr/027-cross-scope-access-by-id.md
     /// [rule 8]: ../../../docs/architecture/rust-agent/principles.md
     pub(crate) async fn wait_dispatched(&self, through: u64) -> Result<()> {
-        let mut dispatch = self.dispatcher.watch();
+        let mut dispatch = self.progress.watch();
         let mut closed = self.close.wait();
         let short = || {
             self.dispatcher
-                .failure()
-                .or_else(|| self.timeline.failure())
+                .dispatch()
+                .failure
+                .map(crate::AgentError::from)
+                .or_else(|| self.timeline.failure().map(AgentError::from))
                 .unwrap_or_else(|| AgentError::Closed(self.id.clone()))
         };
         loop {
-            if let Some(error) = self.dispatcher.failure() {
+            if let Some(error) = self.progress.failure() {
                 return Err(error);
             }
             if self.dispatcher.sequence() >= through {
@@ -643,7 +677,7 @@ impl BranchRuntime {
                 // The close is final, and so is what dispatch reached: read it
                 // once more after observing the close, so a drain that reached
                 // `through` just before the close finished answers success.
-                if let Some(error) = self.dispatcher.failure() {
+                if let Some(error) = self.progress.failure() {
                     return Err(error);
                 }
                 return match self.dispatcher.sequence() >= through {
@@ -670,31 +704,19 @@ impl BranchRuntime {
     /// Waits until the Timeline published `sequence`. A Timeline that closed
     /// before it answers its failure, or `Closed`.
     pub(crate) async fn wait_published(&self, sequence: u64) -> Result<()> {
-        let mut log = self.timeline.watch();
-        loop {
-            let (published, closed) = *log.borrow_and_update();
-            if published >= sequence {
-                return Ok(());
-            }
-            if closed {
-                return Err(self
-                    .timeline
-                    .failure()
-                    .unwrap_or_else(|| AgentError::Closed(self.id.clone())));
-            }
-            log.changed()
-                .await
-                .map_err(|_| AgentError::Closed(self.id.clone()))?;
-        }
+        self.timeline
+            .published(sequence)
+            .await
+            .map_err(AgentError::from)
     }
     /// Waits until Loop has dispatched the Timeline tail and has no unclosed
     /// turn; returns that dispatched sequence.
     pub(crate) async fn idle(&self) -> Result<u64> {
-        let mut dispatch = self.dispatcher.watch();
-        let mut log = self.timeline.watch();
+        let mut dispatch = self.progress.watch();
+        let mut log = crate::Publication(self.timeline.clone()).watch();
         let mut phase = self.loop_watch().await?;
         loop {
-            if let Some(error) = self.dispatcher.failure() {
+            if let Some(error) = self.progress.failure() {
                 return Err(error);
             }
             let dispatched = self.dispatcher.sequence();
@@ -753,7 +775,7 @@ impl BranchRuntime {
             if let Err(error @ AgentError::Fault { .. }) = &result
                 && !this.close.started()
             {
-                this.dispatcher.fail(error.clone());
+                this.progress.fail(error.clone());
             }
             result
         })
@@ -770,7 +792,7 @@ impl BranchRuntime {
         scope: InterruptScope,
         written: Option<&AtomicU64>,
     ) -> Result<u64> {
-        if let Some(error) = self.dispatcher.failure() {
+        if let Some(error) = self.progress.failure() {
             return Err(error);
         }
         let interrupt = self.timeline.append_registered(
@@ -797,11 +819,11 @@ impl BranchRuntime {
     /// The interrupt is committed before this, so a running tool sees the stop
     /// (and can write its own terminal result) while this waits ([#2027]).
     async fn await_settled(&self, interrupt: u64) -> Result<u64> {
-        let mut dispatch = self.dispatcher.watch();
+        let mut dispatch = self.progress.watch();
         let mut phase = self.loop_watch().await?;
         let mut settled_through = None;
         loop {
-            if let Some(error) = self.dispatcher.failure() {
+            if let Some(error) = self.progress.failure() {
                 return Err(error);
             }
             let dispatched = self.dispatcher.sequence();
@@ -833,13 +855,15 @@ impl BranchRuntime {
                 Err(_) if self.close.started() => {
                     return Err(self
                         .dispatcher
-                        .failure()
+                        .dispatch()
+                        .failure
+                        .map(AgentError::from)
                         .unwrap_or_else(|| AgentError::Closed(self.id().into())));
                 }
                 Err(AgentError::Reloading(_)) => {}
                 Err(error) => return Err(error),
             }
-            if let Some(error) = self.dispatcher.failure() {
+            if let Some(error) = self.progress.failure() {
                 return Err(error);
             }
             tokio::time::sleep(LOOP_RETURN_POLL).await;
@@ -849,7 +873,7 @@ impl BranchRuntime {
     /// dispatch has not reached yet. A line that is closing or failed has
     /// none: nothing runs on it, and its own close settles what it holds.
     pub(crate) fn is_running(&self) -> bool {
-        if self.is_closing() || self.dispatcher.failure().is_some() {
+        if self.is_closing() || self.progress.failure().is_some() {
             return false;
         }
         !self.turn_idle()
@@ -862,7 +886,7 @@ impl BranchRuntime {
     /// and Loop is between turns.
     fn idle_at(&self, tail: u64) -> bool {
         !self.is_closing()
-            && self.dispatcher.failure().is_none()
+            && self.progress.failure().is_none()
             && self.dispatched(tail)
             && self.turn_idle()
     }

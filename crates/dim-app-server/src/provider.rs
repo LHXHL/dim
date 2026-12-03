@@ -1649,7 +1649,7 @@ fn reseed_candidate(
 
 pub struct ProviderService {
     db: Arc<SqliteStorage>,
-    sessions: Option<Arc<crate::storage::Store>>,
+    sessions: Option<Arc<crate::storage::SessionStore>>,
     oauth: Arc<ManagedProviders>,
     codex: Arc<OpenAICodexOAuthService>,
     grok: Arc<GrokOAuthService>,
@@ -3788,7 +3788,7 @@ fn oauth_rejection(error: &HostError, phase: CredentialRecoveryPhase) -> Credent
 
 pub struct ProviderPlugin {
     db: Key<SqliteStorage>,
-    sessions: Option<Key<crate::storage::Store>>,
+    sessions: Option<Key<crate::storage::SessionStore>>,
     index: Option<Key<crate::agents::AgentIndex>>,
     oauth: Key<ManagedProviders>,
     codex: Key<OpenAICodexOAuthService>,

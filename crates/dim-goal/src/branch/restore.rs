@@ -29,12 +29,9 @@ impl Owner {
             through,
         )
         .await;
-        let mut dispatched = self.dispatcher.watch();
-        while self.dispatcher.sequence() < through {
-            if let Some(error) = self.dispatcher.failure() {
-                return Err(error);
-            }
-            tokio::select! {result=dispatched.changed()=>result.map_err(|_|AgentError::Closed("Goal".into()))?,_=self.stop.cancelled()=>return Err(AgentError::Closed("Goal".into()))}
+        tokio::select! {
+            result = self.dispatcher.reached(through) => result.map_err(AgentError::from)?,
+            _ = self.stop.cancelled() => return Err(AgentError::Closed("Goal".into())),
         }
         Ok(through)
     }
@@ -206,12 +203,9 @@ impl Owner {
                 }
                 sets.push(ids);
             }
-            let mut dispatched = self.dispatcher.watch();
-            while self.dispatcher.sequence() < through {
-                if let Some(error) = self.dispatcher.failure() {
-                    return Err(error);
-                }
-                tokio::select! {result=dispatched.changed()=>result.map_err(|_|AgentError::Closed("Goal".into()))?,_=self.stop.cancelled()=>return Err(AgentError::Closed("Goal".into()))}
+            tokio::select! {
+                result = self.dispatcher.reached(through) => result.map_err(AgentError::from)?,
+                _ = self.stop.cancelled() => return Err(AgentError::Closed("Goal".into())),
             }
             let mut state = self.state.lock().unwrap();
             if self.timeline.committed() != through {

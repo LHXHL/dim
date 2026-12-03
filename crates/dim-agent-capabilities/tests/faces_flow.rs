@@ -171,7 +171,10 @@ async fn approval_decide_answers_the_admission_the_typed_service_started() {
         branch_instance,
         ..
     } = fixture(Arc::new(MockTools)).await;
-    let approval = session.service::<Approval>("main").unwrap();
+    let approval = session
+        .line("main")
+        .and_then(|owner| owner.service::<Approval>())
+        .unwrap();
     let admitted = {
         let approval = approval.clone();
         tokio::spawn(async move {
@@ -264,7 +267,10 @@ async fn permission_check_returns_the_typed_decision() {
         branch_instance,
         ..
     } = fixture(Arc::new(MockTools)).await;
-    let permission = session.service::<Permission>("main").unwrap();
+    let permission = session
+        .line("main")
+        .and_then(|owner| owner.service::<Permission>())
+        .unwrap();
     let call_data = ApprovalCallData {
         name: "echo".into(),
         input: Default::default(),
@@ -294,7 +300,10 @@ async fn input_queue_withdraws_as_the_typed_service_does() {
         branch_instance,
         ..
     } = fixture(Arc::new(MockTools)).await;
-    let queue = session.service::<InputQueue>("main").unwrap();
+    let queue = session
+        .line("main")
+        .and_then(|owner| owner.service::<InputQueue>())
+        .unwrap();
     let missing = InputWithdrawData {
         input_id: "not-held".into(),
         reason: None,
@@ -364,7 +373,10 @@ async fn input_queue_pending_answers_as_the_typed_service_does() {
         branch_instance,
         ..
     } = fixture(Arc::new(MockTools)).await;
-    let queue = session.service::<InputQueue>("main").unwrap();
+    let queue = session
+        .line("main")
+        .and_then(|owner| owner.service::<InputQueue>())
+        .unwrap();
     let typed = queue
         .pending(PendingRequest {
             input_id: "not-held".into(),
@@ -394,7 +406,10 @@ async fn wait_returns_the_typed_result() {
         branch_instance,
         ..
     } = fixture(Arc::new(MockTools)).await;
-    let wait = session.service::<Wait>("main").unwrap();
+    let wait = session
+        .line("main")
+        .and_then(|owner| owner.service::<Wait>())
+        .unwrap();
     let typed = wait.wait(None, 1, never_cancelled()).await.unwrap();
     let wire = call(
         &branch_ctx,

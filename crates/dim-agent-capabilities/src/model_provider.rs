@@ -93,7 +93,7 @@ struct ModelProvider {
     context: Arc<ContextPreparation>,
     host: Arc<ModelHost>,
     resolver: Option<Arc<ProviderConnectionResolver>>,
-    files: Option<Arc<SessionFiles>>,
+    files: Option<Arc<SessionFilesHost>>,
     timeline: Arc<Timeline>,
     lifecycle: Arc<BranchLifecycle>,
     progress: Arc<StateCell<ModelProgress>>,
@@ -135,8 +135,8 @@ impl ModelProvider {
                     Box::new(facts)
                 });
                 tracing::error!(
-                    session_id = %self.lifecycle.session_id(),
-                    branch_id = %self.lifecycle.branch_id(),
+                    session_id = %self.lifecycle.identity().session_id,
+                    branch_id = %self.lifecycle.identity().branch_id,
                     turn_id = %turn_id,
                     request_id = %request_id,
                     provider_id = %provider_id,
@@ -488,8 +488,8 @@ impl ModelProvider {
     ) -> dim_agent_runtime::Result<()> {
         let span = tracing::info_span!(
             "model.invoke",
-            session_id = %self.lifecycle.session_id(),
-            branch_id = %self.lifecycle.branch_id(),
+            session_id = %self.lifecycle.identity().session_id,
+            branch_id = %self.lifecycle.identity().branch_id,
             turn_id = %call.turn_id,
             request_id = %call.request_id,
             outcome = tracing::field::Empty,
@@ -621,7 +621,7 @@ pub struct ModelProviderPlugin {
     /// `ProviderConnectionResolver`; otherwise it is local.
     resolver: Option<Key<ProviderConnectionResolver>>,
     /// Optional process service, read at load without gating standalone hosts.
-    files: Option<Key<SessionFiles>>,
+    files: Option<Key<SessionFilesHost>>,
     lifecycle: Key<BranchLifecycle>,
 }
 impl ModelProviderPlugin {
@@ -644,7 +644,7 @@ impl ModelProviderPlugin {
             host: names.key()?,
             resolver: resolves.then(|| names.key()).transpose()?,
             files: names
-                .registered::<SessionFiles>()
+                .registered::<SessionFilesHost>()
                 .then(|| names.key())
                 .transpose()?,
             lifecycle: names.key()?,
@@ -817,7 +817,7 @@ impl DynPlugin for ModelProviderPlugin {
                                         .and_then(|result| result);
                                 if let Err(error) = result {
                                     worker.errors.lock().unwrap().push(error.clone());
-                                    failures.fail(error);
+                                    failures.fail(error.into());
                                 }
                             });
                             Ok(())

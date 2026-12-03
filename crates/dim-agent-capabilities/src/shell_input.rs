@@ -23,8 +23,8 @@ use crate::{
     timeline_tree::TimelineTree,
 };
 use dim_agent_runtime::{
-    AgentBuilder, AgentError, InputWrite, LineCall, Names, SessionHold, SessionLifecycle,
-    SessionPhase, SessionScope,
+    AgentBuilder, AgentError, InputWrite, LineCall, Names, SessionLifecycle, SessionPhase,
+    SessionScope,
 };
 use dim_agent_types::{InputMessageData, InputMode};
 use rutis::Ctx;
@@ -115,7 +115,7 @@ struct Running {
     ended: CancellationToken,
     /// Keeps the Session from an idle release until the run leaves the
     /// registry, after its last fact (idle unload §5).
-    _hold: SessionHold,
+    hold: u64,
 }
 
 #[derive(Default)]
@@ -138,6 +138,8 @@ struct ShellInput {
     tree: Arc<TimelineTree>,
     lifecycle: Arc<SessionLifecycle>,
     identity: Arc<SessionScope>,
+    /// This part's row, which owns each run's Session hold.
+    ctx: Ctx,
     /// This generation's cancellation: with the Session's closing, it ends
     /// every run.
     generation: CancellationToken,
@@ -282,7 +284,7 @@ impl ShellInput {
         if self.generation.is_cancelled() {
             return Err(RpcError::reloading());
         }
-        if self.lifecycle.phase() >= SessionPhase::Closing {
+        if self.identity.phase() >= SessionPhase::Closing {
             return Err(RpcError::closed());
         }
         if registry.running.is_some() {
@@ -302,7 +304,7 @@ impl ShellInput {
 
     /// The Session part is ending: a run then writes nothing.
     fn ending(&self) -> bool {
-        self.generation.is_cancelled() || self.lifecycle.phase() >= SessionPhase::Closing
+        self.generation.is_cancelled() || self.identity.phase() >= SessionPhase::Closing
     }
 
     /// Completes when this generation unloads or its Session starts closing,
@@ -325,14 +327,21 @@ impl ShellInput {
 
     /// Removes the run from the registry, releasing its Session hold. The
     /// caller cancels `ended` after the child is gone.
-    fn withdraw(&self, run_id: &str) {
-        let mut registry = self.registry.lock().unwrap();
-        if registry
-            .running
-            .as_ref()
-            .is_some_and(|running| running.info.run_id == run_id)
-        {
-            registry.running = None;
+    async fn withdraw(&self, run_id: &str) {
+        let ended = {
+            let mut registry = self.registry.lock().unwrap();
+            if registry
+                .running
+                .as_ref()
+                .is_some_and(|running| running.info.run_id == run_id)
+            {
+                registry.running.take()
+            } else {
+                None
+            }
+        };
+        if let Some(running) = ended {
+            let _ = self.identity.release(&self.ctx, running.hold).await;
         }
     }
 
@@ -361,7 +370,7 @@ impl ShellInput {
                 task_id: host_task_id.to_owned(),
             })
             .await;
-        self.withdraw(run_id);
+        self.withdraw(run_id).await;
     }
 
     async fn run(
@@ -439,7 +448,7 @@ impl ShellInput {
                     "durationMs": 0,
                 }));
             }
-            let hold = self.lifecycle.take_hold().ok_or_else(RpcError::closed)?;
+            let hold = self.identity.hold(&self.ctx).ok_or_else(RpcError::closed)?;
             let info = RunInfo {
                 run_id: p.run_id,
                 branch_id,
@@ -455,26 +464,31 @@ impl ShellInput {
                 info: info.clone(),
                 stop: stop.clone(),
                 ended: ended.clone(),
-                _hold: hold,
+                hold,
             });
             info
         };
         if self.ending() || self.runs.is_closed() {
-            self.withdraw(&info.run_id);
+            self.withdraw(&info.run_id).await;
             ended.cancel();
             return Err(RpcError::interrupted());
         }
         if let Err(error) = self.platform.spawn(request, self.launch_cancelled()).await {
-            {
+            let ended_run = {
                 let mut registry = self.registry.lock().unwrap();
                 if registry
                     .running
                     .as_ref()
                     .is_some_and(|running| running.info.run_id == info.run_id)
                 {
-                    registry.running = None;
                     registry.used.remove(&info.run_id);
+                    registry.running.take()
+                } else {
+                    None
                 }
+            };
+            if let Some(running) = ended_run {
+                let _ = self.identity.release(&self.ctx, running.hold).await;
             }
             ended.cancel();
             return Err(spawn_failed(error));
@@ -708,7 +722,10 @@ impl ShellInput {
             };
             (Ok(result), outcome)
         };
-        self.registry.lock().unwrap().running = None;
+        let ended_run = self.registry.lock().unwrap().running.take();
+        if let Some(running) = ended_run {
+            let _ = self.identity.release(&self.ctx, running.hold).await;
+        }
         ended.cancel();
         span.record("outcome", outcome.as_str());
         let _ = reply.send(result);
@@ -873,6 +890,7 @@ impl DynPlugin for ShellInputPlugin {
                 tree,
                 lifecycle,
                 identity,
+                ctx: ctx.clone(),
                 generation: ctx.cancellation_token(),
                 runs: TaskTracker::new(),
                 launch: tokio::sync::Mutex::new(()),

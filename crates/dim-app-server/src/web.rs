@@ -173,7 +173,7 @@ impl DynPlugin for WebPlugin {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
             let parts = ctx.require_at(&self.parts)?;
-            settings.register(ctx, source_declaration())?;
+            crate::settings::register_declared(&settings, ctx, source_declaration())?;
             PartRegistry::register(&parts, ctx, PartScope::Session, "Web", |mount| {
                 Ok(Some(Box::new(WebSessionPlugin::new(mount.names)?)))
             })?;
@@ -534,13 +534,12 @@ struct SessionState {
 impl SessionState {
     /// Reads the business document a declaration decision or a call uses.
     async fn document(&self, cancel: &CancellationToken) -> Result<WebDocument, WebError> {
-        let snapshot = self
-            .settings
-            .read(SOURCE, SettingsScope::User, cancel)
-            .await
-            .map_err(|_| {
-                WebError::new("settings_unavailable", "Web settings could not be read.")
-            })?;
+        let snapshot =
+            crate::settings::read_declared(&self.settings, SOURCE, SettingsScope::User, cancel)
+                .await
+                .map_err(|_| {
+                    WebError::new("settings_unavailable", "Web settings could not be read.")
+                })?;
         serde_json::from_value(snapshot.document)
             .map_err(|_| WebError::new("settings_unavailable", "Web settings are invalid."))
     }

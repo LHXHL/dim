@@ -331,7 +331,7 @@ impl SessionStore {
             .await
     }
 
-    pub(crate) async fn catalog(
+    pub async fn catalog(
         &self,
         request: Catalog,
         agent: Option<String>,

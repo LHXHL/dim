@@ -2309,7 +2309,8 @@ async fn conditional_steer_recovers_checked_candidates_once_and_preserves_old_in
             assert!(!events.iter().any(|event| matches!(&event.kind,
                 EventKind::InputConsumed(data) if &data.input_id == id)));
             let retry = session
-                .service::<InputQueue>("main")
+                .line("main")
+                .and_then(|owner| owner.service::<InputQueue>())
                 .unwrap()
                 .withdraw(withdraw(id, Some(checked(text))))
                 .await

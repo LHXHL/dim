@@ -1,11 +1,13 @@
 //! `mcp-oauth.json` under the home root: Mcp's own credential store. One
 //! writer (Mcp), atomic 0600 replace through FileStorage, versioned.
 use super::{CredentialKey, McpAuthError};
-use dim_agent_capabilities::file_storage::{FileLease, FilePath, FileStorage, FileStorageError};
+use dim_agent_capabilities::file_storage::{
+    FileError, FileStorage, ReadRequest, RootRef, UpdateRequest,
+};
+use rutis::host::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::{io, sync::Arc, time::Duration};
-use tokio::sync::{Mutex, MutexGuard};
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 const FILE: &str = "mcp-oauth.json";
@@ -136,110 +138,160 @@ pub(super) struct Tokens {
 
 pub(super) struct Store {
     files: Arc<FileStorage>,
-    path: FilePath,
-    /// In front of the FileStorage lock, which admits or fails at once.
-    local: Mutex<()>,
-    #[cfg(feature = "testing")]
-    home: std::path::PathBuf,
-}
-
-/// The store held for one read-modify-write, including any token request
-/// made in between.
-pub(super) struct Locked<'a> {
-    _local: MutexGuard<'a, ()>,
-    lease: FileLease,
-    pub document: Document,
-    #[cfg(feature = "testing")]
-    home: &'a std::path::Path,
-}
-impl Locked<'_> {
-    /// Commits once started: the replace ignores cancellation. A replace in
-    /// place whose sync failed counts as written: readers already see it,
-    /// and a crash that loses it ends like a kill (design §7).
-    pub async fn write(&mut self) -> Result<(), McpAuthError> {
-        let mut value =
-            serde_json::to_value(&self.document).map_err(|_| McpAuthError::Unavailable)?;
-        value
-            .as_object_mut()
-            .ok_or(McpAuthError::Unavailable)?
-            .insert("version".into(), VERSION.into());
-        let mut bytes = serde_json::to_vec_pretty(&value).map_err(|_| McpAuthError::Unavailable)?;
-        bytes.push(b'\n');
-        #[cfg(feature = "testing")]
-        testing::pause(self.home).await;
-        #[cfg(unix)]
-        let permissions = Some(std::os::unix::fs::PermissionsExt::from_mode(0o600));
-        #[cfg(not(unix))]
-        let permissions = None;
-        match self
-            .lease
-            .replace(bytes, permissions, &CancellationToken::new())
-            .await
-        {
-            Ok(()) => Ok(()),
-            Err(FileStorageError::Unsynced(error)) => {
-                tracing::warn!(target: "mcp.auth", %error, "credential store written, durability unconfirmed");
-                Ok(())
-            }
-            Err(_) => Err(McpAuthError::Unavailable),
-        }
-    }
+    root: usize,
 }
 
 impl Store {
-    pub fn new(files: Arc<FileStorage>, root: usize) -> Result<Self, FileStorageError> {
-        Ok(Self {
-            path: files.path(root, FILE)?,
-            #[cfg(feature = "testing")]
-            home: files.root_path(root)?,
-            files,
-            local: Mutex::new(()),
-        })
+    pub fn new(files: Arc<FileStorage>, root: usize) -> Self {
+        Self { files, root }
+    }
+
+    async fn path(&self) -> Result<String, McpAuthError> {
+        Ok(std::path::PathBuf::from(
+            self.files
+                .root_path(RootRef { root: self.root })
+                .await
+                .map_err(|_| McpAuthError::Unavailable)?
+                .path,
+        )
+        .join(FILE)
+        .to_string_lossy()
+        .into_owned())
     }
 
     /// A lock-free read: writes are atomic replaces.
-    pub async fn read(&self, cancel: &CancellationToken) -> Result<Document, McpAuthError> {
-        decode(self.files.read(&self.path, cancel).await)
+    pub async fn read(&self, _cancel: &CancellationToken) -> Result<Document, McpAuthError> {
+        let path = self.path().await?;
+        decode(
+            self.files
+                .read(ReadRequest {
+                    path,
+                    offset: None,
+                    length: None,
+                })
+                .await,
+        )
     }
 
-    /// Another daemon sharing the home may hold the file lock; retry until
-    /// it is released or the caller stops.
-    pub async fn lock(&self, cancel: &CancellationToken) -> Result<Locked<'_>, McpAuthError> {
-        let local = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(McpAuthError::Cancelled),
-            guard = self.local.lock() => guard,
-        };
-        let mut lease = loop {
-            match self.files.lock(&self.path, cancel).await {
-                Ok(lease) => break lease,
-                Err(FileStorageError::Locked) => tokio::select! {
-                    _ = cancel.cancelled() => return Err(McpAuthError::Cancelled),
-                    _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+    /// Feature `testing` only: holds the next write open at `home`.
+    #[cfg(feature = "testing")]
+    pub(super) async fn testing_pause(&self) {
+        let path = self.path().await.expect("a mounted store");
+        testing::pause(
+            std::path::Path::new(&path)
+                .parent()
+                .expect("a file path has a parent"),
+        )
+        .await;
+    }
+
+    /// Runs `work` on the document under the file's key, so a read-modify-write
+    /// that includes a token request is serialized with every other writer.
+    /// `work` returns whether to write its document and the value the caller
+    /// receives.
+    pub(super) async fn work<T, E, F>(&self, work: F) -> Result<Result<T, E>, McpAuthError>
+    where
+        T: Send + 'static,
+        E: Send + 'static,
+        F: FnOnce(
+                Document,
+            )
+                -> BoxFuture<'static, Result<(Document, bool, Result<T, E>), McpAuthError>>
+            + Send
+            + 'static,
+    {
+        let path = self.path().await?;
+        let work = Arc::new(std::sync::Mutex::new(Some(work)));
+        let slot = Arc::new(std::sync::Mutex::new(None));
+        let result_slot = slot.clone();
+        let failure = Arc::new(std::sync::Mutex::new(None));
+        let failure_slot = failure.clone();
+        let stored = Arc::new(std::sync::Mutex::new(None));
+        let stored_bytes = stored.clone();
+        let outcome = self
+            .files
+            .update(
+                UpdateRequest {
+                    path,
+                    claim_id: None,
                 },
-                Err(FileStorageError::Cancelled) => return Err(McpAuthError::Cancelled),
-                Err(_) => return Err(McpAuthError::Unavailable),
-            }
-        };
-        let document = decode(lease.read(cancel).await)?;
-        Ok(Locked {
-            _local: local,
-            lease,
-            document,
-            #[cfg(feature = "testing")]
-            home: &self.home,
-        })
+                move |current| {
+                    let result_slot = result_slot.clone();
+                    let stored_bytes = stored_bytes.clone();
+                    let failure_slot = failure_slot.clone();
+                    let work = work.lock().unwrap().take().expect("one store work");
+                    Box::pin(async move {
+                        let document = match current {
+                            None => Document::default(),
+                            Some(data) => {
+                                let bytes = data.decode().map_err(|error| {
+                                    FileError::rejected("mcp", error.to_string())
+                                })?;
+                                decode(Ok(dim_agent_capabilities::file_storage::ReadReply {
+                                    data: Some(dim_agent_capabilities::file_storage::Bytes::new(
+                                        &bytes,
+                                    )),
+                                    size: bytes.len() as u64,
+                                    eof: true,
+                                }))
+                                .map_err(|_| FileError::rejected("mcp", "invalid store"))?
+                            }
+                        };
+                        let (document, write, value) = match work(document).await {
+                            Ok(result) => result,
+                            Err(error) => {
+                                *failure_slot.lock().unwrap() = Some(error);
+                                return Ok(None);
+                            }
+                        };
+                        *result_slot.lock().unwrap() = Some(value);
+                        if !write {
+                            return Ok(None);
+                        }
+                        let bytes = encode(&document)
+                            .map_err(|_| FileError::rejected("mcp", "cannot encode"))?;
+                        stored_bytes.lock().unwrap().replace(bytes);
+                        let bytes = stored_bytes.lock().unwrap().take().unwrap();
+                        Ok(Some(dim_agent_capabilities::file_storage::Bytes::new(
+                            bytes,
+                        )))
+                    })
+                },
+            )
+            .await;
+        if let Some(error) = failure.lock().unwrap().take() {
+            return Err(error);
+        }
+        match outcome {
+            Ok(_) | Err(FileError::Unsynced { .. }) => {}
+            Err(FileError::Cancelled { .. }) => return Err(McpAuthError::Cancelled),
+            Err(_) => return Err(McpAuthError::Unavailable),
+        }
+        Ok(slot.lock().unwrap().take().expect("one store work outcome"))
     }
 }
 
 /// An unknown version or an unreadable document is never overwritten.
-fn decode(read: Result<Vec<u8>, FileStorageError>) -> Result<Document, McpAuthError> {
+fn encode(document: &Document) -> Result<Vec<u8>, ()> {
+    let mut value = serde_json::to_value(document).map_err(|_| ())?;
+    value
+        .as_object_mut()
+        .ok_or(())?
+        .insert("version".into(), VERSION.into());
+    let mut bytes = serde_json::to_vec_pretty(&value).map_err(|_| ())?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+fn decode(
+    read: Result<dim_agent_capabilities::file_storage::ReadReply, FileError>,
+) -> Result<Document, McpAuthError> {
     let bytes = match read {
-        Ok(bytes) => bytes,
-        Err(FileStorageError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
-            return Ok(Document::default());
-        }
-        Err(FileStorageError::Cancelled) => return Err(McpAuthError::Cancelled),
+        Ok(reply) => match reply.data {
+            None => return Ok(Document::default()),
+            Some(data) => data.decode().map_err(|_| McpAuthError::Unavailable)?,
+        },
+        Err(FileError::Cancelled { .. }) => return Err(McpAuthError::Cancelled),
         Err(_) => return Err(McpAuthError::Unavailable),
     };
     let mut value: Value = serde_json::from_slice(&bytes).map_err(|_| McpAuthError::Unsupported)?;

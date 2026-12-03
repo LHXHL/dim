@@ -754,7 +754,7 @@ async fn interrupt_releases_native_request_and_keeps_other_branches_usable() {
         let session = agent.create_session(session_config(), Default::default()).await.unwrap();
         session.submit("wait".into(), InputMode::Queue, "main").await.unwrap();
         // Streaming text is progress until its block ends (agent-029).
-        while !session.get::<dim_agent_runtime::ModelProgress>("main").unwrap().is_some_and(|progress| !progress.text.is_empty()) {
+        while !session.line("main").map(|owner| owner.get::<dim_agent_runtime::ModelProgress>()).unwrap().is_some_and(|progress| !progress.text.is_empty()) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         let branch = session.branch("main".into(), 0, BranchOptions { prompt: "text".into(), source: BranchSource::Host { operation_id: "branch".into() } }).await.unwrap();

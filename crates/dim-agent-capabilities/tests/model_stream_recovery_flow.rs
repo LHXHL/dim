@@ -274,7 +274,11 @@ async fn a_stream_cut_before_any_committed_event_retries_in_place() {
             .submit("go".into(), InputMode::Queue, "main")
             .await
             .unwrap();
-        let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+        let mut progress = session
+            .line("main")
+            .map(|owner| owner.on::<ModelProgress>())
+            .unwrap()
+            .unwrap();
         send(
             &cut,
             vec![
@@ -304,7 +308,11 @@ async fn a_stream_cut_before_any_committed_event_retries_in_place() {
             ended.is_none(),
             "a cut before any committed output retries in place; the turn ended with {ended:?}"
         );
-        let cleared = session.get::<ModelProgress>("main").unwrap().unwrap();
+        let cleared = session
+            .line("main")
+            .map(|owner| owner.get::<ModelProgress>())
+            .unwrap()
+            .unwrap();
         assert!(
             cleared.thinking.is_empty() && cleared.text.is_empty(),
             "the failed attempt's progress is gone before the retry: {cleared:?}"
@@ -353,7 +361,11 @@ async fn a_stream_cut_before_any_committed_event_retries_in_place() {
             })
         )));
         assert_eq!(
-            session.get::<ModelProgress>("main").unwrap().unwrap(),
+            session
+                .line("main")
+                .map(|owner| owner.get::<ModelProgress>())
+                .unwrap()
+                .unwrap(),
             ModelProgress::default()
         );
         agent.close().await.unwrap();
@@ -642,7 +654,11 @@ async fn thinking_progress_is_shown_once_per_interval() {
             .submit("go".into(), InputMode::Queue, "main")
             .await
             .unwrap();
-        let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+        let mut progress = session
+            .line("main")
+            .map(|owner| owner.on::<ModelProgress>())
+            .unwrap()
+            .unwrap();
         progress
             .wait_for(|progress| progress.request_id.is_some())
             .await
@@ -711,7 +727,11 @@ async fn thinking_progress_is_shown_once_per_interval() {
         drop(chunks);
         session.idle("main").await.unwrap();
         assert_eq!(
-            session.get::<ModelProgress>("main").unwrap().unwrap(),
+            session
+                .line("main")
+                .map(|owner| owner.get::<ModelProgress>())
+                .unwrap()
+                .unwrap(),
             ModelProgress::default()
         );
         let events = chain_events(&session, "main", ..).await.unwrap();
@@ -743,7 +763,11 @@ async fn a_text_delta_shows_buffered_thinking_at_once() {
             .submit("go".into(), InputMode::Queue, "main")
             .await
             .unwrap();
-        let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+        let mut progress = session
+            .line("main")
+            .map(|owner| owner.on::<ModelProgress>())
+            .unwrap()
+            .unwrap();
         progress
             .wait_for(|progress| progress.request_id.is_some())
             .await
@@ -807,7 +831,11 @@ async fn a_tool_start_shows_buffered_thinking_at_once() {
             .submit("go".into(), InputMode::Queue, "main")
             .await
             .unwrap();
-        let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+        let mut progress = session
+            .line("main")
+            .map(|owner| owner.on::<ModelProgress>())
+            .unwrap()
+            .unwrap();
         progress
             .wait_for(|progress| progress.request_id.is_some())
             .await
@@ -868,7 +896,11 @@ async fn buffered_thinking_is_shown_within_one_interval_without_another_delta() 
             .submit("go".into(), InputMode::Queue, "main")
             .await
             .unwrap();
-        let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+        let mut progress = session
+            .line("main")
+            .map(|owner| owner.on::<ModelProgress>())
+            .unwrap()
+            .unwrap();
         progress
             .wait_for(|progress| progress.request_id.is_some())
             .await
@@ -934,7 +966,11 @@ async fn a_thinking_block_end_shows_the_buffer_at_once() {
             .submit("go".into(), InputMode::Queue, "main")
             .await
             .unwrap();
-        let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+        let mut progress = session
+            .line("main")
+            .map(|owner| owner.on::<ModelProgress>())
+            .unwrap()
+            .unwrap();
         progress
             .wait_for(|progress| progress.request_id.is_some())
             .await
@@ -964,7 +1000,11 @@ async fn a_thinking_block_end_shows_the_buffer_at_once() {
         );
         tokio::time::advance(THINKING_SHOW_INTERVAL).await;
         tokio::task::yield_now().await;
-        let settled = session.get::<ModelProgress>("main").unwrap().unwrap();
+        let settled = session
+            .line("main")
+            .map(|owner| owner.get::<ModelProgress>())
+            .unwrap()
+            .unwrap();
         assert_eq!(
             settled.thinking_offset + settled.thinking.len() as u64,
             3,
@@ -1006,7 +1046,11 @@ async fn a_pending_thinking_buffer_is_not_shown_after_a_retry() {
             .submit("go".into(), InputMode::Queue, "main")
             .await
             .unwrap();
-        let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+        let mut progress = session
+            .line("main")
+            .map(|owner| owner.on::<ModelProgress>())
+            .unwrap()
+            .unwrap();
         progress
             .wait_for(|progress| progress.request_id.is_some())
             .await
@@ -1032,7 +1076,11 @@ async fn a_pending_thinking_buffer_is_not_shown_after_a_retry() {
             ended.is_none(),
             "a cut before any committed output retries in place; the turn ended with {ended:?}"
         );
-        let cleared = session.get::<ModelProgress>("main").unwrap().unwrap();
+        let cleared = session
+            .line("main")
+            .map(|owner| owner.get::<ModelProgress>())
+            .unwrap()
+            .unwrap();
         assert!(
             cleared.thinking.is_empty(),
             "the failed attempt's buffered thinking is gone before the retry: {cleared:?}"
@@ -1041,7 +1089,11 @@ async fn a_pending_thinking_buffer_is_not_shown_after_a_retry() {
         model.release.notify_one();
         tokio::time::advance(THINKING_SHOW_INTERVAL).await;
         tokio::task::yield_now().await;
-        let retrying = session.get::<ModelProgress>("main").unwrap().unwrap();
+        let retrying = session
+            .line("main")
+            .map(|owner| owner.get::<ModelProgress>())
+            .unwrap()
+            .unwrap();
         assert!(
             retrying.thinking.is_empty(),
             "the retry does not show the failed attempt's buffer: {retrying:?}"
@@ -1185,7 +1237,11 @@ async fn a_steer_during_the_retry_backoff_replaces_the_attempt() {
             .submit("go".into(), InputMode::Queue, "main")
             .await
             .unwrap();
-        let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+        let mut progress = session
+            .line("main")
+            .map(|owner| owner.on::<ModelProgress>())
+            .unwrap()
+            .unwrap();
         send(
             &cut,
             vec![
@@ -1272,7 +1328,11 @@ async fn a_steer_during_a_terminal_failure(kind: ModelFailureKind, retry_after: 
         .submit("go".into(), InputMode::Queue, "main")
         .await
         .unwrap();
-    let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+    let mut progress = session
+        .line("main")
+        .map(|owner| owner.on::<ModelProgress>())
+        .unwrap()
+        .unwrap();
     send(
         &cut,
         vec![
@@ -1505,7 +1565,11 @@ async fn a_credential_refresh_clears_the_attempt_only_once_it_succeeds() {
             .submit("go".into(), InputMode::Queue, "main")
             .await
             .unwrap();
-        let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+        let mut progress = session
+            .line("main")
+            .map(|owner| owner.on::<ModelProgress>())
+            .unwrap()
+            .unwrap();
         send(
             &first,
             vec![
@@ -1519,7 +1583,11 @@ async fn a_credential_refresh_clears_the_attempt_only_once_it_succeeds() {
             .wait_for(|progress| progress.thinking == "shown")
             .await
             .unwrap();
-        let shown = session.get::<ModelProgress>("main").unwrap().unwrap();
+        let shown = session
+            .line("main")
+            .map(|owner| owner.get::<ModelProgress>())
+            .unwrap()
+            .unwrap();
         assert!(
             shown.thinking_part_id.is_some(),
             "the shown thought has a block identity: {shown:?}"
@@ -1531,7 +1599,11 @@ async fn a_credential_refresh_clears_the_attempt_only_once_it_succeeds() {
         drop(first);
 
         refresh.refreshing.notified().await;
-        let refreshing = session.get::<ModelProgress>("main").unwrap().unwrap();
+        let refreshing = session
+            .line("main")
+            .map(|owner| owner.get::<ModelProgress>())
+            .unwrap()
+            .unwrap();
         assert_eq!(
             refreshing.thinking, "shown",
             "the refresh keeps what the failed attempt showed: {refreshing:?}"
@@ -1541,7 +1613,11 @@ async fn a_credential_refresh_clears_the_attempt_only_once_it_succeeds() {
             .await
             .unwrap();
         wait_input_applied(&session, &during.id).await;
-        let steered = session.get::<ModelProgress>("main").unwrap().unwrap();
+        let steered = session
+            .line("main")
+            .map(|owner| owner.get::<ModelProgress>())
+            .unwrap()
+            .unwrap();
         assert_eq!(
             steered.thinking, "shown",
             "a steer during the refresh drops nothing: {steered:?}"
@@ -1557,7 +1633,11 @@ async fn a_credential_refresh_clears_the_attempt_only_once_it_succeeds() {
             "a steer during the refresh does not replace the request; the turn ended with {ended:?}"
         );
 
-        let retrying = session.get::<ModelProgress>("main").unwrap().unwrap();
+        let retrying = session
+            .line("main")
+            .map(|owner| owner.get::<ModelProgress>())
+            .unwrap()
+            .unwrap();
         assert!(
             retrying.thinking.is_empty() && retrying.thinking_part_id.is_none(),
             "the retry starts with nothing of the failed attempt shown: {retrying:?}"
@@ -1633,7 +1713,11 @@ async fn thinking_progress_volume_is_throttled() {
         .submit("go".into(), InputMode::Queue, "main")
         .await
         .unwrap();
-    let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+    let mut progress = session
+        .line("main")
+        .map(|owner| owner.on::<ModelProgress>())
+        .unwrap()
+        .unwrap();
     progress
         .wait_for(|progress| progress.request_id.is_some())
         .await
@@ -1701,7 +1785,11 @@ async fn a_retry_that_emits_no_output_names_its_boundary_on_the_terminal() {
             .submit("go".into(), InputMode::Queue, "main")
             .await
             .unwrap();
-        let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+        let mut progress = session
+            .line("main")
+            .map(|owner| owner.on::<ModelProgress>())
+            .unwrap()
+            .unwrap();
         send(
             &cut,
             vec![
@@ -1750,7 +1838,11 @@ async fn a_retry_that_emits_no_output_names_its_boundary_on_the_terminal() {
         );
         assert!(thinking_events(&events).is_empty());
         assert_eq!(
-            session.get::<ModelProgress>("main").unwrap().unwrap(),
+            session
+                .line("main")
+                .map(|owner| owner.get::<ModelProgress>())
+                .unwrap()
+                .unwrap(),
             ModelProgress::default()
         );
         agent.close().await.unwrap();
@@ -1778,7 +1870,11 @@ async fn a_retry_that_shows_its_own_thought_names_that_block_on_the_terminal() {
             .submit("go".into(), InputMode::Queue, "main")
             .await
             .unwrap();
-        let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+        let mut progress = session
+            .line("main")
+            .map(|owner| owner.on::<ModelProgress>())
+            .unwrap()
+            .unwrap();
         send(
             &cut,
             vec![

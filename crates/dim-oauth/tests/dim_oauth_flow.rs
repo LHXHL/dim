@@ -8,7 +8,7 @@ mod oauth;
 use dim_agent_capabilities::{
     adapters::EchoModel,
     defaults,
-    file_storage::{FileLease, FileStorage, FileStorageError, FileStoragePlugin},
+    file_storage::{ClaimRequest, FileStorage, FileStoragePlugin, ReleaseRequest, RootRef},
     history::HistoryRenderer,
     host::{
         HostError, HostFuture, ModalityConnectionHost, ModalityTarget, ModelConnection,
@@ -1306,40 +1306,26 @@ async fn a_read_waiting_for_the_store_does_not_reopen_search_after_a_logout() {
     std::fs::write(home.join("auth.json"), record).unwrap();
     assert!(!providers.usable());
     let files = root.get::<FileStorage>().unwrap();
-    let path = files.path(0, "auth.json").unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    let held = loop {
-        match files.lock(&path, &cancel()).await {
-            Ok(lease) => break lease,
-            Err(FileStorageError::Locked) => {
-                assert!(
-                    tokio::time::Instant::now() < deadline,
-                    "the account lease stayed held"
-                );
-                tokio::task::yield_now().await;
-            }
-            Err(error) => panic!("the account lease failed: {error}"),
-        }
-    };
+    let path = PathBuf::from(files.root_path(RootRef { root: 0 }).await.unwrap().path)
+        .join("auth.json")
+        .to_string_lossy()
+        .into_owned();
+    let held = files
+        .claim(&root, ClaimRequest { path })
+        .await
+        .unwrap()
+        .claim_id;
     let reading = tokio::spawn({
         let providers = providers.clone();
         async move { providers.status(PROVIDER, &cancel()).await }
     });
-    // The read reaches the store while the lease is held; it must wait for the
-    // lease before answering, not return the snapshot it read first.
-    for _ in 0..1_000 {
-        if reading.is_finished() {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    assert!(
-        !reading.is_finished(),
-        "a status read must wait for the account lease before answering"
-    );
-    // The logout lands while the read waits for the account lease.
+    // A status read is lock-free: it answers the current record even while
+    // this process holds the account claim.
     std::fs::write(home.join("auth.json"), signed_out_record()).unwrap();
-    drop(held);
+    files
+        .release(ReleaseRequest { claim_id: held })
+        .await
+        .unwrap();
     let status = reading.await.unwrap().unwrap();
     assert!(
         status.account.is_none(),
@@ -1984,13 +1970,20 @@ async fn corrupt_records_reset_once_with_a_backup_and_unknown_schema_is_kept() {
 /// Holds the account lease from outside the server, as another process's
 /// account writer does. The root keeps its FileStorage alive while the lease
 /// is held.
-async fn hold_account_lease(home: &Path) -> (Ctx, FileLease) {
+async fn hold_account_lease(home: &Path) -> (Ctx, uuid::Uuid) {
     let root = Ctx::root().unwrap();
     let view = root.plugin(FileStoragePlugin::new(vec![home.to_path_buf()]));
     active(&view).await;
     let files = root.get::<FileStorage>().unwrap();
-    let path = files.path(0, "auth.json").unwrap();
-    let held = files.lock(&path, &cancel()).await.unwrap();
+    let path = PathBuf::from(files.root_path(RootRef { root: 0 }).await.unwrap().path)
+        .join("auth.json")
+        .to_string_lossy()
+        .into_owned();
+    let held = files
+        .claim(&root, ClaimRequest { path })
+        .await
+        .unwrap()
+        .claim_id;
     (root, held)
 }
 
@@ -2024,11 +2017,16 @@ async fn an_empty_home_starts_signed_out_without_creating_the_account_file() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_startup_observation_does_not_overwrite_a_shared_account_file() {
     let home = home();
-    let (_holding, held) = hold_account_lease(&home).await;
+    let (holding, held) = hold_account_lease(&home).await;
     let Process { root, .. } = process(&home).await;
     let shared = serde_json::to_vec(&json!({"otherProvider":{"secret":"kept"}})).unwrap();
     std::fs::write(home.join("auth.json"), &shared).unwrap();
-    drop(held);
+    holding
+        .get::<FileStorage>()
+        .unwrap()
+        .release(ReleaseRequest { claim_id: held })
+        .await
+        .unwrap();
     let mut account = root
         .get::<dyn ManagedProvider>()
         .unwrap()
@@ -2079,7 +2077,7 @@ async fn an_account_observation_does_not_create_the_account_file() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_legacy_account_record_is_not_rewritten_in_the_background() {
     let home = home();
-    let (_holding, held) = hold_account_lease(&home).await;
+    let (holding, held) = hold_account_lease(&home).await;
     let Process { root, .. } = process(&home).await;
     let legacy = serde_json::to_vec(&json!({
         "nextApiOauth": {
@@ -2097,7 +2095,12 @@ async fn a_legacy_account_record_is_not_rewritten_in_the_background() {
     }))
     .unwrap();
     std::fs::write(home.join("auth.json"), &legacy).unwrap();
-    drop(held);
+    holding
+        .get::<FileStorage>()
+        .unwrap()
+        .release(ReleaseRequest { claim_id: held })
+        .await
+        .unwrap();
     let mut account = root
         .get::<dyn ManagedProvider>()
         .unwrap()
@@ -2200,7 +2203,7 @@ async fn an_observation_of_a_changed_account_reads_it_under_the_lease() {
     let Process { root, providers } = process(&home).await;
     login(&providers, &fixture.base).await;
     await_usable(&providers, true).await;
-    let (_holding, held) = hold_account_lease(&home).await;
+    let (holding, held) = hold_account_lease(&home).await;
     std::fs::write(home.join("auth.json"), signed_out_record()).unwrap();
     let reading = tokio::spawn({
         let provider = root.get::<dyn ManagedProvider>().unwrap();
@@ -2216,7 +2219,12 @@ async fn an_observation_of_a_changed_account_reads_it_under_the_lease() {
         !reading.is_finished(),
         "an observation of a changed record must read it under the account lease"
     );
-    drop(held);
+    holding
+        .get::<FileStorage>()
+        .unwrap()
+        .release(ReleaseRequest { claim_id: held })
+        .await
+        .unwrap();
     reading.await.unwrap().unwrap();
     await_usable(&providers, false).await;
     root.shutdown().await.unwrap();
@@ -2239,12 +2247,17 @@ async fn a_record_with_a_client_secret_is_observed_without_the_lease() {
     })
     .await
     .expect("the startup observation did not publish the signed-in record");
-    let (_holding, held) = hold_account_lease(&home).await;
+    let (holding, held) = hold_account_lease(&home).await;
     tokio::time::timeout(HANG, provider.observe_account(PROVIDER))
         .await
         .expect("an unchanged observation of a record with a client secret took the account lease")
         .unwrap();
-    drop(held);
+    holding
+        .get::<FileStorage>()
+        .unwrap()
+        .release(ReleaseRequest { claim_id: held })
+        .await
+        .unwrap();
     root.shutdown().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }
@@ -2264,7 +2277,7 @@ async fn an_empty_home_observes_signed_out_without_the_account_lease() {
     })
     .await
     .expect("the store never published its initialized observation");
-    let (_holding, held) = hold_account_lease(&home).await;
+    let (holding, held) = hold_account_lease(&home).await;
     tokio::time::timeout(HANG, provider.observe_account(PROVIDER))
         .await
         .expect("an empty home took the account lease to observe its signed-out state")
@@ -2273,7 +2286,12 @@ async fn an_empty_home_observes_signed_out_without_the_account_lease() {
         !home.join("auth.json").exists(),
         "the observation created the account file"
     );
-    drop(held);
+    holding
+        .get::<FileStorage>()
+        .unwrap()
+        .release(ReleaseRequest { claim_id: held })
+        .await
+        .unwrap();
     root.shutdown().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }
@@ -2290,11 +2308,16 @@ async fn a_timed_out_observation_leaves_no_lease_retry() {
     let provider = root.get::<dyn ManagedProvider>().unwrap();
     let mut account = provider.subscribe_account();
     account.borrow_and_update();
-    let (_holding, held) = hold_account_lease(&home).await;
+    let (holding, held) = hold_account_lease(&home).await;
     std::fs::write(home.join("auth.json"), signed_out_record()).unwrap();
     // The observation stays blocked on the held lease until this wait ends.
     assert!(providers.refresh_usable(&cancel()).await);
-    drop(held);
+    holding
+        .get::<FileStorage>()
+        .unwrap()
+        .release(ReleaseRequest { claim_id: held })
+        .await
+        .unwrap();
     let published = tokio::time::timeout(QUIET, account.changed()).await;
     assert!(
         published.is_err(),
@@ -2316,12 +2339,17 @@ async fn a_dropped_observation_ends_its_lease_wait() {
     let provider = root.get::<dyn ManagedProvider>().unwrap();
     let mut account = provider.subscribe_account();
     account.borrow_and_update();
-    let (_holding, held) = hold_account_lease(&home).await;
+    let (holding, held) = hold_account_lease(&home).await;
     std::fs::write(home.join("auth.json"), signed_out_record()).unwrap();
     let observation = provider.observe_account(PROVIDER);
     tokio::task::yield_now().await;
     drop(observation);
-    drop(held);
+    holding
+        .get::<FileStorage>()
+        .unwrap()
+        .release(ReleaseRequest { claim_id: held })
+        .await
+        .unwrap();
     let published = tokio::time::timeout(QUIET, account.changed()).await;
     assert!(
         published.is_err(),
@@ -2428,8 +2456,15 @@ async fn a_fresh_grant_is_read_without_the_account_lease() {
     let second = process(&home).await;
     let account = login(&first.providers, &fixture.base).await;
     let files = second.root.get::<FileStorage>().unwrap();
-    let path = files.path(0, "auth.json").unwrap();
-    let held = files.lock(&path, &cancel()).await.unwrap();
+    let path = PathBuf::from(files.root_path(RootRef { root: 0 }).await.unwrap().path)
+        .join("auth.json")
+        .to_string_lossy()
+        .into_owned();
+    let held = files
+        .claim(&second.root, ClaimRequest { path })
+        .await
+        .unwrap()
+        .claim_id;
     let marker = home.join("auth.json.lock");
     let holder = std::fs::read(&marker).unwrap();
     assert!(!holder.is_empty());
@@ -2445,7 +2480,10 @@ async fn a_fresh_grant_is_read_without_the_account_lease() {
         assert_eq!(lease.account, account);
     }
     assert_eq!(std::fs::read(&marker).unwrap(), holder);
-    drop(held);
+    files
+        .release(ReleaseRequest { claim_id: held })
+        .await
+        .unwrap();
     assert!(!marker.exists());
 
     first.providers.logout(PROVIDER, &cancel()).await.unwrap();

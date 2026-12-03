@@ -106,6 +106,7 @@ impl DynPlugin for GrokOAuthPlugin {
             let methods = ctx.require_at(&self.methods)?;
             let service = Service::new(
                 files,
+                ctx.clone(),
                 self.root,
                 "xaiGrokBuild",
                 self.config.clone(),

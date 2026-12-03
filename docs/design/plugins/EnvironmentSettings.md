@@ -161,7 +161,7 @@ A read failure is not a value. The design does not append `unknown` or a fabrica
 | `Timeline` | Append the snapshot |
 | Process bus (`SettingsChanged`) | Wake on a committed write |
 
-The execution source's process `executionSettingsHost` is a data face with asynchronous `read({})`; `timeline`, `branchLifecycle` and `dispatcher` are data faces. This Rust projection is not a leaf-ready foreign part.
+The execution source's process `executionSettings` is a data face with asynchronous `read({})`; `timeline`, `branchLifecycle` and `dispatcher` are data faces. This Rust projection is not a leaf-ready foreign part.
 
 The App Server profile requires `SettingsSnapshotBranch` (`AgentBuilder::require_part`) where it installs `ExecutionSettingsPlugin`, so a branch opening never seals before the part registered its opening receipt.
 

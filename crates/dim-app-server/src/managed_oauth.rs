@@ -1,13 +1,16 @@
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use dim_agent_capabilities::file_storage::{FileLease, FilePath, FileStorage, FileStorageError};
+use dim_agent_capabilities::file_storage::{
+    Bytes, ClaimRequest, FileError, FileStorage, ReadRequest, ReleaseRequest, RootRef,
+    UpdateRequest,
+};
 use reqwest::{Client, StatusCode};
+use rutis::Ctx;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::Future,
-    io,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -16,16 +19,16 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use url::Url;
 use uuid::Uuid;
 
-const AUTH_FILE: &str = "auth.json";
 const FRESH_MS: u64 = 30_000;
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const MAX_ATTEMPTS: usize = 32;
+const AUTH_FILE: &str = "auth.json";
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum OAuthError {
     #[error(transparent)]
-    Storage(#[from] FileStorageError),
+    Storage(#[from] FileError),
     #[error("invalid OAuth store: {0}")]
     InvalidStore(&'static str),
     #[error("OAuth account schema is unsupported")]
@@ -228,7 +231,8 @@ enum AttemptKind {
 
 pub struct Service {
     files: Arc<FileStorage>,
-    path: FilePath,
+    ctx: Ctx,
+    root: usize,
     key: &'static str,
     state_key: &'static str,
     config: Config,
@@ -237,6 +241,7 @@ pub struct Service {
     fail_client_build: std::sync::atomic::AtomicBool,
     stopping: CancellationToken,
     attempts: Mutex<HashMap<Uuid, Attempt>>,
+    claims: std::sync::Mutex<HashSet<Uuid>>,
     tasks: TaskTracker,
     admission: std::sync::Mutex<()>,
 }
@@ -270,6 +275,10 @@ impl Service {
             }
         }
         self.tasks.wait().await;
+        let claims: Vec<_> = self.claims.lock().unwrap().drain().collect();
+        for claim_id in claims {
+            let _ = self.files.release(ReleaseRequest { claim_id }).await;
+        }
     }
     pub(crate) async fn status(self: &Arc<Self>, c: &CancellationToken) -> Result<AuthStatus> {
         self.owned(c, |s, c| async move { s.status_inner(&c).await })
@@ -318,10 +327,15 @@ impl Service {
     }
     pub(crate) async fn recover(self: &Arc<Self>, c: &CancellationToken) -> Result<()> {
         self.owned(c, |s, c| async move {
-            let mut lease = s.lease(&c).await?;
-            let record = s.read(&mut lease, &c).await?;
-            s.refresh(&mut lease, record, true, &c).await?;
-            Ok(())
+            let claim = s.claim(&c).await?;
+            let result = async {
+                let record = s.read(&c).await?;
+                s.refresh(claim, record, true, &c).await?;
+                Ok(())
+            }
+            .await;
+            s.release(claim).await;
+            result
         })
         .await
     }
@@ -351,6 +365,7 @@ impl Service {
 impl Service {
     pub fn new(
         files: Arc<FileStorage>,
+        ctx: Ctx,
         root: usize,
         key: &'static str,
         config: Config,
@@ -363,8 +378,9 @@ impl Service {
             _ => return Err(OAuthError::Config("credential authority")),
         };
         Ok(Arc::new(Self {
-            path: files.path(root, AUTH_FILE)?,
             files,
+            ctx,
+            root,
             key,
             state_key,
             config,
@@ -373,6 +389,7 @@ impl Service {
             fail_client_build: std::sync::atomic::AtomicBool::new(false),
             stopping: CancellationToken::new(),
             attempts: Mutex::new(HashMap::new()),
+            claims: std::sync::Mutex::new(HashSet::new()),
             tasks: TaskTracker::new(),
             admission: std::sync::Mutex::new(()),
         }))
@@ -412,38 +429,57 @@ impl Service {
             .unwrap_or_default()
             .as_millis() as u64
     }
-    async fn lease(&self, cancel: &CancellationToken) -> Result<FileLease> {
-        loop {
-            if cancel.is_cancelled() || self.stopping.is_cancelled() {
-                return Err(OAuthError::Closed);
-            }
-            match self.files.lock(&self.path, cancel).await {
-                Ok(x) => return Ok(x),
-                Err(FileStorageError::Locked) => tokio::select! {
-                    _ = self.stopping.cancelled() => return Err(OAuthError::Closed),
-                    _ = cancel.cancelled() => return Err(OAuthError::Closed),
-                    _ = tokio::time::sleep(Duration::from_millis(25)) => {}
-                },
-                Err(e) => return Err(e.into()),
-            }
-        }
+    async fn path(&self) -> Result<String> {
+        let base = self
+            .files
+            .root_path(RootRef { root: self.root })
+            .await
+            .map_err(OAuthError::Storage)?
+            .path;
+        Ok(std::path::PathBuf::from(base)
+            .join(AUTH_FILE)
+            .to_string_lossy()
+            .into_owned())
     }
-    async fn read(&self, lease: &mut FileLease, cancel: &CancellationToken) -> Result<Record> {
-        let document = match lease.read(cancel).await {
-            Ok(bytes) => Self::document(&bytes),
-            Err(FileStorageError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(Map::new()),
-            Err(e) => Err(e.into()),
-        }?;
-        self.parse_record(document)
+
+    /// Holds the account marker for this row; every write of the record runs
+    /// under it.
+    async fn claim(&self, cancel: &CancellationToken) -> Result<Uuid> {
+        let path = self.path().await?;
+        let claimed = tokio::select! {
+            _ = cancel.cancelled() => return Err(OAuthError::Closed),
+            claimed = self.files.claim(&self.ctx, ClaimRequest { path }) => claimed,
+        };
+        let claim_id = claimed?.claim_id;
+        self.claims.lock().unwrap().insert(claim_id);
+        Ok(claim_id)
     }
-    /// Reads the current record without the account lease: writes are atomic
-    /// replaces, so a fresh record never needs the marker or its fsync.
-    async fn read_current(&self, cancel: &CancellationToken) -> Result<Record> {
-        let document = match self.files.read(&self.path, cancel).await {
-            Ok(bytes) => Self::document(&bytes),
-            Err(FileStorageError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(Map::new()),
-            Err(e) => Err(e.into()),
-        }?;
+
+    async fn release(&self, claim_id: Uuid) {
+        self.claims.lock().unwrap().remove(&claim_id);
+        let _ = self.files.release(ReleaseRequest { claim_id }).await;
+    }
+
+    /// Reads the current record; writes are atomic, so a fresh record needs
+    /// no marker.
+    async fn read(&self, cancel: &CancellationToken) -> Result<Record> {
+        let path = self.path().await?;
+        let _ = cancel;
+        let document = match self
+            .files
+            .read(ReadRequest {
+                path,
+                offset: None,
+                length: None,
+            })
+            .await
+        {
+            Ok(reply) => match reply.data {
+                None => Map::new(),
+                Some(data) => Self::document(&data.decode()?)?,
+            },
+            Err(error) => Err(OAuthError::Storage(error))?,
+        };
         self.parse_record(document)
     }
     fn document(bytes: &[u8]) -> Result<Map<String, Value>> {
@@ -451,19 +487,6 @@ impl Service {
             .ok()
             .and_then(|x| x.as_object().cloned())
             .ok_or(OAuthError::InvalidStore("root must be an object"))
-    }
-    async fn write(lease: &mut FileLease, doc: Map<String, Value>) -> Result<()> {
-        let mut bytes = serde_json::to_vec_pretty(&Value::Object(doc))
-            .map_err(|_| OAuthError::InvalidStore("cannot encode"))?;
-        bytes.push(b'\n');
-        #[cfg(unix)]
-        let permissions = Some(std::os::unix::fs::PermissionsExt::from_mode(0o600));
-        #[cfg(not(unix))]
-        let permissions = None;
-        lease
-            .replace(bytes, permissions, &CancellationToken::new())
-            .await?;
-        Ok(())
     }
     fn parse_record(&self, doc: Map<String, Value>) -> Result<Record> {
         if let Some(raw) = doc.get(self.state_key)
@@ -549,11 +572,12 @@ impl Service {
     }
     async fn persist(
         &self,
-        lease: &mut FileLease,
+        claim_id: Uuid,
         record: Record,
         tokens: Option<&Tokens>,
         new_account: bool,
     ) -> Result<AccountState> {
+        let expected = record.document.clone();
         let mut doc = record.document;
         let mut state = record.state.unwrap_or(AccountState {
             schema_version: 1,
@@ -585,12 +609,58 @@ impl Service {
             self.state_key.into(),
             serde_json::to_value(&state).map_err(|_| OAuthError::InvalidStore("account state"))?,
         );
-        Self::write(lease, doc).await?;
-        Ok(state)
+        let path = self.path().await?;
+        let mut bytes = serde_json::to_vec_pretty(&Value::Object(doc))
+            .map_err(|_| OAuthError::InvalidStore("cannot encode"))?;
+        bytes.push(b'\n');
+        let bytes = Arc::new(std::sync::Mutex::new(Some(bytes)));
+        match self
+            .files
+            .update(
+                UpdateRequest {
+                    path,
+                    claim_id: Some(claim_id),
+                },
+                move |current| {
+                    let bytes = bytes.clone();
+                    let expected = expected.clone();
+                    Box::pin(async move {
+                        let current = match current {
+                            None => Map::new(),
+                            Some(data) => {
+                                let bytes = data.decode().map_err(|error| {
+                                    FileError::rejected("invalid", error.to_string())
+                                })?;
+                                serde_json::from_slice::<Value>(&bytes)
+                                    .ok()
+                                    .and_then(|value| value.as_object().cloned())
+                                    .ok_or_else(|| {
+                                        FileError::rejected("invalid", "invalid store")
+                                    })?
+                            }
+                        };
+                        if current != expected {
+                            return Err(FileError::rejected(
+                                "conflict",
+                                "the account record changed while signing in",
+                            ));
+                        }
+                        Ok(bytes.lock().unwrap().take().map(Bytes::new))
+                    })
+                },
+            )
+            .await
+        {
+            Ok(_) | Err(FileError::Unsynced { .. }) => Ok(state),
+            Err(FileError::Rejected { reason, message }) => {
+                tracing::warn!(target: "managed.oauth", %reason, %message, "credential write rejected");
+                Err(OAuthError::AccountChanged)
+            }
+            Err(error) => Err(OAuthError::Storage(error)),
+        }
     }
     async fn status_inner(&self, cancel: &CancellationToken) -> Result<AuthStatus> {
-        let mut lease = self.lease(cancel).await?;
-        let record = self.read(&mut lease, cancel).await?;
+        let record = self.read(cancel).await?;
         let recovery_required =
             record.revision().is_err() || (record.state.is_none() && record.tokens.is_some());
         let t = record.tokens;
@@ -619,9 +689,7 @@ impl Service {
         let state = random();
         let id = Uuid::new_v4();
         let expires_at = Self::now() + 300_000;
-        let mut lease = self.lease(cancel).await?;
-        let revision = self.read(&mut lease, cancel).await?.revision()?;
-        drop(lease);
+        let revision = self.read(cancel).await?.revision()?;
         let mut url = authorization;
         url.query_pairs_mut()
             .append_pair("response_type", "code")
@@ -767,9 +835,7 @@ impl Service {
             .device
             .clone()
             .ok_or(OAuthError::Config("device flow unavailable"))?;
-        let mut lease = self.lease(cancel).await?;
-        let revision = self.read(&mut lease, cancel).await?.revision()?;
-        drop(lease);
+        let revision = self.read(cancel).await?.revision()?;
         let started = Self::now();
         let id = Uuid::new_v4();
         let attempt_cancel = CancellationToken::new();
@@ -972,27 +1038,31 @@ impl Service {
             let attempt = attempts.get(&id).ok_or(OAuthError::AttemptNotFound)?;
             (attempt.cancel.clone(), attempt.expires_at)
         };
-        let mut lease = self
-            .cancellable(self.lease(cancel), cancel, &attempt_cancel, expires)
+        let claim = self
+            .cancellable(self.claim(cancel), cancel, &attempt_cancel, expires)
             .await?;
-        let record = self.read(&mut lease, cancel).await?;
-        if record.revision()? != revision {
-            return Err(OAuthError::AccountChanged);
+        let result = async {
+            let record = self.read(cancel).await?;
+            if record.revision()? != revision {
+                return Err(OAuthError::AccountChanged);
+            }
+            let mut attempts = self.attempts.lock().await;
+            let attempt = attempts.get_mut(&id).ok_or(OAuthError::AttemptNotFound)?;
+            if attempt.status != AttemptStatus::Pending
+                || attempt.cancel.is_cancelled()
+                || Self::now() >= attempt.expires_at
+                || self.stopping.is_cancelled()
+                || cancel.is_cancelled()
+            {
+                return Err(OAuthError::AttemptClosed);
+            }
+            self.persist(claim, record, Some(&tokens), true).await?;
+            attempt.status = AttemptStatus::Completed;
+            Ok(())
         }
-        let mut attempts = self.attempts.lock().await;
-        let attempt = attempts.get_mut(&id).ok_or(OAuthError::AttemptNotFound)?;
-        if attempt.status != AttemptStatus::Pending
-            || attempt.cancel.is_cancelled()
-            || Self::now() >= attempt.expires_at
-            || self.stopping.is_cancelled()
-            || cancel.is_cancelled()
-        {
-            return Err(OAuthError::AttemptClosed);
-        }
-        self.persist(&mut lease, record, Some(&tokens), true)
-            .await?;
-        attempt.status = AttemptStatus::Completed;
-        Ok(())
+        .await;
+        self.release(claim).await;
+        result
     }
     async fn credential_inner(
         &self,
@@ -1002,17 +1072,22 @@ impl Service {
         // A fresh record is read without the account lease, so another
         // provider's refresh does not block it. Anything else re-reads under
         // the lease, where the decision and any rotation are serialized.
-        if let Ok(record) = self.read_current(cancel).await
+        if let Ok(record) = self.read(cancel).await
             && let Some(lease) = self.reusable(&record, rejected)?
         {
             return Ok(lease);
         }
-        let mut lease = self.lease(cancel).await?;
-        let record = self.read(&mut lease, cancel).await?;
-        if let Some(lease) = self.reusable(&record, rejected)? {
-            return Ok(lease);
+        let claim = self.claim(cancel).await?;
+        let result = async {
+            let record = self.read(cancel).await?;
+            if let Some(lease) = self.reusable(&record, rejected)? {
+                return Ok(lease);
+            }
+            self.refresh(claim, record, false, cancel).await
         }
-        self.refresh(&mut lease, record, false, cancel).await
+        .await;
+        self.release(claim).await;
+        result
     }
     /// The record's lease when it needs no token request, after checking that
     /// it still belongs to the rejected account.
@@ -1041,7 +1116,7 @@ impl Service {
     }
     async fn refresh(
         &self,
-        lease: &mut FileLease,
+        claim_id: Uuid,
         mut record: Record,
         new_account: bool,
         cancel: &CancellationToken,
@@ -1073,18 +1148,18 @@ impl Service {
         if !status.is_success() {
             let error = classify(status, &value);
             if matches!(error, OAuthError::Rejected) {
-                self.persist(lease, record, None, true).await?;
+                self.persist(claim_id, record, None, true).await?;
             }
             return Err(error);
         }
         let account_id = tokens.account_id.clone();
         let tokens = self.tokens_from_value(value, Some(tokens))?;
         if !new_account && tokens.account_id != account_id {
-            self.persist(lease, record, Some(&tokens), true).await?;
+            self.persist(claim_id, record, Some(&tokens), true).await?;
             return Err(OAuthError::AccountChanged);
         }
         let state = self
-            .persist(lease, record, Some(&tokens), new_account)
+            .persist(claim_id, record, Some(&tokens), new_account)
             .await?;
         if self.stopping.is_cancelled() || cancel.is_cancelled() {
             return Err(OAuthError::Closed);
@@ -1096,27 +1171,38 @@ impl Service {
         rejected: &CredentialLease,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        let mut lease = self.lease(cancel).await?;
-        let record = self.read(&mut lease, cancel).await?;
-        record.revision()?;
-        if let (Some(tokens), Some(state)) = (&record.tokens, &record.state)
-            && rejected.authority == self.key
-            && rejected.generation == state.generation
-            && rejected.revision == state.credential_revision
-            && rejected.access == tokens.access
-        {
-            self.persist(&mut lease, record, None, true).await?;
+        let claim = self.claim(cancel).await?;
+        let result = async {
+            let record = self.read(cancel).await?;
+            record.revision()?;
+            if let (Some(tokens), Some(state)) = (&record.tokens, &record.state)
+                && rejected.authority == self.key
+                && rejected.generation == state.generation
+                && rejected.revision == state.credential_revision
+                && rejected.access == tokens.access
+            {
+                self.persist(claim, record, None, true).await?;
+            }
+            Ok(())
         }
-        Ok(())
+        .await;
+        self.release(claim).await;
+        result
     }
     async fn logout_inner(&self, cancel: &CancellationToken) -> Result<()> {
-        let mut lease = self.lease(cancel).await?;
-        let record = self.read(&mut lease, cancel).await?;
+        let claim = self.claim(cancel).await?;
         let mut attempts = self.attempts.lock().await;
-        if self.stopping.is_cancelled() || cancel.is_cancelled() {
-            return Err(OAuthError::Closed);
+        let result = async {
+            let record = self.read(cancel).await?;
+            if self.stopping.is_cancelled() || cancel.is_cancelled() {
+                return Err(OAuthError::Closed);
+            }
+            self.persist(claim, record, None, true).await?;
+            Ok(())
         }
-        self.persist(&mut lease, record, None, true).await?;
+        .await;
+        self.release(claim).await;
+        result?;
         for a in attempts.values_mut() {
             a.cancel.cancel();
             if a.status == AttemptStatus::Pending {

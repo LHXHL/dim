@@ -15,7 +15,7 @@ use dim_agent_types::{
 };
 use dim_app_server::{
     settings::{Settings, SettingsScope, SourceDeclaration},
-    storage::{MetadataError, SessionMetadataService, Title, TitleSource},
+    storage::{MetadataError, SessionStore, Title, TitleSource},
 };
 use regex::Regex;
 use rutis::Ctx;
@@ -32,7 +32,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 const SOURCE: &str = "session-title";
 
-/// Installs SessionTitle in a host profile that provides Settings and SessionMetadataService.
+/// Installs SessionTitle in a host profile that provides Settings and the store.
 pub fn install(builder: &mut AgentBuilder) {
     builder.plugin(|names| Ok(Box::new(SessionTitlePlugin::new(names)?)));
 }
@@ -102,7 +102,9 @@ impl DynPlugin for SessionTitlePlugin {
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
-            ctx.require_at(&self.settings)?.register(
+            let settings = ctx.require_at(&self.settings)?;
+            dim_app_server::settings::register_declared(
+                &settings,
                 ctx,
                 SourceDeclaration {
                     source: SOURCE.into(),
@@ -139,7 +141,7 @@ impl DynPlugin for SessionTitlePlugin {
 struct SessionTitle {
     settings: Key<Settings>,
     tree: Key<TimelineTree>,
-    store: Key<SessionMetadataService>,
+    store: Key<SessionStore>,
     auxiliary: Key<AuxiliaryModel>,
     identity: Key<SessionScope>,
     config: Key<SessionScope>,
@@ -294,7 +296,7 @@ struct Owner {
     id: String,
     settings: Arc<Settings>,
     tree: Arc<TimelineTree>,
-    store: Arc<SessionMetadataService>,
+    store: Arc<SessionStore>,
     auxiliary: Arc<AuxiliaryModel>,
     state: Mutex<State>,
     stop: CancellationToken,
@@ -305,11 +307,14 @@ impl Owner {
         !self.stop.is_cancelled() && self.state.lock().unwrap().epoch == epoch
     }
     async fn document(&self) -> Result<Document, ()> {
-        let snapshot = self
-            .settings
-            .read(SOURCE, SettingsScope::User, &self.stop)
-            .await
-            .map_err(|_| ())?;
+        let snapshot = dim_app_server::settings::read_declared(
+            &self.settings,
+            SOURCE,
+            SettingsScope::User,
+            &self.stop,
+        )
+        .await
+        .map_err(|_| ())?;
         serde_json::from_value(snapshot.document).map_err(|_| ())
     }
     /// Writes the title the Session's creation requested (#1421): only while
@@ -317,7 +322,7 @@ impl Owner {
     /// `maxLength`, as the first manual title. A `Conflict` means another
     /// writer titled the Session first, and that title wins.
     async fn initial(&self, requested: String) {
-        let stored = self.store.read(&self.id).await;
+        let stored = self.store.title(&self.id).await;
         let Ok(stored) = stored else {
             tracing::info!(target: "session_title", outcome = "initial_failed", "the title record is unreadable");
             return;
@@ -353,7 +358,7 @@ impl Owner {
             if !self.current(epoch) || document.as_ref().is_ok_and(|d| !d.enabled) {
                 return Ok("skipped");
             }
-            let stored = self.store.read(&self.id).await;
+            let stored = self.store.title(&self.id).await;
             if !self.current(epoch) || stored.as_ref().is_ok_and(|m| m.title.is_some()) {
                 return Ok("skipped");
             }
@@ -727,7 +732,7 @@ impl Owner {
             return Err(RpcError::invalid("Invalid title length"));
         }
         for _ in 0..=3 {
-            let stored = self.store.read(&self.id).await;
+            let stored = self.store.title(&self.id).await;
             if self.stop.is_cancelled() || cancel.is_cancelled() {
                 return Err(reloading());
             }

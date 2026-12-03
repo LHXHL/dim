@@ -145,7 +145,7 @@ pub struct SkillsPlugin {
     factory: Option<Key<super::SkillsConfig>>,
     /// The host's user override of the instructions, when the host provides
     /// one.
-    settings: Option<Key<super::SkillsInstructionsSettingsHost>>,
+    settings: Option<Key<dyn super::SkillsInstructionsSettings>>,
 }
 impl SkillsPlugin {
     pub fn new(names: &Names<'_>) -> Result<Self, Error> {
@@ -164,8 +164,8 @@ impl SkillsPlugin {
                 .then(|| names.key::<super::SkillsConfig>())
                 .transpose()?,
             settings: names
-                .registered::<super::SkillsInstructionsSettingsHost>()
-                .then(|| names.key::<super::SkillsInstructionsSettingsHost>())
+                .registered::<dyn super::SkillsInstructionsSettings>()
+                .then(|| names.key::<dyn super::SkillsInstructionsSettings>())
                 .transpose()?,
         })
     }
@@ -244,7 +244,7 @@ impl DynPlugin for SkillsPlugin {
             // The factory configuration's text replaces the built-in
             // instructions ([`super::SkillsConfig`]); the host's user
             // override fills in when the factory sets none
-            // ([`super::SkillsInstructionsSettingsHost`]).
+            // (`super::SkillsInstructionsSettings` port).
             let factory = match &self.factory {
                 Some(key) => ctx.require_at(key)?.instructions.clone(),
                 None => None,
@@ -258,7 +258,6 @@ impl DynPlugin for SkillsPlugin {
                     };
                     match settings {
                         Some(settings) => match settings
-                            .0
                             .instructions(ctx.cancellation_token().child_token())
                             .await
                         {

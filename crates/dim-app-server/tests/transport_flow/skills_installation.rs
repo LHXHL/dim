@@ -481,7 +481,10 @@ async fn node_skill_lists_share_the_session_view_with_native_calls() {
         assert_ok(&created);
         let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
         let session = server.agent().unwrap().get_session(&id).unwrap();
-        let native = session.service::<SkillsBranch>("main").unwrap();
+        let native = session
+            .line("main")
+            .and_then(|owner| owner.service::<SkillsBranch>())
+            .unwrap();
         let reply = when_served(
             &mut client,
             "session.skillface.main.list",

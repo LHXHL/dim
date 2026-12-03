@@ -2,7 +2,7 @@
 //! the `plugin` tool. A command goes to PluginManager's methods, or to
 //! Settings for `config`; Permission decides each call like any tool call.
 use super::{Manager, PluginError};
-use crate::settings::{SettingsScope, holds_write_only, without_write_only};
+use crate::settings::SettingsScope;
 use dim_agent_capabilities::{
     host::{HostFuture, ToolExecutionContext},
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry, definition},
@@ -262,24 +262,19 @@ impl Plugin {
         let Some((key, value)) = set else {
             let mut shown = Vec::new();
             for source in &sources {
+                let name = &source.id.source;
                 shown.push(
-                    match settings
-                        .read(&source.source, SettingsScope::User, cancel)
+                    match crate::settings::agent_read(&settings, name, SettingsScope::User, cancel)
                         .await
                     {
-                        Ok(snapshot) => {
-                            let (document, set) =
-                                without_write_only(&source.schema, snapshot.document);
-                            json!({
-                                "source": source.source,
-                                "revision": snapshot.revision,
-                                "document": document,
-                                "writeOnlySet": set,
-                                "schema": source.schema,
-                                "userOnly": source.user_only,
-                            })
-                        }
-                        Err(error) => json!({"source": source.source, "error": error.to_string()}),
+                        Ok(view) => json!({
+                            "source": name,
+                            "document": view.document,
+                            "writeOnly": view.write_only,
+                            "schema": source.schema,
+                            "userOnly": source.user_only,
+                        }),
+                        Err(error) => json!({"source": name, "error": error.to_string()}),
                     },
                 );
             }
@@ -292,47 +287,32 @@ impl Plugin {
                 .and_then(|(source, member)| {
                     sources
                         .iter()
-                        .find(|declared| declared.source == source)
+                        .find(|declared| declared.id.source == source)
                         .map(|declared| (declared, member))
                 })
                 .ok_or_else(|| {
-                    let names: Vec<_> = sources.iter().map(|s| s.source.as_str()).collect();
+                    let names: Vec<_> = sources.iter().map(|s| s.id.source.as_str()).collect();
                     format!(
                         "plugin {name:?} has several sources ({}); write the key as <source>.<key>",
                         names.join(", ")
                     )
                 })?,
         };
-        if source.schema["properties"]
-            .get(member)
-            .is_some_and(holds_write_only)
-        {
-            return Err(format!(
-                "settings member {member} holds a write-only value; only the user sets it"
-            ));
-        }
-        let current = settings
-            .read(&source.source, SettingsScope::User, cancel)
-            .await
-            .map_err(|error| error.to_string())?;
-        let mut document = current.document;
-        document[member] = value;
-        let updated = settings
-            .update(
-                &source.source,
-                SettingsScope::User,
-                &current.revision,
-                document,
-                cancel,
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-        let (document, set) = without_write_only(&source.schema, updated.document);
+        let source_name = source.id.source.clone();
+        let view = crate::settings::agent_set(
+            &settings,
+            &source_name,
+            SettingsScope::User,
+            format!("/{member}"),
+            value,
+            cancel,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
         Ok(json!({
-            "source": source.source,
-            "revision": updated.revision,
-            "document": document,
-            "writeOnlySet": set,
+            "source": source_name,
+            "document": view.document,
+            "writeOnly": view.write_only,
         }))
     }
 }

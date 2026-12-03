@@ -9,7 +9,7 @@ pub use dim_agent_capabilities::timeline_tree::{SessionTreeExt, TimelineTree, Tr
 use dim_agent_capabilities::{
     defaults,
     environment_clients::{SessionClientsHost, SessionPresences},
-    execution_settings::{ExecutionSettings, ExecutionSettingsHost},
+    execution_settings::{ExecutionSettingsRead, Switches, fixed},
     history::HistoryRenderer,
     host::*,
     host_platform::{
@@ -17,7 +17,7 @@ use dim_agent_capabilities::{
         ShellStatus,
     },
     model_provider::ModelProviderPlugin,
-    permission::{CommandRules, NoCommandRules},
+    permission::{NoCommandRules, ReadCommandRules},
     prompt_sources,
     skill_settings::{SkillSettings, SkillSettingsHost},
     skills::{self, MemorySkillSettings, SkillsCatalog, SkillsCatalogPlugin},
@@ -120,7 +120,7 @@ pub fn platform(home: &Path) -> HostFacts {
     facts.arch = "x64".into();
     facts.timezone = Some("Asia/Shanghai".into());
     facts.env.clear();
-    facts.execution = Some(ExecutionSettingsHost::fixed(ExecutionSettings::default()));
+    facts.execution = Some(fixed(Switches::default()));
     facts
 }
 
@@ -316,16 +316,21 @@ impl DynPlugin for OpeningDispatchHoldPlugin {
         Box::pin(async move {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let hold = self.hold.clone();
-            dispatcher.subscribe(ctx, "OpeningDispatchHold", &["branch/start"], move |_| {
-                let hold = hold.clone();
-                Box::pin(async move {
-                    if hold.armed.swap(false, Ordering::SeqCst) {
-                        hold.entered.notify_one();
-                        hold.release.notified().await;
-                    }
-                    Ok(())
-                })
-            })?;
+            dispatcher.listen(
+                ctx,
+                "OpeningDispatchHold".to_owned(),
+                vec!["branch/start".to_owned()],
+                Arc::new(move |_| {
+                    let hold = hold.clone();
+                    Box::pin(async move {
+                        if hold.armed.swap(false, Ordering::SeqCst) {
+                            hold.entered.notify_one();
+                            hold.release.notified().await;
+                        }
+                        Ok(())
+                    })
+                }),
+            )?;
             Ok(Effect::Done)
         })
     }
@@ -338,6 +343,8 @@ pub struct LifecycleProbe {
     pub events: Mutex<Vec<(String, &'static str)>>,
     pub recorded: Notify,
     lifecycles: Mutex<std::collections::HashMap<String, Arc<SessionLifecycle>>>,
+    scopes: Mutex<std::collections::HashMap<String, Arc<SessionScope>>>,
+    rows: Mutex<std::collections::HashMap<String, rutis::Ctx>>,
     trees: Mutex<std::collections::HashMap<String, Arc<TimelineTree>>>,
     hold_close: std::sync::atomic::AtomicBool,
     pub close_held: Notify,
@@ -351,6 +358,21 @@ impl LifecycleProbe {
     /// detached work uses it.
     pub fn lifecycle(&self, session: &str) -> Arc<SessionLifecycle> {
         self.lifecycles.lock().unwrap()[session].clone()
+    }
+    /// Takes an activity hold on `session` as an owner of accepted detached
+    /// work does: the probe's row owns it until [`Self::release`] or unload.
+    pub fn hold(&self, session: &str) -> Option<u64> {
+        self.scope(session).hold(&self.row(session))
+    }
+    /// Releases a hold [`Self::hold`] took.
+    pub async fn release(&self, session: &str, hold: u64) {
+        let _ = self.scope(session).release(&self.row(session), hold).await;
+    }
+    fn scope(&self, session: &str) -> Arc<SessionScope> {
+        self.scopes.lock().unwrap()[session].clone()
+    }
+    fn row(&self, session: &str) -> rutis::Ctx {
+        self.rows.lock().unwrap()[session].clone()
     }
     /// The branch tree commands a part of `session` injects, which reach each
     /// published branch's own operations.
@@ -422,6 +444,12 @@ impl DynPlugin for LifecycleProbePlugin {
                 .lock()
                 .unwrap()
                 .insert(id.clone(), lifecycle.clone());
+            probe
+                .scopes
+                .lock()
+                .unwrap()
+                .insert(id.clone(), identity.clone());
+            probe.rows.lock().unwrap().insert(id.clone(), ctx.clone());
             probe.trees.lock().unwrap().insert(id.clone(), tree);
             probe.record(&id, "applied");
             let task = tokio::spawn(async move {
@@ -619,10 +647,10 @@ pub struct Options {
     pub require_without_install: bool,
     /// A client-presence source, provided at the root when present.
     pub clients: Option<SessionPresences>,
-    /// The `executionSettingsHost` face, provided to HostPlatform and the root
+    /// The `executionSettings` read, provided to HostPlatform and the root
     /// when present; the settings tool and snapshot parts are registered with
     /// it.
-    pub execution: Option<Arc<ExecutionSettingsHost>>,
+    pub execution: Option<Arc<dyn ExecutionSettingsRead>>,
     /// The host's user override of `dim/base`, provided at the root when
     /// present.
     pub base_prompt: Option<Arc<dyn dim_agent_capabilities::prompt_sources::BasePromptSettings>>,
@@ -703,7 +731,7 @@ pub async fn env(dirs: &Dirs, options: Options) -> Env {
     let mut facts = platform(&dirs.home);
     facts.timezone = Some(options.timezone.into());
     if let Some(execution) = options.execution.clone() {
-        facts.execution = Some((*execution).clone());
+        facts.execution = Some(execution.clone());
     }
     let host = HostPlatform::from_facts(facts).unwrap();
     let settings = options.settings.clone();
@@ -718,31 +746,21 @@ pub async fn env(dirs: &Dirs, options: Options) -> Env {
     }
     if options.missing_settings_hosts {
         dim_agent_runtime::names::register::<
-            dim_agent_capabilities::prompt_sources::BasePromptSettingsHost,
+            dyn dim_agent_capabilities::prompt_sources::BasePromptSettings,
         >(builder.catalog_mut(), None);
         dim_agent_runtime::names::register::<
-            dim_agent_capabilities::skills::SkillsInstructionsSettingsHost,
+            dyn dim_agent_capabilities::skills::SkillsInstructionsSettings,
         >(builder.catalog_mut(), None);
     }
     if let Some(base) = &options.base_prompt {
-        dim_agent_runtime::names::register::<
-            dim_agent_capabilities::prompt_sources::BasePromptSettingsHost,
-        >(builder.catalog_mut(), None);
         let host: Arc<dyn dim_agent_capabilities::prompt_sources::BasePromptSettings> =
             base.clone();
-        builder.process_value(Arc::new(
-            dim_agent_capabilities::prompt_sources::BasePromptSettingsHost(host),
-        ));
+        builder.process_value(host);
     }
     if let Some(instructions) = &options.skills_instructions {
-        dim_agent_runtime::names::register::<
-            dim_agent_capabilities::skills::SkillsInstructionsSettingsHost,
-        >(builder.catalog_mut(), None);
         let host: Arc<dyn dim_agent_capabilities::skills::SkillsInstructionsSettings> =
             instructions.clone();
-        builder.process_value(Arc::new(
-            dim_agent_capabilities::skills::SkillsInstructionsSettingsHost(host),
-        ));
+        builder.process_value(host);
     }
     builder
         .session_value(Arc::new(HistoryRenderer::default()))
@@ -750,7 +768,7 @@ pub async fn env(dirs: &Dirs, options: Options) -> Env {
         .session_value(Arc::new(ToolHost(Arc::new(GateTools(gate.clone())))))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(None)))
-        .session_data_value(Arc::new(CommandRules(Arc::new(NoCommandRules))))
+        .session_value(Arc::new(NoCommandRules) as Arc<dyn ReadCommandRules>)
         .session_value(Arc::new(CompactionStrategyHost(None)))
         .require_feature(
             Feature::new("PrepareModelHost").session("PrepareModelHost", |names| {
@@ -852,7 +870,7 @@ pub async fn env(dirs: &Dirs, options: Options) -> Env {
             root.provide_as::<SessionClientsHost>(Arc::new(SessionClientsHost::new(clients)))?;
         }
         if let Some(execution) = execution {
-            root.provide_as::<ExecutionSettingsHost>(execution)?;
+            root.provide_at::<dyn ExecutionSettingsRead>(Key::of(), execution)?;
         }
         Ok(())
     })

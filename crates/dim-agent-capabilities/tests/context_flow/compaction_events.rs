@@ -188,10 +188,15 @@ impl DynPlugin for RewriteCompaction {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let source = Arc::new(Mutex::new(Vec::<Arc<AgentEvent>>::new()));
             let observed = source.clone();
-            dispatcher.subscribe_all(ctx, "test.compaction-history", move |event| {
-                observed.lock().unwrap().push(event);
-                Box::pin(async { Ok(()) })
-            })?;
+            dispatcher.listen(
+                ctx,
+                "test.compaction-history".to_owned(),
+                vec!["*".to_owned()],
+                Arc::new(move |event| {
+                    observed.lock().unwrap().push(event);
+                    Box::pin(async { Ok(()) })
+                }),
+            )?;
             let current = self.edit.clone();
             timeline.before(
                 ctx,

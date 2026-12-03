@@ -123,7 +123,8 @@ async fn agent_get_reads_the_adopted_profile_by_branch_and_after_a_restart() {
     );
     assert_eq!(
         session
-            .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>("main")
+            .line("main")
+            .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())
             .unwrap()
             .unwrap()
             .configuration

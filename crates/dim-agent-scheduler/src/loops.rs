@@ -1,6 +1,6 @@
 //! The loop file `scheduler/loops.json`: one inner v1 JSON document inside the
 //! host's `{version, text}` envelope, kept by the same
-//! [`FileScope`](dim_app_server::plugin_files::FileScope) withLock and replace transactions as the run
+//! [`pluginFiles`](dim_app_server::plugin_files::PluginFiles) withLock transactions as the run
 //! history (design §12). A loop is a session-scoped record
 //! whose rounds are ordinary `input/message` inputs of one branch.
 //!
@@ -19,6 +19,7 @@ use crate::{
 };
 use dim_agent_capabilities::session_broadcast::{SessionNotice, notify};
 use dim_agent_types::markup::escaped;
+use dim_app_server::plugin_files::{PluginFileError, PluginFiles, WithLock, WithLockChange};
 use jiff::{SignedDuration, Timestamp};
 use rutis_bridge::session::{Error as BridgeError, HostDispatch, Reply, Value as BridgeValue};
 use serde::{Deserialize, Serialize};
@@ -296,33 +297,96 @@ fn encode(loops: Vec<Loop>) -> String {
 
 /// Reads the records. A file that is not valid v1 is an error, not an empty
 /// list.
-pub async fn read(
-    files: &dim_app_server::plugin_files::FileScope,
-) -> Result<Vec<Loop>, SchedulerError> {
-    files
-        .with_lock(LOOPS_FILE, |current| (None, decode(current)))
-        .await?
+pub async fn read(files: &PluginFiles) -> Result<Vec<Loop>, SchedulerError> {
+    let value = files
+        .with_lock(
+            WithLock {
+                name: LOOPS_FILE.into(),
+            },
+            move |current| {
+                Box::pin(async move {
+                    match decode(current.as_deref()) {
+                        Ok(loops) => Ok(Some(WithLockChange {
+                            text: None,
+                            value: serde_json::to_value(loops)
+                                .map_err(|error| PluginFileError::Io(error.to_string()))?,
+                        })),
+                        Err(error) => Err(PluginFileError::Rejected {
+                            reason: "scheduler".into(),
+                            message: error.to_string(),
+                        }),
+                    }
+                })
+            },
+        )
+        .await
+        .map_err(scheduler_error)?;
+    serde_json::from_value(value).map_err(|error| SchedulerError::invalid_data(error.to_string()))
+}
+
+fn scheduler_error(error: PluginFileError) -> SchedulerError {
+    match error {
+        PluginFileError::Rejected { message, .. } => SchedulerError::invalid_data(message),
+        PluginFileError::InvalidData => {
+            SchedulerError::invalid_data("the loop records are not a version 1 record")
+        }
+        other => SchedulerError::invalid_data(other.to_string()),
+    }
 }
 
 /// Applies `change` to the records under the file lock. `change` returns
 /// whether it modified them; an unmodified list is not written back.
 async fn update<R: Send + 'static>(
-    files: &dim_app_server::plugin_files::FileScope,
+    files: &PluginFiles,
     change: impl FnOnce(&mut Vec<Loop>) -> Result<(bool, R), SchedulerError> + Send + 'static,
 ) -> Result<R, SchedulerError> {
+    let result: std::sync::Arc<std::sync::Mutex<Option<R>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let slot = result.clone();
+    let change = std::sync::Arc::new(std::sync::Mutex::new(Some(change)));
     files
-        .with_lock(LOOPS_FILE, move |current| {
-            let mut loops = match decode(current) {
-                Ok(loops) => loops,
-                Err(error) => return (None, Err(error)),
-            };
-            match change(&mut loops) {
-                Ok((true, value)) => (Some(encode(loops)), Ok(value)),
-                Ok((false, value)) => (None, Ok(value)),
-                Err(error) => (None, Err(error)),
-            }
-        })
-        .await?
+        .with_lock(
+            WithLock {
+                name: LOOPS_FILE.into(),
+            },
+            move |current| {
+                let slot = slot.clone();
+                let change = change.lock().unwrap().take().expect("one loop change");
+                Box::pin(async move {
+                    let mut loops = match decode(current.as_deref()) {
+                        Ok(loops) => loops,
+                        Err(error) => {
+                            return Err(PluginFileError::Rejected {
+                                reason: "scheduler".into(),
+                                message: error.to_string(),
+                            });
+                        }
+                    };
+                    let (text, value) = match change(&mut loops) {
+                        Ok((true, value)) => (Some(encode(loops)), value),
+                        Ok((false, value)) => (None, value),
+                        Err(error) => {
+                            return Err(PluginFileError::Rejected {
+                                reason: "scheduler".into(),
+                                message: error.to_string(),
+                            });
+                        }
+                    };
+                    *slot.lock().unwrap() = Some(value);
+                    Ok(Some(WithLockChange {
+                        text,
+                        value: serde_json::Value::Null,
+                    }))
+                })
+            },
+        )
+        .await
+        .map_err(scheduler_error)?;
+    Ok(result
+        .lock()
+        .unwrap()
+        .take()
+        .expect("one loop change value"))
 }
 
 fn stamp(instant: Timestamp) -> String {

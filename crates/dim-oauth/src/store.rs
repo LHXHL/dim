@@ -5,12 +5,17 @@ use crate::{
     http::{self, MAX_SAFE_INTEGER, http_url, safe_integer, text},
     now,
 };
-use dim_agent_capabilities::file_storage::{FileLease, FileStorage, FileStorageError};
+use dim_agent_capabilities::file_storage::{
+    Bytes, ClaimRequest, FileError, FileStorage, Permissions, ReadRequest, ReleaseRequest, RootRef,
+    UpdateRequest, WriteRequest,
+};
 use dim_app_server::managed_provider::{AccountSnapshot, AccountView, ManagedError};
 use reqwest::Client;
+use rutis::Ctx;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use std::{io, sync::Arc, time::Duration};
+use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -61,27 +66,15 @@ impl Grant {
     }
 }
 
-fn file_error(error: FileStorageError) -> ManagedError {
+fn file_error(error: FileError) -> ManagedError {
     match error {
-        FileStorageError::Closed | FileStorageError::Cancelled => ManagedError::ServiceReloading,
-        FileStorageError::Io(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+        FileError::Closed { .. } | FileError::Cancelled { .. } => ManagedError::ServiceReloading,
+        FileError::Rejected { reason, .. } if reason == "exists" => {
             ManagedError::AccountResetBlocked
         }
-        FileStorageError::Io(error) if error.kind() == io::ErrorKind::InvalidData => {
-            ManagedError::InvalidStore
-        }
+        FileError::Rejected { reason, .. } if reason == "invalid" => ManagedError::InvalidStore,
+        FileError::TooLarge { .. } => ManagedError::InvalidStore,
         _ => ManagedError::StorageError,
-    }
-}
-fn private_permissions() -> Option<std::fs::Permissions> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        Some(std::fs::Permissions::from_mode(0o600))
-    }
-    #[cfg(not(unix))]
-    {
-        None
     }
 }
 
@@ -333,32 +326,67 @@ fn document(bytes: &[u8]) -> Result<Doc> {
     }
 }
 
-/// One locked `auth.json`.
+/// One claimed `auth.json`.
 struct AuthFile {
-    lease: FileLease,
+    claim: Uuid,
+    files: Arc<FileStorage>,
+    path: String,
     /// The owner's read of whether the file stores a signed-in account, moved
     /// by every observation made under this lease: a write, or a read of the
     /// file. `None` until an observation initializes it.
     account: watch::Sender<Option<bool>>,
 }
+impl Drop for AuthFile {
+    fn drop(&mut self) {
+        let files = self.files.clone();
+        let claim_id = self.claim;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = files.release(ReleaseRequest { claim_id }).await;
+            });
+        }
+    }
+}
+
 impl AuthFile {
     async fn read(&mut self) -> Result<(Doc, Option<Vec<u8>>)> {
-        let bytes = match self.lease.read(&CancellationToken::new()).await {
-            Ok(bytes) => bytes,
-            Err(FileStorageError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok((Map::new(), None));
-            }
-            Err(error) => return Err(file_error(error)),
+        let reply = self
+            .files
+            .read(ReadRequest {
+                path: self.path.clone(),
+                offset: None,
+                length: None,
+            })
+            .await
+            .map_err(file_error)?;
+        let Some(data) = reply.data else {
+            return Ok((Map::new(), None));
         };
+        let bytes = data.decode().map_err(file_error)?;
         Ok((document(&bytes)?, Some(bytes)))
     }
     async fn write(&mut self, doc: &Doc) -> Result<()> {
         let mut bytes = serde_json::to_vec_pretty(doc).map_err(|_| ManagedError::InvalidStore)?;
         bytes.push(b'\n');
-        self.lease
-            .replace(bytes, private_permissions(), &CancellationToken::new())
+        let claim = self.claim;
+        let bytes = Arc::new(std::sync::Mutex::new(Some(bytes)));
+        match self
+            .files
+            .update(
+                UpdateRequest {
+                    path: self.path.clone(),
+                    claim_id: Some(claim),
+                },
+                move |_| {
+                    let bytes = bytes.clone();
+                    Box::pin(async move { Ok(bytes.lock().unwrap().take().map(Bytes::new)) })
+                },
+            )
             .await
-            .map_err(file_error)?;
+        {
+            Ok(_) | Err(FileError::Unsynced { .. }) => {}
+            Err(error) => return Err(file_error(error)),
+        }
         self.publish(doc);
         Ok(())
     }
@@ -432,11 +460,43 @@ impl AuthFile {
         {
             return Err(ManagedError::UnsupportedSchema);
         }
-        self.lease
-            .backup(
-                "dim-reset-backup",
-                private_permissions(),
-                &CancellationToken::new(),
+        let backup = format!("{}.dim-reset-backup", self.path);
+        let existing = self
+            .files
+            .read(ReadRequest {
+                path: backup.clone(),
+                offset: None,
+                length: None,
+            })
+            .await
+            .map_err(file_error)?;
+        if existing.data.is_some() {
+            return Err(ManagedError::AccountResetBlocked);
+        }
+        let original = self
+            .files
+            .read(ReadRequest {
+                path: self.path.clone(),
+                offset: None,
+                length: None,
+            })
+            .await
+            .map_err(file_error)?
+            .data
+            .ok_or(ManagedError::StorageError)?
+            .decode()
+            .map_err(file_error)?;
+        let original = Arc::new(std::sync::Mutex::new(Some(original)));
+        self.files
+            .write(
+                WriteRequest {
+                    path: backup,
+                    permissions: Permissions::Private,
+                },
+                move || {
+                    let original = original.clone();
+                    Box::pin(async move { Ok(original.lock().unwrap().take().map(Bytes::new)) })
+                },
             )
             .await
             .map_err(file_error)?;
@@ -448,6 +508,7 @@ impl AuthFile {
 
 pub(super) struct Store {
     files: Arc<FileStorage>,
+    ctx: Ctx,
     root: usize,
     client: Client,
     stopping: CancellationToken,
@@ -457,9 +518,10 @@ pub(super) struct Store {
     account: watch::Sender<Option<bool>>,
 }
 impl Store {
-    pub fn new(files: Arc<FileStorage>, root: usize, client: Client) -> Self {
+    pub fn new(files: Arc<FileStorage>, ctx: Ctx, root: usize, client: Client) -> Self {
         Self {
             files,
+            ctx,
             root,
             client,
             stopping: CancellationToken::new(),
@@ -501,32 +563,34 @@ impl Store {
     pub fn quiesce(&self) {
         self.stopping.cancel();
     }
-    async fn lease(&self, name: &str, cancel: Option<&CancellationToken>) -> Result<FileLease> {
-        let path = self.files.path(self.root, name).map_err(file_error)?;
-        let cancel = cancel.cloned().unwrap_or_default();
-        loop {
-            if self.stopping.is_cancelled() || cancel.is_cancelled() {
-                return Err(ManagedError::ServiceReloading);
-            }
-            let attempt = tokio::select! {
-                _ = self.stopping.cancelled() => return Err(ManagedError::ServiceReloading),
-                _ = cancel.cancelled() => return Err(ManagedError::ServiceReloading),
-                attempt = self.files.lock(&path, &self.stopping) => attempt,
-            };
-            match attempt {
-                Ok(lease) => return Ok(lease),
-                Err(FileStorageError::Locked) => tokio::select! {
-                    _ = self.stopping.cancelled() => {}
-                    _ = cancel.cancelled() => {}
-                    _ = tokio::time::sleep(Duration::from_millis(25)) => {}
-                },
-                Err(error) => return Err(file_error(error)),
-            }
-        }
+    async fn path(&self, name: &str) -> Result<String> {
+        let base = self
+            .files
+            .root_path(RootRef { root: self.root })
+            .await
+            .map_err(file_error)?
+            .path;
+        Ok(std::path::PathBuf::from(base)
+            .join(name)
+            .to_string_lossy()
+            .into_owned())
     }
     async fn open(&self, cancel: Option<&CancellationToken>) -> Result<AuthFile> {
+        let path = self.path(AUTH_FILE).await?;
+        let cancel = cancel.cloned().unwrap_or_default();
+        if self.stopping.is_cancelled() || cancel.is_cancelled() {
+            return Err(ManagedError::ServiceReloading);
+        }
+        let claimed = tokio::select! {
+            _ = self.stopping.cancelled() => return Err(ManagedError::ServiceReloading),
+            _ = cancel.cancelled() => return Err(ManagedError::ServiceReloading),
+            claimed = self.files.claim(&self.ctx, ClaimRequest { path: path.clone() }) => claimed,
+        }
+        .map_err(file_error)?;
         Ok(AuthFile {
-            lease: self.lease(AUTH_FILE, cancel).await?,
+            claim: claimed.claim_id,
+            files: self.files.clone(),
+            path,
             account: self.account.clone(),
         })
     }
@@ -536,14 +600,20 @@ impl Store {
     /// record returns `None`, which sends the observation down the leased path;
     /// that path publishes only a validated read.
     async fn observed_current(&self) -> Option<bool> {
-        let path = self.files.path(self.root, AUTH_FILE).ok()?;
-        let bytes = match self.files.read(&path, &CancellationToken::new()).await {
-            Ok(bytes) => bytes,
-            Err(FileStorageError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
-                return Some(false);
-            }
-            Err(_) => return None,
+        let path = self.path(AUTH_FILE).await.ok()?;
+        let reply = self
+            .files
+            .read(ReadRequest {
+                path,
+                offset: None,
+                length: None,
+            })
+            .await
+            .ok()?;
+        let Some(data) = reply.data else {
+            return Some(false);
         };
+        let bytes = data.decode().ok()?;
         let doc = document(&bytes).ok()?;
         signed_in(&doc)
     }
@@ -552,12 +622,17 @@ impl Store {
     /// so a fresh grant needs neither the cross-process marker nor its fsync;
     /// any error sends the caller down the leased path.
     async fn read_current(&self) -> Option<Doc> {
-        let path = self.files.path(self.root, AUTH_FILE).ok()?;
-        let bytes = self
+        let path = self.path(AUTH_FILE).await.ok()?;
+        let reply = self
             .files
-            .read(&path, &CancellationToken::new())
+            .read(ReadRequest {
+                path,
+                offset: None,
+                length: None,
+            })
             .await
             .ok()?;
+        let bytes = reply.data?.decode().ok()?;
         document(&bytes).ok()
     }
 
@@ -711,28 +786,42 @@ impl Store {
     }
 
     pub async fn device_id(&self) -> Result<String> {
-        let mut lease = self.lease(DEVICE_FILE, None).await?;
-        let current = match lease.read(&CancellationToken::new()).await {
-            Ok(bytes) => String::from_utf8(unwrap_record(&bytes).unwrap_or(bytes))
-                .map_err(|_| ManagedError::InvalidStore)?,
-            Err(FileStorageError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
-                String::new()
-            }
-            Err(error) => return Err(file_error(error)),
-        };
-        if !current.trim().is_empty() {
-            return Ok(current.trim().to_owned());
-        }
+        let path = self.path(DEVICE_FILE).await?;
         let id = format!("dim_{}", Uuid::new_v4());
-        lease
-            .replace(
-                format!("{id}\n").into_bytes(),
-                private_permissions(),
-                &CancellationToken::new(),
+        let answer = Arc::new(std::sync::Mutex::new(String::new()));
+        let slot = answer.clone();
+        let generated = id.clone();
+        self.files
+            .update(
+                UpdateRequest {
+                    path,
+                    claim_id: None,
+                },
+                move |current| {
+                    let id = generated.clone();
+                    let slot = slot.clone();
+                    Box::pin(async move {
+                        let current = current
+                            .map(|data| data.decode())
+                            .transpose()
+                            .map_err(|error| FileError::rejected("invalid", error.to_string()))?
+                            .map(|bytes| String::from_utf8(unwrap_record(&bytes).unwrap_or(bytes)))
+                            .transpose()
+                            .map_err(|_| FileError::rejected("invalid", "invalid device id"))?;
+                        if let Some(current) = current.filter(|current| !current.trim().is_empty())
+                        {
+                            *slot.lock().unwrap() = current.trim().to_owned();
+                            return Ok(None);
+                        }
+                        *slot.lock().unwrap() = id.clone();
+                        Ok(Some(Bytes::new(format!("{id}\n"))))
+                    })
+                },
             )
             .await
             .map_err(file_error)?;
-        Ok(id)
+        let answer = answer.lock().unwrap().clone();
+        Ok(answer)
     }
 
     /// The current grant, refreshed within the freshness window, or after a
@@ -956,7 +1045,7 @@ mod tests {
         )
         .unwrap();
         let (root, files) = storage(&home).await;
-        let store = Store::new(files, 0, Client::new());
+        let store = Store::new(files, root.clone(), 0, Client::new());
         assert_eq!(*store.account.borrow(), None);
         assert!(store.status().await.unwrap().account.is_some());
         assert_eq!(

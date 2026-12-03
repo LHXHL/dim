@@ -92,7 +92,7 @@ fn response<H: Send + 'static>(
     headers: HeaderMap,
     hold: H,
 ) -> Response {
-    let total = read.file.len();
+    let total = read.total;
     let mut response = Response::new(Body::empty());
     let target = response.headers_mut();
     target.insert(
@@ -181,23 +181,34 @@ fn response<H: Send + 'static>(
         let mut offset = offset;
         while offset < end {
             let result = read
-                .file
-                .read_at(offset, (end - offset).min(65536) as usize, &stop)
+                .files
+                .read(dim_agent_capabilities::file_storage::ReadRequest {
+                    path: read.path.clone(),
+                    offset: Some(offset),
+                    length: Some(
+                        (end - offset).min(dim_agent_capabilities::file_storage::PAGE_LIMIT),
+                    ),
+                })
                 .await;
             let failed = result.is_err();
             let result = result
+                .map_err(std::io::Error::other)
+                .and_then(|reply| {
+                    reply
+                        .data
+                        .ok_or_else(|| std::io::Error::other("UI resource disappeared"))
+                        .and_then(|data| data.decode().map_err(std::io::Error::other))
+                })
                 .map(|bytes| {
                     offset += bytes.len() as u64;
                     Bytes::from(bytes)
-                })
-                .map_err(std::io::Error::other);
+                });
             tokio::select! {
                 biased;
                 _ = stop.cancelled() => break,
                 sent = sender.send(result) => if sent.is_err() || failed { break; },
             }
         }
-        drop(read.file);
     });
     *response.body_mut() = Body::from_stream(stream::unfold(
         (receiver, guard),

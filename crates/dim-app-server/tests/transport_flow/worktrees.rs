@@ -186,7 +186,8 @@ async fn run(session: &Session, name: &str, input: Value) -> ToolResult {
 }
 async fn verdict(session: &Session, path: &Path, write: bool) -> Decision {
     session
-        .service::<Permission>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<Permission>())
         .unwrap()
         .decide(
             &ApprovalCallData {
@@ -288,7 +289,10 @@ async fn ordinary_exec_worktrees_admit_files_and_share_current_branch_policy() {
         .await
         .unwrap();
     session.idle(&branch).await.unwrap();
-    let child = session.service::<Permission>(&branch).unwrap();
+    let child = session
+        .line(&branch)
+        .and_then(|owner| owner.service::<Permission>())
+        .unwrap();
     assert_eq!(
         child
             .decide(
@@ -525,7 +529,8 @@ async fn failed_association_keeps_approval_and_restore_reverifies_git_metadata()
 async fn shell(session: &Session, command: String) -> ToolResult {
     let identity = uuid::Uuid::new_v4().to_string();
     session
-        .service::<ShellSession>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<ShellSession>())
         .unwrap()
         .run_command(ShellCommandRequest {
             command,
@@ -1705,7 +1710,8 @@ async fn committed_shell_completion_recovers_after_notice_failure_and_host_loss(
             rusqlite::Connection::open(work.home.join("native/dimcode.sqlite")).unwrap();
         connection.execute_batch("CREATE TRIGGER fail_exec_notice BEFORE INSERT ON timeline_events WHEN NEW.kind = 'input/message' AND EXISTS (SELECT 1 FROM timeline_events WHERE kind = 'exec/ended' AND session_id = NEW.session_id) BEGIN SELECT RAISE(ABORT, 'injected exec notice failure'); END").unwrap();
         session
-            .service::<ShellSession>("main")
+            .line("main")
+            .and_then(|owner| owner.service::<ShellSession>())
             .unwrap()
             .run_command(ShellCommandRequest {
                 command: "echo executed >> execution-count".into(),

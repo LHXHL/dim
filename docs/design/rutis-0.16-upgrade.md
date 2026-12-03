@@ -138,7 +138,7 @@ and type-checks the authoring guide, so the authoring types and the SDK version 
 
 The Dispatcher and the Timeline build their bus names from their branch instance:
 `dim/timeline/{instance}/committed` and `dim/timeline/{instance}/before`. The constructors are private
-to `dim-agent-runtime`. Parts keep using `Dispatcher::subscribe`/`listen` and `Timeline::before`, and
+to `dim-agent-runtime`. Parts keep using `Dispatcher::listen` and `Timeline::before`, and
 never these names ([ADR 006 D5](../adr/006-plugin-contract.md#d5-timeline-facts-and-bus-events-are-different-things)).
 The `instance` fields of `Dispatcher` and `Timeline` stay, now to build the names. `InstanceId` is
 runtime routing only; it is never persisted or shown.

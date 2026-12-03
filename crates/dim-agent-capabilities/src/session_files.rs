@@ -1,4 +1,6 @@
-use crate::host::{HostError, HostErrorKind, SessionFileError, SessionFileErrorCode, SessionFiles};
+use crate::host::{
+    HostError, HostErrorKind, SessionFileError, SessionFileErrorCode, SessionFilesHost,
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use dim_agent_types::{
     ContentBlock, ImageSource, ImageSourceType, MessageContent, MessagePart, ModelRequest,
@@ -12,7 +14,7 @@ const IMAGE_LIMIT: u64 = 16 * 1024 * 1024;
 
 /// Materializes a durable image at an external protocol boundary.
 pub async fn image(
-    files: &SessionFiles,
+    files: &SessionFilesHost,
     session: &str,
     source: &ImageSource,
     cancel: &CancellationToken,
@@ -23,7 +25,6 @@ pub async fn image(
     let mut bytes = Vec::new();
     loop {
         let chunk = files
-            .0
             .read(
                 session.to_owned(),
                 id.clone(),
@@ -62,7 +63,7 @@ pub async fn image(
 /// Resolves only the images selected for this model request; the stored request stays immutable.
 pub async fn materialize(
     request: &Arc<ModelRequest>,
-    files: Option<&SessionFiles>,
+    files: Option<&SessionFilesHost>,
     cancel: &CancellationToken,
 ) -> Result<Arc<ModelRequest>, HostError> {
     let mut changed = None;
@@ -152,7 +153,7 @@ pub(crate) fn check_image_budget(bytes: usize) -> Result<(), HostError> {
 
 pub(crate) async fn resolve(
     request: &ModelRequest,
-    files: Option<&SessionFiles>,
+    files: Option<&SessionFilesHost>,
     source: &ImageSource,
     cancel: &CancellationToken,
 ) -> Result<ImageSource, HostError> {
@@ -177,7 +178,7 @@ pub(crate) async fn resolve(
 
 /// Stores image bytes received at a tool boundary before publishing its result.
 pub async fn store_result(
-    files: &SessionFiles,
+    files: &SessionFilesHost,
     session: &str,
     result: &mut dim_agent_types::ToolResult,
     cancel: &CancellationToken,
@@ -219,7 +220,6 @@ pub async fn store_result(
                 continue;
             };
             let stored = files
-                .0
                 .put(
                     session.to_owned(),
                     "image".into(),
@@ -272,7 +272,7 @@ fn decoded_len(data: &str) -> Result<u64, HostError> {
     Ok(decoded)
 }
 
-impl rutis_bridge::session::HostDispatch for SessionFiles {
+impl rutis_bridge::session::HostDispatch for SessionFilesHost {
     fn methods(&self) -> Option<serde_json::Value> {
         Some(
             serde_json::json!({"put":"async", "import":"async", "read":"async", "size":"async", "register":"async", "owns":"async", "owned_paths":"async"}),

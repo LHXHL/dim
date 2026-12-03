@@ -245,7 +245,8 @@ async fn rewritten_control_identity_is_registered_without_leaking_activity() {
         );
         assert!(
             session
-                .get::<PromptSnapshot>("main")
+                .line("main")
+                .map(|owner| owner.get::<PromptSnapshot>())
                 .unwrap()
                 .unwrap()
                 .entries
@@ -294,24 +295,28 @@ impl DynPlugin for EndScopeBeforeAdoption {
                 .into(),
             )?;
             let scope = self.0.clone();
-            dispatcher.subscribe(
+            dispatcher.listen(
                 ctx,
-                "EndScopeBeforeAdoption",
-                &["prompt/configure-result"],
-                move |_| {
+                "EndScopeBeforeAdoption".to_owned(),
+                vec!["prompt/configure-result".to_owned()],
+                Arc::new(move |_| {
                     let timeline = timeline.clone();
                     let scope = scope.clone();
                     Box::pin(async move {
-                        timeline.append(
-                            EventKind::ContextScope(ContextScopeData {
-                                scope,
-                                status: ContextScopeStatus::Ended,
-                            })
-                            .into(),
-                        )?;
-                        Ok(())
+                        let result: std::result::Result<(), AgentError> = async move {
+                            timeline.append(
+                                EventKind::ContextScope(ContextScopeData {
+                                    scope,
+                                    status: ContextScopeStatus::Ended,
+                                })
+                                .into(),
+                            )?;
+                            Ok(())
+                        }
+                        .await;
+                        result.map_err(Into::into)
                     })
-                },
+                }),
             )?;
             Ok(Effect::Done)
         })
@@ -532,7 +537,8 @@ async fn scope_retirement_rejects_inconsistent_before_batches_and_retries_after_
         restored.idle("main").await.unwrap();
         assert!(
             !restored
-                .get::<PromptSnapshot>("main")
+                .line("main")
+                .map(|owner| owner.get::<PromptSnapshot>())
                 .unwrap()
                 .unwrap()
                 .entries

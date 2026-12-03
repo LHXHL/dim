@@ -354,10 +354,14 @@ async fn disable(shared: &Arc<Shared>, job_id: &str) -> Result<(), SchedulerErro
     job.enabled = false;
     job.enabled_at = None;
     job.revision += 1;
-    match shared
-        .settings
-        .update(SettingsScope::User, &snapshot.revision, document, &cancel)
-        .await
+    match dim_app_server::settings::replace_typed(
+        &shared.settings,
+        SettingsScope::User,
+        &snapshot.revision,
+        document,
+        &cancel,
+    )
+    .await
     {
         Ok(_) | Err(SettingsError::Conflict) => Ok(()),
         Err(error) => Err(SchedulerError::new(
@@ -431,10 +435,14 @@ async fn disable_gone(shared: &Arc<Shared>, run: &Delivery, code: &str, at: Stri
             at: at.clone(),
         });
         job.revision += 1;
-        match shared
-            .settings
-            .update(SettingsScope::User, &snapshot.revision, document, &cancel)
-            .await
+        match dim_app_server::settings::replace_typed(
+            &shared.settings,
+            SettingsScope::User,
+            &snapshot.revision,
+            document,
+            &cancel,
+        )
+        .await
         {
             Ok(_) => return,
             Err(SettingsError::Conflict) if attempt < 2 => continue,

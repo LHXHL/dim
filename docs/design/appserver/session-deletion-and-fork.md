@@ -111,7 +111,7 @@ are Rust methods over the native store, not services: only Agents calls them.
    With `requireInactive`, the delete checks before removing anything, under the gate it holds for S and in the same
    pass for every Session it would remove with S (its led members, recursively), that nothing uses them. A Session is
    in use when a `SessionUse` is held, which every accepted request and every subscription holds, so an attached
-   client counts; when a `SessionHold` exists, which accepted detached work takes; or when it is loaded and one of its
+   client counts; when an activity hold exists, which accepted detached work takes; or when it is loaded and one of its
    lines has a turn running or accepted work its dispatch has not reached (`Session::in_use`, every line). A line
    that failed or is closing keeps no Session: nothing runs on it, and the delete's own close settles what it holds.
    An unloaded Session has no line and no hold, so only its uses can make it in use. A refusal is `session_active` (§3.5) and removes
@@ -120,7 +120,7 @@ are Rust methods over the native store, not services: only Agents calls them.
    stays held until S is forgotten, no new use of S is admitted after the check. A led member is read without its own
    gate, so a client that attaches to a member between this check and that member's delete is not covered. A caller
    that starts a turn without a `SessionUse` either holds the Session while it does (a background task's wake takes a
-   `SessionHold`, a Scheduler run through the `sessions` service takes a lease) or appends after the close, which the
+   an activity hold, a Scheduler run through the `sessions` service takes a lease) or appends after the close, which the
    branch refuses.
 2. **Close.** If S is loaded, Agents closes it as `session.close` does: a business close, not an unload. Its
    capabilities settle their accepted work, write their terminal facts and release processes, FileStorage leases and
