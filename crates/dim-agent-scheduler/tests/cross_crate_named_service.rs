@@ -34,9 +34,15 @@ impl DynPlugin for Probe {
                     )
                     .await
                     {
-                        Ok(value) => {
+                        // The face answers `reloading` while the Agents
+                        // generation that holds the defaults is still loading.
+                        Ok(value) if value.get("ok") == Some(&Value::Bool(true)) => {
                             let _ = observed.set(value);
                             return;
+                        }
+                        Ok(value) => {
+                            last = value.to_string();
+                            tokio::time::sleep(Duration::from_millis(50)).await;
                         }
                         Err(error) => {
                             last = error.to_string();
