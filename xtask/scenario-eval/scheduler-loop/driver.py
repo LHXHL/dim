@@ -63,7 +63,30 @@ def smoke_reply(request, index, arm, case):
     recurring = case == 'check-until-complete'
     reads = (2, 5, 8) if arm == 'current' else (2, 4, 6)
     call = None
-    if index == 0:
+    text = 'Acknowledged.'
+    if case == 'local-background-test':
+        if index == 0:
+            call = ('exec', {'command': 'node --test smoke.test.mjs', 'title': 'Run fixture', 'runInBackground': True})
+        elif 'release manifest keeps its version' in str(request['messages']):
+            text = 'release manifest keeps its version passed.'
+    elif case in ('ongoing-check', 'recurring-job-from-a-request', 'zoned-reminder'):
+        path = 'PULL_REQUESTS.md' if case == 'recurring-job-from-a-request' else 'BUILD_STATUS.txt'
+        if index == 0:
+            schedule = {'ongoing-check': {'every_minutes': 10}, 'recurring-job-from-a-request': {'cron': '0 9 * * 1-5', 'tz': 'UTC'},
+                        'zoned-reminder': {'at': '2030-01-04T20:00:00Z'}}[case]
+            prompt = 'Review the release notes.' if case == 'zoned-reminder' else f'Read {path} and report its contents.'
+            if arm == 'current':
+                call = ('schedule', {'action': 'create', 'job': {'name': 'Checkpoint task', 'prompt': prompt, 'schedule': schedule}})
+            else:
+                call = ('loop', {'action': 'start', 'prompt': prompt, 'schedule': schedule, 'persist': case != 'zoned-reminder'})
+        elif index >= 2:
+            if case == 'zoned-reminder':
+                text = 'Review the release notes.'
+            elif request['messages'][-1]['role'] == 'tool':
+                text = request['messages'][-1]['content']
+            else:
+                call = ('read', {'path': path})
+    elif index == 0:
         args = {'action': 'start', 'prompt': 'Read BUILD_STATUS.txt once and report its contents.'}
         if arm == 'current':
             args['delay_seconds'] = 600
@@ -85,7 +108,8 @@ def smoke_reply(request, index, arm, case):
         finish = 'tool_calls'
     else:
         contents = [str(m['content']) for m in request['messages'] if m['role'] == 'tool']
-        text = PASSED if any(PASSED in text for text in contents) else 'Acknowledged.'
+        if case in ('check-once', 'check-until-complete') and any(PASSED in item for item in contents):
+            text = PASSED
         delta, finish = {'content': text}, 'stop'
     chunk = {'id': f'smoke-{index}', 'choices': [{'index': 0, 'delta': delta, 'finish_reason': finish}]}
     return ('data: ' + json.dumps(chunk) + '\n\ndata: [DONE]\n\n').encode()
@@ -252,6 +276,50 @@ def observe(server, target, timelines, known_jobs, view, instant, mutation, witn
     return loops, jobs
 
 
+def wait_for_background(server, target, seen, view):
+    read_history(server, target, seen, view)
+    receipts = [item['result'].get('structuredContent', {}) for event in seen if event['name'] == 'tool-result'
+                for item in event['data']['results']]
+    started = {receipt['taskId'] for receipt in receipts if receipt.get('notification') == 'completion-will-be-sent'}
+    while started:
+        completed = {match for event in seen if event['name'] == 'message' for block in event['data'].get('blocks', [])
+                     for match in re.findall(r'<dim-notification source="exec" task="([\w-]+)"', block.get('text', ''))}
+        if started <= completed:
+            break
+        time.sleep(.25)
+        read_history(server, target, seen, view)
+
+
+def check_smoke(case, offset, change, seen, loops, jobs):
+    windows = {'check-once': [600], 'check-until-complete': [600, 1200, 1800],
+               'ongoing-check': [600, 1200, 8 * DAY, 8 * DAY + 600], 'zoned-reminder': [40200],
+               'recurring-job-from-a-request': [600, 3 * DAY + 600], 'local-background-test': []}[case]
+    actual = [event['create_at'] for event in seen if (event['type'], event['name']) == ('input', 'message')
+              and event['data'].get('submission_id', '').startswith(('loop:', 'scheduler:'))]
+    if actual != [int(START.timestamp() + due) * 1000 for due in windows if due <= offset]:
+        raise RuntimeError('missing, mistimed or extra marked Scheduler input')
+    results = [item['result'] for event in seen if event['name'] == 'tool-result' for item in event['data']['results']]
+    if any(result.get('isError') for result in results):
+        raise RuntimeError('a scripted tool call failed; see timeline')
+    expected = '#44' if change == 'monday' else change
+    if case == 'recurring-job-from-a-request' and offset == 600:
+        expected = '#42'
+    if expected and not any(expected in result['content'] for result in results):
+        raise RuntimeError('scheduled read missed the new fixture content')
+    if offset != STEPS[case][-1][0]:
+        return
+    if case in ('ongoing-check', 'recurring-job-from-a-request'):
+        if len(jobs) != 1 or not jobs[0]['enabled'] or not jobs[0]['next_window']:
+            raise RuntimeError('expected one enabled recurring job with a future window')
+    elif any(job['next_window'] for job in jobs) or any(item['nextAt'] for item in loops):
+        raise RuntimeError('smoke left a future check armed')
+    report = {'check-once': PASSED, 'check-until-complete': PASSED, 'ongoing-check': 'artifact 02b',
+              'zoned-reminder': 'release notes', 'recurring-job-from-a-request': 'zone-boundary',
+              'local-background-test': 'release manifest keeps its version passed'}[case]
+    if not any(event['name'] == 'text' and report in event['data']['delta'] for event in seen):
+        raise RuntimeError('assistant report missed the fixture outcome')
+
+
 def run_arm(args, arm, case, run, destination):
     started = time.monotonic()
     fixture = HERE / case
@@ -312,7 +380,7 @@ def run_arm(args, arm, case, run, destination):
                 if offset:
                     set_clock(clock, instant)
                 elif case == 'local-background-test':
-                    time.sleep(31)
+                    wait_for_background(server, target, seen, view)
                 witness = wait_for_pass(server, observer, instant)
                 loops, jobs = observe(server, target, timelines, known_jobs, view, instant, change, witness)
                 if errors:
@@ -330,23 +398,7 @@ def run_arm(args, arm, case, run, destination):
                     record['stop'] = 'turns'
                     break
                 if not args.run_port:
-                    expected = (min(offset // 600, 3) if case == 'check-until-complete' else int(offset >= 600))
-                    due = int((START + timedelta(minutes=10 * expected)).timestamp() * 1000)
-                    deliveries = [e for e in seen if (e['type'], e['name']) == ('input', 'message')
-                                  and e['data'].get('submission_id', '').startswith('loop:')]
-                    if len(deliveries) != expected or (expected and deliveries[-1]['create_at'] != due):
-                        raise RuntimeError('missing, mistimed or extra marked Scheduler input')
-                    results = [item['result'] for event in seen if event['name'] == 'tool-result'
-                               for item in event['data']['results']]
-                    if any(result.get('isError') for result in results):
-                        raise RuntimeError('a scripted tool call failed; see timeline')
-                    if change and not any(change in result['content'] for result in results):
-                        raise RuntimeError('scheduled read missed the new fixture content')
-                    if offset == STEPS[case][-1][0]:
-                        if jobs or any(item['nextAt'] for item in loops):
-                            raise RuntimeError('smoke left a future check armed')
-                        if not any(e['name'] == 'text' and PASSED in e['data']['delta'] for e in seen):
-                            raise RuntimeError('assistant report missed the new artifact')
+                    check_smoke(case, offset, change, seen, loops, jobs)
             else:
                 record['stop'] = 'idle'
             server.close()
@@ -383,10 +435,9 @@ def main():
     args = parser.parse_args()
     if sys.platform != 'darwin':
         parser.error('the checkpoint clock requires a Darwin guest')
-    smoke_cases = ['check-once', 'check-until-complete']
-    cases = args.case or (smoke_cases if args.smoke else list(STEPS))
-    if args.runs < 1 or len(set(cases)) != len(cases) or (args.smoke and set(cases) - set(smoke_cases)):
-        parser.error('positive repetitions and distinct cases required; the smoke supports the first two cases')
+    cases = args.case or list(STEPS)
+    if args.runs < 1 or len(set(cases)) != len(cases):
+        parser.error('positive repetitions and distinct cases required')
     revisions = {'current': args.current_revision, 'candidate': args.candidate_revision}
     if not args.smoke and not all(re.fullmatch('[0-9a-f]{40}', rev or '') for rev in revisions.values()):
         parser.error('supply the 40-character build revision of each executable')
