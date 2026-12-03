@@ -66,24 +66,6 @@ pub enum DeliveryState {
 }
 
 impl DeliveryState {
-    /// The wire name, as the file and `schedule.history` spell it.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Delivering => "delivering",
-            Self::Delivered => "delivered",
-            Self::Failed => "failed",
-            Self::Lost => "lost",
-            Self::Missed => "missed",
-            Self::Skipped => "skipped",
-            Self::Launching => "launching",
-            Self::Submitted => "submitted",
-            Self::Running => "running",
-            Self::Completed => "completed",
-            Self::Cancelled => "cancelled",
-            Self::TimedOut => "timed_out",
-        }
-    }
-
     /// Terminal states carry `ended_at` (A.1).
     pub fn is_terminal(self) -> bool {
         !matches!(

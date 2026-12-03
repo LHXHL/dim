@@ -503,13 +503,14 @@ fn run_preview(run: &Value) -> Value {
 /// fields (A.2).
 fn job_preview(job: &Value) -> Value {
     let mut value = job.clone();
-    if let Some(prompt) = value["prompt"].as_str() {
-        let prompt = truncate(prompt, PROMPT_PREVIEW_BYTES);
-        value["prompt_truncated"] =
-            json!(prompt.len() < job["prompt"].as_str().unwrap_or_default().len());
+    let full_prompt = job["prompt"].as_str().unwrap_or_default();
+    if job.get("prompt").is_some_and(|prompt| prompt.is_string()) {
+        let prompt = truncate(full_prompt, PROMPT_PREVIEW_BYTES);
+        value["prompt_truncated"] = json!(prompt.len() < full_prompt.len());
         value["prompt"] = json!(prompt);
     }
-    if let Some(name) = value["name"].as_str() {
+    let name = job["name"].as_str().unwrap_or_default();
+    if job.get("name").is_some_and(|name| name.is_string()) {
         value["name"] = json!(truncate(name, NAME_PREVIEW_BYTES));
     }
     value
@@ -643,6 +644,10 @@ impl ScheduleTool {
         };
         let value = match action {
             ToolAction::Create | ToolAction::Update => {
+                let target_id = match action {
+                    ToolAction::Update => Some(job_id(&request)?),
+                    _ => None,
+                };
                 let patch = request
                     .job
                     .ok_or_else(|| SchedulerError::new("schedule_invalid", "job is required"))?;
@@ -654,10 +659,7 @@ impl ScheduleTool {
                 } = patch;
                 let write = JobWriteRequest {
                     caller: Some(self.caller(branch_id)),
-                    job_id: match action {
-                        ToolAction::Update => Some(job_id(&request)?),
-                        _ => None,
-                    },
+                    job_id: target_id,
                     revision: None,
                     name,
                     schedule,

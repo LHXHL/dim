@@ -19,12 +19,12 @@ use dim_app_server::{
     ProcessActivity,
     methods::ManagementMethods,
     plugin_files::PluginFiles,
-    settings::{BusinessDocument, Settings, SettingsError},
+    settings::{Settings, SettingsError},
 };
 use jiff::{SignedDuration, Timestamp};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
-use rutis_bridge::session::HostDispatch;
+use rutis_bridge::session::{HostDispatch, host_key};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::HashSet, sync::Arc};
@@ -112,8 +112,7 @@ impl DynPlugin for SchedulerPlugin {
                 &settings, ctx,
             )?;
             let shared = Arc::new(Shared {
-                ctx: ctx.clone(),
-                activity,
+                activity: activity.clone(),
                 clock: self.clock.clone(),
                 deliveries: self.deliveries.clone(),
                 sessions,
@@ -243,6 +242,7 @@ impl DynPlugin for SchedulerPlugin {
                 });
             }
             let texts = self.texts.clone();
+            let part_loops = loops.clone();
             ctx.require_at(&self.parts)?.register(
                 ctx,
                 PartScope::Session,
@@ -250,7 +250,7 @@ impl DynPlugin for SchedulerPlugin {
                 move |mount| {
                     Ok(Some(Box::new(crate::SchedulerSession::new(
                         mount.names,
-                        loops.clone(),
+                        part_loops.clone(),
                         texts.description.clone(),
                     )?)))
                 },
@@ -305,9 +305,6 @@ impl DynPlugin for SchedulerPlugin {
 }
 
 pub(crate) struct Shared {
-    /// This generation's context, used to announce committed changes on a
-    /// Session's channel (design §11).
-    pub(crate) ctx: Ctx,
     pub(crate) activity: Arc<ProcessActivity>,
     /// The instant this generation reads and the waits it crosses (#1536).
     pub(crate) clock: Arc<dyn Clock>,
@@ -688,7 +685,7 @@ struct ManagementPatch {
 /// omitted session `branch_id` is resolved when the save commits.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum TargetInput {
+pub enum TargetInput {
     Session {
         session_id: String,
         #[serde(default)]
@@ -782,6 +779,10 @@ struct HistoryParams {
     job_id: String,
     #[serde(default)]
     limit: Option<u32>,
+}
+
+fn invalid(message: &str) -> SchedulerError {
+    SchedulerError::new("schedule_invalid", message)
 }
 
 fn not_found(job_id: &str) -> SchedulerError {
@@ -1400,7 +1401,7 @@ impl ScheduleJobs {
             && let Err(error) = release_owned_runs(shared, &job).await
         {
             tracing::warn!(%error, "scheduler ownership release failed");
-            shared.spawn(crate::engine::prune(shared.clone()));
+            shared.spawn(crate::engine::prune(self.shared.clone()));
         }
         Ok(json!({ "job": job.reported() }))
     }

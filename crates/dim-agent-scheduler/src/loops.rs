@@ -12,11 +12,11 @@ use crate::{
     engine::sessions,
     methods::Shared,
     runs::SchedulerError,
-    session::{LoopListParams, LoopStartParams, loop_list_scope, loop_start_request},
 };
 use dim_agent_types::markup::escaped;
 use dim_app_server::plugin_files::{PluginFileError, PluginFiles, WithLock, WithLockChange};
 use jiff::{SignedDuration, Timestamp};
+use rutis_bridge::session::HostDispatch;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::Arc;
@@ -614,7 +614,6 @@ impl Loops {
         .await?;
         if changed {
             self.note_live(&read(&self.shared.files).await?);
-            self.notice(&record);
         }
         Ok((record, answer))
     }
@@ -1125,13 +1124,13 @@ impl Loops {
         Ok(cadence)
     }
 
-    /// Applies the pass's changes in one write and announces each record.
+    /// Applies the pass's changes in one write.
     async fn settle(&self, changes: Vec<Change>, prune: Vec<String>) -> Result<(), SchedulerError> {
         if changes.is_empty() && prune.is_empty() {
             return Ok(());
         }
         let clock = self.shared.clock.clone();
-        let announced = update(&self.shared.files, move |loops| {
+        update(&self.shared.files, move |loops| {
             let mut touched: Vec<Loop> = Vec::new();
             for change in changes {
                 let Some(record) = loops
@@ -1150,9 +1149,6 @@ impl Loops {
         .await?;
         let live = read(&self.shared.files).await?;
         self.note_live(&live);
-        for record in announced {
-            self.notice(&record);
-        }
         Ok(())
     }
 }

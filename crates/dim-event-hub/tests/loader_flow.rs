@@ -243,13 +243,7 @@ async fn a_limit_refusal_retires_the_guide_the_subscribe_wrote() {
         (_, Err(error)) | (Err(error), _) => error,
         _ => unreachable!(),
     };
-    assert_eq!(
-        loser_error
-            .data
-            .as_ref()
-            .map(|data| data.app_error.as_str()),
-        Some("limit_reached")
-    );
+    assert_eq!(loser_error.code, "limit_reached");
 
     let calls = fixture.sessions.calls();
     let loser: Vec<_> = calls

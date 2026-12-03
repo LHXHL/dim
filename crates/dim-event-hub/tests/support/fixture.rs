@@ -10,7 +10,6 @@ use dim_agent_capabilities::file_storage::FileStoragePlugin;
 use dim_agent_capabilities::host::{
     SessionFileError, SessionFileErrorCode, SessionFileHost, SessionFilesHost, StoredSessionFile,
 };
-use dim_agent_capabilities::methods::{Owner, RpcError};
 use dim_agent_runtime::testing::MinimalHost;
 use dim_agent_runtime::{AgentBuilder, AgentConfig, Names, PartRegistry};
 use dim_agent_types::InputMode;
@@ -522,7 +521,7 @@ impl ProducerState {
             .hub()
             .ok_or_else(|| EventHubError::new("no_caller_row", "eventHub is not installed"))?;
         let ctx = self.ctx();
-        match hub.publish(&ctx, request.clone()).await {
+        let receipt = match hub.publish(&ctx, request.clone()).await {
             // A publish that answers `unknown_source` declares again and
             // retries once (design §2.1's producer pattern).
             Err(error) if error.code == "unknown_source" => {
@@ -533,7 +532,8 @@ impl ProducerState {
                 hub.publish(&ctx, request).await
             }
             outcome => outcome,
-        }
+        }?;
+        Ok(serde_json::to_value(&receipt).expect("a publish receipt serializes"))
     }
 }
 
@@ -615,6 +615,13 @@ pub struct Fixture {
 }
 
 impl Fixture {
+    /// EventHub's face, read from the mounted root.
+    fn face(&self) -> Arc<dim_event_hub::EventHub> {
+        self.root
+            .get::<dim_event_hub::EventHub>()
+            .expect("EventHub provides its face")
+    }
+
     pub async fn mount(dir: &Path) -> Self {
         Self::mount_with(dir, false).await
     }
@@ -758,8 +765,6 @@ impl Fixture {
         Ok(reply.subscription_id)
     }
 
-    /// Removes one subscription through the face, naming the Session the
-    /// record belongs to.
     /// [`subscribe`](Self::subscribe) with an attribute match.
     pub async fn subscribe_with_matches(
         &self,
@@ -783,6 +788,8 @@ impl Fixture {
         Ok(reply.subscription_id)
     }
 
+    /// Removes one subscription through the face, naming the Session the
+    /// record belongs to.
     pub async fn unsubscribe(&self, subscription_id: &str) -> Result<(), EventHubError> {
         let session_id = self
             .subscriptions(None)
@@ -950,6 +957,31 @@ impl LoaderFixture {
         Ok(reply.subscription_id)
     }
 
+    /// [`subscribe`](Self::subscribe) with an attribute match.
+    pub async fn subscribe_with_matches(
+        &self,
+        session: &str,
+        types: &[&str],
+        matches: Option<std::collections::BTreeMap<String, String>>,
+    ) -> Result<String, EventHubError> {
+        let reply = self
+            .face()
+            .subscribe(dim_event_hub::SubscribeRequest {
+                origin: dim_event_hub::Origin::Client,
+                types: types.iter().map(|pattern| (*pattern).to_owned()).collect(),
+                matches,
+                target: dim_event_hub::SubscribeTarget {
+                    session_id: session.to_owned(),
+                    branch_id: Some("main".into()),
+                },
+                mode: None,
+            })
+            .await?;
+        Ok(reply.subscription_id)
+    }
+
+    /// Removes one subscription through the face, naming the Session the
+    /// record belongs to.
     pub async fn unsubscribe(&self, subscription_id: &str) -> Result<(), EventHubError> {
         let session_id = self
             .subscriptions(None)

@@ -20,7 +20,7 @@ mod text;
 
 use dim_agent_runtime::{AgentBuilder, Names, PartRegistry, PartScope};
 use dim_app_server::ProcessActivity;
-use face::EventHub;
+pub use face::EventHub;
 use hub::Shared;
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
@@ -30,8 +30,9 @@ use std::sync::Arc;
 pub use catalog::{SourceReport, TypeReport};
 pub use error::EventHubError;
 pub use model::{
-    DeclareRequest, ListRequest, PublishRequest, SourcesReply, SubscribeReply, SubscribeRequest,
-    SubscribeTarget, SubscriptionsReply, ToTarget, TypeDeclaration, UnsubscribeRequest,
+    DeclareRequest, ListRequest, Origin, PublishRequest, SourcesReply, SubscribeReply,
+    SubscribeRequest, SubscribeTarget, SubscriptionsReply, ToTarget, TypeDeclaration,
+    UnsubscribeRequest,
 };
 pub use publish::{Delivery, Receipt};
 pub use state::InstanceState;

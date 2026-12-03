@@ -318,7 +318,7 @@ async fn subscribing_writes_and_retires_the_sources_guide() {
     let home = home();
     let model = Arc::new(Script::default());
     let (server, producer) = start(home.path(), model.clone()).await;
-    let hub = hub(&server);
+    let face = hub(&server);
     let mut client = connect(&server).await;
     let session = create_session(&mut client, home.path()).await;
     let guide = "Events from the IM service. Answer with the im tool.";
@@ -354,7 +354,7 @@ async fn subscribing_writes_and_retires_the_sources_guide() {
         )
         .await
         .unwrap();
-    let error = hub
+    let error = face
         .subscribe(SubscribeRequest {
             origin: Origin::Client,
             types: vec!["im.*".into()],
@@ -371,7 +371,7 @@ async fn subscribing_writes_and_retires_the_sources_guide() {
     assert!(listed(&server, &ended).await.is_empty());
 
     // Unsubscribing the last subscription of the source retires its guide.
-    hub.unsubscribe(UnsubscribeRequest {
+    face.unsubscribe(UnsubscribeRequest {
         session_id: session.clone(),
         subscription_id: subscription,
     })
@@ -414,7 +414,7 @@ async fn the_face_answers_sources_and_lists_subscriptions() {
     let home = home();
     let model = Arc::new(Script::default());
     let (server, producer) = start(home.path(), model.clone()).await;
-    let hub = hub(&server);
+    let face = hub(&server);
     let mut client = connect(&server).await;
     let session = create_session(&mut client, home.path()).await;
     producer
@@ -422,7 +422,7 @@ async fn the_face_answers_sources_and_lists_subscriptions() {
         .await
         .unwrap();
 
-    let sources = hub.sources();
+    let sources = face.sources();
     let sources = serde_json::to_value(&sources).unwrap();
     let source = &sources["sources"][0];
     assert_eq!(source["source"], json!("im"), "{sources}");
@@ -431,7 +431,7 @@ async fn the_face_answers_sources_and_lists_subscriptions() {
     assert_eq!(source["types"][0]["mode"], json!("queue"), "{sources}");
 
     let subscription = subscribe(&server, &session, vec!["im.*"], None).await;
-    let all = serde_json::to_value(&hub.list(ListRequest { session_id: None })).unwrap();
+    let all = serde_json::to_value(&face.list(ListRequest { session_id: None })).unwrap();
     assert_eq!(all["subscriptions"].as_array().unwrap().len(), 1, "{all}");
     assert_eq!(all["subscriptions"][0]["id"], json!(subscription));
     assert_eq!(all["subscriptions"][0]["origin"], json!("client"));
@@ -440,7 +440,7 @@ async fn the_face_answers_sources_and_lists_subscriptions() {
         json!(session)
     );
 
-    hub.unsubscribe(UnsubscribeRequest {
+    face.unsubscribe(UnsubscribeRequest {
         session_id: session.clone(),
         subscription_id: subscription,
     })
@@ -483,6 +483,7 @@ async fn a_declared_type_is_required() {
     let home = home();
     let model = Arc::new(Script::default());
     let (server, producer) = start(home.path(), model.clone()).await;
+    let face = hub(&server);
     let mut client = connect(&server).await;
     let session = create_session(&mut client, home.path()).await;
 
@@ -495,7 +496,7 @@ async fn a_declared_type_is_required() {
         producer.publish(other).await.unwrap_err().code,
         "unknown_type"
     );
-    let error = hub
+    let error = face
         .subscribe(SubscribeRequest {
             origin: Origin::Client,
             types: vec!["im.other".into()],
@@ -575,7 +576,7 @@ async fn a_delete_announces_after_its_gate_is_released() {
     let session = create_session(&mut client, home.path()).await;
     subscribe(&server, &session, vec!["im.*"], None).await;
 
-    let hub = hub(&server);
+    let face = hub(&server);
     let mut deleter = connect(&server).await;
     let _subscriber = connect(&server).await;
     let loaded = server.agent().unwrap().get_session(&session).unwrap();
@@ -602,7 +603,7 @@ async fn a_delete_announces_after_its_gate_is_released() {
 
     let target = session.clone();
     let subscribing = tokio::spawn(async move {
-        hub.subscribe(SubscribeRequest {
+        face.subscribe(SubscribeRequest {
             origin: Origin::Client,
             types: vec!["im.*".into()],
             matches: None,
@@ -1304,6 +1305,7 @@ async fn a_publish_without_a_branch_reaches_the_default_branch() {
     let home = home();
     let model = Arc::new(Script::default());
     let (server, producer) = start(home.path(), model.clone()).await;
+    let face = hub(&server);
     let mut client = connect(&server).await;
     let session = create_session(&mut client, home.path()).await;
     let branch = open_branch(&server, &mut client, &session).await;
@@ -1333,7 +1335,7 @@ async fn a_publish_without_a_branch_reaches_the_default_branch() {
         "the root takes nothing"
     );
 
-    let reply = hub
+    let reply = face
         .subscribe(SubscribeRequest {
             origin: Origin::Client,
             types: vec!["im.*".into()],

@@ -49,7 +49,6 @@ struct Rig {
     ctx: Ctx,
     host: Connection,
     client: Connection,
-    holds: Arc<dim_agent_scheduler::testing::Holds>,
 }
 
 impl Rig {
@@ -64,12 +63,11 @@ impl Rig {
         let mut builder = AgentBuilder::new(AgentConfig::default());
         defaults::install(&mut builder);
         defaults::mock_hosts(&mut builder);
-        let holds = Arc::new(dim_agent_scheduler::testing::Holds::default());
         dim_agent_scheduler::install_with_testing(
             &mut builder,
             dim_agent_scheduler::SchedulerTexts::default(),
             dim_agent_scheduler::testing::TestingOptions {
-                holds: holds.clone(),
+                holds: Arc::new(dim_agent_scheduler::testing::Holds::default()),
                 clock: dim_agent_scheduler::testing::clock(home.path()),
                 signals: dim_agent_scheduler::testing::signals(home.path()),
             },
@@ -114,7 +112,6 @@ impl Rig {
             ctx,
             host,
             client,
-            holds,
         }
     }
 

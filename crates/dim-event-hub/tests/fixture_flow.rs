@@ -624,7 +624,7 @@ async fn an_omitted_branch_is_resolved_before_the_session_lock() {
     let stored = fixture.subscriptions(Some("session"));
     let created = stored
         .iter()
-        .find(|subscription| subscription["id"] == subscribed["subscriptionId"])
+        .find(|subscription| subscription["id"] == json!(subscribed.subscription_id))
         .expect("the subscribe stored its subscription");
     assert_eq!(
         created["target"]["branchId"],
