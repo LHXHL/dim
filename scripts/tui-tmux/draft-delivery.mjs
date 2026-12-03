@@ -29,6 +29,14 @@ export async function draftDelivery(tui) {
     connections++;
     const back = net.connect(target);
     const lost = new Map();
+    const input = stream => {
+      const lines = createInterface({input: stream});
+      lines.on('error', error => {
+        if (error.code !== 'EPIPE' && error.code !== 'ECONNRESET') throw error;
+        lines.close();
+      });
+      return lines;
+    };
     for (const stream of [front, back]) {
       sockets.add(stream);
       stream.on('error', () => stream.destroy());
@@ -41,7 +49,7 @@ export async function draftDelivery(tui) {
     const reply = (id, appError, message) => front.write(JSON.stringify({
       jsonrpc: '2.0', id, error: {code: -32000, message, data: {appError}},
     }) + '\n');
-    createInterface({input: front}).on('line', line => {
+    input(front).on('line', line => {
       const request = JSON.parse(line);
       calls.push(request);
       if (request.method === 'session.input_lookup') observed.emit('lookup', request);
@@ -59,7 +67,7 @@ export async function draftDelivery(tui) {
       }
       back.write(line + '\n');
     });
-    createInterface({input: back}).on('line', line => {
+    input(back).on('line', line => {
       const response = JSON.parse(line);
       if (response.result?.features) {
         response.result.features = response.result.features.filter(feature => feature !== 'ui.leaf.2');
