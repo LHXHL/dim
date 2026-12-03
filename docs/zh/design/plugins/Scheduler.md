@@ -578,7 +578,7 @@ cron 字段是存储表达式按空白分隔的词元以单个空格连接，因
 
 ### A.2 工具 `schedule`
 
-`schedule` 工具的注册与交互性无关(#30)。当 `config.interactive === false` 或 Session 具有成员角色时处理函数拒绝(A9)；省略 `interactive` 视为 true。C4 在每次调用中提供原始创建配置，而不是实时 Permission 状态。其 `ToolDeclaration` 无 I/O 构建，并为所有动作声明 `persistent_configuration`(A10)。`execute(ToolCall, cancelled): async -> ToolResult` 使用既有的按引用取消 Promise。处理函数在结算前完成自己的清理；ToolExecutor 拥有终态工具事实。已持久化的保存在取消时保持已提交。
+现行 `schedule` 工具的注册与交互性无关(#30)。当 `config.interactive === false` 或 Session 具有成员角色时处理函数拒绝(A9)；省略 `interactive` 视为 true。C4 在每次调用中提供原始创建配置，而不是实时 Permission 状态。其 `ToolDeclaration` 无 I/O 构建，并为所有动作声明 `persistent_configuration`(A10)。`execute(ToolCall, cancelled): async -> ToolResult` 使用既有的按引用取消 Promise。处理函数在结算前完成自己的清理；ToolExecutor 拥有终态工具事实。已持久化的保存在取消时保持已提交。
 
 规定的 `scheduleJobs`，进程作用域：`call(JobRequest): async -> JobReply`，其中 `JobRequest = {action, job_id?, job?, enabled?, limit?, caller: {sessionId, branchId, cwd}}`，`JobReply = {content: string, records: JSON}` 或附录 C 的 `{code,message}`。调用方分支是 create 保存的投递目标。其依赖绑定遵循 §1.1；包实现这个插件自有业务服务。
 
@@ -790,7 +790,7 @@ Scheduler 不向任何 Session 投递运行结果、不写报告输入，也不�
 | A7 | `max_run_minutes` 默认 60，作为 launch 目标的停止时刻 | 判断 | 启动工作无界 |
 | A8 | 每个现存任务最近 100 条终态投递 | 数量为判断；所有权/顺序遵循 S2 §8.7 | 其他保留期 |
 | A9 | 工具只在交互式 leader Session 可用；其他处处理函数拒绝 | [Overview §6.2](../overview.md#62-约束) 约束 15；判断 | 启动的 Session 也能创建任务 |
-| A10 | `schedule` 的所有动作声明 `persistent_configuration`，`loop` 的所有动作声明 `session` | [Overview §6.2](../overview.md#62-约束) 约束 7 | 两个工具使用同一风险类别 |
+| A10 | `schedule` 保持 `persistent_configuration`；提案 `loop` 使用已有 `session` | #2388 修订方案；现有 Permission 类别 | 新的风险类别或审批政策 |
 | A11 | 工具创建的任务使用调用方的资源节点 | 判断（overview §6.3） | 允许其他节点 |
 | A13 | 每个 Session 通过工具保存的任务至多 16 条，且工具保存的任务没有最小间隔 | 判断；条数限制的是 agent 能留下多少任务，而每次保存都需要变更持久配置的权限，且一个任务永远不会同时有两次未结写入(A.2、§3.1) | 工具创建任务无上限 |
 | A14 | 删除任务不停止正在运行的 launch Session | 判断 | 删除即停止 Session |
