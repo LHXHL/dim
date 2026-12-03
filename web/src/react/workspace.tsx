@@ -17,7 +17,7 @@ import { ArchiveSettings } from "./archive-settings"
 import { Composer, type ComposerHandle } from "./composer"
 import { ModelPicker } from "./composer-controls"
 import { DiagnosticsSettings } from "./diagnostics-settings"
-import { DelegationsMenu } from "./delegations"
+import { DelegationsMenu, readDelegationInventory } from "./delegations"
 import { ExtensionMenu, ExtensionPanel, useExtensionDirectory } from "./extensions"
 import { McpSettings } from "./mcp-settings"
 import { ModalitySettings } from "./modality-settings"
@@ -102,13 +102,6 @@ export function WorkspaceApp() {
   const text = (en: string, zh: string) => locale === "zh-CN" ? zh : en
   const directoryById = new Map(directory.map((session) => [session.sessionId, session]))
   const workspaces = groupWorkspaces(directory)
-  const members = new Map<string, SessionSummary[]>()
-  for (const session of directory) {
-    if (session.origin !== "internal" || session.parentSessionId === undefined) continue
-    const group = members.get(session.parentSessionId)
-    if (group) group.push(session)
-    else members.set(session.parentSessionId, [session])
-  }
   const [route, setRoute] = useState(currentRoute)
   const lastPath = useRef(location.pathname + location.search)
   const settingsReturn = useRef(workspaceReturnPath())
@@ -257,8 +250,8 @@ export function WorkspaceApp() {
 
   function openDelegatedMember(id: string, title: string, parentId: string) {
     const summary = directoryById.get(id)
+    setOpenedMembers((previous) => new Map(previous).set(id, { title, parentId }))
     if (summary?.origin !== "internal" || summary.parentSessionId === undefined) {
-      setOpenedMembers((previous) => new Map(previous).set(id, { title, parentId }))
       void sessions.refresh()
     }
     select(id)
@@ -356,7 +349,20 @@ export function WorkspaceApp() {
   }, [settingsOpen, settingsIndex])
 
   const selected = active === undefined ? undefined : sessions.byId.get(active)
-  const selectedTitle = active === undefined ? undefined : selected ? titleFor(selected) : openedMembers.get(active)?.title ?? titleFor(undefined)
+  const taskTitle = active === undefined ? undefined : openedMembers.get(active)?.title
+  const selectedParent = selected?.origin === "internal" && selected.title == null && selected.preview == null ? selected.parentSessionId : undefined
+  useEffect(() => {
+    if (active === undefined || selectedParent === undefined || taskTitle !== undefined || phase !== "connected" || !connection.supports("session.branches")) return
+    let cancelled = false
+    void readDelegationInventory(selectedParent, () => cancelled).then(({ tasks }) => {
+      if (cancelled) return
+      const matches = tasks.filter(task => task.memberId === active && task.title !== "").sort((a, b) => b.at - a.at)
+      const task = matches.find(task => task.state === "running" || task.state === "starting") ?? matches[0]
+      if (task) setOpenedMembers(previous => new Map(previous).set(active, { title: task.title, parentId: selectedParent }))
+    }, () => {})
+    return () => { cancelled = true }
+  }, [active, selectedParent, taskTitle, phase])
+  const selectedTitle = active === undefined ? undefined : titleFor(selected, taskTitle)
   const conversationSummary = conversation.kind === "session" ? sessions.byId.get(conversation.id) : undefined
   const memberParentId = (conversationSummary?.origin === "internal" ? conversationSummary.parentSessionId : undefined)
     ?? (conversation.kind === "session" ? openedMembers.get(conversation.id)?.parentId : undefined)
@@ -374,7 +380,7 @@ export function WorkspaceApp() {
   const newSessionButton = <button type="button" className="rw-sidebar-icon rw-new-session"
     aria-label={newSessionLabel} title={newSessionLabel} onClick={() => newSession()}><SquarePen size={15} aria-hidden="true" /></button>
   const directoryProps = {
-    workspaces, members, collapsedSessions, branchDirectories, branchErrors, branchPurposes, loadBranchPurpose, active, activeBranch, phase, loaded: directorySettled, error: directoryError || archiveError,
+    workspaces, collapsedSessions, branchDirectories, branchErrors, branchPurposes, loadBranchPurpose, active, activeBranch, phase, loaded: directorySettled, error: directoryError || archiveError,
     query, setQuery, runningOnly, setRunningOnly, select, newSession, archiveSession, openArchive: () => openSettings("archived"),
     openSettings: () => openSettings("index"),
     settingsLabel: text("Settings", "设置"),
@@ -399,7 +405,6 @@ export function WorkspaceApp() {
         setNewBranch({ sessionId, branchId, cut })
       }
     },
-    openMember: (session: SessionSummary) => select(session.sessionId),
   }
   return (
     <div className="rw-app" data-settings={settingsOpen} data-sidebar-collapsed={collapsed} style={{ "--rw-sidebar-width": `${sidebarWidth}px` } as CSSProperties}
@@ -590,7 +595,10 @@ function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDire
   }, [id, active, center, centerExists, view?.defaultBranchId])
 
   const hasExtensions = !readOnly && (directory?.extensions.some(({ panels }) => panels.length > 0) || directory?.errors.length || directoryError || showExtension)
-  const hasDelegations = view?.methods.includes("session.collaboration.pending") && view.methods.includes("session.collaboration.finished")
+  const subagents = view?.methods.includes("session.collaboration.pending") === true && view.methods.includes("session.collaboration.finished")
+  const background = view?.methods.includes("session.exec.pending") === true && view.methods.includes("session.exec.finished")
+  const reminders = useStoreValue(() => connection.supports("schedule.list"))
+  const hasDelegations = subagents || background || reminders
   return <div className="rw-session" data-active={active} data-extension={showExtension} inert={!active}
     style={showExtension ? { "--rw-extension-width": `${width}px` } as CSSProperties : undefined}>
     {view !== undefined && view.status !== "closed"
@@ -613,7 +621,8 @@ function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDire
                     ui.detailOpen = true
                     ui.detailFocused = true
                   }} />}
-                {active && hasDelegations && <DelegationsMenu sessionId={id} revision={view.delegationRevision} openMember={openMember} />}
+                {active && hasDelegations && <DelegationsMenu sessionId={id} revision={view.delegationRevision}
+                  subagents={subagents} background={background} reminders={reminders} openMember={openMember} openSettings={openSettings} />}
               </div>}
             </header>
             <div className="rw-conversation-slot">

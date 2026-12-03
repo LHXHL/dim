@@ -133,7 +133,7 @@ fixed head. An empty visible page does not end the read while its backward curso
 advances. `done` from `latestTurn` ends that turn window, not the branch's history.
 JSON exec emits live wire notifications and has no historical transcript; it reads
 one window page to pin the cursor without decoding historical event bodies.
-Earlier transcript is loaded only on user request. Export keeps its full fixed
+Earlier transcript is shown only on user request. Export keeps its full fixed
 prefix. ACP reconnect replaces its internal projection with a fresh bounded window and
 reloads current owner inventories; it does not accumulate the missed suffix. It emits
 `_meta["dim/history"]` with `replace: true` on a configuration update so supporting
@@ -217,8 +217,11 @@ The changes apply to every entry, not just the main TUI:
 
 Negotiated `session.history.display.transcript` uses the kind-filtered page contract in
 [display reads](appserver/session-display-read.md). CLI, ACP and Web initial pages request
-32 selected events; if no transcript row is found, subsequent pages request 64. They stop
-on the first page with transcript rows, or after four pages (at most 224 selected events).
+32 selected events; subsequent pages request 64. They normally stop on finding transcript
+rows or after four pages (at most 224 selected events). If Web finds only one visible turn
+and a cursor remains, it can check that prefix at the same fixed head within those four
+pages. It clears the cursor only if it reaches the start without finding an earlier
+displayable row; otherwise the original cursor remains available for an explicit read.
 This smaller first page applies to initial load, switching and reconnect. Earlier reads request
 256 selected events. The four-page and retention limits below still apply; they do not
 trigger full-history discovery. Servers without that capability retain the existing

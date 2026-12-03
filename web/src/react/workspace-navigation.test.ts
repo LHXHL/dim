@@ -316,7 +316,7 @@ test("the session menu archives an idle session without hiding running work", as
   }
 })
 
-test("only sessions with children have a disclosure, and their children start visible", async () => {
+test("sidebar disclosures show branches, not native delegation members", async () => {
   const parent = { ...summary("branch-parent"), title: "Parent session" }
   const leaf = { ...summary("branch-leaf"), title: "Leaf session" }
   const member = { ...summary("branch-member", "internal"), parentSessionId: parent.sessionId, title: "Nested session" }
@@ -333,14 +333,16 @@ test("only sessions with children have a disclosure, and their children start vi
   try {
     await withSettings("/chat/new", async (host) => {
       const button = (name: string) => host.querySelector<HTMLButtonElement>(`button[aria-label="${name}"]`)
-      const toggle = button("Hide nested sessions and branches for Parent session")!
       const leafRow = button("Leaf session")!.parentElement!
       expect(leafRow.querySelector("[aria-expanded]:not([aria-haspopup])")).toBeNull()
-      expect(toggle.getAttribute("aria-expanded")).toBe("true")
-      expect(toggle.nextElementSibling).toBe(button("Actions for Parent session"))
-      expect(button("Nested session")!.closest("[hidden]")).toBeNull()
+      expect(button("Hide branches for Parent session")).toBeNull()
+      expect(button("Nested session")).toBeNull()
 
       await act(async () => branchReply.resolve({ defaultBranchId: "main", branches: [worker] }))
+      const toggle = button("Hide branches for Parent session")!
+      expect(toggle.getAttribute("aria-expanded")).toBe("true")
+      expect(toggle.nextElementSibling).toBe(button("Actions for Parent session"))
+      expect(button("Nested session")).toBeNull()
       expect(button("worker-id")).toBeNull()
       expect(button("Untitled branch")).not.toBeNull()
       await act(async () => detailReply.resolve({ ...worker, purpose: "Review branch" }))
@@ -350,7 +352,6 @@ test("only sessions with children have a disclosure, and their children start vi
       await act(async () => toggle.click())
       expect(toggle.getAttribute("aria-expanded")).toBe("false")
       expect(button("Review branch")!.closest("[hidden]")).not.toBeNull()
-      expect(button("Nested session")!.closest("[hidden]")).not.toBeNull()
       expect(location.pathname).toBe("/chat/new")
 
       await act(async () => toggle.click())
@@ -508,6 +509,92 @@ test("a direct member link stays read-only during directory failure and retry, i
     sessions.loaded = false
     sessions.error = ""
     vi.restoreAllMocks()
+  }
+})
+
+test("a direct untitled member link uses its latest active task title until a session title exists", async () => {
+  const leader = { ...summary("task-leader"), title: "Repository review" }
+  const member = { ...summary("untitled-member", "internal"), parentSessionId: leader.sessionId }
+  sessions.summaries = [leader, member]
+  chat.views[member.sessionId] = readySession(member.sessionId)
+  vi.spyOn(sessions, "refresh").mockResolvedValue()
+  vi.spyOn(chat, "open").mockImplementation(() => {})
+  vi.spyOn(chat, "ensureLine").mockImplementation(() => {})
+  vi.spyOn(connection, "supports").mockImplementation(method => method === "session.branches")
+  const task = (title: string, at: number, memberId = member.sessionId) => ({
+    eventId: `task-${at}`, startedAt: at, request: { title, prompt: "Full task instructions" },
+    delivery: { status: "ok", session_id: memberId, agent_id: "reviewer" },
+  })
+  vi.spyOn(connection.client, "call").mockImplementation(async (method, params, read) => {
+    expect(params.sessionId).toBe(leader.sessionId)
+    switch (method) {
+      case "session.branches": return read({ branches: [{ branchId: "main", parentBranchId: null, branchPoint: 0, head: 24, state: "open" }] })
+      case "session.collaboration.pending": return read({ through: 24, next: null, requests: [
+        task("Review imports", 2), task("Inspect dependency boundaries", 6), task("Other member", 12, "other"),
+      ] })
+      case "session.collaboration.finished": return read({ requests: [{ start: task("Finished review", 1), endedAt: 22, result: { status: "completed", text: "Done" } }] })
+      default: throw new Error(`Unexpected request: ${method}`)
+    }
+  })
+  try {
+    await withSettings(`/chat/${member.sessionId}`, async host => {
+      expect(host.querySelector("h1")?.textContent).toBe("Inspect dependency boundaries")
+      expect(host.querySelector(".rw-sidebar")?.textContent).not.toContain("Inspect dependency boundaries")
+      expect(host.querySelector(".rw-session")?.textContent).toContain("Read-only")
+      await act(async () => { sessions.summaries = [leader, { ...member, title: "Saved conversation title" }] })
+      expect(host.querySelector("h1")?.textContent).toBe("Saved conversation title")
+    })
+  } finally {
+    delete chat.views[member.sessionId]
+    sessions.summaries = []
+  }
+})
+
+test("Delegations shows background results and only reminders delivered to the current session", async () => {
+  const id = "task-overview"
+  const session = readySession(id)
+  session.methods = ["session.exec.pending", "session.exec.finished"]
+  chat.views[id] = session
+  sessions.summaries = [{ ...summary(id), title: "Task overview" }]
+  vi.spyOn(sessions, "refresh").mockResolvedValue()
+  vi.spyOn(chat, "open").mockImplementation(() => {})
+  vi.spyOn(chat, "ensureLine").mockImplementation(() => {})
+  vi.spyOn(connection, "supports").mockImplementation(method => method === "schedule.list")
+  const reminder = { id: "report", name: "Send report", enabled: true, prompt: "Send status", schedule: { every_minutes: 30 },
+    target: { kind: "session", session_id: id, branch_id: "worker", input_mode: "queue" }, revision: 1, created_by: "user" }
+  vi.spyOn(connection.client, "call").mockImplementation(async (method, params, read) => {
+    switch (method) {
+      case "session.branches": return read({ branches: [{ branchId: "main", head: 11, state: "open" },
+        { branchId: "worker", branchPoint: 2, parentBranchId: "main", head: 23, state: "open", purpose: "Review branch" }] })
+      case "session.exec.pending": return read({ through: params.branchId === "main" ? 11 : 23, next: null, tasks: [] })
+      case "session.exec.finished": return read({ tasks: params.branchId === "main" ? [] : [{
+        start: { taskId: "command", startedAt: 12, description: "Check imports" }, endedAt: 20,
+        end: { status: "failed", result: { content: "Import check failed" } },
+      }] })
+      case "schedule.list": return read({ jobs: [reminder,
+        { ...reminder, id: "unrelated", name: "Reminder elsewhere", target: { ...reminder.target, session_id: "other" } },
+        { ...reminder, id: "launch", name: "Launch work", target: { kind: "launch", cwd: "/work", max_run_minutes: 5 } },
+      ] })
+      default: throw new Error(`Unexpected request: ${method}`)
+    }
+  })
+  try {
+    await withSettings(`/chat/${id}`, async host => {
+      await press(host, "Delegations")
+      await vi.waitFor(() => expect(document.querySelector('[aria-label="Delegations"]')?.textContent).toContain("Check imports"))
+      const menu = document.querySelector<HTMLElement>('[aria-label="Delegations"]')!
+      expect(menu.textContent).toContain("Check importsReview branchFailed")
+      expect(menu.textContent).toContain("Send report")
+      expect(menu.textContent).not.toMatch(/Subagents|Reminder elsewhere|Launch work/)
+      await act(async () => [...menu.querySelectorAll("button")].find(button => button.textContent?.includes("Check imports"))!.click())
+      expect(menu.textContent).toContain("Import check failed")
+      await press(menu, "Back")
+      await act(async () => [...menu.querySelectorAll("button")].find(button => button.textContent?.includes("Send report"))!.click())
+      expect(location.pathname).toBe("/settings/scheduled/report")
+    })
+  } finally {
+    delete chat.views[id]
+    sessions.summaries = []
   }
 })
 

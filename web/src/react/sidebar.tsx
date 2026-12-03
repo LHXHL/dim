@@ -14,8 +14,8 @@ import { translate } from "./i18n"
 const ui = useUiStore()
 const readSort = () => ui.sidebarSortBy
 
-export function titleFor(session: SessionSummary | undefined): string {
-  return session?.title ?? session?.preview ?? translate("sidebar.untitledSession")
+export function titleFor(session: SessionSummary | undefined, fallback?: string): string {
+  return session?.title ?? session?.preview ?? fallback ?? translate("sidebar.untitledSession")
 }
 
 export type BranchDirectory = { lines: readonly LineView[]; defaultBranchId: string }
@@ -35,8 +35,6 @@ type DirectoryBranches = {
 
 type SessionDirectoryProps = DirectoryBranches & {
   workspaces: Workspace[]
-  members: ReadonlyMap<string, SessionSummary[]>
-  openMember: (member: SessionSummary) => void
   active: string | undefined
   phase: ConnectionPhase
   loaded: boolean
@@ -53,9 +51,9 @@ type SessionDirectoryProps = DirectoryBranches & {
   settingsLabel: string
 }
 
-type DirectoryRow = { session: SessionSummary; members: SessionSummary[]; directory?: BranchDirectory; branches: LineView[] }
+type DirectoryRow = { session: SessionSummary; directory?: BranchDirectory; branches: LineView[] }
 
-export function SessionDirectory({ workspaces, members, openMember, active, phase, loaded, error, query, setQuery, runningOnly, setRunningOnly, select, newSession, archiveSession, openArchive, openSettings, settingsLabel, ...branchProps }: SessionDirectoryProps) {
+export function SessionDirectory({ workspaces, active, phase, loaded, error, query, setQuery, runningOnly, setRunningOnly, select, newSession, archiveSession, openArchive, openSettings, settingsLabel, ...branchProps }: SessionDirectoryProps) {
   const sort = useStoreValue(readSort)
   const list = useRef<HTMLElement>(null)
   const searchField = useRef<HTMLInputElement>(null)
@@ -67,7 +65,6 @@ export function SessionDirectory({ workspaces, members, openMember, active, phas
     const matches = (session: SessionSummary) => matchWorkspace || includes(titleFor(session)) || includes(session.preview)
     const rows = [...workspace.sessions].sort(bySort).flatMap((session) => {
       const matchParent = matches(session)
-      const children = (members.get(session.sessionId) ?? []).filter((member) => (!runningOnly || member.running) && (matchParent || matches(member))).sort(bySort)
       const directory = branchProps.branchDirectories.get(session.sessionId)
       const purposes = branchProps.branchPurposes.get(session.sessionId)
       const lines = directory?.lines.filter((line) => line.id !== ROOT_BRANCH_ID || directory.defaultBranchId !== ROOT_BRANCH_ID)
@@ -81,8 +78,8 @@ export function SessionDirectory({ workspaces, members, openMember, active, phas
         if (line.parentId !== null && visibleIds.has(line.id)) visibleIds.add(line.parentId)
       }
       const branches = lines.filter(({ id }) => visibleIds.has(id))
-      return children.length > 0 || branches.length > 0 || (matchParent && (!runningOnly || session.running))
-        ? [{ session, members: children, directory, branches }] : []
+      return branches.length > 0 || (matchParent && (!runningOnly || session.running))
+        ? [{ session, directory, branches }] : []
     })
     return rows.length ? [{ workspace, rows }] : []
   }).sort((left, right) => bySort(left.rows[0]!.session, right.rows[0]!.session))
@@ -129,7 +126,7 @@ export function SessionDirectory({ workspaces, members, openMember, active, phas
       {error && <p className="rw-error" role="alert">{error}</p>}
       {loaded && visible.length === 0 && <p className="rw-directory-empty">{translate(search || runningOnly ? "sidebar.noMatches" : "sidebar.noWorkspaces")}</p>}
       {visible.map(({ workspace, rows }) => <SessionGroup key={workspace.cwd} workspace={workspace} rows={rows} active={active}
-        filtered={search !== "" || runningOnly} phase={phase} {...branchProps} openMember={openMember}
+        filtered={search !== "" || runningOnly} phase={phase} {...branchProps}
         select={select} newSession={newSession} archiveSession={archiveSession} />)}
     </nav>
     <footer className="rw-directory-footer">
@@ -146,13 +143,12 @@ export function SessionDirectory({ workspaces, members, openMember, active, phas
 const initialRows = 5
 const additionalRows = 20
 
-function SessionGroup({ workspace, rows, active, filtered, phase, collapsedSessions, toggleSession, loadBranches, loadBranchPurpose, activeBranch, openBranch, createBranch, branchErrors, openMember, select, newSession, archiveSession }: DirectoryBranches & {
+function SessionGroup({ workspace, rows, active, filtered, phase, collapsedSessions, toggleSession, loadBranches, loadBranchPurpose, activeBranch, openBranch, createBranch, branchErrors, select, newSession, archiveSession }: DirectoryBranches & {
   workspace: Workspace
   rows: DirectoryRow[]
   active: string | undefined
   filtered: boolean
   phase: ConnectionPhase
-  openMember: SessionDirectoryProps["openMember"]
   select: (id: string) => void
   newSession: (cwd: string) => void
   archiveSession: (id: string) => void
@@ -163,7 +159,7 @@ function SessionGroup({ workspace, rows, active, filtered, phase, collapsedSessi
   const open = filtered || expanded
   const visible = filtered ? rows : rows.slice(0, limit)
   const hasMore = visible.length < rows.length
-  const activeWork = !open && rows.some(({ session, members, branches }) => session.running || members.some((member) => member.running) || branches.some((line) => line.state.kind === "working"))
+  const activeWork = !open && rows.some(({ session, branches }) => session.running || branches.some((line) => line.state.kind === "working"))
   useEffect(() => {
     if (!open || phase !== "connected") return
     for (const { session: { sessionId }, directory, branches } of visible) {
@@ -192,12 +188,12 @@ function SessionGroup({ workspace, rows, active, filtered, phase, collapsedSessi
     <div id={listId} className="rw-session-slide" data-open={open} inert={!open}>
       <div className="rw-session-clip">
         <ul>
-        {visible.map(({ session, members, directory, branches }) => {
+        {visible.map(({ session, directory, branches }) => {
           const title = titleFor(session)
           const preview = session.preview === title ? undefined : session.preview
           const sessionId = session.sessionId
           const childrenOpen = filtered || !collapsedSessions.has(sessionId)
-          const hasChildren = branches.length > 0 || members.length > 0
+          const hasChildren = branches.length > 0
           const discoveryError = directory === undefined ? branchErrors.get(sessionId) : undefined
           const defaultLine = directory?.lines.find(({ id }) => id === directory.defaultBranchId)
           const create = defaultLine && createBranch(sessionId, defaultLine.id)
@@ -246,16 +242,6 @@ function SessionGroup({ workspace, rows, active, filtered, phase, collapsedSessi
               {discoveryError && <li className="rw-branch-discovery">
                 <small role="alert">{discoveryError}</small><button type="button" disabled={phase !== "connected"} onClick={() => loadBranches(sessionId)}>Retry</button>
               </li>}
-              {members.map((member) => {
-                const memberTitle = titleFor(member)
-                return <li key={member.sessionId}>
-                  <button type="button" className="rw-directory-session rw-directory-member rw-native-member" aria-current={active === member.sessionId ? "page" : undefined}
-                    aria-label={memberTitle} aria-description={member.running ? "Running" : undefined} onClick={() => openMember(member)}>
-                    <span className="rw-session-copy"><span>{memberTitle}</span>{member.preview && member.preview !== memberTitle && <small>{member.preview}</small>}</span>
-                    {member.running && <span className="rw-live" aria-hidden="true" />}
-                  </button>
-                </li>
-              })}
             </ul>}
           </li>
         })}

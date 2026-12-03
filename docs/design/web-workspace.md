@@ -230,29 +230,30 @@ links to that parent.
 
 #### Delegation menu and sidebar relationships
 
-The conversation toolbar has a **Delegations** entry.
-The entry is available when the Session
-serves the delegation inventory, including before the first delegation.
+The conversation toolbar has a **Delegations** entry whenever at least one
+of its three groups is supported, even when the supported groups are empty.
 
-In the workspace sidebar, a leader with known native member Sessions has a
-separate expand and collapse button at the end of its row. Selecting the
-leader's title opens its conversation. Expanding the row shows each member
-Session directly underneath, indented with a subtle connector. Each row shows
-its Session title and distinct preview when available. Opening a member row
-shows the read-only conversation for that member. The sidebar shows each
-member Session once, even when multiple delegation requests used it. Search
-matches member titles and previews and reveals their matching parent path.
-Clearing search restores the previous expansion. Collapsing a parent hides its
-member rows. Use the existing sidebar colors and focus styles.
+The workspace sidebar tree contains only branches of each Session. Native
+member Sessions are not branches: they are opened from Delegations and do not
+appear in the sidebar tree or its search results.
+
+If a native member has neither a Session title nor a preview, its conversation
+header uses the delegation label. Entering from a task supplies that task's
+label. On a direct link, read the known leader's inventory and prefer the latest
+active request for the member, then the latest recently settled request. If
+there is no matching request, keep the ordinary untitled label. This is a
+display fallback, not a Session rename.
 
 ```text
 Workspace sidebar                  Conversation toolbar
   Update cache               [v]    [Delegations]
-    L Cache reviewer                     |
-      Checking stale entries              +-- Active
-                                               Inspect stale entries   Running
-                                            Recent
-                                               Approval review         Complete
+    L Compare cache strategies            |
+                                           +-- Subagents
+                                           |   Inspect stale entries   Running
+                                           +-- Background tasks
+                                           |   Run checks              Complete
+                                           L-- Scheduled reminders
+                                               Daily status            Enabled
 ```
 
 The desktop menu opens next to its trigger. On narrow screens it opens as a
@@ -264,7 +265,7 @@ Show an empty state after a successful inventory with zero requests, and a
 retry action for failed reads. Changes to another Session dismiss the menu.
 
 Selecting a task opens its details. An available native member conversation
-replaces the current conversation when selected from the task details or the sidebar.
+replaces the current conversation when selected from the task details.
 It shows a read-only label, a link to the leader, and no composer.
 The origin that decides this comes from the whole directory, not the sidebar's
 filtered view, which leaves members out; a Session addressed by URL alone is
@@ -276,19 +277,34 @@ User-created forks remain independent sidebar Sessions.
 The list reads the leader's existing branch directory and the per-branch
 [Collaboration inventory](collaboration-timeline.md#unfinished-delegation-read)
 on open. Use request identity and delivery/result facts for live updates, and
-use the owner's bounded recent results. The sidebar uses recorded native
-member relationships from the directory, following the
+use the owner's bounded recent results. Direct member navigation uses recorded
+native member relationships from the directory, following the
 [Session classification contract](appserver/session-classification.md#31-the-origin).
 Member detail uses the existing [read-only member interfaces](member-conversation.md#1-existing-mechanisms).
-To verify, open a leader with two requests to the same member. The sidebar shows
-one member row, and the toolbar shows both requests. Search for the member,
-open its conversation, then close it and check that the leader draft is intact.
+To verify, open a leader with a branch and two requests to the same member. The
+sidebar tree shows the branch, and Delegations shows both requests. Open the
+member from a task, then return and check that the leader draft is intact.
+
+Delegations groups work scoped to this Session across its branches:
+
+- **Subagents:** Collaboration requests and their read-only member conversations, as above.
+- **Background tasks:** Commands on this Session's branches, using WorkspaceTools' [pending and recent command reads](background-task-list.md). Show running commands first and retain recent results in the command details.
+- **Scheduled reminders:** Scheduler jobs whose [delivery target](plugins/Scheduler.md) is a branch of this Session. Show the job name, state and next delivery when known, and link to its existing Scheduled settings page. Jobs that launch new Sessions or target another Session are not part of this overview.
+
+Discover each group's supported reads independently. An unavailable group
+does not hide groups the current server supports. Keep each owner's state and
+detail actions; do not add a shared task registry or persist a Web copy.
 
 Features outside the settings scope with no v3 backend are left out rather than stubbed: follow-up queue, attachments and file previews, file-history rewind, rename, workflows, subagent panes, directory picker and git branch menu. Settings and saved-session management follow §4.3.
 
 ### 4.1 Lines and branch
 
-A line is a Timeline of the same Session ([Timeline branches](timeline-branches.md) §1). The Web workspace follows [Clients’ bounded-window contract](clients.md#opening-a-conversation-with-a-bounded-window). Main and selected lines load at most four initial wire pages; older content is read only when the reader asks for it. Reconnect replaces opened transcripts with fresh windows. Raw pages are released after projection.
+A line is a Timeline of the same Session ([Timeline branches](timeline-branches.md) §1). The Web workspace follows [Clients’ bounded-window contract](clients.md#opening-a-conversation-with-a-bounded-window). Reconnect replaces opened transcripts with fresh windows. Raw pages are released after projection.
+
+An indexed transcript cursor can point to older control facts without earlier
+chat rows. Use the bounded-window contract's initial probe to decide whether
+the load-earlier action is needed; do not add earlier rows to the initial
+transcript as a side effect of that check.
 
 The main chat and every line share one timeline with two history controls:
 
@@ -304,8 +320,8 @@ The main chat and every line share one timeline with two history controls:
 │ [composer]                                │
 ```
 
-The Session List shows branches and member Sessions directly beneath their
-owning Session by default, with an indent and a connector. A Session with
+The Session List shows branches directly beneath their owning Session by
+default, with an indent and a connector. A Session with
 visible children can be collapsed using the control between its title and
 row menu. Search and running filters keep matching children visible.
 The list reads branch directories for the Session rows it shows, not for

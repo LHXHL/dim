@@ -677,6 +677,8 @@ function inputMode(value: unknown, at: string) {
 
 function content(type: string, name: string, data: Json, at: string): EventContent {
   switch (`${type}/${name}`) {
+    case "exec/started":
+    case "exec/ended":
     case "collaboration/request":
     case "collaboration/result":
       return { kind: "delegation-changed", delivered: false }
@@ -1176,6 +1178,41 @@ export function readFinishedDelegations(value: unknown): Delegation[] {
     const state = str(result, "status", at)
     if (state !== "completed" && state !== "failed" && state !== "cancelled") fail(`${at}.result.status`, "completed, failed or cancelled")
     return { ...ended, state, result: str(result, "text", at), reason: optStr(result, "reason", at) }
+  })
+}
+
+export type BackgroundTask = {
+  id: string
+  title: string
+  description: string
+  at: number
+  state: "running" | "completed" | "failed" | "cancelled"
+  result?: string
+}
+
+function backgroundTask(value: unknown, at: string): BackgroundTask {
+  const start = obj(value, at)
+  const description = str(start, "description", at)
+  return { id: str(start, "taskId", at), title: optStr(start, "title", at)?.trim() || description,
+    description, at: num(start, "startedAt", at), state: "running" }
+}
+
+export function readPendingBackgroundTasks(value: unknown) {
+  const at = "session.exec.pending"
+  const page = obj(value, at)
+  return { through: num(page, "through", at), next: page.next,
+    tasks: arr(page.tasks, `${at}.tasks`).map((task) => backgroundTask(task, `${at}.tasks`)) }
+}
+
+export function readFinishedBackgroundTasks(value: unknown): BackgroundTask[] {
+  const at = "session.exec.finished"
+  return arr(obj(value, at).tasks, `${at}.tasks`).map((task) => {
+    const entry = obj(task, at)
+    const end = obj(entry.end, `${at}.end`)
+    const state = str(end, "status", `${at}.end`)
+    if (state !== "completed" && state !== "failed" && state !== "cancelled") fail(`${at}.end.status`, "completed, failed or cancelled")
+    return { ...backgroundTask(entry.start, `${at}.start`), at: num(entry, "endedAt", at),
+      state, result: toolResult(end.result, `${at}.end.result`).text }
   })
 }
 

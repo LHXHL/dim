@@ -54,7 +54,7 @@ button:disabled { cursor: default; }
 .rw-app[data-sidebar-collapsed="true"] { grid-template-columns: minmax(0, 1fr); }
 .rw-app[data-sidebar-collapsed="true"] .rw-sidebar { display: none; }
 .rw-app[data-sidebar-collapsed="true"] .rw-show-sidebar { display: inline-flex; }
-.rw-app[data-settings="true"] { grid-template-columns: minmax(0, 1fr); }
+.rw-app[data-settings="true"] { grid-template: minmax(0, 1fr) / minmax(0, 1fr); }
 .rw-app[data-settings="true"] .rw-main { grid-template-rows: minmax(0, 1fr); }
 .rw-sidebar {
   position: relative;
@@ -122,9 +122,8 @@ button:disabled { cursor: default; }
 .rw-directory-group ul { margin-inline-start: .7rem; padding-inline-start: .3rem; border-inline-start: 1px solid var(--rw-line); }
 .rw-directory-row-main { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; border-radius: .5rem; }
 .rw-directory-session { display: flex; align-items: center; width: 100%; min-width: 0; min-block-size: 32px; gap: .45rem; text-align: start; border-radius: .5rem; padding: .32rem .45rem; font-size: .94rem; }
-:is(.rw-directory-row-main, .rw-branch-row, .rw-native-member):hover { background: var(--rw-wash); }
-:is(.rw-directory-row-main, .rw-branch-row):has(> [aria-current]),
-.rw-native-member[aria-current] { background: var(--primary-soft); }
+:is(.rw-directory-row-main, .rw-branch-row):hover { background: var(--rw-wash); }
+:is(.rw-directory-row-main, .rw-branch-row):has(> [aria-current]) { background: var(--primary-soft); }
 .rw-directory-session:focus-visible { outline-offset: -2px; }
 .rw-directory-row-actions { display: flex; align-items: center; }
 .rw-member-toggle { inline-size: 24px; min-inline-size: 24px; block-size: 24px; }
@@ -925,8 +924,11 @@ button.rw-citation-source:hover { text-decoration: underline; }
   background: var(--rw-paper);
 }
 .rw-delegation-list { display: grid; min-width: 0; gap: .5rem; padding: .7rem; }
-.rw-delegation-list h2 { font-weight: 650; padding-inline-end: 1.65rem; }
-.rw-delegation-list h3 { margin: .35rem .45rem .15rem; color: var(--rw-muted); font-size: .8rem; }
+.rw-delegation-list h2 { font-weight: 650; padding-inline-end: 1.65rem; overflow-wrap: anywhere; }
+.rw-delegation-group { border-block-start: 1px solid var(--rw-line); padding-block-start: .5rem; }
+.rw-delegation-group h3 { margin-inline: .45rem; font-weight: 600; font-size: .9rem; }
+.rw-delegation-group :is(h4, p) { margin: .35rem .45rem .15rem; font-size: .8rem; }
+.rw-delegation-group h4 { color: var(--rw-muted); }
 .rw-delegation-list > button { justify-self: start; }
 .rw-delegation-row {
   display: grid;

@@ -23,7 +23,7 @@ registerHooks({
 })
 const { useChatStore } = await import("../src/stores/chat.ts")
 const { RpcError, RpcClient, ConnectionLost } = await import("../src/rpc/client.ts")
-const { readBranches, readNotification, readPendingInputs } = await import("../src/rpc/read.ts")
+const { readBranches, readDisplayHistory, readNotification, readPendingInputs } = await import("../src/rpc/read.ts")
 const event = (sequence, content) => ({ id: `e${sequence}`, sequence, createAt: sequence, content })
 const input = (sequence, text) => event(sequence, { kind: "input", text, content: [{ type: "text", text }], blocks: [] })
 const goalInput = (sequence, text) => event(sequence, { kind: "input", text, content: [{ type: "text", text }], blocks: [{ type: "raw", text, key: "goal:1", retire: false }] })
@@ -929,6 +929,34 @@ test("a complete first transcript page does not advertise earlier messages", asy
   assert.equal(requests.length, 1)
 })
 
+test("refresh exhausts a retry-only transcript prefix without advertising earlier messages", async t => {
+  const requests = []
+  const raw = (sequence, name, data) => ({ id: `e${sequence}`, sequence, create_at: sequence, type: "input", name, data })
+  const terminal = { id: "e45", sequence: 45, create_at: 45, type: "turn", name: "end", data: { status: "failed", error: "HTTP 503" } }
+  const message = raw(5, "message", { user: { content: [{ type: "text", text: "first message" }] } })
+  const chat = session(t, params => {
+    requests.push(params)
+    if (requests.length === 1) return readDisplayHistory({ items: [message], through: 5, nextAfter: 5, done: true, nextBefore: 5 })
+    if (params.before === undefined) {
+      const retries = Array.from({ length: 8 }, (_, i) => [
+        raw(8 + i * 4, "message", { blocks: [{ type: "raw", text: "retry context" }] }),
+        raw(9 + i * 4, "applied", { input_id: `e${8 + i * 4}` }),
+        raw(10 + i * 4, "consumed", { input_id: `e${8 + i * 4}` }),
+      ]).flat()
+      return readDisplayHistory({ items: [message, raw(6, "applied", { input_id: "e5" }), raw(7, "consumed", { input_id: "e5" }), ...retries, terminal], through: 45, nextAfter: 45, done: false, nextBefore: 5 })
+    }
+    return readDisplayHistory({ items: [raw(2, "message", {}), raw(3, "applied", { input_id: "e2" })], through: 45, nextAfter: 45, done: true, nextBefore: 2 })
+  }, {}, true, true)
+  await until(() => chat.views.session.status === "ready")
+  assert.equal(chat.views.session.earlier, false)
+  await chat.resync()
+  assert.deepEqual(requests.map(p => [p.limit, p.before, p.through]), [[32, undefined, undefined], [32, undefined, undefined], [64, 5, 45]])
+  assert.deepEqual(chat.views.session.rows.map(row => [row.kind, row.text]), [["user", "first message"], ["error", "HTTP 503"]])
+  assert.equal(chat.views.session.earlier, false)
+  assert.equal(await chat.loadEarlier("session", "main"), false)
+  assert.equal(requests.length, 3)
+})
+
 test("indexed transcript pages use one fixed head for initial and earlier reads", async t => {
   const requests = []
   const chat = session(t, params => {
@@ -938,23 +966,74 @@ test("indexed transcript pages use one fixed head for initial and earlier reads"
     assert.equal(params.latestTurn, undefined)
     if (params.before === undefined) {
       assert.equal(params.limit, 32)
-      return { ...page([], 100, 100, false), nextBefore: 99 }
+      return { ...page([event(99, { kind: "input", content: [], blocks: [] })], 100, 100, false), nextBefore: 99 }
     }
     if (params.before === 99) {
       assert.equal(params.limit, 64)
       assert.equal(params.through, 100)
       return { ...page([input(90, "newest")], 100, 100, false), nextBefore: 90 }
     }
-    assert.equal(params.limit, 256)
+    assert.ok(params.limit === 64 || params.limit === 256)
     assert.equal(params.before, 90)
     assert.equal(params.through, 100)
     return { ...page([input(14, "oldest")], 100), nextBefore: 14 }
   }, {}, true, true)
-  await flush()
-  assert.equal(requests.length, 2)
+  await until(() => chat.views.session.status === "ready")
+  assert.deepEqual(requests.map(p => p.limit), [32, 64, 64])
+  assert.deepEqual(chat.views.session.rows.map(row => row.text), ["newest"])
   assert.equal(chat.views.session.earlier, true)
   await chat.loadEarlier("session", "main")
-  assert.equal(requests.length, 3)
+  assert.deepEqual(requests.map(p => p.limit), [32, 64, 64, 256])
+  assert.deepEqual(chat.views.session.rows.map(row => row.text), ["oldest", "newest"])
+  assert.equal(chat.views.session.earlier, false)
+})
+
+test("an older terminal error still counts as earlier transcript", async t => {
+  const chat = session(t, ({ before }) => before === undefined
+    ? { ...page([input(90, "newest")], 100, 100, false), nextBefore: 90 }
+    : page([event(70, { kind: "turn-end", outcome: "failed", error: "older failure" })], 100), {}, true, true)
+  await until(() => chat.views.session.status === "ready")
+  assert.deepEqual(chat.views.session.rows.map(row => row.text), ["newest"])
+  assert.equal(chat.views.session.earlier, true)
+  assert.equal(await chat.loadEarlier("session", "main"), true)
+  assert.deepEqual(chat.views.session.rows.map(row => [row.kind, row.text]), [["error", "older failure"], ["user", "newest"]])
+  assert.equal(chat.views.session.earlier, false)
+})
+
+test("the indexed probe stops within four pages and leaves unverified history reachable", async t => {
+  const requests = []
+  const chat = session(t, params => {
+    requests.push(params)
+    if (params.before === undefined) return { ...page([input(90, "newest")], 100, 100, false), nextBefore: 90 }
+    if (params.limit === 256) return page([input(14, "oldest")], 100)
+    const sequence = params.before - 10
+    return { ...page([event(sequence, { kind: "input", content: [], blocks: [] })], 100, 100, false), nextBefore: sequence }
+  }, {}, true, true)
+  await until(() => chat.views.session.status === "ready")
+  assert.deepEqual(requests.map(p => [p.limit, p.before, p.through]), [[32, undefined, undefined], [64, 90, 100], [64, 80, 100], [64, 70, 100]])
+  assert.equal(chat.views.session.earlier, true)
+  assert.equal(await chat.loadEarlier("session", "main"), true)
+  assert.deepEqual(requests.slice(4).map(p => [p.limit, p.before, p.through]), [[256, 90, 100]])
+  assert.deepEqual(chat.views.session.rows.map(row => row.text), ["oldest", "newest"])
+  assert.equal(chat.views.session.earlier, false)
+})
+
+test("a failed optional probe leaves the transcript and explicit earlier retry available", async t => {
+  let readable = false
+  const chat = session(t, ({ before }) => {
+    if (before === undefined) return { ...page([input(90, "newest")], 100, 100, false), nextBefore: 90 }
+    if (!readable) throw new RpcError(-32000, "Earlier display event is too large", "history_too_large")
+    return page([input(70, "oldest")], 100)
+  }, {}, true, true)
+  await until(() => chat.views.session.status !== "loading")
+  assert.equal(chat.views.session.status, "ready")
+  assert.deepEqual(chat.views.session.rows.map(row => row.text), ["newest"])
+  assert.equal(chat.views.session.earlier, true)
+  assert.equal(chat.views.session.historyError, "")
+  assert.equal(await chat.loadEarlier("session", "main"), false)
+  assert.equal(chat.views.session.historyError, "Earlier display event is too large")
+  readable = true
+  assert.equal(await chat.loadEarlier("session", "main"), true)
   assert.deepEqual(chat.views.session.rows.map(row => row.text), ["oldest", "newest"])
   assert.equal(chat.views.session.earlier, false)
 })
