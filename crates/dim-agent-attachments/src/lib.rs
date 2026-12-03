@@ -173,7 +173,9 @@ impl DynPlugin for AttachmentsPlugin {
                             return tokio::select! {
                                 biased;
                                 _ = cancel.cancelled() => Err(RpcError::interrupted()),
-                                page = sources::read(&tree, &files, &session_id, methods::params(value)?, &cancel) => page,
+                                page = sources::read(
+                                    &tree, &files, &session_id, methods::params(value)?, &cancel,
+                                ) => page,
                             };
                         }
                         if method == "attachment.read" {
