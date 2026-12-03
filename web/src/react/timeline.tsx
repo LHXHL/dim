@@ -816,7 +816,7 @@ function TranscriptRow({ row, sessionId, actions, expanded, toggle, sources, rev
       </article>
     case "assistant": return <article className="rw-assistant" aria-label="Assistant" data-quote-origin={row.streaming ? undefined : row.sourceId}>
       <Markdown text={row.text} streaming={row.streaming} />
-      {!row.streaming && <MessageControls text={row.text} at={row.at} turnEnd={row.turnEnd} actions={actions}
+      {row.turnEnd !== undefined && <MessageControls text={row.text} at={row.at} turnEnd={row.turnEnd} actions={actions}
         origin={row.sourceId ? { id: row.sourceId } : undefined} />}
     </article>
     case "error": return <div className="rw-error" role="alert">

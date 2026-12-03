@@ -194,6 +194,8 @@ PinaCode's Web chat is the presentation reference for the main conversation and 
 
 Words uses the workspace document's [WebAssembly policy](#23-http-surface). A browser that cannot compile WebAssembly still shows readable message source. The renderer consumes the existing projection, adding no service face or protocol operation.
 
+Only the last assistant reply of an ended turn shows a timestamp and message actions. Intermediate text remains readable and selectable without an action row between it and the following work group.
+
 The last assistant response of a finished turn on `main` can open a fork confirmation when the turn's end is present in the projection. It uses that turn end's sequence, not a text delta's sequence, and follows the existing [`session.fork` cut contract](appserver/session-deletion-and-fork.md#62-the-cut).
 
 Verify the packaged Web entry in desktop and narrow layouts and in both themes. Replay the same transcript live and from history; include cross-block references, Chinese emphasis, a long code line, a wide table, Mermaid source/diagram/preview and parse failure, tool calls across a page boundary, attachment-only messages, message actions, and a switched Line that has received new output. Check that rendered content cannot execute script or load a diagram resource and that active prompts retain their draft and send/stop behavior.
