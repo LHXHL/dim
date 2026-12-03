@@ -1,7 +1,6 @@
 use crate::config::CodeModeConfig;
 use dim_agent_capabilities::{
     host::{HostError, ToolExecutionContext},
-    tool_binding::ToolBinding,
     tool_executor::{NestedGate, ToolExecutor},
 };
 use dim_agent_types::{JsonObject, ToolCall, ToolEffect, ToolResult};
@@ -63,7 +62,6 @@ const TOOLS_FACTORY: &str = r#"
 /// with its pinned binding and Approval.
 pub(crate) async fn run_program(
     executor: Arc<ToolExecutor>,
-    binding: Arc<ToolBinding>,
     config: Arc<CodeModeConfig>,
     outer_call_id: String,
     code: String,
@@ -80,7 +78,7 @@ pub(crate) async fn run_program(
     let max_calls = config.max_calls;
     let deadline = Instant::now() + timeout;
 
-    let definitions = match binding.definitions(&context.request_id) {
+    let definitions = match executor.definitions(&context.request_id) {
         Ok(definitions) => definitions
             .into_iter()
             .filter(|tool| tool.name != CODEMODE_TOOL)

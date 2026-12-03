@@ -255,7 +255,7 @@ pub async fn serve_home(
     };
     let mut builder = AgentBuilder::new(AgentConfig::default());
     dim_session_title::install(&mut builder);
-    dim_codemode::install(&mut builder);
+    dim_codemode::register_names(builder.catalog_mut());
     config.output_root = Some(output_root.clone());
     defaults::install_local_execution_with(
         &mut builder,

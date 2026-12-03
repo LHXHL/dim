@@ -15,11 +15,16 @@ pub const CODEMODE_TOOL: &str = "codemode";
 /// Adds the process row and its parts as optional parts. A host that wants
 /// the `codemode` tool to gate Session publication uses [`install_required`].
 pub fn install(builder: &mut AgentBuilder) {
-    register::<CodeModeLine>(builder.catalog_mut(), Some(BRANCH_GROUP));
-    builder
-        .catalog_mut()
-        .register_shared_instance("codeModeLine", BRANCH_GROUP);
+    register_names(builder.catalog_mut());
     builder.plugin(|names| Ok(Box::new(process::CodeModeProcessPlugin::new(names)?)));
+}
+
+/// Registers Code Mode's line face without installing the row: an assembly
+/// that must resolve the name for its catalog keeps the tool out of its
+/// Sessions until it installs the row.
+pub fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
+    register::<CodeModeLine>(catalog, Some(BRANCH_GROUP));
+    catalog.register_shared_instance("codeModeLine", BRANCH_GROUP);
 }
 
 pub fn install_required(builder: &mut AgentBuilder) {
