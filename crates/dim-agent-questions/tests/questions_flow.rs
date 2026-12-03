@@ -243,16 +243,21 @@ impl DynPlugin for Hold {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             *self.gate.timeline.lock().unwrap() = Some((*timeline).clone());
             let gate = self.gate.clone();
-            dispatcher.subscribe(ctx, "test.questions-hold", &[self.event], move |_| {
-                let gate = gate.clone();
-                Box::pin(async move {
-                    if !gate.once.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                        gate.entered.notify_one();
-                        gate.release.notified().await;
-                    }
-                    Ok(())
-                })
-            })?;
+            dispatcher.listen(
+                ctx,
+                "test.questions-hold".to_owned(),
+                vec![self.event.to_owned()],
+                Arc::new(move |_| {
+                    let gate = gate.clone();
+                    Box::pin(async move {
+                        if !gate.once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                            gate.entered.notify_one();
+                            gate.release.notified().await;
+                        }
+                        Ok(())
+                    })
+                }),
+            )?;
             Ok(Effect::Done)
         })
     }

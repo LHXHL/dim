@@ -688,7 +688,7 @@ async fn product_collaboration_adopts_profile_and_default_capabilities() {
         let inherit = set(&mut client, &fixed, json!({"mode":"inherit"})).await;
         assert_ok(&client.rpc("session.model.update", json!({"sessionId":lead,"branchId":"main","providerId":PROVIDER,"modelId":"beta"})).await);
         let adopted = poll("adopted leader model", async || {
-            lead_session.get::<PromptSnapshot>("main").unwrap()?.configuration.filter(|adopted| adopted.model_id == "beta")
+            lead_session.line("main").map(|owner| owner.get::<PromptSnapshot>()).unwrap()?.configuration.filter(|adopted| adopted.model_id == "beta")
         }).await;
         let selected = member_model(&mut client, json!({"action":"request","agentId":reviewer,"prompt":"hello"})).await;
         assert_eq!(lead_session.config().model.model_id, "alpha");
@@ -723,7 +723,7 @@ async fn product_collaboration_adopts_profile_and_default_capabilities() {
         assert_ok(&client.rpc("session.model.update", json!({"sessionId":lead,"branchId":"main","modelId":"alpha",
             "startup":{"connection":{"apiFormat":"openai-compatible","baseUrl":"http://127.0.0.1:9/gateway"},
                 "contextWindow":32000,"maxOutputTokens":128,"autoCompactWindow":16000}})).await);
-        let adopted = lead_session.get::<PromptSnapshot>("main").unwrap().unwrap().configuration.unwrap();
+        let adopted = lead_session.line("main").map(|owner| owner.get::<PromptSnapshot>()).unwrap().unwrap().configuration.unwrap();
         let mut startup = dim_agent_types::ModelSelection {
             provider_id: adopted.provider_id,
             model_id: adopted.model_id,
@@ -740,7 +740,7 @@ async fn product_collaboration_adopts_profile_and_default_capabilities() {
         metadata.trace_id = Some("old-trace".into());
         metadata.turn_id = Some("old-turn".into());
         dim_agent_capabilities::prompt::configure_loaded(
-            lead_session.service::<dim_agent_capabilities::prompt::Prompt>("main").unwrap(),
+            lead_session.line("main").and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>()).unwrap(),
             Some(startup.clone()), Vec::new()).await.unwrap();
         let cut = lead_session.sequence("main").unwrap();
         let child = lead_session.branch("main".into(), cut, dim_agent_runtime::BranchOptions {
@@ -748,7 +748,7 @@ async fn product_collaboration_adopts_profile_and_default_capabilities() {
             source: dim_agent_types::BranchSource::Host { operation_id: "startup-inheritance".into() },
         }).await.unwrap();
         assert_ok(&client.rpc("session.model.update", json!({"sessionId":lead,"branchId":"main","providerId":PROVIDER,"modelId":"beta"})).await);
-        let selection = lead_session.get::<PromptSnapshot>(&child).unwrap().unwrap();
+        let selection = lead_session.line(&child).map(|owner| owner.get::<PromptSnapshot>()).unwrap().unwrap();
         let child_selection = selection.configuration.unwrap();
         assert_eq!(child_selection.model_id, startup.model_id);
         assert_eq!(child_selection.config, startup.config);
@@ -762,7 +762,7 @@ async fn product_collaboration_adopts_profile_and_default_capabilities() {
                 let revision = client.rpc("collaboration.model_policy", json!({})).await["result"]["revision"].as_str().unwrap().to_owned();
                 set(&mut client, &revision, policy.clone()).await;
                 dim_agent_capabilities::prompt::configure_loaded(
-            lead_session.service::<dim_agent_capabilities::prompt::Prompt>("main").unwrap(),
+            lead_session.line("main").and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>()).unwrap(),
             Some(startup.clone()), Vec::new()).await.unwrap();
             }
             let before = configs.lock().unwrap().len();
@@ -6749,16 +6749,21 @@ impl rutis::host::DynPlugin for DispatchGatePlugin {
             if gate.leader.get() == Some(&session) {
                 *gate.timeline.lock().unwrap() = Some(timeline.clone());
             }
-            dispatcher.subscribe_all(ctx, "collaboration-test.dispatch-gate", move |event| {
-                let held = (gate.leader.get() == Some(&session))
-                    .then(|| (gate.hold)(timeline.clone(), event));
-                Box::pin(async move {
-                    if let Some(held) = held {
-                        held.await;
-                    }
-                    Ok(())
-                })
-            })?;
+            dispatcher.listen(
+                ctx,
+                "collaboration-test.dispatch-gate".to_owned(),
+                vec!["*".to_owned()],
+                Arc::new(move |event| {
+                    let held = (gate.leader.get() == Some(&session))
+                        .then(|| (gate.hold)(timeline.clone(), event));
+                    Box::pin(async move {
+                        if let Some(held) = held {
+                            held.await;
+                        }
+                        Ok(())
+                    })
+                }),
+            )?;
             Ok(rutis::host::Effect::Done)
         })
     }
@@ -8743,7 +8748,7 @@ async fn member_tool_approval_reviews_the_original_action_and_settles_cancelled_
         let cut = events(&leader).await.last().unwrap().sequence;
         let child = leader.branch("main".into(), cut, dim_agent_runtime::BranchOptions { prompt: "Review on a separate line".into(), source: dim_agent_types::BranchSource::Host { operation_id: "approval-child".into() } }).await.unwrap();
         leader.idle(&child).await.unwrap();
-        leader.service::<dim_agent_capabilities::permission::Permission>("main").unwrap().update(0, serde_json::from_value(json!({"preset":"full-access"})).unwrap()).await.unwrap();
+        leader.line("main").and_then(|owner| owner.service::<dim_agent_capabilities::permission::Permission>()).unwrap().update(0, serde_json::from_value(json!({"preset":"full-access"})).unwrap()).await.unwrap();
         assert_ok(&client.rpc("session.submit", json!({"sessionId":lead,"branchId":child,"text":tool(json!({"action":"request","agentId":agent_id,"sessionId":member_id,"prompt":"tool:danger {\"command\":\"child action\"}"})),"mode":"queue"})).await);
         let request = client.notice("approval.request").await;
         let request_id = request["params"]["requestId"].as_str().unwrap();
@@ -8764,8 +8769,8 @@ async fn member_tool_approval_reviews_the_original_action_and_settles_cancelled_
             ("read-only", "tool:danger {\"reject\":true}", 3),
             ("full-access", "tool:danger {\"noDecision\":true}", 3),
         ].into_iter().enumerate() {
-            let state = leader.get::<dim_agent_capabilities::permission::PermissionState>("main").unwrap().unwrap();
-            leader.service::<dim_agent_capabilities::permission::Permission>("main").unwrap().update(state.version, serde_json::from_value(json!({"preset":preset,"allowedTools":["agent"]})).unwrap()).await.unwrap();
+            let state = leader.line("main").map(|owner| owner.get::<dim_agent_capabilities::permission::PermissionState>()).unwrap().unwrap();
+            leader.line("main").and_then(|owner| owner.service::<dim_agent_capabilities::permission::Permission>()).unwrap().update(state.version, serde_json::from_value(json!({"preset":preset,"allowedTools":["agent"]})).unwrap()).await.unwrap();
             say(&mut client, lead, tool(json!({"action":"request","agentId":agent_id,"sessionId":member_id,"prompt":prompt})), "queue").await;
             returned(&mut client, lead, &leader, offset + 6).await;
             assert_eq!(runs.load(Ordering::SeqCst), expected, "preset={preset}, prompt={prompt}, leader events={:?}", events(&leader).await);
@@ -8775,8 +8780,8 @@ async fn member_tool_approval_reviews_the_original_action_and_settles_cancelled_
             _ => None,
         }).unwrap();
         assert!(unanswered.contains("denied"), "ending the consuming turn without a decision denies the original member ask: {unanswered}");
-        let state = leader.get::<dim_agent_capabilities::permission::PermissionState>("main").unwrap().unwrap();
-        leader.service::<dim_agent_capabilities::permission::Permission>("main").unwrap().update(state.version, serde_json::from_value(json!({"preset":"workspace-write","allowedTools":["agent"]})).unwrap()).await.unwrap();
+        let state = leader.line("main").map(|owner| owner.get::<dim_agent_capabilities::permission::PermissionState>()).unwrap().unwrap();
+        leader.line("main").and_then(|owner| owner.service::<dim_agent_capabilities::permission::Permission>()).unwrap().update(state.version, serde_json::from_value(json!({"preset":"workspace-write","allowedTools":["agent"]})).unwrap()).await.unwrap();
         say(&mut client, lead, tool(json!({"action":"request","agentId":agent_id,"sessionId":member_id,"prompt":"tool:danger {\"command\":\"must not run after reload\"}"})), "queue").await;
         let pending = client.notice("approval.request").await;
         let pending_id = pending["params"]["requestId"].as_str().unwrap();
@@ -8885,11 +8890,11 @@ async fn new_members_sample_requesting_branch_policy_and_reused_members_keep_the
         let lead = leader(&mut client, allowed()).await;
         let lead_session = agent.get_session(&lead).unwrap();
         let policy = json!({"preset":"workspace-write","allowedTools":["agent","echo","wait"],"disallowedTools":["forbidden"]});
-        lead_session.service::<dim_agent_capabilities::permission::Permission>("main").unwrap().update(0, serde_json::from_value(policy.clone()).unwrap()).await.unwrap();
+        lead_session.line("main").and_then(|owner| owner.service::<dim_agent_capabilities::permission::Permission>()).unwrap().update(0, serde_json::from_value(policy.clone()).unwrap()).await.unwrap();
         let cut = events(&lead_session).await.last().unwrap().sequence;
         let branch = lead_session.branch("main".into(), cut, dim_agent_runtime::BranchOptions { prompt: "Permission inheritance child".into(), source: dim_agent_types::BranchSource::Host { operation_id: "permission-inheritance".into() } }).await.unwrap();
-        let state = lead_session.get::<dim_agent_capabilities::permission::PermissionState>("main").unwrap().unwrap();
-        lead_session.service::<dim_agent_capabilities::permission::Permission>("main").unwrap().update(state.version, serde_json::from_value(json!({"preset":"full-access"})).unwrap()).await.unwrap();
+        let state = lead_session.line("main").map(|owner| owner.get::<dim_agent_capabilities::permission::PermissionState>()).unwrap().unwrap();
+        lead_session.line("main").and_then(|owner| owner.service::<dim_agent_capabilities::permission::Permission>()).unwrap().update(state.version, serde_json::from_value(json!({"preset":"full-access"})).unwrap()).await.unwrap();
         let agent_id = client.rpc("agent.list", json!({})).await["result"][0]["agentId"].as_str().unwrap().to_owned();
         lead_session.submit(tool(json!({"action":"request","agentId":agent_id,"prompt":"hello"})), dim_agent_types::InputMode::Queue, &branch).await.unwrap();
         lead_session.idle(&branch).await.unwrap();
@@ -8943,10 +8948,10 @@ async fn member_approval_cancellation_and_policy_tightening_never_execute_a_late
         assert_ok(&client.rpc("session.attach", json!({"sessionId":lead})).await);
         let control = leader.branch("main".into(), 0, dim_agent_runtime::BranchOptions { prompt: "Control cancellation from another branch".into(), source: dim_agent_types::BranchSource::Host { operation_id: "approval-control".into() } }).await.unwrap();
         leader.idle(&control).await.unwrap();
-        leader.service::<dim_agent_capabilities::permission::Permission>(&control).unwrap().update(0, serde_json::from_value(json!({"preset":"full-access"})).unwrap()).await.unwrap();
+        leader.line(&control).and_then(|owner| owner.service::<dim_agent_capabilities::permission::Permission>()).unwrap().update(0, serde_json::from_value(json!({"preset":"full-access"})).unwrap()).await.unwrap();
         for (index, action) in ["leader_stop", "cancel", "close", "leader_readonly", "member_readonly"].into_iter().enumerate() {
-            let permission = leader.service::<dim_agent_capabilities::permission::Permission>("main").unwrap();
-            let state = leader.get::<dim_agent_capabilities::permission::PermissionState>("main").unwrap().unwrap();
+            let permission = leader.line("main").and_then(|owner| owner.service::<dim_agent_capabilities::permission::Permission>()).unwrap();
+            let state = leader.line("main").map(|owner| owner.get::<dim_agent_capabilities::permission::PermissionState>()).unwrap().unwrap();
             permission.update(state.version, serde_json::from_value(json!({"preset":"workspace-write","allowedTools":["agent"]})).unwrap()).await.unwrap();
             say(&mut client, lead, tool(json!({"action":"request","agentId":worker_agent,"prompt":"tool:danger {\"command\":\"must not execute\"}"})), "queue").await;
             let request = client.notice("approval.request").await;
@@ -8978,7 +8983,8 @@ async fn member_approval_cancellation_and_policy_tightening_never_execute_a_late
                     let branch = member.branch("main".into(), 0, dim_agent_runtime::BranchOptions { prompt: "tool:danger {\"command\":\"child must not execute\"}".into(), source: dim_agent_types::BranchSource::Host { operation_id: "member-child-approval".into() } }).await.unwrap();
                     poll("member child awaits approval", async || {
                         let approval = member
-                            .service::<dim_agent_capabilities::approval::Approval>(&branch)
+.line(&branch)
+                            .and_then(|owner| owner.service::<dim_agent_capabilities::approval::Approval>())
                             .ok()?;
                         let mut pending = false;
                         approval.replay(|_| pending = true);
@@ -8989,12 +8995,12 @@ async fn member_approval_cancellation_and_policy_tightening_never_execute_a_late
                     leader.idle(&control).await.unwrap();
                 }
                 "leader_readonly" => {
-                    let state = leader.get::<dim_agent_capabilities::permission::PermissionState>("main").unwrap().unwrap();
+                    let state = leader.line("main").map(|owner| owner.get::<dim_agent_capabilities::permission::PermissionState>()).unwrap().unwrap();
                     permission.update(state.version, serde_json::from_value(json!({"preset":"read-only","allowedTools":["agent"]})).unwrap()).await.unwrap();
                 }
                 "member_readonly" => {
-                    let state = member.get::<dim_agent_capabilities::permission::PermissionState>("main").unwrap().unwrap();
-                    member.service::<dim_agent_capabilities::permission::Permission>("main").unwrap().update(state.version, serde_json::from_value(json!({"preset":"read-only"})).unwrap()).await.unwrap();
+                    let state = member.line("main").map(|owner| owner.get::<dim_agent_capabilities::permission::PermissionState>()).unwrap().unwrap();
+                    member.line("main").and_then(|owner| owner.service::<dim_agent_capabilities::permission::Permission>()).unwrap().update(state.version, serde_json::from_value(json!({"preset":"read-only"})).unwrap()).await.unwrap();
                 }
                 _ => unreachable!(),
             }
@@ -9132,7 +9138,7 @@ async fn missing_permission_state_refuses_a_committed_member_request_without_cre
         let view = ctx.view(permission.id).unwrap();
         let closing = tokio::spawn(view.shutdown());
         poll_within(Duration::from_secs(30), "permission state is unavailable", async || {
-            (!matches!(session.get::<dim_agent_capabilities::permission::PermissionState>("main"), Ok(Some(_)))).then_some(())
+            (!matches!(session.line("main").map(|owner| owner.get::<dim_agent_capabilities::permission::PermissionState>()), Ok(Some(_)))).then_some(())
         }).await;
         release.notify_one();
         let delivery = poll("failed permission sampling is delivered", async || {

@@ -1,8 +1,9 @@
 //! Shared helpers for one model call outside a conversation: the caller's
 //! target, the image rule a route applies, and the collection every owner's
 //! `providerService.invoke` runs.
-use crate::host::{HostError, HostErrorKind, ModelChunk, ModelStopReason, ModelStream, Usage};
+use crate::host::{HostError, HostErrorKind, ModelChunk, ModelStopReason, ModelStream};
 use crate::images::takes_image_format;
+use dim_agent_types::Usage;
 use dim_agent_types::{
     ContentBlock, ImageSource, MessageContent, MessagePart, ModelCapabilitySnapshot, ModelConfig,
     ModelId, ModelProtocol, ModelRequest, ToolContent,

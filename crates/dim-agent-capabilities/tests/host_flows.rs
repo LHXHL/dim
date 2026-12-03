@@ -924,9 +924,13 @@ async fn a_compaction_step_before_the_continuation_keeps_its_chain() {
         .await
         .unwrap();
     entered.notified().await;
-    let command =
-        dim_agent_capabilities::agent_loop::compact(&session.service::<AgentLoop>("main").unwrap())
-            .unwrap();
+    let command = dim_agent_capabilities::agent_loop::compact(
+        &session
+            .line("main")
+            .and_then(|owner| owner.service::<AgentLoop>())
+            .unwrap(),
+    )
+    .unwrap();
     release.notify_one();
     session.idle("main").await.unwrap();
     let events = chain_events(&session, "main", ..).await.unwrap();
@@ -2829,13 +2833,18 @@ async fn a_running_retry_is_progress_and_clears_when_the_attempt_starts() {
         .submit("retry progress".into(), InputMode::Queue, "main")
         .await
         .unwrap();
-    let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+    let mut progress = session
+        .line("main")
+        .map(|owner| owner.on::<ModelProgress>())
+        .unwrap()
+        .unwrap();
     progress
         .wait_for(|progress| progress.retry.is_some())
         .await
         .unwrap();
     let retry = session
-        .get::<ModelProgress>("main")
+        .line("main")
+        .map(|owner| owner.get::<ModelProgress>())
         .unwrap()
         .unwrap()
         .retry
@@ -2859,7 +2868,8 @@ async fn a_running_retry_is_progress_and_clears_when_the_attempt_starts() {
     session.idle("main").await.unwrap();
     assert!(
         session
-            .get::<ModelProgress>("main")
+            .line("main")
+            .map(|owner| owner.get::<ModelProgress>())
             .unwrap()
             .unwrap()
             .retry
@@ -2873,7 +2883,11 @@ async fn a_running_retry_is_progress_and_clears_when_the_attempt_starts() {
         .submit("cancelled retry".into(), InputMode::Queue, "main")
         .await
         .unwrap();
-    let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+    let mut progress = session
+        .line("main")
+        .map(|owner| owner.on::<ModelProgress>())
+        .unwrap()
+        .unwrap();
     progress
         .wait_for(|progress| progress.retry.is_some())
         .await
@@ -2882,7 +2896,8 @@ async fn a_running_retry_is_progress_and_clears_when_the_attempt_starts() {
     session.idle("main").await.unwrap();
     assert!(
         session
-            .get::<ModelProgress>("main")
+            .line("main")
+            .map(|owner| owner.get::<ModelProgress>())
             .unwrap()
             .unwrap()
             .retry
@@ -2942,7 +2957,7 @@ async fn an_idle_append_starts_no_turn_and_joins_the_next_one() {
             EventKind::InputApplied(data) if data.input_id == appended.id && data.mode == Some(InputMode::Append))));
         assert!(!events.iter().any(|event| matches!(event.kind, EventKind::TurnStart(_))));
         assert_eq!(
-            session.get::<InputSnapshot>("main").unwrap().unwrap().queued,
+            session.line("main").map(|owner| owner.get::<InputSnapshot>()).unwrap().unwrap().queued,
             1,
             "the appended input waits for a driving turn"
         );
@@ -3112,7 +3127,11 @@ async fn model_output_is_committed_per_block_and_shown_as_progress_until_then() 
             .submit("go".into(), InputMode::Queue, "main")
             .await
             .unwrap();
-        let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+        let mut progress = session
+            .line("main")
+            .map(|owner| owner.on::<ModelProgress>())
+            .unwrap()
+            .unwrap();
         let outputs = |events: &[Arc<AgentEvent>]| -> Vec<String> {
             events
                 .iter()
@@ -3141,7 +3160,11 @@ async fn model_output_is_committed_per_block_and_shown_as_progress_until_then() 
             .wait_for(|progress| progress.thinking == "deep thought")
             .await
             .unwrap();
-        let open = session.get::<ModelProgress>("main").unwrap().unwrap();
+        let open = session
+            .line("main")
+            .map(|owner| owner.get::<ModelProgress>())
+            .unwrap()
+            .unwrap();
         let thinking_part = open
             .thinking_part_id
             .clone()
@@ -3159,7 +3182,11 @@ async fn model_output_is_committed_per_block_and_shown_as_progress_until_then() 
             .wait_for(|progress| progress.text == "Hello" && progress.thinking.is_empty())
             .await
             .unwrap();
-        let shown = session.get::<ModelProgress>("main").unwrap().unwrap();
+        let shown = session
+            .line("main")
+            .map(|owner| owner.get::<ModelProgress>())
+            .unwrap()
+            .unwrap();
         assert_eq!((shown.text_offset, shown.thinking_offset), (0, 12));
         let first_text_part = shown.text_part_id.clone().expect("first text part id");
         assert!(shown.thinking_part_id.is_none());
@@ -3207,7 +3234,11 @@ async fn model_output_is_committed_per_block_and_shown_as_progress_until_then() 
                 "start:call"
             ]
         );
-        let shown = session.get::<ModelProgress>("main").unwrap().unwrap();
+        let shown = session
+            .line("main")
+            .map(|owner| owner.get::<ModelProgress>())
+            .unwrap()
+            .unwrap();
         assert_eq!((shown.text_offset, shown.thinking_offset), (9005, 12));
         assert!(shown.thinking_started_at.is_none());
         send(vec![
@@ -3261,7 +3292,11 @@ async fn model_output_is_committed_per_block_and_shown_as_progress_until_then() 
             "only the first event carries the block id"
         );
         assert_eq!(
-            session.get::<ModelProgress>("main").unwrap().unwrap(),
+            session
+                .line("main")
+                .map(|owner| owner.get::<ModelProgress>())
+                .unwrap()
+                .unwrap(),
             ModelProgress::default()
         );
         agent.close().await.unwrap();
@@ -3292,7 +3327,11 @@ async fn a_thinking_block_keeps_its_start_in_progress_and_history() {
             .submit("go".into(), InputMode::Queue, "main")
             .await
             .unwrap();
-        let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+        let mut progress = session
+            .line("main")
+            .map(|owner| owner.on::<ModelProgress>())
+            .unwrap()
+            .unwrap();
         let send = |list: Vec<ModelChunk>| {
             for chunk in list {
                 chunks.send(chunk).unwrap();
@@ -3308,7 +3347,11 @@ async fn a_thinking_block_keeps_its_start_in_progress_and_history() {
             .wait_for(|progress| progress.thinking == "first")
             .await
             .unwrap();
-        let open = session.get::<ModelProgress>("main").unwrap().unwrap();
+        let open = session
+            .line("main")
+            .map(|owner| owner.get::<ModelProgress>())
+            .unwrap()
+            .unwrap();
         let part_id = open
             .thinking_part_id
             .clone()
@@ -3321,7 +3364,11 @@ async fn a_thinking_block_keeps_its_start_in_progress_and_history() {
             .wait_for(|progress| progress.thinking == "first second")
             .await
             .unwrap();
-        let open = session.get::<ModelProgress>("main").unwrap().unwrap();
+        let open = session
+            .line("main")
+            .map(|owner| owner.get::<ModelProgress>())
+            .unwrap()
+            .unwrap();
         assert_eq!(open.thinking_part_id.as_deref(), Some(part_id.as_str()));
         assert_eq!(open.thinking_started_at, Some(started_at));
 
@@ -3333,7 +3380,11 @@ async fn a_thinking_block_keeps_its_start_in_progress_and_history() {
             .wait_for(|progress| progress.thinking_offset == 12 && progress.thinking.is_empty())
             .await
             .unwrap();
-        let open = session.get::<ModelProgress>("main").unwrap().unwrap();
+        let open = session
+            .line("main")
+            .map(|owner| owner.get::<ModelProgress>())
+            .unwrap()
+            .unwrap();
         assert_eq!(
             open.thinking_part_id.as_deref(),
             Some(part_id.as_str()),
@@ -3346,7 +3397,11 @@ async fn a_thinking_block_keeps_its_start_in_progress_and_history() {
             .wait_for(|progress| progress.text == "answer")
             .await
             .unwrap();
-        let open = session.get::<ModelProgress>("main").unwrap().unwrap();
+        let open = session
+            .line("main")
+            .map(|owner| owner.get::<ModelProgress>())
+            .unwrap()
+            .unwrap();
         assert_eq!(open.thinking_started_at, None);
 
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -3355,7 +3410,11 @@ async fn a_thinking_block_keeps_its_start_in_progress_and_history() {
             .wait_for(|progress| progress.thinking == "again")
             .await
             .unwrap();
-        let next = session.get::<ModelProgress>("main").unwrap().unwrap();
+        let next = session
+            .line("main")
+            .map(|owner| owner.get::<ModelProgress>())
+            .unwrap()
+            .unwrap();
         let next_part_id = next.thinking_part_id.clone().expect("next part id");
         let next_started_at = next.thinking_started_at.expect("next start");
         assert_ne!(next_part_id, part_id);
@@ -3377,7 +3436,11 @@ async fn a_thinking_block_keeps_its_start_in_progress_and_history() {
             .wait_for(|progress| progress.tools.iter().any(|tool| tool.call_id == "call"))
             .await
             .unwrap();
-        let shown = session.get::<ModelProgress>("main").unwrap().unwrap();
+        let shown = session
+            .line("main")
+            .map(|owner| owner.get::<ModelProgress>())
+            .unwrap()
+            .unwrap();
         assert!(
             shown.thinking_part_id.is_none(),
             "a tool start ends the thought"
@@ -3452,7 +3515,11 @@ async fn end_markers_do_not_split_adjacent_blocks() {
             .submit("go".into(), InputMode::Queue, "main")
             .await
             .unwrap();
-        let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+        let mut progress = session
+            .line("main")
+            .map(|owner| owner.on::<ModelProgress>())
+            .unwrap()
+            .unwrap();
         let send = |list: Vec<ModelChunk>| {
             for chunk in list {
                 chunks.send(chunk).unwrap();
@@ -3469,7 +3536,8 @@ async fn end_markers_do_not_split_adjacent_blocks() {
             .await
             .unwrap();
         let thinking_id = session
-            .get::<ModelProgress>("main")
+            .line("main")
+            .map(|owner| owner.get::<ModelProgress>())
             .unwrap()
             .unwrap()
             .thinking_part_id
@@ -3498,7 +3566,8 @@ async fn end_markers_do_not_split_adjacent_blocks() {
             .await
             .unwrap();
         let text_id = session
-            .get::<ModelProgress>("main")
+            .line("main")
+            .map(|owner| owner.get::<ModelProgress>())
             .unwrap()
             .unwrap()
             .text_part_id
@@ -3574,7 +3643,11 @@ async fn buffered_text_is_committed_once_a_second_old() {
             .submit("go".into(), InputMode::Queue, "main")
             .await
             .unwrap();
-        let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+        let mut progress = session
+            .line("main")
+            .map(|owner| owner.on::<ModelProgress>())
+            .unwrap()
+            .unwrap();
         let texts = async || -> Vec<String> {
             chain_events(&session, "main", ..)
                 .await
@@ -3671,7 +3744,10 @@ async fn a_held_input_is_withdrawn_once_and_an_applied_one_is_not() {
             .submit("applied steer".into(), InputMode::Steer, "main")
             .await
             .unwrap();
-        let queue = session.service::<InputQueue>("main").unwrap();
+        let queue = session
+            .line("main")
+            .and_then(|owner| owner.service::<InputQueue>())
+            .unwrap();
         let withdraw = |input_id: &str| InputWithdrawData {
             input_id: input_id.into(),
             reason: Some("user removed it".into()),
@@ -3911,7 +3987,8 @@ async fn a_handover_input_is_held_without_being_applied_or_counted() {
         queue_consumed_through(&session, queued.sequence).await;
         assert_eq!(
             session
-                .get::<InputSnapshot>("main")
+                .line("main")
+                .map(|owner| owner.get::<InputSnapshot>())
                 .unwrap()
                 .unwrap()
                 .queued,
@@ -3924,7 +4001,8 @@ async fn a_handover_input_is_held_without_being_applied_or_counted() {
         queue_consumed_through(&session, handover.sequence).await;
         assert_eq!(
             session
-                .get::<InputSnapshot>("main")
+                .line("main")
+                .map(|owner| owner.get::<InputSnapshot>())
                 .unwrap()
                 .unwrap()
                 .queued,
@@ -4049,7 +4127,8 @@ async fn a_handover_input_for_no_open_turn_is_deleted_on_arrival() {
         );
         assert_eq!(
             session
-                .get::<InputSnapshot>("main")
+                .line("main")
+                .map(|owner| owner.get::<InputSnapshot>())
                 .unwrap()
                 .unwrap()
                 .queued,
@@ -4239,7 +4318,8 @@ async fn a_handover_input_written_while_idle_starts_no_turn() {
             EventKind::InputApplied(data) if data.input_id == handover.id)));
         assert_eq!(
             session
-                .get::<InputSnapshot>("main")
+                .line("main")
+                .map(|owner| owner.get::<InputSnapshot>())
                 .unwrap()
                 .unwrap()
                 .queued,
@@ -4282,7 +4362,10 @@ async fn a_withdrawn_handover_input_is_deleted_once() {
             .await
             .unwrap();
         queue_consumed_through(&session, handover.sequence).await;
-        let queue = session.service::<InputQueue>("main").unwrap();
+        let queue = session
+            .line("main")
+            .and_then(|owner| owner.service::<InputQueue>())
+            .unwrap();
         let outcome = queue
             .withdraw(InputWithdrawData {
                 input_id: handover.id.clone(),
@@ -4522,7 +4605,7 @@ type SessionFileFuture<'a, T> =
 #[derive(Default)]
 struct StoredImages(Mutex<HashMap<(String, String), Vec<u8>>>);
 
-impl SessionFilesService for StoredImages {
+impl SessionFileHost for StoredImages {
     fn put(
         &self,
         session_id: String,
@@ -4602,7 +4685,7 @@ async fn stored_attachment_and_tool_images_route_by_vision_capability() {
         Arc::new(RecordingModel(requests.clone())),
         Arc::new(Screenshot(vec![tool_image.clone()])),
     );
-    builder.process_value(Arc::new(SessionFiles(files.clone())));
+    builder.process_value(Arc::new(SessionFilesHost::new(files.clone())));
     let agent = MinimalHost::start(&builder).await.unwrap();
     let session = agent
         .create_session(
@@ -4848,7 +4931,7 @@ async fn a_gemini_request_does_not_charge_a_gif_against_the_encoded_image_budget
                 Ok(Box::new(DefaultPrepareModelPlugin::new(names)?))
             }),
         );
-    builder.process_value(Arc::new(SessionFiles(files.clone())));
+    builder.process_value(Arc::new(SessionFilesHost::new(files.clone())));
     defaults::install_with_process_model(&mut builder);
     let model = Arc::new(RecordingModel(requests.clone()));
     let agent = MinimalHost::start_with(&builder, move |root, _| {
@@ -4986,7 +5069,7 @@ async fn a_native_xai_request_turns_an_unsupported_image_into_its_reference() {
                     Ok(Box::new(DefaultPrepareModelPlugin::new(names)?))
                 }),
             );
-        builder.process_value(Arc::new(SessionFiles(files.clone())));
+        builder.process_value(Arc::new(SessionFilesHost::new(files.clone())));
         defaults::install_with_process_model(&mut builder);
         let model = Arc::new(RecordingModel(requests.clone()));
         let agent = MinimalHost::start_with(&builder, move |root, _| {
@@ -5130,7 +5213,7 @@ async fn a_compatible_xai_request_turns_an_unsupported_image_into_its_reference(
                 Ok(Box::new(DefaultPrepareModelPlugin::new(names)?))
             }),
         );
-    builder.process_value(Arc::new(SessionFiles(files.clone())));
+    builder.process_value(Arc::new(SessionFilesHost::new(files.clone())));
     defaults::install_with_process_model(&mut builder);
     let model = Arc::new(RecordingModel(requests.clone()));
     let agent = MinimalHost::start_with(&builder, move |root, _| {
@@ -5506,7 +5589,7 @@ async fn a_vision_model_receives_stored_attachment_and_tool_images_as_pixels() {
         Arc::new(RecordingModel(requests.clone())),
         Arc::new(Screenshot(vec![tool_image])),
     );
-    builder.process_value(Arc::new(SessionFiles(files.clone())));
+    builder.process_value(Arc::new(SessionFilesHost::new(files.clone())));
     let agent = MinimalHost::start(&builder).await.unwrap();
     let session = agent
         .create_session(
@@ -5668,7 +5751,7 @@ async fn store_result_replaces_an_oversized_tool_image_with_its_size_and_limit()
         ..Default::default()
     };
     dim_agent_capabilities::session_files::store_result(
-        &SessionFiles(files.clone()),
+        &SessionFilesHost::new(files.clone()),
         "session",
         &mut result,
         &CancellationToken::new(),
@@ -5719,7 +5802,7 @@ async fn stored_blocks(blocks: Vec<ContentBlock>) -> (ToolResult, Arc<StoredImag
         ..Default::default()
     };
     dim_agent_capabilities::session_files::store_result(
-        &SessionFiles(files.clone()),
+        &SessionFilesHost::new(files.clone()),
         "session",
         &mut result,
         &CancellationToken::new(),
@@ -5790,7 +5873,7 @@ async fn store_result_rejects_malformed_base64_at_the_encoded_limit() {
         ..Default::default()
     };
     let error = dim_agent_capabilities::session_files::store_result(
-        &SessionFiles(files.clone()),
+        &SessionFilesHost::new(files.clone()),
         "session",
         &mut result,
         &CancellationToken::new(),

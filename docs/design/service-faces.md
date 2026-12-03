@@ -100,7 +100,7 @@ Preserve the owner's cancellation, ordering and lifecycle semantics when moving 
 | `worktreeAssociations` | `store.associateWorktree` | 形状见 §4.8。 |
 | `toolSourcesView` | `toolSourcesView.get/observe` | 同一 ToolRegistry owner 的独立只读观察面；贡献注册仍由 `toolRegistry` 负责，见 [工具贡献 §7.5](../architecture/rust-agent/tool-contributions.md#75-服务接口)。 |
 
-宿主读取端口的数据面（§4.10）包括 `executionSettingsHost`、`execShellSettingsHost`、`toolchainSourceHost`、`promptSuggestionSettingsHost`。模型选择与列表统一由 `providerService` 提供；调用方和配置见[进程操作](contracts/process-owner-operations.md)；其余读取端口沿用现名。
+宿主读取端口的数据面（§4.10）包括 `executionSettings`、`execShellSettingsHost`、`toolchainSourceHost`、`promptSuggestionSettings`。模型选择与列表统一由 `providerService` 提供；调用方和配置见[进程操作](contracts/process-owner-operations.md)；其余读取端口沿用现名。
 
 ### 3.3 所有者 API，已有数据兄弟
 
@@ -345,7 +345,7 @@ eventSubscriptions.list {sessionId} -> reply
 这些读取操作持有 owner 的闭包，Rust 绑定直接调用类型化操作；dispatcher 只在跨语言边界解码请求、调用同一个操作并编码回复，不写第二份业务逻辑。Rust 调用不经过 JSON，也不为读取另起桥接任务。每次异步调用持有独立的子取消 token：取消或丢弃调用会取消该次 owner 读取，不取消调用方的父 token。跨语言回复使用 `cancellable_future`，放弃等待会丢弃同一个读取；owner 的生命周期仍约束其工作。
 
 ```text
-executionSettingsHost.read({}) -> {sandbox, network}
+executionSettings.read({}) -> {sandbox, network}
   -> error {code: failed, message}
 execShellSettingsHost.read({}) -> {revision, executablePath, shells, configError}
   -> error {code, message}
@@ -357,7 +357,7 @@ hostPlatform.stderrTail({taskId, limit?}) -> {data, truncated}
   -> error {code, message}
 toolchainSourceHost.list({}) -> {toolchains: [{bin, root}]}             # sync
   -> error {code: failed, message}
-promptSuggestionSettingsHost.read({}) -> {enabled, maxChars}
+promptSuggestionSettings.read({}) -> {enabled, maxChars}
   -> error {code: failed, message}
 providerService.selectableModels({}) -> {models: [ModelCapabilitySnapshot]}
 providerService.selectableForModality({}) -> {models: [ModalityModelSnapshot]}

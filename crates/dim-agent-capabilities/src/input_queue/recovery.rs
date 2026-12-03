@@ -105,16 +105,9 @@ impl InputQueue {
     }
 
     async fn await_publication(&self, through: u64) -> Result<()> {
-        let mut publication = self.timeline.watch();
-        while publication.borrow().0 < through {
-            if let Some(error) = self.timeline.failure() {
-                return Err(error);
-            }
-            tokio::select! {
-                changed = publication.changed() =>
-                    changed.map_err(|_| AgentError::Closed(self.timeline.branch_id()))?,
-                _ = self.lifecycle.cancelled() => return Err(AgentError::Closed("InputQueue".into())),
-            }
+        tokio::select! {
+            result = self.timeline.published(through) => result.map_err(AgentError::from)?,
+            _ = self.lifecycle.cancelled() => return Err(AgentError::Closed("InputQueue".into())),
         }
         Ok(())
     }

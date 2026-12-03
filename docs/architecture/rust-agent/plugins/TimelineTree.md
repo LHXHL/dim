@@ -110,7 +110,7 @@ identity, and releases pending child reservations when the parent unloads.
 | Service | Purpose |
 | --- | --- |
 | `S:TimelineTree` | This branch's line record, for the opening the tree routes. |
-| `B:BranchLifecycle` | This branch\'s phase, and its `session_id`/`branch_id` for Rust-only reads.
+| `B:BranchLifecycle` | This branch's phase, and its identity as one value (`identity()` carries `session_id` and `branch_id`). |
 | `B:Dispatcher` | Consume creation events. |
 | `B:Timeline` | Parent history, creation and end settlement location. |
 

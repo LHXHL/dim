@@ -130,7 +130,7 @@ SDK 版本同步变化。
 
 Dispatcher 与 Timeline 用各自的分支实例构造总线名字：`dim/timeline/{instance}/committed` 与
 `dim/timeline/{instance}/before`。构造函数是 `dim-agent-runtime` 私有的。部件继续使用
-`Dispatcher::subscribe`/`listen` 与 `Timeline::before`，从不直接使用这些名字
+`Dispatcher::listen` 与 `Timeline::before`，从不直接使用这些名字
 （[ADR 006 D5](../adr/006-plugin-contract.md#d5-timeline-事实与总线事件是两回事)）。`Dispatcher` 与
 `Timeline` 的 `instance` 字段保留，现在用于构造名字。`InstanceId` 只用于运行时路由；它从不被持久化，
 也从不展示。

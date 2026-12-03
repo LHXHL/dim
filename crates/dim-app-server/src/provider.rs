@@ -20,6 +20,7 @@ pub(crate) mod scoped_routes;
 mod secrets;
 mod startup;
 mod view;
+use crate::protocol::optional_non_null;
 pub use dim_agent_capabilities::provider_service::{
     AutoCompactWindow, AutoCompactWindowElevation, StartupConnectionInput, StartupInput,
 };
@@ -1644,7 +1645,7 @@ fn reseed_candidate(
 
 pub struct ProviderService {
     db: Arc<SqliteStorage>,
-    sessions: Option<Arc<crate::storage::Store>>,
+    sessions: Option<Arc<crate::storage::SessionStore>>,
     index: Option<Arc<crate::agents::AgentIndex>>,
     oauth: Arc<ManagedProviders>,
     codex: Arc<OpenAICodexOAuthService>,
@@ -3546,24 +3547,6 @@ impl ResolveModelConnection for ProductResolver {
         })
     }
 }
-impl ProductResolver {
-    /// The model one request resolves to, resolved once. A caller's token
-    /// reaches the owner's read: dropping the call cancels it.
-    pub(crate) fn resolve(
-        &self,
-        explicit: Option<ModelId>,
-        cwd: Option<std::path::PathBuf>,
-        cancel: CancellationToken,
-    ) -> HostFuture<'static, ModelSelection> {
-        let owner = self.0.clone();
-        Box::pin(async move {
-            owner
-                .configuration_at_defaults(explicit, cwd.as_deref(), &cancel)
-                .await
-        })
-    }
-}
-
 impl ResolveModalityConnection for ProductResolver {
     fn resolve_for_modality(
         &self,
@@ -3767,7 +3750,7 @@ fn oauth_rejection(error: &HostError, phase: CredentialRecoveryPhase) -> Credent
 
 pub struct ProviderPlugin {
     db: Key<SqliteStorage>,
-    sessions: Option<Key<crate::storage::Store>>,
+    sessions: Option<Key<crate::storage::SessionStore>>,
     index: Option<Key<crate::agents::AgentIndex>>,
     oauth: Key<ManagedProviders>,
     codex: Key<OpenAICodexOAuthService>,

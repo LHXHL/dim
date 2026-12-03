@@ -82,7 +82,7 @@ user-approved write ([ADR 011 D2](../adr/011-execution-settings.md)).
    working directory. `exec` has no input that selects a boundary; a call that still sends
    `sandbox` is rejected as `exec_invalid_request`.
 2. `HostPlatform::prepare_isolated_process(spec, workspaces, output_dir: Option<&Path>)`
-   reads the execution switches through the `ExecutionSettingsHost` port, selects the environment
+   reads the execution switches through the `executionSettings` read, selects the environment
    names and constructs the backend argv or profile. Only ShellSession supplies its immutable,
    host-owned current branch output directory. It returns the prepared spec, the process's
    [temporary directory](#temporary-directory) when one applies, and the crate-local `Isolation`
@@ -293,7 +293,7 @@ command there runs with the host's temporary directory.
 | §4 rule 4 | Core and assembly contain no isolation business branch. |
 | §4 rule 5 | No new batch or dispatch semantics. |
 | §4 rule 6 | Only existing tool results and adopted inputs enter model context. |
-| §4 rule 7 | Public HostPlatform and tree interfaces, the declared `ExecutionSettingsHost` port, and declared FileStorage only. |
+| §4 rule 7 | Public HostPlatform and tree interfaces, the declared `executionSettings` port, and declared FileStorage only. |
 | §4 rule 8 | Existing mechanisms suffice; no requirement is raised to the runtime. |
 | §4 rule 9 | The switches and diagnostics are not Timeline facts. |
 | ADR 002 D2 | No wiring or cross-scope policy service. |

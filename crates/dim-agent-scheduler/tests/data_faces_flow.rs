@@ -152,18 +152,40 @@ impl Rig {
         let files = self
             .ctx
             .require::<dim_app_server::plugin_files::PluginFiles>()
-            .unwrap()
-            .open(&self.ctx)
             .unwrap();
         let (release, held) = std::sync::mpsc::channel();
+        let held = std::sync::Arc::new(std::sync::Mutex::new(Some(held)));
         let (entered, entered_rx) = tokio::sync::oneshot::channel();
+        let entered = std::sync::Arc::new(std::sync::Mutex::new(Some(entered)));
         let task = tokio::spawn(async move {
             files
-                .with_lock("scheduler/loops.json", move |_| {
-                    entered.send(()).unwrap();
-                    held.recv_timeout(Duration::from_secs(30)).unwrap();
-                    (None, ())
-                })
+                .with_lock(
+                    dim_app_server::plugin_files::WithLock {
+                        name: "scheduler/loops.json".into(),
+                    },
+                    move |_| {
+                        let held = held.lock().unwrap().take().expect("one hold");
+                        let entered = entered.clone();
+                        Box::pin(async move {
+                            tokio::task::spawn_blocking(move || {
+                                entered
+                                    .lock()
+                                    .unwrap()
+                                    .take()
+                                    .expect("one enter")
+                                    .send(())
+                                    .unwrap();
+                                held.recv_timeout(Duration::from_secs(30)).unwrap();
+                            })
+                            .await
+                            .unwrap();
+                            Ok(Some(dim_app_server::plugin_files::WithLockChange {
+                                text: None,
+                                value: serde_json::Value::Null,
+                            }))
+                        })
+                    },
+                )
                 .await
                 .unwrap();
         });

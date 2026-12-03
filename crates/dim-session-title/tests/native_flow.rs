@@ -7,7 +7,6 @@ use dim_agent_runtime::{AgentBuilder, AgentConfig};
 use dim_agent_types::EventKind;
 use dim_app_server::{ServerConfig, serve};
 use dim_client::Client;
-use rutis::host::CtxHost;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::{sync::Arc, time::Duration};

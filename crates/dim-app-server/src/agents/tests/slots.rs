@@ -602,7 +602,7 @@ impl DynPlugin for HeldRestorePart {
 /// last owner's settlement, not a snapshot of the loaded Sessions.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_closing_session_does_not_release_the_root_a_restore_owns() {
-    use crate::settings::SettingsService;
+    use crate::settings::Settings;
     use dim_agent_capabilities::file_storage::{FileStorage, testing};
 
     let store = Store::new();
@@ -633,12 +633,11 @@ async fn a_closing_session_does_not_release_the_root_a_restore_owns() {
     .unwrap();
     let index = server.root.get::<AgentIndex>().unwrap();
     let files = server.service::<FileStorage>().unwrap();
-    let settings = server.service::<SettingsService>().unwrap();
+    let settings = server.service::<Settings>().unwrap();
     let project = store.0.canonicalize().unwrap();
     let first = super::launch(&index, None, &project).await;
     let second = super::launch(&index, None, &project).await;
-    let root = settings
-        .project_root(&project)
+    let root = crate::settings::project_root(&settings, &project)
         .expect("the launches authorized the project");
     assert!(testing::root_held(&files, root));
 
@@ -684,7 +683,7 @@ async fn a_closing_session_does_not_release_the_root_a_restore_owns() {
 /// dropped the handle.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_restore_settles_the_ownership_of_its_cancelled_caller() {
-    use crate::settings::SettingsService;
+    use crate::settings::Settings;
     use dim_agent_capabilities::file_storage::{FileStorage, testing};
 
     let stored = super::stored().await;
@@ -696,7 +695,7 @@ async fn a_refused_restore_settles_the_ownership_of_its_cancelled_caller() {
         .unwrap();
     let index = server.root.get::<AgentIndex>().unwrap();
     let files = server.service::<FileStorage>().unwrap();
-    let settings = server.service::<SettingsService>().unwrap();
+    let settings = server.service::<Settings>().unwrap();
     let project = stored.directory.canonicalize().unwrap();
 
     held.hold(&stored.session);
@@ -707,8 +706,7 @@ async fn a_refused_restore_settles_the_ownership_of_its_cancelled_caller() {
         async move { index.acquire(&session).await }
     });
     held.entered().await;
-    let root = settings
-        .project_root(&project)
+    let root = crate::settings::project_root(&settings, &project)
         .expect("the restore authorized the project");
     assert!(testing::root_held(&files, root));
     assert!(

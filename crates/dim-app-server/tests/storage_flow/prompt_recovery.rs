@@ -25,7 +25,10 @@ async fn prompt_resume_reads_effective_elements_and_recovers_a_committed_adoptio
             .await
             .unwrap();
         let id = session.id().to_owned();
-        let prompt = session.service::<Prompt>("main").unwrap();
+        let prompt = session
+            .line("main")
+            .and_then(|owner| owner.service::<Prompt>())
+            .unwrap();
         let scope = PromptScope::Branch {
             timeline: "main".into(),
         };
@@ -82,7 +85,11 @@ async fn prompt_resume_reads_effective_elements_and_recovers_a_committed_adoptio
                 .unwrap(),
             ConfigureOutcome::Adopted
         );
-        let expected = session.get::<PromptSnapshot>("main").unwrap().unwrap();
+        let expected = session
+            .line("main")
+            .map(|owner| owner.get::<PromptSnapshot>())
+            .unwrap()
+            .unwrap();
         assert_eq!(expected.entries.len(), 2);
         let connection = Connection::open(&database.0).unwrap();
         let array:String=connection.query_row("SELECT json_extract(body,'$.record.changes.id') FROM timeline_events WHERE session_id=?1 AND kind='prompt/changed' ORDER BY sequence LIMIT 1",[&id],|row|row.get(0)).unwrap();
@@ -115,7 +122,11 @@ async fn prompt_resume_reads_effective_elements_and_recovers_a_committed_adoptio
         )
         .await
         .unwrap();
-        let actual = session.get::<PromptSnapshot>("main").unwrap().unwrap();
+        let actual = session
+            .line("main")
+            .map(|owner| owner.get::<PromptSnapshot>())
+            .unwrap()
+            .unwrap();
         assert_eq!(actual, expected);
         assert_eq!(
             store.take_node_loads().loads,
@@ -144,7 +155,8 @@ async fn prompt_resume_reads_effective_elements_and_recovers_a_committed_adoptio
             "a failed result does not acknowledge the adoption",
             dim_agent_capabilities::prompt::configure_loaded(
                 session
-                    .service::<dim_agent_capabilities::prompt::Prompt>("main")
+                    .line("main")
+                    .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
                     .unwrap(),
                 None,
                 vec![(target, Some(updated.clone()))],
@@ -180,7 +192,11 @@ async fn prompt_resume_reads_effective_elements_and_recovers_a_committed_adoptio
         )
         .await
         .unwrap();
-        let actual = session.get::<PromptSnapshot>("main").unwrap().unwrap();
+        let actual = session
+            .line("main")
+            .map(|owner| owner.get::<PromptSnapshot>())
+            .unwrap()
+            .unwrap();
         assert_eq!(actual.entries.len(), 2);
         assert_eq!(
             actual.entries[&(updated.source.clone(), scope.clone())],

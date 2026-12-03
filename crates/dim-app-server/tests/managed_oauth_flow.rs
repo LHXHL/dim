@@ -9,9 +9,9 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use dim_agent_capabilities::{
     file_storage::FileStoragePlugin,
     host::{
-        AuxiliaryErrorCode, AuxiliaryReply, AuxiliaryRequest, CredentialRecoveryPhase,
-        CredentialRejection, HostError, HostErrorKind, ModalityConnectionHost, ModalityTarget,
-        ModelChunk, ModelHost, ModelPortError, ModelProtocol, ProviderConnectionResolver,
+        AuxiliaryErrorCode, AuxiliaryRequest, CredentialRecoveryPhase, CredentialRejection,
+        HostError, HostErrorKind, ModalityConnectionHost, ModalityTarget, ModelChunk, ModelHost,
+        ModelPortError, ModelProtocol, ProviderConnectionResolver,
     },
     provider_service::{ProviderService as ProviderFace, SelectableRequest},
 };
@@ -1134,7 +1134,7 @@ async fn managed_provider_selection_http_recovery_and_restart_flow() {
                 .unwrap();
         }
         if index == 0 {
-            let listed = root.get::<ProviderService>().unwrap();
+            let listed = root.get::<ProviderFace>().unwrap();
             assert!(
                 listed
                     .selectable(SelectableRequest {})
@@ -1419,22 +1419,21 @@ async fn managed_provider_selection_http_recovery_and_restart_flow() {
         .unwrap();
     let sent = f.model_requests.lock().unwrap().len();
     f.model_rejections.store(2, Ordering::SeqCst);
-    let error = auxiliary
-        .0
-        .complete(
-            ModelId {
-                provider_id: "grok-build".into(),
-                model_id: "grok-build-0.1".into(),
-            },
-            AuxiliaryRequest {
-                system: None,
-                messages: vec![Message::text(Role::User, "hello")],
-                max_output_tokens: None,
-            },
-            cancel.clone(),
-        )
-        .await
-        .unwrap_err();
+    let error = invoke_auxiliary(
+        &auxiliary,
+        ModelId {
+            provider_id: "grok-build".into(),
+            model_id: "grok-build-0.1".into(),
+        },
+        AuxiliaryRequest {
+            system: None,
+            messages: vec![Message::text(Role::User, "hello")],
+            max_output_tokens: None,
+        },
+        cancel.clone(),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.code, AuxiliaryErrorCode::Failed);
     assert_eq!(f.model_requests.lock().unwrap().len(), sent + 2);
     assert!(!grok.status(&cancel).await.unwrap().authenticated);
@@ -1816,32 +1815,31 @@ async fn the_managed_grok_route_takes_only_the_native_xai_image_formats() {
         "the managed Grok route names its vendor package"
     );
     let sent = f.model_requests.lock().unwrap().len();
-    let error = auxiliary
-        .0
-        .complete(
-            target,
-            AuxiliaryRequest {
-                system: None,
-                messages: vec![Message {
-                    role: Role::User,
-                    content: dim_agent_types::MessageContent::Parts(vec![
-                        dim_agent_types::MessagePart::Image {
-                            source: dim_agent_types::ImageSource {
-                                source_type: dim_agent_types::ImageSourceType::Base64,
-                                media_type: "image/webp".into(),
-                                data: Some(WEBP.into()),
-                                url: None,
-                                file_id: None,
-                            },
+    let error = invoke_auxiliary(
+        &auxiliary,
+        target,
+        AuxiliaryRequest {
+            system: None,
+            messages: vec![Message {
+                role: Role::User,
+                content: dim_agent_types::MessageContent::Parts(vec![
+                    dim_agent_types::MessagePart::Image {
+                        source: dim_agent_types::ImageSource {
+                            source_type: dim_agent_types::ImageSourceType::Base64,
+                            media_type: "image/webp".into(),
+                            data: Some(WEBP.into()),
+                            url: None,
+                            file_id: None,
                         },
-                    ]),
-                }],
-                max_output_tokens: None,
-            },
-            cancel.clone(),
-        )
-        .await
-        .unwrap_err();
+                    },
+                ]),
+            }],
+            max_output_tokens: None,
+        },
+        cancel.clone(),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.code, AuxiliaryErrorCode::InvalidRequest, "{error:?}");
     assert_eq!(
         f.model_requests.lock().unwrap().len(),

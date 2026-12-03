@@ -4,7 +4,8 @@ use super::{
 };
 use dim_agent_capabilities::auxiliary_model::{self, Collected};
 use dim_agent_capabilities::host::{
-    HostError, HostErrorKind, ModelConnection, ModelFailurePolicy, ResolvedModelConnection,
+    HostError, HostErrorKind, ModelConnection, ModelFailurePolicy, ResolveModelConnection,
+    ResolvedModelConnection,
 };
 use dim_agent_capabilities::model_provider::{RecoveryContext, invoke_with_recovery};
 use dim_agent_capabilities::provider_service::{
@@ -71,20 +72,17 @@ impl ProviderOperations for Face {
                     provider_id: selection.provider_id,
                     model_id: selection.model_id,
                 }),
-                None => owner
-                    .configuration_at_defaults(None, None, &cancel)
-                    .await
-                    .map(|selection| ModelId {
+                None => match owner.configuration_at_defaults(None, None, &cancel).await {
+                    Ok(selection) => Some(ModelId {
                         provider_id: selection.provider_id,
                         model_id: selection.model_id,
-                    })
-                    .or_else(|error| match error {
-                        HostError::Failed {
-                            kind: HostErrorKind::NoAvailableModel,
-                            ..
-                        } => Ok(None),
-                        error => Err(error),
-                    })?,
+                    }),
+                    Err(HostError::Failed {
+                        kind: HostErrorKind::NoAvailableModel,
+                        ..
+                    }) => None,
+                    Err(error) => return Err(error),
+                },
             };
             Ok(SelectableReply {
                 models,
@@ -267,11 +265,14 @@ async fn invoke(
                 .map_or(allowance, |max| max.min(allowance)),
         );
     }
-    let images = auxiliary_model::explicit_images(&request)?;
     let request = Arc::new(request);
-    let mut resolved = ProductResolver(owner.clone())
-        .resolve(request.clone(), cancel.clone())
-        .await?;
+    let images = auxiliary_model::explicit_images(&request)?;
+    let mut resolved = <ProductResolver as ResolveModelConnection>::resolve(
+        &ProductResolver(owner.clone()),
+        request.clone(),
+        cancel.clone(),
+    )
+    .await?;
     let destination = resolved.connection.image_destination();
     for source in images {
         auxiliary_model::require_sendable_image(

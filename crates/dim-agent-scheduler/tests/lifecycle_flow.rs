@@ -614,19 +614,41 @@ async fn hold_runs_file(
     let caller = rutis::Ctx::root().unwrap();
     let files = server
         .service::<dim_app_server::plugin_files::PluginFiles>()
-        .expect("the App Server provides pluginFiles")
-        .open(&caller)
-        .unwrap();
+        .expect("the App Server provides pluginFiles");
     let (release, held) = std::sync::mpsc::channel();
+    let held = std::sync::Arc::new(std::sync::Mutex::new(Some(held)));
     let (entered, entered_rx) = tokio::sync::oneshot::channel();
+    let entered = std::sync::Arc::new(std::sync::Mutex::new(Some(entered)));
     let task = tokio::spawn(async move {
         files
-            .with_lock("scheduler/runs.json", move |_| {
-                entered.send(()).unwrap();
-                held.recv_timeout(std::time::Duration::from_secs(30))
-                    .unwrap();
-                (None, ())
-            })
+            .with_lock(
+                dim_app_server::plugin_files::WithLock {
+                    name: "scheduler/runs.json".into(),
+                },
+                move |_| {
+                    let held = held.lock().unwrap().take().expect("one hold");
+                    let entered = entered.clone();
+                    Box::pin(async move {
+                        tokio::task::spawn_blocking(move || {
+                            entered
+                                .lock()
+                                .unwrap()
+                                .take()
+                                .expect("one enter")
+                                .send(())
+                                .unwrap();
+                            held.recv_timeout(std::time::Duration::from_secs(30))
+                                .unwrap();
+                        })
+                        .await
+                        .unwrap();
+                        Ok(Some(dim_app_server::plugin_files::WithLockChange {
+                            text: None,
+                            value: serde_json::Value::Null,
+                        }))
+                    })
+                },
+            )
             .await
             .unwrap();
         caller.shutdown().await.unwrap();

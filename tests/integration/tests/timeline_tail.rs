@@ -766,17 +766,9 @@ async fn consume_owner(root: &Ctx) -> (rutis::host::FiberView, Ctx) {
 }
 
 async fn dispatched(dispatcher: &Dispatcher, through: u64) {
-    let mut state = dispatcher.watch();
-    bounded(async {
-        while state.borrow().sequence < through {
-            assert!(
-                state.borrow().failure.is_none(),
-                "dispatch failed before target"
-            );
-            state.changed().await.unwrap();
-        }
-    })
-    .await;
+    bounded(async { dispatcher.reached(through).await })
+        .await
+        .expect("dispatch reached the target");
 }
 
 fn consume_fact(timeline: &Timeline) -> u64 {
@@ -964,7 +956,7 @@ async fn consume_rebuild_and_drain_failures_stay_local_until_the_owner_is_remove
         }));
         let third = consume_fact(&timeline);
         dispatched(&dispatcher, third).await;
-        assert!(dispatcher.failure().is_none());
+        assert!(dispatcher.dispatch().failure.is_none());
         assert_eq!(
             *seen.lock().unwrap(),
             if fail_rebuild { vec![] } else { vec![first] }
@@ -1035,16 +1027,20 @@ async fn consume_live_error_finishes_the_current_fact_and_stops_its_suffix() {
         .unwrap();
     let first = batch[0].sequence;
     let second = batch[1].sequence;
-    let mut state = dispatcher.watch();
     bounded(async {
-        while state.borrow().failure.is_none() || state.borrow().sequence < first {
-            state.changed().await.unwrap();
+        loop {
+            let state = dispatcher.dispatch();
+            if state.failure.is_some() && state.sequence >= first {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
     })
     .await;
     assert!(
         dispatcher
-            .failure()
+            .dispatch()
+            .failure
             .unwrap()
             .to_string()
             .contains("live consumer failed")

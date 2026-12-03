@@ -86,7 +86,7 @@ impl DynPlugin for ProviderSettingsPlugin {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
             let identity = self.identity.clone();
-            settings.register(ctx, source_declaration())?;
+            crate::settings::register_declared(&settings, ctx, source_declaration())?;
             if let Err(error) = apply(&settings, &identity, &self.order).await {
                 return Err(rutis::Error::from(ErrorKind::PluginFailed(error)));
             }
@@ -133,7 +133,8 @@ async fn apply(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let _order = order.lock().await;
     let cancel = CancellationToken::new();
-    let snapshot = settings.read(SOURCE, SettingsScope::User, &cancel).await?;
+    let snapshot =
+        crate::settings::read_declared(settings, SOURCE, SettingsScope::User, &cancel).await?;
     let document: Document = serde_json::from_value(snapshot.document)?;
     identity.set_configured(document.user_agent);
     Ok(())

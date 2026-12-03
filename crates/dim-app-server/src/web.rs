@@ -174,7 +174,7 @@ impl DynPlugin for WebPlugin {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
             let parts = ctx.require_at(&self.parts)?;
-            settings.register(ctx, source_declaration())?;
+            crate::settings::register_declared(&settings, ctx, source_declaration())?;
             PartRegistry::register(&parts, ctx, PartScope::Session, "Web", |mount| {
                 Ok(Some(Box::new(WebSessionPlugin::new(mount.names)?)))
             })?;
@@ -245,7 +245,7 @@ impl DynPlugin for WebSessionPlugin {
                 .is_none_or(|names| names.iter().any(|name| name == SEARCH_TOOL));
             let state = Arc::new(SessionState {
                 settings,
-                account,
+                account: account.clone(),
                 available: AtomicBool::new(false),
                 mounted,
                 cache: Mutex::new(PageCache::default()),
@@ -424,14 +424,17 @@ impl SearchSource {
             self.observed.store(false, Ordering::SeqCst);
         }
         let signed_in = if observe {
-            match self.state.account.availability().await {
-                Ok(reply) => {
-                    self.state
-                        .available
-                        .store(reply.available, Ordering::SeqCst);
-                    reply.available
-                }
-                Err(_) => self.state.available.load(Ordering::SeqCst),
+            match &self.state.account {
+                Some(account) => match account.availability().await {
+                    Ok(reply) => {
+                        self.state
+                            .available
+                            .store(reply.available, Ordering::SeqCst);
+                        reply.available
+                    }
+                    Err(_) => self.state.available.load(Ordering::SeqCst),
+                },
+                None => false,
             }
         } else {
             self.state.available.load(Ordering::SeqCst)
@@ -562,13 +565,12 @@ struct SessionState {
 impl SessionState {
     /// Reads the business document a declaration decision or a call uses.
     async fn document(&self, cancel: &CancellationToken) -> Result<WebDocument, WebError> {
-        let snapshot = self
-            .settings
-            .read(SOURCE, SettingsScope::User, cancel)
-            .await
-            .map_err(|_| {
-                WebError::new("settings_unavailable", "Web settings could not be read.")
-            })?;
+        let snapshot =
+            crate::settings::read_declared(&self.settings, SOURCE, SettingsScope::User, cancel)
+                .await
+                .map_err(|_| {
+                    WebError::new("settings_unavailable", "Web settings could not be read.")
+                })?;
         serde_json::from_value(snapshot.document)
             .map_err(|_| WebError::new("settings_unavailable", "Web settings are invalid."))
     }
@@ -910,7 +912,7 @@ impl SessionState {
             } else {
                 effective_query
             };
-            let Some(account) = &self.state.account else {
+            let Some(account) = &self.account else {
                 return Err(WebError::new(
                     "search_unavailable",
                     "No usable search service is configured.",
@@ -944,7 +946,8 @@ impl SessionState {
                 })?;
                 let published_at = item
                     .published_at
-                    .map(|p| plain_text(&p))
+                    .as_deref()
+                    .map(plain_text)
                     .filter(|p| !p.is_empty())
                     .map(|p| truncate_chars(&p, 500));
                 hits.push(Hit {

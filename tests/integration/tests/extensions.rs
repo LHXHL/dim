@@ -54,8 +54,22 @@ async fn external_cross_crate_capabilities_are_isolated_and_installed_in_every_b
         .await
         .unwrap();
     one.idle("main").await.unwrap();
-    assert_eq!(one.get::<Snapshot>("main").unwrap().unwrap().inputs, 1);
-    assert_eq!(two.get::<Snapshot>("main").unwrap().unwrap().inputs, 0);
+    assert_eq!(
+        one.line("main")
+            .map(|owner| owner.get::<Snapshot>())
+            .unwrap()
+            .unwrap()
+            .inputs,
+        1
+    );
+    assert_eq!(
+        two.line("main")
+            .map(|owner| owner.get::<Snapshot>())
+            .unwrap()
+            .unwrap()
+            .inputs,
+        0
+    );
     let branch = one
         .branch(
             "main".into(),
@@ -70,17 +84,37 @@ async fn external_cross_crate_capabilities_are_isolated_and_installed_in_every_b
         .await
         .unwrap();
     one.idle(&branch).await.unwrap();
-    let initial = one.get::<Snapshot>(&branch).unwrap().unwrap().inputs;
+    let initial = one
+        .line(&branch)
+        .map(|owner| owner.get::<Snapshot>())
+        .unwrap()
+        .unwrap()
+        .inputs;
     one.submit("child".into(), InputMode::Queue, &branch)
         .await
         .unwrap();
     one.idle(&branch).await.unwrap();
     assert_eq!(
-        one.get::<Snapshot>(&branch).unwrap().unwrap().inputs,
+        one.line(&branch)
+            .map(|owner| owner.get::<Snapshot>())
+            .unwrap()
+            .unwrap()
+            .inputs,
         initial + 1
     );
-    assert_eq!(one.get::<Snapshot>("main").unwrap().unwrap().inputs, 1);
-    let mut changes = one.on::<Snapshot>(&branch).unwrap().unwrap();
+    assert_eq!(
+        one.line("main")
+            .map(|owner| owner.get::<Snapshot>())
+            .unwrap()
+            .unwrap()
+            .inputs,
+        1
+    );
+    let mut changes = one
+        .line(&branch)
+        .map(|owner| owner.on::<Snapshot>())
+        .unwrap()
+        .unwrap();
     one.submit("another".into(), InputMode::Queue, &branch)
         .await
         .unwrap();
@@ -127,7 +161,11 @@ impl DynPlugin for TagOwnBranch {
         Box::pin(async move {
             let timeline = ctx.require_at(&self.timeline)?;
             let identity = ctx.require_at(&self.identity)?;
-            let tag = format!("{}/{}", identity.session_id(), identity.branch_id());
+            let tag = format!(
+                "{}/{}",
+                identity.identity().session_id,
+                identity.identity().branch_id
+            );
             timeline.before(ctx, "TagOwnBranch", &["input/message"], move |mut draft| {
                 draft.tags.get_or_insert_with(Vec::new).push(tag.clone());
                 Ok(draft)

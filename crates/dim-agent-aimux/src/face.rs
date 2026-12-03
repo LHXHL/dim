@@ -109,8 +109,8 @@ impl ProviderOperations for ConfiguredFace {
                         max.min(entry.output_allowance as f64)
                     }),
             );
-            let images = auxiliary_model::explicit_images(&request)?;
             let request = Arc::new(request);
+            let images = auxiliary_model::explicit_images(&request)?;
             let mut resolved = ResolveModelConnection::resolve(
                 connection.as_ref(),
                 request.clone(),

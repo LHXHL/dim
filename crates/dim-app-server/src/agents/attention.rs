@@ -14,7 +14,8 @@ impl SessionAttention {
             .into_iter()
             .filter_map(|branch| {
                 session
-                    .service::<Approval>(&branch.id)
+                    .line(&branch.id)
+                    .and_then(|owner| owner.service::<Approval>())
                     .ok()
                     .map(|owner| owner.pending_summary())
             });
@@ -108,7 +109,8 @@ impl AgentIndex {
                 }
                 let asked = questions.get(&key.branch_id).copied().unwrap_or_default();
                 let approvals = session
-                    .service::<Approval>(&key.branch_id)
+                    .line(&key.branch_id)
+                    .and_then(|owner| owner.service::<Approval>())
                     .map(|a| a.pending_summary())
                     .unwrap_or_default();
                 if asked.count + approvals.count == 0 {

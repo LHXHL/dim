@@ -1693,7 +1693,7 @@ impl Branch {
                     if let Err(error) = result
                         && !owner.cancel.is_cancelled()
                     {
-                        owner.dispatcher.fail(error);
+                        owner.dispatcher.fail(error.into());
                     }
                 });
                 None
@@ -1723,7 +1723,7 @@ impl Branch {
             if let Err(error) = result
                 && !self.cancel.is_cancelled()
             {
-                self.dispatcher.fail(error);
+                self.dispatcher.fail(error.into());
                 return;
             }
         }
@@ -2301,7 +2301,7 @@ impl DynPlugin for HooksBranchPlugin {
                 registry,
                 dispatcher: dispatcher.clone(),
                 lifecycle: lifecycle.clone(),
-                branch_id: lifecycle.branch_id().clone(),
+                branch_id: lifecycle.identity().branch_id,
                 view: Mutex::new(View::default()),
                 jobs: sender,
                 pending: Pending::default(),
@@ -2352,7 +2352,7 @@ impl DynPlugin for HooksBranchPlugin {
                 }
                 if let Err(error) = owner.start_session().await {
                     if !owner.cancel.is_cancelled() {
-                        owner.dispatcher.fail(error);
+                        owner.dispatcher.fail(error.into());
                     }
                     return;
                 }

@@ -9,9 +9,9 @@ use management::{
 };
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, Key, TypeKey};
-use rutis_bridge::session::{Error as BridgeError, HostDispatch, Reply, Value as ServiceValue};
+
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, Weak},
@@ -65,7 +65,7 @@ pub struct AccountView {
     pub name: Option<String>,
     pub granted_scopes: Vec<String>,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ManagedModel {
     pub entry: ModelEntry,
@@ -400,6 +400,32 @@ impl ManagedProviders {
     /// Without a binding it is `false`.
     pub fn usable(&self) -> bool {
         *self.usable.borrow()
+    }
+    /// Notified when [`Self::usable`] changes.
+    pub fn subscribe_usable(&self) -> watch::Receiver<bool> {
+        self.usable.subscribe()
+    }
+    /// Observes the bound provider's account once and returns whether it is
+    /// signed in. A failed or timed-out observation keeps the last value.
+    pub async fn refresh_usable(&self, cancel: &CancellationToken) -> bool {
+        let Ok(bound) = self.bound(cancel) else {
+            return self.usable();
+        };
+        for descriptor in bound.provider.providers() {
+            let observation = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return self.usable(),
+                observation = tokio::time::timeout(
+                    ACCOUNT_OBSERVATION_TIMEOUT,
+                    bound.provider.observe_account(&descriptor.provider_id),
+                ) => observation,
+            };
+            let _ = observation;
+        }
+        if !cancel.is_cancelled() {
+            self.observe_watch(bound.binding);
+        }
+        self.usable()
     }
     /// Publishes the binding's current account watch value while `binding` is
     /// still the bound one. The watch read and the publication share the lock
@@ -831,13 +857,12 @@ impl DynPlugin for ManagedProvidersPlugin {
         Box::pin(async move {
             let chatgpt = match &self.chatgpt {
                 Some((files, root)) => {
-                    let owner =
-                        chatgpt::ChatGpt::new(ctx.require_at(files)?, *root).map_err(|error| {
-                            rutis::Error::from(ErrorKind::PluginFailed(
-                                std::io::Error::other(ManagedProviderError::from(error).message)
-                                    .into(),
-                            ))
-                        })?;
+                    let owner = chatgpt::ChatGpt::new(ctx.require_at(files)?, ctx.clone(), *root)
+                        .map_err(|error| {
+                        rutis::Error::from(ErrorKind::PluginFailed(
+                            std::io::Error::other(ManagedProviderError::from(error).message).into(),
+                        ))
+                    })?;
                     Some((
                         NEXT_BINDING.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                         owner,

@@ -8,7 +8,7 @@ use dim_agent_capabilities::{
     adapters::MockTools,
     defaults,
     model_provider::ModelProviderPlugin,
-    permission::{CommandRules, NoCommandRules},
+    permission::{NoCommandRules, ReadCommandRules},
     prompt_sources,
 };
 use dim_agent_runtime::testing::chain_events;
@@ -64,7 +64,7 @@ fn builder(with_sources: bool) -> AgentBuilder {
         defaults::install(&mut builder);
     }
     if with_sources {
-        builder.session_data_value(Arc::new(CommandRules(Arc::new(NoCommandRules))));
+        builder.session_value(Arc::new(NoCommandRules) as Arc<dyn ReadCommandRules>);
     }
     defaults::mock_model_hosts(&mut builder);
     defaults::tool_host(&mut builder, Arc::new(MockTools));

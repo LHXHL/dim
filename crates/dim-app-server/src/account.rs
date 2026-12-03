@@ -57,7 +57,7 @@ impl From<ManagedError> for AccountError {
             ManagedError::ServiceReloading => "reloading",
             _ => "failed",
         };
-        Self::new(code, error.to_string())
+        Self::new(code, format!("{error:?}"))
     }
 }
 

@@ -13,11 +13,11 @@ use tokio_util::sync::CancellationToken;
 /// one process keep theirs apart.
 #[derive(Default)]
 pub struct AimuxPlugin {
-    files: Option<Key<SessionFiles>>,
+    files: Option<Key<SessionFilesHost>>,
     identity: ModelIdentity,
 }
 impl AimuxPlugin {
-    pub fn with_files(files: Key<SessionFiles>) -> Self {
+    pub fn with_files(files: Key<SessionFilesHost>) -> Self {
         Self {
             files: Some(files),
             ..Self::default()

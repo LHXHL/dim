@@ -6,7 +6,8 @@ use dim_agent_capabilities::timeline_tree::TimelineTree;
 use dim_agent_capabilities::{
     auxiliary_model::require_sendable_image,
     host::{
-        HostError, HostFuture, ModelPortError, ModelStopReason, SessionFiles, ToolExecutionContext,
+        HostError, HostFuture, ModelPortError, ModelStopReason, SessionFilesHost,
+        ToolExecutionContext,
     },
     prompt_guide::{GuideEntries, GuideEntry, GuideScope},
     provider_service::{InvokeMode, InvokeRequest, ProviderService, ResolveRequest, cancelled_by},
@@ -83,7 +84,7 @@ impl Drop for Flight {
 
 struct ImageUnderstanding {
     tree: Arc<TimelineTree>,
-    files: Arc<SessionFiles>,
+    files: Arc<SessionFilesHost>,
     identity: Arc<SessionScope>,
     targets: Arc<ModalityTargets>,
     provider: Arc<ProviderService>,
@@ -309,7 +310,7 @@ impl ImageUnderstanding {
     async fn route_protocol(
         &self,
         target: &ModelId,
-        cancel: &CancellationToken,
+        _cancel: &CancellationToken,
     ) -> Result<Option<ModelProtocol>, HostError> {
         let selection = match self
             .provider
@@ -363,7 +364,7 @@ impl ToolHandler for ImageUnderstanding {
 pub struct ImageUnderstandingPlugin {
     tools: Key<ToolRegistry>,
     tree: Key<TimelineTree>,
-    files: Key<SessionFiles>,
+    files: Key<SessionFilesHost>,
     identity: Key<SessionScope>,
     targets: Key<ModalityTargets>,
     provider: Key<ProviderService>,

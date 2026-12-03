@@ -522,9 +522,21 @@ impl RoutedSession {
 pub struct Line(Arc<crate::BranchRuntime>);
 
 impl Line {
-    #[cfg(feature = "testing")]
     pub(crate) fn of(branch: crate::Branch) -> Self {
         Self(branch.0)
+    }
+    /// The value this line's state cell `S` published, for the caller that
+    /// holds the line.
+    pub fn get<S: Clone + Send + Sync + 'static>(&self) -> Option<S> {
+        self.0.state_cell::<S>().map(|cell| cell.get())
+    }
+    /// Observes this line's state cell `S`.
+    pub fn on<S: Clone + Send + Sync + 'static>(&self) -> Option<tokio::sync::watch::Receiver<S>> {
+        self.0.state_cell::<S>().map(|cell| cell.subscribe())
+    }
+    /// This line's capability service `T`, including after a reload.
+    pub fn service<T: ?Sized + crate::PublicService>(&self) -> crate::Result<Arc<T>> {
+        self.0.public::<T>()
     }
     /// A face object for this line: the same operations the branch scope
     /// serves by name, as the branch scope's own copy. Built per call so the
@@ -559,6 +571,13 @@ impl Line {
     pub async fn batch_end(&self, sequence: u64) -> crate::Result<()> {
         self.0.timeline().batch_end(sequence).await
     }
+    /// The flow-test fixture's observation of this line's dispatch.
+    #[cfg(feature = "testing")]
+    pub(crate) fn dispatch_watch(
+        &self,
+    ) -> tokio::sync::watch::Receiver<crate::core::DispatchState> {
+        self.0.dispatch_watch()
+    }
     /// The line's Timeline, for the capability reads that are defined on it
     /// (`validate_context_boundary_at`). The handle itself offers no write;
     /// this is the one escape, kept for those reads' own contract.
@@ -577,8 +596,12 @@ impl Line {
         self.0.watch()
     }
     /// Dispatch progress: its dispatched sequence and failure.
-    pub fn dispatch_watch(&self) -> tokio::sync::watch::Receiver<crate::core::DispatchState> {
-        self.0.dispatch_watch()
+    pub fn dispatch(&self) -> crate::core::DispatchSnapshot {
+        self.0.dispatch()
+    }
+    /// Waits until this line's dispatch reached `sequence`.
+    pub async fn reached(&self, sequence: u64) -> std::result::Result<(), crate::SessionFault> {
+        self.0.reached(sequence).await
     }
     /// Publication progress of the line's Timeline.
     pub fn publication(&self) -> Publication {
@@ -595,6 +618,49 @@ impl SessionScope {
     /// This Session's id.
     pub fn session_id(&self) -> String {
         self.session_id.clone()
+    }
+    /// This Session's phase: `Loading` until its Agent publishes it, `Active`
+    /// while it runs, `Closing` from the moment its close starts, and `Closed`
+    /// once the runtime settled it. A Session whose instance is gone reads
+    /// `Closed`.
+    pub fn phase(&self) -> crate::SessionPhase {
+        self.session
+            .upgrade()
+            .map_or(crate::SessionPhase::Closed, |session| {
+                session.activity.phase()
+            })
+    }
+
+    /// Reports a failure of this Session's own work. The Session's supervisor
+    /// closes it afterwards; a report that arrives once it closed changes
+    /// nothing.
+    pub fn report_fault(&self, fault: crate::SessionFault) {
+        if let Some(session) = self.session.upgrade() {
+            session.activity.faults().report(fault.into());
+        }
+    }
+
+    /// An activity hold for accepted detached work: while any hold exists, an
+    /// idle release refuses. `hold` belongs to the calling row, so it lasts
+    /// until [`Self::release`] releases it or the row unloads; `None` once the
+    /// Session is closing or its idle release is decided. A hold reports and
+    /// cancels nothing, and never delays or refuses a close.
+    pub fn hold(&self, caller: &Ctx) -> Option<u64> {
+        self.session.upgrade()?.activity.hold(caller)
+    }
+
+    /// Releases a hold [`Self::hold`] returned to this row. A hold another row
+    /// took answers `invalid`, an id already gone answers `false`.
+    pub async fn release(
+        &self,
+        caller: &Ctx,
+        id: u64,
+    ) -> std::result::Result<bool, crate::AgentError> {
+        let session = self
+            .session
+            .upgrade()
+            .ok_or_else(|| crate::AgentError::Closed(self.session_id.clone()))?;
+        session.activity.release(caller, id).await
     }
     /// This Session as its own scope describes it: identity, whether it was
     /// restored, the configuration it was created with, and the Agent that owns

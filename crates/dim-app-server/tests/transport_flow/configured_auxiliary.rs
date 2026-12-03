@@ -12,7 +12,7 @@ use dim_agent_capabilities::{
     workspace_tools::WorkspaceToolsConfig,
 };
 use dim_agent_runtime::SessionConfig;
-use dim_agent_types::{Message, ModelId, ModelSelection, Role};
+use dim_agent_types::{Message, ModelId, ModelRequest, ModelSelection, Role};
 use dim_app_server::session_typescript::SessionTypeScriptConfig;
 use std::path::{Path, PathBuf};
 

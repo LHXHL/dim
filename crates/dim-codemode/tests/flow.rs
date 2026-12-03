@@ -577,7 +577,8 @@ async fn a_child_approval_names_the_child_call() {
         });
     assert!(child_batch.is_some(), "the approval names the child batch");
     session
-        .service::<Approval>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<Approval>())
         .unwrap()
         .respond(&approval_id, ApprovalDecision::Allow)
         .await

@@ -1,8 +1,7 @@
 use super::*;
 use crate::session_tree::lines;
 use dim_agent_capabilities::provider_service::{
-    AutoCompactWindow, AutoCompactWindowElevation, CompactPercent, StartupConnectionInput,
-    StartupInput,
+    AutoCompactWindow, AutoCompactWindowElevation, StartupConnectionInput, StartupInput,
 };
 use dim_agent_runtime::Session;
 use dim_agent_types::compaction_settings::compact_window_floor;
@@ -190,7 +189,7 @@ impl ProviderService {
             ));
         }
         let admitted = match input.connection {
-            Some(connection) => Some(connection.admit()?),
+            Some(connection) => Some(admit(connection)?),
             None if target.provider.is_none() => current
                 .and_then(|model| model.metadata.as_ref())
                 .and_then(|metadata| metadata.startup.as_ref())
@@ -637,18 +636,17 @@ impl ProviderService {
                 .into_iter()
                 .filter(|_| !scoped)
             {
-                if let Ok(Some(state)) =
-                    session.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>(&branch.id)
-                    && let Some(previous) = state
-                        .configuration
-                        .as_ref()
-                        .filter(|model| {
-                            super::scoped_routes::logical_provider(model.metadata.as_ref())
-                                .is_none()
-                        })
-                        .and_then(|model| model.metadata.as_ref())
-                        .and_then(|metadata| metadata.startup.as_ref())
-                        .and_then(|startup| startup.connection.as_ref())
+                if let Ok(Some(state)) = session.line(&branch.id).map(|owner| {
+                    owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>()
+                }) && let Some(previous) = state
+                    .configuration
+                    .as_ref()
+                    .filter(|model| {
+                        super::scoped_routes::logical_provider(model.metadata.as_ref()).is_none()
+                    })
+                    .and_then(|model| model.metadata.as_ref())
+                    .and_then(|metadata| metadata.startup.as_ref())
+                    .and_then(|startup| startup.connection.as_ref())
                     && same_destination(previous, source)
                 {
                     bindings
@@ -674,8 +672,9 @@ impl ProviderService {
     pub(super) fn restore_startup(self: &Arc<Self>, session: Session) {
         let mut bindings = self.startup.lock().unwrap();
         for branch in lines(&session).unwrap_or_default() {
-            if let Ok(Some(state)) =
-                session.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>(&branch.id)
+            if let Ok(Some(state)) = session
+                .line(&branch.id)
+                .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())
                 && let Some(source) = state
                     .configuration
                     .as_ref()

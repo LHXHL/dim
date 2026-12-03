@@ -74,8 +74,7 @@ impl AccountOperations for DimOAuth {
             if request.provider_id != PROVIDER_ID {
                 return Err(AccountError::unavailable("Unknown account provider"));
             }
-            let lease = owner
-                .credential(PROVIDER_ID, &request.model_id)
+            let lease = ManagedProvider::credential(&owner, PROVIDER_ID, &request.model_id)
                 .await
                 .map_err(AccountError::from)?;
             let generation = lease.account.generation.to_string();

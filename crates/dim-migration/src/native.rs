@@ -2,7 +2,10 @@ use crate::{
     Error, Outcome, Result,
     source::{SessionData, fingerprint},
 };
-use dim_agent_capabilities::file_storage::FileStorage;
+use dim_agent_capabilities::file_storage::{
+    Bytes, FileError, FileStorage, PathRequest, Permissions, ReadRequest, RemoveTarget, RootRef,
+    UpdateRequest, WriteRequest,
+};
 use dim_agent_runtime::{BranchRecord, SessionConfig, StoredEvent};
 use dim_agent_types::*;
 use dim_app_server::storage::SqliteStorage;
@@ -25,6 +28,10 @@ fn legacy_millis(text: &str) -> Result<u64> {
         .map_err(|_| Error::Object("Legacy message timestamp is before the Unix epoch".into()))
 }
 
+pub(crate) fn rejected(message: impl Into<String>) -> FileError {
+    FileError::rejected("migration", message)
+}
+
 pub(crate) fn failure(_: impl std::fmt::Display) -> Error {
     Error::Target(
         "Native migration storage operation failed; source and committed objects are preserved"
@@ -35,19 +42,22 @@ pub(crate) fn failure(_: impl std::fmt::Display) -> Error {
 pub(crate) struct Native {
     pub db: Mutex<Connection>,
     pub files: Arc<FileStorage>,
+    home: PathBuf,
     pub directory: PathBuf,
     _lease: File,
 }
 
 impl Native {
     pub async fn open(files: Arc<FileStorage>, directory: &Path) -> Result<Self> {
+        let home = PathBuf::from(files.root_path(RootRef { root: 0 }).await?.path);
         if !directory.as_os_str().is_empty() {
-            let relative = files.path(0, directory)?;
             files
-                .create_directory(&relative, &CancellationToken::new())
+                .create_directory(PathRequest {
+                    path: home.join(directory).to_string_lossy().into_owned(),
+                })
                 .await?;
         }
-        let path = files.root_path(0)?.join(directory).join("dimcode.sqlite");
+        let path = home.join(directory).join("dimcode.sqlite");
         let storage = SqliteStorage::open(path.clone()).map_err(|error| {
             Error::Target(format!(
                 "Cannot open native target store: {error}; target preserved"
@@ -78,6 +88,7 @@ impl Native {
         Ok(Self {
             db: Mutex::new(db),
             files,
+            home,
             directory: directory.to_owned(),
             _lease: lease,
         })
@@ -87,51 +98,50 @@ impl Native {
         &self,
         name: &str,
         bytes: Vec<u8>,
-        cancel: &CancellationToken,
+        _cancel: &CancellationToken,
     ) -> Result<(String, String)> {
         let container = self.directory.join("dimcode.sqlite.session-files");
         self.files
-            .create_directory(&self.files.path(0, &container)?, cancel)
+            .create_directory(PathRequest {
+                path: self.home.join(&container).to_string_lossy().into_owned(),
+            })
             .await?;
         let id = uuid::Uuid::new_v4().to_string();
         let directory = container.join(&id);
         self.files
-            .create_directory(&self.files.path(0, &directory)?, cancel)
+            .create_directory(PathRequest {
+                path: self.home.join(&directory).to_string_lossy().into_owned(),
+            })
             .await?;
         let relative = directory.join(name);
-        #[cfg(unix)]
-        let permissions = Some(std::os::unix::fs::PermissionsExt::from_mode(0o400));
-        #[cfg(not(unix))]
-        let permissions = {
-            let mut permissions = std::fs::metadata(
-                self.files
-                    .root_path(0)?
-                    .join(&self.directory)
-                    .join("dimcode.sqlite"),
-            )
-            .map_err(failure)?
-            .permissions();
-            permissions.set_readonly(true);
-            Some(permissions)
-        };
+        let path = self.home.join(&relative).to_string_lossy().into_owned();
+        let bytes = Arc::new(Mutex::new(Some(bytes)));
         let written = self
             .files
-            .replace(&self.files.path(0, &relative)?, bytes, permissions, cancel)
+            .write(
+                WriteRequest {
+                    path: path.clone(),
+                    permissions: Permissions::PrivateReadOnly,
+                },
+                move || {
+                    let bytes = bytes.clone();
+                    Box::pin(async move { Ok(bytes.lock().unwrap().take().map(Bytes::new)) })
+                },
+            )
             .await;
         if written.is_err() {
             self.files
-                .remove(&self.files.path(0, &directory)?, &CancellationToken::new())
+                .remove(RemoveTarget::Path {
+                    path: self.home.join(&directory).to_string_lossy().into_owned(),
+                })
                 .await?;
         }
         written?;
-        Ok((
-            id,
-            self.files
-                .root_path(0)?
-                .join(relative)
-                .to_string_lossy()
-                .into_owned(),
-        ))
+        Ok((id, path))
+    }
+
+    pub(crate) fn at(&self, relative: impl AsRef<Path>) -> String {
+        self.home.join(relative).to_string_lossy().into_owned()
     }
 
     pub async fn discard_files(&self, ids: &[String]) -> Result<()> {
@@ -148,13 +158,14 @@ impl Native {
                 .map_err(failure)?;
             if !owned {
                 self.files
-                    .remove(
-                        &self.files.path(
-                            0,
-                            self.directory.join("dimcode.sqlite.session-files").join(id),
-                        )?,
-                        &CancellationToken::new(),
-                    )
+                    .remove(RemoveTarget::Path {
+                        path: self
+                            .home
+                            .join("dimcode.sqlite.session-files")
+                            .join(id)
+                            .to_string_lossy()
+                            .into_owned(),
+                    })
                     .await?;
             }
         }
@@ -276,23 +287,33 @@ impl Native {
         Ok(result)
     }
 
-    pub async fn settings(&self, source: &str, cancel: &CancellationToken) -> Result<Value> {
+    pub async fn settings(&self, source: &str, _cancel: &CancellationToken) -> Result<Value> {
         let key = format!("user/{source}");
         let document = match self.document(&key)? {
             Some(value) => value,
             None => match self
                 .files
-                .read(&self.files.path(0, format!("{source}.json"))?, cancel)
-                .await
+                .read(ReadRequest {
+                    path: self
+                        .home
+                        .join(format!("{source}.json"))
+                        .to_string_lossy()
+                        .into_owned(),
+                    offset: None,
+                    length: None,
+                })
+                .await?
+                .data
             {
-                Ok(bytes) => serde_json::from_slice(&bytes)
-                    .map_err(|_| Error::Object("Invalid target settings are preserved".into()))?,
-                Err(dim_agent_capabilities::file_storage::FileStorageError::Io(e))
-                    if e.kind() == std::io::ErrorKind::NotFound =>
-                {
-                    json!({})
+                None => json!({}),
+                Some(data) => {
+                    let bytes = data
+                        .decode()
+                        .map_err(|error| Error::Object(error.to_string()))?;
+                    serde_json::from_slice(&bytes).map_err(|_| {
+                        Error::Object("Invalid target settings are preserved".into())
+                    })?
                 }
-                Err(e) => return Err(e.into()),
             },
         };
         Ok(document)
@@ -314,73 +335,89 @@ impl Native {
                 return Ok(Outcome::AlreadyImported);
             }
         }
-        let path = self.files.path(0, "plugins.json")?;
-        let mut lease = self.files.lock(&path, cancel).await?;
-        let mut record: Value = match lease.read(cancel).await {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| {
-                Error::Object("Invalid target plugin configuration is preserved".into())
-            })?,
-            Err(dim_agent_capabilities::file_storage::FileStorageError::Io(e))
-                if e.kind() == std::io::ErrorKind::NotFound =>
-            {
-                json!({"version":1,"names":{}})
-            }
-            Err(e) => return Err(e.into()),
-        };
-        if record["version"] != 1
-            || !record.is_object()
-            || record
-                .as_object()
-                .unwrap()
-                .keys()
-                .any(|key| !["version", "installed", "names"].contains(&key.as_str()))
-        {
-            return Err(Error::Object(
-                "Unsupported target plugin configuration is preserved".into(),
-            ));
-        }
-        if record.get("names").is_none() {
-            record["names"] = json!({});
-        }
-        let names = record["names"]
-            .as_object_mut()
-            .ok_or_else(|| Error::Object("Invalid target plugin choices are preserved".into()))?;
-        if previous.is_some() {
-            if names.get(name) == Some(&json!({"off":!enabled})) {
-                Self::save_document(
-                    &self.db.lock().unwrap(),
-                    &receipt,
-                    &json!({"enabled":enabled,"complete":true}),
-                )?;
-                return Ok(Outcome::AlreadyImported);
-            }
-            return Ok(Outcome::Conflict);
-        }
-        if names.contains_key(name) {
-            return Ok(Outcome::Conflict);
-        }
-        if cancel.is_cancelled() {
+        let path = self.at("plugins.json");
+        let outcome = Arc::new(Mutex::new(None));
+        let slot = outcome.clone();
+        let receipt_key = receipt.clone();
+        let receipt_value = receipt.clone();
+        let previous_receipt = previous.clone();
+        let plugin = name.to_owned();
+        let cancelled = cancel.clone();
+        if cancelled.is_cancelled() {
             return Err(Error::Cancelled);
         }
         Self::save_document(
             &self.db.lock().unwrap(),
-            &receipt,
+            &receipt_key,
             &json!({"enabled":enabled,"complete":false}),
         )?;
-        names.insert(name.into(), json!({"off":!enabled}));
-        lease
-            .replace(
-                serde_json::to_vec_pretty(&record).map_err(failure)?,
-                None,
-                &CancellationToken::new(),
+        self.files
+            .update(
+                UpdateRequest {
+                    path,
+                    claim_id: None,
+                },
+                move |current| {
+                    let slot = slot.clone();
+                    let plugin = plugin.clone();
+                    let previous_receipt = previous_receipt.clone();
+                    Box::pin(async move {
+                        let mut record: Value = match current {
+                            None => json!({"version":1,"names":{}}),
+                            Some(data) => {
+                                let bytes =
+                                    data.decode().map_err(|error| rejected(error.to_string()))?;
+                                serde_json::from_slice(&bytes).map_err(|_| {
+                                    rejected("Invalid target plugin configuration is preserved")
+                                })?
+                            }
+                        };
+                        if record["version"] != 1
+                            || !record.is_object()
+                            || record.as_object().unwrap().keys().any(|key| {
+                                !["version", "installed", "names"].contains(&key.as_str())
+                            })
+                        {
+                            return Err(rejected(
+                                "Unsupported target plugin configuration is preserved",
+                            ));
+                        }
+                        if record.get("names").is_none() {
+                            record["names"] = json!({});
+                        }
+                        let names = record["names"].as_object_mut().ok_or_else(|| {
+                            rejected("Invalid target plugin choices are preserved")
+                        })?;
+                        if previous_receipt.is_some() {
+                            if names.get(&plugin) == Some(&json!({"off":!enabled})) {
+                                *slot.lock().unwrap() = Some(Outcome::AlreadyImported);
+                            } else {
+                                *slot.lock().unwrap() = Some(Outcome::Conflict);
+                            }
+                            return Ok(None);
+                        }
+                        if names.contains_key(&plugin) {
+                            *slot.lock().unwrap() = Some(Outcome::Conflict);
+                            return Ok(None);
+                        }
+                        names.insert(plugin, json!({"off":!enabled}));
+                        *slot.lock().unwrap() = Some(Outcome::Imported);
+                        let bytes = serde_json::to_vec_pretty(&record)
+                            .map_err(|error| rejected(error.to_string()))?;
+                        Ok(Some(Bytes::new(bytes)))
+                    })
+                },
             )
             .await?;
-        Self::save_document(
-            &self.db.lock().unwrap(),
-            &receipt,
-            &json!({"enabled":enabled,"complete":true}),
-        )?;
-        Ok(Outcome::Imported)
+        let outcome = outcome.lock().unwrap().take().expect("one plugin outcome");
+        if outcome == Outcome::Imported {
+            Self::save_document(
+                &self.db.lock().unwrap(),
+                &receipt_value,
+                &json!({"enabled":enabled,"complete":true}),
+            )?;
+        }
+        Ok(outcome)
     }
 
     pub fn session_receipt(&self, id: &str, digest: &str) -> Result<Option<(Outcome, String)>> {

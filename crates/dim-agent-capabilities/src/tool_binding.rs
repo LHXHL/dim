@@ -531,11 +531,11 @@ impl DynPlugin for ToolBindingPlugin {
                 timeline.clone(),
                 lifecycle.clone(),
             );
-            dispatcher.subscribe(
+            dispatcher.listen(
                 ctx,
-                "ToolBinding",
-                &["branch/start", "branch/resume"],
-                move |_| {
+                "ToolBinding".to_owned(),
+                vec!["branch/start".to_owned(), "branch/resume".to_owned()],
+                Arc::new(move |_| {
                     let (owner, prompt, timeline, cancel) = (
                         owner.clone(),
                         opening_prompt.clone(),
@@ -565,8 +565,8 @@ impl DynPlugin for ToolBindingPlugin {
                             let _ = reply.send(result);
                         });
                     }
-                    Box::pin(async move { registered })
-                },
+                    Box::pin(async move { registered.map_err(Into::into) })
+                }),
             )?;
             binding.reconcile(&prompt, &timeline, &lifecycle).await?;
             let (watcher, cancel) = (binding.clone(), lifecycle.clone());

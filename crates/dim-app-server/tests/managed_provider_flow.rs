@@ -11,10 +11,7 @@ use dim_app_server::managed_provider::{
 };
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, FiberState, TypeKey};
 use rutis::{Ctx, Plugin};
-use rutis_bridge::session::{
-    Error as BridgeError, HostDispatch, Value as RpcValue, host_key, settle,
-};
-use serde_json::{Value as Json, json};
+use serde_json::json;
 use std::sync::{
     Arc, Mutex, OnceLock, Weak,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -753,15 +750,6 @@ async fn malformed_leases_are_refused_at_the_host_and_released() {
     assert_eq!(issued.len(), cases.len() + 2);
     assert_eq!(released, issued);
     root.shutdown().await.unwrap();
-}
-
-async fn face_call(
-    dispatch: &Arc<dyn HostDispatch>,
-    method: &str,
-    request: Json,
-) -> Result<Json, BridgeError> {
-    let reply = dispatch.invoke(method, RpcValue::List(vec![request.into()]))?;
-    settle(reply).await?.json()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

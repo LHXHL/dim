@@ -26,21 +26,53 @@ impl DynPlugin for Probe {
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
-            let files = ctx.require_at(&self.files)?.open(ctx)?;
+            let files = ctx.require_at(&self.files)?;
             let observed = self.observed.clone();
             tokio::spawn(async move {
                 let created = files
-                    .with_lock("scheduler/runs.json", |current| {
-                        (Some("first".to_owned()), current.map(str::to_owned))
-                    })
+                    .with_lock(
+                        dim_app_server::plugin_files::WithLock {
+                            name: "scheduler/runs.json".into(),
+                        },
+                        |current| {
+                            Box::pin(async move {
+                                Ok(Some(dim_app_server::plugin_files::WithLockChange {
+                                    text: Some("first".to_owned()),
+                                    value: serde_json::json!(current),
+                                }))
+                            })
+                        },
+                    )
                     .await;
                 let read = files
-                    .with_lock("scheduler/runs.json", |current| {
-                        (None, current.map(str::to_owned))
-                    })
+                    .with_lock(
+                        dim_app_server::plugin_files::WithLock {
+                            name: "scheduler/runs.json".into(),
+                        },
+                        |current| {
+                            Box::pin(async move {
+                                Ok(Some(dim_app_server::plugin_files::WithLockChange {
+                                    text: None,
+                                    value: serde_json::json!(current),
+                                }))
+                            })
+                        },
+                    )
                     .await;
                 let refused = files
-                    .with_lock("scheduler/invalid.json", |_| (Some("never".to_owned()), ()))
+                    .with_lock(
+                        dim_app_server::plugin_files::WithLock {
+                            name: "scheduler/invalid.json".into(),
+                        },
+                        |_| {
+                            Box::pin(async move {
+                                Ok(Some(dim_app_server::plugin_files::WithLockChange {
+                                    text: Some("never".to_owned()),
+                                    value: serde_json::Value::Null,
+                                }))
+                            })
+                        },
+                    )
                     .await;
                 let _ = observed.set(json!({
                     "created": format!("{created:?}"),
@@ -99,8 +131,8 @@ async fn typed_transactions_write_the_host_envelope_and_refuse_invalid_bytes() {
     })
     .await
     .expect("the probe reports");
-    assert_eq!(report["created"], "Ok(None)", "{report}");
-    assert_eq!(report["read"], "Ok(Some(\"first\"))", "{report}");
+    assert_eq!(report["created"], "Ok(Null)", "{report}");
+    assert_eq!(report["read"], "Ok(String(\"first\"))", "{report}");
     assert_eq!(report["refused"], "Err(InvalidData)", "{report}");
     assert_eq!(
         std::fs::read(home.path().join("scheduler/runs.json")).unwrap(),

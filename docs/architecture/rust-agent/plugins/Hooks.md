@@ -44,7 +44,7 @@ The runtime reads sources when a hook point is evaluated, never at Session
 start: a change to the user's `hooks.json` or to a project document applies to
 the next hook point, and the catalog is recomputed rather than cached. Reading
 is a `S:HookSourcesHost` call, which the App Server binds to Settings and
-`fsHost.readBytes`; a Session whose host binds no sources (the scripted model
+`fsHost.read`; a Session whose host binds no sources (the scripted model
 assembly) sees an empty catalog. `DIMCODE_HOME` comes from the same port, so a
 Session started by a product daemon passes the daemon's product home into every
 hook command and a Session without one sets nothing.
@@ -140,8 +140,7 @@ compacted context baseline.
 | `B:Approval` | Answer a `PermissionRequest` decision for the pending admission. |
 | `B:Permission` | Register the `hooks` advisor the admission decision asks (`PreToolUse`). |
 | `S:HooksRuntime` | Read sources, build payloads and run the point's handlers. |
-| `B:BranchLifecycle` | This branch\'s phase, and its `session_id`/`branch_id` for Rust-only reads.
-| `B:BranchLifecycle` | This branch\'s phase, and its `session_id`/`branch_id` for Rust-only reads.
+| `B:BranchLifecycle` | This branch's phase, and its identity as one value (`identity()` carries `session_id` and `branch_id`). |
 | `B:Dispatcher` | Follow the events that open each hook point. |
 | `B:Timeline` | Query the specific facts each hook point needs and append output. |
 | `S:ToolRegistry` | Read a tool's declaration for its matcher alias when the branch adopted no tool part. |

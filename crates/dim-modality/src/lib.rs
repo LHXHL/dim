@@ -49,7 +49,7 @@ use dim_agent_types::{ModalityModelSnapshot, ModelCapabilitySnapshot, ModelId, M
 use dim_app_server::{
     methods::ManagementMethods,
     protocol::Empty,
-    settings::{BusinessDocument, SettingsError, SettingsScope, SettingsService},
+    settings::{BusinessDocument, Settings, SettingsError, SettingsScope},
 };
 pub use engine::{
     ArtifactHook, Clock, DEFAULT_LIST_LIMIT, MAX_INLINE_BYTES, MAX_LIST_LIMIT, MAX_RESULT_BYTES,
@@ -1074,17 +1074,20 @@ pub(crate) enum OcrLookup {
 }
 
 pub(crate) async fn evaluate(
-    settings: &SettingsService,
+    settings: &Settings,
     model: &ProviderService,
     ctx: &Ctx,
     ocr_helper: Option<&std::path::Path>,
     cancel: &CancellationToken,
     ocr: OcrLookup,
 ) -> Result<(String, Evaluation), RpcError> {
-    let snapshot = settings
-        .read::<ModalitySettings>(SettingsScope::User, cancel)
-        .await
-        .map_err(settings_error)?;
+    let snapshot = dim_app_server::settings::read_typed::<ModalitySettings>(
+        settings,
+        SettingsScope::User,
+        cancel,
+    )
+    .await
+    .map_err(settings_error)?;
     let selectable = model
         .selectable(SelectableRequest {})
         .await
@@ -1215,11 +1218,10 @@ fn selection_refusal(
 /// Process owner of the `modality` Settings source and the `modality.*`
 /// management namespace (Modality §1, A.3).
 pub struct ModalityPlugin {
-    settings: Key<SettingsService>,
+    settings: Key<Settings>,
     methods: Key<ManagementMethods>,
     model: Key<ProviderService>,
     files: Key<dim_app_server::plugin_files::PluginFiles>,
-    fs: Key<dim_agent_capabilities::file_storage::FsHost>,
     options: InstallOptions,
 }
 impl ModalityPlugin {
@@ -1229,7 +1231,6 @@ impl ModalityPlugin {
             methods: names.key()?,
             model: names.key()?,
             files: names.key()?,
-            fs: names.key()?,
             options,
         })
     }
@@ -1244,7 +1245,6 @@ impl DynPlugin for ModalityPlugin {
             self.methods.erase(),
             self.model.erase(),
             self.files.erase(),
-            self.fs.erase(),
         ]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
@@ -1252,13 +1252,12 @@ impl DynPlugin for ModalityPlugin {
             let settings = ctx.require_at(&self.settings)?;
             let methods = ctx.require_at(&self.methods)?;
             let model = ctx.require_at(&self.model)?;
-            let files = ctx.require_at(&self.files)?.open(ctx)?;
-            settings.register::<ModalitySettings>(ctx)?;
+            let files = ctx.require_at(&self.files)?;
+            dim_app_server::settings::register_typed::<ModalitySettings>(&settings, ctx)?;
             // The task layer: one state for the methods, the scheduler and
             // `modalityTasks` (A.3, A.6).
             let shared = Arc::new(engine::Shared::new(
                 files,
-                ctx.require_at(&self.fs)?,
                 settings.clone(),
                 model.clone(),
                 ctx.clone(),
@@ -1343,7 +1342,7 @@ impl DynPlugin for ModalityPlugin {
                             "modality.configure" => {
                                 let params: Configure = params(value)?;
                                 let configured = configured_operation(&params)?;
-                                let Some(model) = &params.model else {
+                                let Some(selected) = &params.model else {
                                     return Err(RpcError::invalid(
                                         "model is required; use null to clear the default",
                                     ));
@@ -1359,7 +1358,7 @@ impl DynPlugin for ModalityPlugin {
                                     OcrLookup::Read,
                                 )
                                 .await?;
-                                if let Some(model) = model {
+                                if let Some(chosen) = selected {
                                     // A category-wide save is valid when any
                                     // of the category's rows offers the model.
                                     let rows: &[OperationRow] = if configured.category_wide {
@@ -1367,36 +1366,37 @@ impl DynPlugin for ModalityPlugin {
                                     } else {
                                         std::slice::from_ref(configured.row)
                                     };
-                                    let selected = rows.iter().any(|row| {
+                                    let offered = rows.iter().any(|row| {
                                         evaluation.configurable(
                                             configured.category.name,
                                             row,
-                                            model,
+                                            chosen,
                                         )
                                     });
-                                    if !selected {
+                                    if !offered {
                                         return Err(selection_refusal(
                                             &evaluation,
                                             &configured,
-                                            model,
+                                            chosen,
                                         ));
                                     }
                                 }
                                 let mut document = ModalitySettings {
                                     defaults: evaluation.defaults.clone(),
                                 };
-                                match model {
-                                    Some(model) => {
+                                match selected {
+                                    Some(chosen) => {
                                         document
                                             .defaults
-                                            .insert(configured.key.into(), model.clone());
+                                            .insert(configured.key.into(), chosen.clone());
                                     }
                                     None => {
                                         document.defaults.remove(configured.key);
                                     }
                                 }
-                                let updated = settings
-                                    .update::<ModalitySettings>(
+                                let updated =
+                                    dim_app_server::settings::replace_typed::<ModalitySettings>(
+                                        &settings,
                                         SettingsScope::User,
                                         &params.expected_revision,
                                         document,

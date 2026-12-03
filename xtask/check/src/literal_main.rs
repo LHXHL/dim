@@ -2088,7 +2088,7 @@ mod tests {
             "lexical",
             &[(
                 "crates/example/src/lib.rs",
-                "/// `session.service::<Timeline>(\"main\")` is a doc example.\n\
+                "/// `session.line(\"main\")` is a doc example.\n\
                  // a comment: \"main\"\n\
                  fn sample() -> &'static str { r#\"<dim-branch-line parent=\"main\">\"# }\n",
             )],

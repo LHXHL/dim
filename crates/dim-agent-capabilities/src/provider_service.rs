@@ -5,11 +5,12 @@
 //! and credentials never leave it; a consumer asks for a resolved selection,
 //! a candidate snapshot, one invocation, a startup admission or a media
 //! route. The caller names the target and the operation, never a connection.
-use crate::host::{CancelledFn, HostError, HostFuture, ModelPortError, RealtimeDeclaration};
+use crate::host::{
+    CancelledFn, HostError, HostFuture, ModelPortError, ModelStopReason, RealtimeDeclaration,
+};
 use dim_agent_types::{
     ModalityModelSnapshot, ModelCapabilitySnapshot, ModelConfiguration, ModelId,
-    ModelPreferenceUpdate, ModelPreferences, ModelProtocol, ModelRequest, ModelSelection,
-    ModelStopReason, Usage,
+    ModelPreferenceUpdate, ModelPreferences, ModelProtocol, ModelRequest, ModelSelection, Usage,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -52,7 +53,7 @@ pub struct SelectableRequest {}
 /// The `selectable` reply: one snapshot of what execution would accept, the
 /// target it resolves to when the caller names none, and the models a
 /// non-conversational use could select.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SelectableReply {
     pub models: Vec<ModelCapabilitySnapshot>,
@@ -456,7 +457,7 @@ impl ProviderService {
 }
 
 /// The startup declarations a Session may carry on top of its model.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StartupInput {
     #[serde(default, deserialize_with = "optional_non_null")]
@@ -471,7 +472,7 @@ pub struct StartupInput {
 
 /// A direct startup connection. Its credential fields are redacted from
 /// `Debug` and validated by the owner that admits it.
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StartupConnectionInput {
     pub api_format: ModelProtocol,
@@ -501,7 +502,7 @@ pub enum AutoCompactWindow {
 
 /// The shaping floor's effect on a startup's auto-compaction window: the
 /// parameter as it was requested and the tokens in force after the floor.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AutoCompactWindowElevation {
     pub requested: AutoCompactWindow,

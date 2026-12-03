@@ -6709,7 +6709,7 @@ pub(crate) async fn selection(
     server: &RunningServer,
     target: &ModelId,
     cwd: &Path,
-    cancel: &CancellationToken,
+    _cancel: &CancellationToken,
 ) -> Result<ModelSelection> {
     let host = server
         .service::<ProviderService>()
