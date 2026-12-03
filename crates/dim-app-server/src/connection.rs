@@ -34,7 +34,6 @@ use futures_util::{
 };
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
-use rutis_bridge::session::HostDispatch;
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
@@ -3668,6 +3667,88 @@ fn session_candidate(rpc: &RpcService, method: &str, params: &Value) -> bool {
         && params.get("sessionId").is_some()
 }
 
+/// The process `callChannel` face (methods contract A.2): the notification
+/// a row sends to a connection that called one of its namespaces, and the
+/// wait for that connection to close. The index it serves owns the write
+/// ports and call records; the serving generation owns the declared names.
+pub struct CallChannel {
+    callers: Arc<Callers>,
+}
+
+/// One notification: the connection and call it belongs to, its name and its
+/// parameters.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NotifyRequest {
+    pub connection_id: String,
+    pub call_id: String,
+    pub method: String,
+    #[serde(default)]
+    pub params: serde_json::Map<String, Value>,
+}
+
+/// The connection to wait for.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ClosedRequest {
+    pub connection_id: String,
+}
+
+/// What `callChannel` fails with: the contract's `{code, message}`.
+#[derive(Debug, serde::Serialize, thiserror::Error)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum CallChannelError {
+    #[error("{message}")]
+    Undeclared { message: String },
+    #[error("{message}")]
+    Gone { message: String },
+    #[error("{message}")]
+    TooLarge { message: String },
+}
+impl From<NotifyError> for CallChannelError {
+    fn from(error: NotifyError) -> Self {
+        let message = match error {
+            NotifyError::Undeclared => {
+                "notification is not declared by the calling row's registration".to_owned()
+            }
+            NotifyError::Gone => "connection is closed or was not served by this row".to_owned(),
+            NotifyError::TooLarge => "notification exceeds the frame limit".to_owned(),
+        };
+        match error {
+            NotifyError::Undeclared => Self::Undeclared { message },
+            NotifyError::Gone => Self::Gone { message },
+            NotifyError::TooLarge => Self::TooLarge { message },
+        }
+    }
+}
+
+#[rutis::service]
+impl CallChannel {
+    /// Writes one notification for the calling row's call, after that call's
+    /// reply.
+    pub fn notify(&self, caller: &Ctx, request: NotifyRequest) -> Result<(), CallChannelError> {
+        self.callers
+            .notify(
+                caller.instance(),
+                &request.connection_id,
+                &request.call_id,
+                &request.method,
+                request.params,
+            )
+            .map_err(CallChannelError::from)
+    }
+
+    /// Resolves once the calling row's connection closes.
+    pub async fn closed(&self, caller: &Ctx, request: ClosedRequest) {
+        if let Ok(closed) = self
+            .callers
+            .closed(caller.instance(), &request.connection_id)
+        {
+            closed.await;
+        }
+    }
+}
+
 /// The process row providing `callChannel` for parts of other languages
 /// (methods contract A.2) and the caller index Rpc records into. It depends
 /// on no other row, so a row that names `callChannel` does not reload when
@@ -3683,10 +3764,9 @@ impl DynPlugin for CallChannelPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let callers = Arc::new(Callers::default());
-            ctx.provide_at::<dyn HostDispatch>(
-                rutis_bridge::session::host_key("callChannel"),
-                callers.clone(),
-            )?;
+            ctx.provide_as::<CallChannel>(Arc::new(CallChannel {
+                callers: callers.clone(),
+            }))?;
             ctx.provide_as::<Callers>(callers)?;
             Ok(Effect::Done)
         })

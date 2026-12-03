@@ -18,11 +18,6 @@
     {
       "kind": "host-dispatch",
       "file": "crates/dim-agent-capabilities/src/methods.rs",
-      "item": "Callers"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-agent-capabilities/src/methods.rs",
       "item": "MethodRegistration"
     },
     {

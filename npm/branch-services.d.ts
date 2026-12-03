@@ -3552,6 +3552,45 @@ export interface CollaborationSession {
 }
 
 /**
+ * One notification: the connection and call it belongs to, its name and its
+ * parameters.
+ */
+export type NotifyRequest = {
+  connectionId: string
+  callId: string
+  method: string
+  params?: import('./plugin.js').BridgeJsonObject
+}
+
+/** What `callChannel` fails with: the contract's `{code, message}`. */
+export type CallChannelError =
+  | { code: "undeclared"; message: string }
+  | { code: "gone"; message: string }
+  | { code: "too_large"; message: string }
+
+/** The connection to wait for. */
+export type ClosedRequest = {
+  connectionId: string
+}
+
+/**
+ * The process `callChannel` face (methods contract A.2): the notification
+ * a row sends to a connection that called one of its namespaces, and the
+ * wait for that connection to close. The index it serves owns the write
+ * ports and call records; the serving generation owns the declared names.
+ */
+export interface CallChannel {
+  /**
+   * Writes one notification for the calling row's call, after that call's
+   * reply.
+   * @throws {CallChannelErrorThrown}
+   */
+  notify(request: NotifyRequest): Promise<void>
+  /** Resolves once the calling row's connection closes. */
+  closed(request: ClosedRequest): Promise<void>
+}
+
+/**
  * A shutdown request: `force` skips the graceful settlement and does not
  * roll back accepted work.
  */
@@ -4228,6 +4267,9 @@ export type AgentErrorThrown = RustError<"AgentError", "InvalidInput" | "Closed"
 /** What a method returning `Err(ApprovalRespondError)` throws. */
 export type ApprovalRespondErrorThrown = RustError<"ApprovalRespondError", "Unknown" | "Cancelled" | "Closed", undefined>
 
+/** What a method returning `Err(CallChannelError)` throws. */
+export type CallChannelErrorThrown = RustError<"CallChannelError", "undeclared" | "gone" | "too_large", CallChannelError>
+
 /** What a method returning `Err(ContextUsageError)` throws. */
 export type ContextUsageErrorThrown = RustError<"ContextUsageError", string, ContextUsageError>
 
@@ -4365,6 +4407,7 @@ export interface Services {
   sessionPermissions: SessionPermissions
   sessions: Sessions
   collaborationSession: CollaborationSession
+  callChannel: CallChannel
   processActivity: ProcessActivity
   executionSettings: ExecutionSettingsOwner
   mcpSession: McpSession

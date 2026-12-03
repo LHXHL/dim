@@ -9,8 +9,7 @@ use dim_agent_runtime::{AgentError, Names, Registrations};
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, InstanceId, Key, TypeKey};
 use rutis::{Ctx, Error};
 use rutis_bridge::session::{
-    Error as BridgeError, HostDispatch, Reference, Reply, Reply as BridgeReply,
-    Value as BridgeValue, caller_row, host_key_in, settle,
+    Error as BridgeError, HostDispatch, Reference, Reply, Value as BridgeValue, host_key_in, settle,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -317,7 +316,8 @@ pub struct Caller(Arc<CallerInner>);
 
 struct CallerInner {
     connection: Arc<dyn CallerConnection>,
-    notifications: Arc<HashSet<String>>,
+    /// The serving generation, whose declaration answers `Undeclared`.
+    provider: Weak<MethodProvider>,
     /// The serving generation's stopping signal: after it fires, a
     /// notification is `Gone`, as it is for the foreign binding, whose
     /// entries the same unload removes (A.2).
@@ -351,7 +351,10 @@ impl Caller {
         if self.0.stopping.is_cancelled() {
             return Err(NotifyError::Gone);
         }
-        if !self.0.notifications.contains(method) {
+        let Some(provider) = self.0.provider.upgrade() else {
+            return Err(NotifyError::Gone);
+        };
+        if !provider.declares(method) {
             return Err(NotifyError::Undeclared);
         }
         self.0.connection.notify(method, params)
@@ -384,16 +387,18 @@ pub struct CallSite {
 /// writer and the calls whose replies are not written yet.
 struct ConnectionEntry {
     connection: Arc<dyn CallerConnection>,
+    /// The generation that last admitted a call from this connection; its
+    /// declaration answers a notification's name.
+    provider: Weak<MethodProvider>,
     calls: HashMap<String, Weak<dyn CallerConnection>>,
 }
 
 /// The caller index under [`Callers`]' one lock.
 #[derive(Default)]
 struct CallerIndex {
-    /// Per row instance, the notification names its generation declared.
-    /// They outlive the connections that called it, so a name the provider
-    /// did not declare answers `Undeclared` rather than `Gone`.
-    declared: HashMap<InstanceId, HashSet<String>>,
+    /// Per row instance, the generation that registered it: its declaration
+    /// answers `Undeclared` before the connection is looked at.
+    providers: HashMap<InstanceId, Weak<MethodProvider>>,
     /// Per row instance and connection id, the connection's direct writer
     /// and its unfinished calls.
     entries: HashMap<(InstanceId, String), ConnectionEntry>,
@@ -403,8 +408,7 @@ struct CallerIndex {
 /// connection id (methods contract A.2, foreign `notify`): the process's only
 /// caller index. A native provider keeps its own [`Caller`] and records
 /// nothing here. Entries are removed when the connection closes, when the
-/// admitting Rpc load unloads and when the row's generation unloads; the
-/// instance's declared names are removed with its generation. No write
+/// admitting Rpc load unloads and when the row's generation unloads. No write
 /// happens under this index's lock: `notify` looks up and clones the target
 /// connection and lets go of the lock before it encodes or sends anything.
 #[derive(Default)]
@@ -455,25 +459,24 @@ impl Callers {
         connection: &Arc<dyn CallerConnection>,
         direct: Arc<dyn CallerConnection>,
         call: &str,
-        notifications: &HashSet<String>,
+        provider: &Arc<MethodProvider>,
         closed: &CancellationToken,
     ) -> CallRegistration {
         let connection_id = connection.id().to_owned();
         let mut index = self.0.lock().expect("caller index");
-        index
-            .declared
-            .entry(instance)
-            .or_default()
-            .extend(notifications.iter().cloned());
+        index.providers.insert(instance, Arc::downgrade(provider));
         if !closed.is_cancelled() {
+            let provider = Arc::downgrade(provider);
             let entry = index
                 .entries
                 .entry((instance, connection_id.clone()))
                 .or_insert_with(|| ConnectionEntry {
                     connection: direct.clone(),
+                    provider: provider.clone(),
                     calls: HashMap::new(),
                 });
             entry.connection = direct;
+            entry.provider = provider;
             entry
                 .calls
                 .insert(call.to_owned(), Arc::downgrade(connection));
@@ -502,10 +505,10 @@ impl Callers {
         // taking the sink's lock must not hold the process's index.
         let target = {
             let index = self.0.lock().expect("caller index");
-            let Some(declared) = index.declared.get(&instance) else {
+            let Some(provider) = index.providers.get(&instance).and_then(Weak::upgrade) else {
                 return Err(NotifyError::Gone);
             };
-            if !declared.contains(method) {
+            if !provider.declares(method) {
                 return Err(NotifyError::Undeclared);
             }
             let Some(entry) = index.entries.get(&(instance, connection.to_owned())) else {
@@ -545,11 +548,11 @@ impl Callers {
             .entries
             .retain(|(_, id), _| id != connection);
     }
-    /// The row generation `instance` unloaded: its entries and declared names
+    /// The row generation `instance` unloaded: its entries and declaration
     /// are gone.
     pub fn forget_instance(&self, instance: InstanceId) {
         let mut index = self.0.lock().expect("caller index");
-        index.declared.remove(&instance);
+        index.providers.remove(&instance);
         index.entries.retain(|(owner, _), _| *owner != instance);
     }
     #[cfg(test)]
@@ -731,8 +734,13 @@ impl MethodProvider {
     /// language also records the call
     /// under its `callId`, so a notification follows this call's reply until
     /// [`Accepted::registration`] ends it.
+    /// Whether this generation declared `method` for its notifications.
+    pub fn declares(&self, method: &str) -> bool {
+        self.notifications.contains(method)
+    }
+
     pub fn accept(
-        &self,
+        self: &Arc<Self>,
         method: String,
         params: Value,
         site: Option<CallSite>,
@@ -757,7 +765,7 @@ impl MethodProvider {
             let call = self.foreign.then(|| uuid::Uuid::new_v4().to_string());
             let caller = Caller(Arc::new(CallerInner {
                 connection: site.connection.clone(),
-                notifications: self.notifications.clone(),
+                provider: Arc::downgrade(self),
                 stopping: self.stopping.clone(),
                 call: call.clone(),
             }));
@@ -768,7 +776,7 @@ impl MethodProvider {
                     &site.connection,
                     site.direct,
                     &call,
-                    &self.notifications,
+                    self,
                     &site.closed,
                 ));
             }
@@ -1180,103 +1188,6 @@ pub fn register_foreign(table: &MethodTable, args: BridgeValue) -> Reply {
     Ok(BridgeValue::future(async move { registered }))
 }
 
-/// The process service `callChannel` (methods contract A.2): the
-/// notifications a row sends to a connection that called one of its
-/// namespaces, and the wait for that connection to close. Its calls end in
-/// the same `Caller` a Rust provider sends through.
-impl HostDispatch for Callers {
-    fn methods(&self) -> Option<Value> {
-        Some(json!({ "notify": "async", "closed": "async" }))
-    }
-    fn invoke(&self, method: &str, args: BridgeValue) -> BridgeReply {
-        // Read the caller inside `invoke`: a future returned here runs later
-        // and no longer sees it.
-        let row = caller_row().ok_or_else(|| {
-            BridgeError::value(
-                "callChannel needs the calling row's context: only a row of a language runtime can call it",
-            )
-        })?;
-        let instance = row.instance();
-        match method {
-            "notify" => {
-                let NotifyRequest {
-                    connection_id,
-                    call_id,
-                    method,
-                    params,
-                } = request(args)?;
-                let callers = self.clone();
-                Ok(BridgeValue::future(async move {
-                    callers
-                        .notify(instance, &connection_id, &call_id, &method, params)
-                        .map(|()| serde_json::json!({}).into())
-                        .map_err(|error| failure(&method, &connection_id, error))
-                }))
-            }
-            "closed" => {
-                let ClosedRequest { connection_id } = request(args)?;
-                let closed = self
-                    .closed(instance, &connection_id)
-                    .map_err(|error| failure("closed", &connection_id, error))?;
-                Ok(BridgeValue::future(async move {
-                    closed.await;
-                    Ok(BridgeValue::Undefined)
-                }))
-            }
-            _ => Err(BridgeError::no_method(
-                "callChannel",
-                method,
-                vec!["notify", "closed"],
-            )),
-        }
-    }
-}
-
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct NotifyRequest {
-    connection_id: String,
-    call_id: String,
-    method: String,
-    #[serde(default)]
-    params: serde_json::Map<String, Value>,
-}
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ClosedRequest {
-    connection_id: String,
-}
-
-/// One request object; anything else is the caller's programming error.
-fn request<T: DeserializeOwned>(args: BridgeValue) -> Result<T, BridgeError> {
-    let invalid = |detail: String| {
-        BridgeError::value(format!("expected one callChannel request object: {detail}"))
-    };
-    let Value::Array(args) = args.json()? else {
-        return Err(invalid("not an argument list".into()));
-    };
-    let [request] = <[Value; 1]>::try_from(args)
-        .map_err(|args| invalid(format!("{} arguments", args.len())))?;
-    serde_json::from_value(request).map_err(|error| invalid(error.to_string()))
-}
-
-/// The service error a caller reads, carrying the contract's code.
-fn failure(method: &str, connection: &str, error: NotifyError) -> BridgeError {
-    BridgeError::binding(
-        error.code(),
-        match error {
-            NotifyError::Undeclared => format!(
-                "notification {method} is not declared by a namespace the calling row registered"
-            ),
-            NotifyError::Gone => {
-                format!("connection {connection} is closed or was not served by this row")
-            }
-            NotifyError::TooLarge => format!("notification {method} exceeds the frame limit"),
-        },
-        None,
-    )
-}
-
 /// One declared method as the reservation question reads it: the name, whether
 /// it mutates and the notification names it may send. `interruption` and
 /// `progress` belong to an actual registration, not to the question, so they do
@@ -1484,8 +1395,18 @@ mod tests {
             writes: writes.clone(),
         })
     }
-    fn names() -> HashSet<String> {
-        HashSet::from(["notes.changed".to_owned()])
+    /// A generation that declares `notes.changed` for its notifications.
+    fn provider(ctx: &Ctx) -> Arc<MethodProvider> {
+        let mut declaration = MethodDecl::new("notes.read", false, Interruption::Drain);
+        declaration.notifications = vec!["notes.changed".to_owned()];
+        MethodProvider::new(
+            ctx,
+            "notes",
+            vec![declaration],
+            Arc::new(|_, _, _| Box::pin(async { Ok(json!({})) })),
+            true,
+        )
+        .unwrap()
     }
 
     /// F2: the index holds a connection entry only until the connection
@@ -1503,7 +1424,7 @@ mod tests {
             &sink,
             channel("first", "direct", &writes),
             "call-1",
-            &names(),
+            &provider(&first),
             &CancellationToken::new(),
         );
         assert_eq!(callers.count(), 1);
@@ -1573,7 +1494,7 @@ mod tests {
             &other,
             channel("second", "direct", &writes),
             "call-2",
-            &names(),
+            &provider(&second),
             &CancellationToken::new(),
         );
         assert_eq!(callers.count(), 2);
@@ -1635,7 +1556,7 @@ mod tests {
             &channel("first", "held", &writes),
             channel("first", "direct", &writes),
             "call-1",
-            &names(),
+            &provider(&root),
             &closed,
         );
         assert_eq!(callers.count(), 0);
