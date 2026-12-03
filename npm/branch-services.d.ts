@@ -1361,6 +1361,428 @@ export interface SessionLanguage {
   get(): Promise<SessionLanguageReply>
 }
 
+/**
+ * The `resolve` request: the model the caller names, if any, and the
+ * directory a project's configuration is read from.
+ */
+export type ResolveRequest = {
+  explicit?: ModelId | null
+  cwd?: string | null
+}
+
+/**
+ * What a process model port fails with: `{code, message}`. The owner's
+ * [`HostError`] becomes one of these codes where the face is served, so a
+ * caller of any language reads the same vocabulary.
+ */
+export type ModelPortError =
+  | /** The caller's request is not one the owner admits. */ { code: "invalid_request"; message: string }
+  | /** The model named is not one the owner serves for this use. */ { code: "model_unavailable"; message: string }
+  | /** The caller ended the call. */ { code: "cancelled"; message: string }
+  | /** The owner is unloading; the call can succeed once it reloads. */ { code: "owner_closed"; message: string }
+  | /** The owner's read failed. */ { code: "failed"; message: string }
+
+export type SchemaType = "object" | "array" | "string" | "number" | "integer" | "boolean" | "null"
+
+/**
+ * A tool input schema.
+ *
+ * Deserialization accepts the JSON Schema forms an MCP server may send and
+ * stores the canonical shape the v22 format defines: a `type` array of one
+ * name becomes that name, two or more names become `anyOf` branches (under
+ * `allOf` when the node already has an `anyOf`), and a boolean subschema
+ * becomes `{}` or `{"not": {}}`. Keywords the struct does not type, such as
+ * `anyOf` branches or `$defs`, stay verbatim in `extensions` and are never
+ * walked. A rejected node's error names its path under `inputSchema`.
+ */
+export type JsonSchema = {
+  type?: SchemaType | null
+  properties?: Record<string, JsonSchema> | null
+  items?: JsonSchema | null
+  required?: string[] | null
+  enum?: import('./plugin.js').BridgeJsonValue[] | null
+  description?: string | null
+} & import('./plugin.js').BridgeJsonObject
+
+export type ToolSource = "static" | "builtin" | "extension" | "dynamic"
+
+export type ToolMetadata = {
+  version?: string | null
+  author?: string | null
+  docsUrl?: string | null
+  sourcePluginId?: string | null
+  mcpServerId?: string | null
+  mcpOriginalToolName?: string | null
+} & import('./plugin.js').BridgeJsonObject
+
+export type ToolFilePathSelector = "path" | "affectedPaths"
+
+export type ToolPreExecutePaths = {
+  selector: ToolFilePathSelector
+}
+
+export type ToolFileChangeDeclaration = {
+  preExecutePaths?: ToolPreExecutePaths | null
+  postExecutePaths?: ToolFilePathSelector | null
+}
+
+export type ToolDefinition = {
+  name: string
+  description: string
+  inputSchema: JsonSchema
+  source: ToolSource
+  risk?: string | null
+  metadata?: ToolMetadata | null
+  fileChanges?: ToolFileChangeDeclaration | null
+}
+
+export type ToolSourceVersion = {
+  key: string
+  version: string
+}
+
+export type ModelConfiguration = {
+  providerId: string
+  modelId: string
+  capabilitySnapshot?: ModelCapabilitySnapshot | null
+  tools?: ToolDefinition[] | null
+  toolSources?: ToolSourceVersion[]
+  config?: import('./plugin.js').ModelConfig | null
+  metadata?: RequestMetadata | null
+}
+
+export type ClearAction = "clear"
+
+export type ClearPreference = {
+  action: ClearAction
+}
+
+/**
+ * One field of a Session preference update: a value sets it and
+ * `{action:"clear"}` removes the Session's value.
+ */
+export type PreferenceUpdate = string | ClearPreference
+
+/** A per-field request to set a preference or use its model-declared value. */
+export type ModelPreferenceUpdate = {
+  reasoningEffort?: PreferenceUpdate | null
+  serviceTier?: PreferenceUpdate | null
+}
+
+/**
+ * The `preferences` request: the adopted configuration and the per-field
+ * patch a client asked for. A cleared field takes the model's declared value.
+ */
+export type PreferencesRequest = {
+  current: ModelConfiguration
+  update: ModelPreferenceUpdate
+}
+
+/** The `selectable` request; it names no target. */
+export type SelectableRequest = {
+}
+
+/**
+ * One model Provider would select for a non-conversational use, with the
+ * `<category>.<operation>` ids its catalog entry declares (Modality §9.2).
+ * It carries no limits: such a use does not run a chat request. `protocol`
+ * is the model's route: the adapter row a provider resolves to is read from
+ * it when its catalog id names no row (Modality A.2).
+ */
+export type ModalityModelSnapshot = {
+  target: ModelId
+  /** The declared operation ids, in the catalog's order. */
+  operations: string[]
+  protocol: ModelProtocol
+}
+
+/**
+ * The `selectable` reply: one snapshot of what execution would accept, the
+ * target it resolves to when the caller names none, and the models a
+ * non-conversational use could select.
+ */
+export type SelectableReply = {
+  models: ModelCapabilitySnapshot[]
+  default?: ModelId | null
+  modality?: ModalityModelSnapshot[]
+}
+
+export type Role = "user" | "assistant" | "tool_result"
+
+/** Native continuation facts preserved at the model boundary. */
+export type ContentMetadata =
+  | { protocol: "bedrock"; signature?: string | null }
+  | { protocol: "bedrock-redacted"; data: string }
+  | { protocol: "anthropic"; signature: string }
+  | { protocol: "anthropic-redacted"; data: string }
+  | { protocol: "gemini"; thoughtSignature: string }
+  | { protocol: "xai-responses"; itemId: string; encryptedContent?: string | null }
+  | { protocol: "openai-responses"; itemId: string; encryptedContent?: string | null; summaryIndex?: number | null; phase?: string | null }
+
+export type ToolContent = string | ContentBlock[]
+
+export type MessagePart =
+  | { type: "text"; providerMetadata?: ContentMetadata | null; text: string; startTime?: string | null; endTime?: string | null }
+  | { type: "image"; source: ImageSource }
+  | { type: "tool_use"; providerMetadata?: ContentMetadata | null; id: string; name: string; input: import('./plugin.js').BridgeJsonObject; startTime?: string | null }
+  | { type: "tool_result"; tool_use_id: string; content: ToolContent; structuredContent?: import('./plugin.js').BridgeJsonObject | null; is_error?: boolean | null }
+  | { type: "thinking"; providerMetadata?: ContentMetadata | null; thinking: string; startTime?: string | null; endTime?: string | null }
+
+export type MessageContent = string | MessagePart[]
+
+export type Message = {
+  role: Role
+  content: MessageContent
+}
+
+export type CacheControl = { type: "ephemeral" }
+
+export type SystemPromptPart = { type: "text"; text: string; cache_control?: CacheControl | null }
+
+export type SystemPrompt = string | SystemPromptPart[]
+
+export type ModelRequest = {
+  providerId: string
+  modelId: string
+  capabilitySnapshot?: ModelCapabilitySnapshot | null
+  messages: Message[]
+  tools?: ToolDefinition[] | null
+  system?: SystemPrompt | null
+  config?: import('./plugin.js').ModelConfig | null
+  metadata?: RequestMetadata | null
+}
+
+/**
+ * How one invocation treats retries and model replacement (`report` needs a
+ * single paid request; a dialogue retries under the product policy).
+ */
+export type InvokeMode =
+  | /** One request, no retry, no replacement model; a rejected credential is still recovered once with the same request. */ "once"
+  | /** The product retry and credential-recovery policy. */ "dialogue"
+
+/** The `invoke` request: a complete model request and the mode it runs in. */
+export type InvokeRequest = {
+  request: ModelRequest
+  mode: InvokeMode
+}
+
+export type ModelStopReason = "end_turn" | "tool_use" | "stop_sequence" | "max_tokens"
+
+/** The `invoke` reply: the collected text, its stop reason and usage. */
+export type InvokeReply = {
+  text: string
+  stopReason: ModelStopReason
+  usage?: import('./plugin.js').ProviderUsage | null
+}
+
+/**
+ * The target a startup admission names; both absent means the stored
+ * selection or the first candidate.
+ */
+export type StartupTarget = {
+  provider?: string | null
+  modelId?: string | null
+}
+
+/**
+ * The preferences an adoption applies on top of a model's base configuration,
+ * in the spelling a client requests them. Derived from an adopted
+ * configuration and its protocol when a client reads them back; absent when
+ * there are none.
+ */
+export type ModelPreferences = {
+  reasoningEffort?: string | null
+  serviceTier?: string | null
+}
+
+/**
+ * A direct startup connection. Its credential fields are redacted from
+ * `Debug` and validated by the owner that admits it.
+ */
+export type StartupConnectionInput = {
+  apiFormat: ModelProtocol
+  baseUrl: string
+  apiKey?: string | null
+  authToken?: string | null
+  headers?: Record<string, string>
+}
+
+export type AutoWindow = "auto"
+
+/** A startup's auto-compaction window, as the caller wrote it. */
+export type AutoCompactWindow = AutoWindow | string | number | bigint
+
+/** The startup declarations a Session may carry on top of its model. */
+export type StartupInput = {
+  connection?: StartupConnectionInput | null
+  contextWindow?: number | bigint | null
+  maxOutputTokens?: number | bigint | null
+  autoCompactWindow?: AutoCompactWindow | null
+}
+
+/**
+ * The `prepareStartup` request: a startup model, its declarations and the
+ * configuration a resumed Session already carries.
+ */
+export type PrepareStartupRequest = {
+  target: StartupTarget
+  cwd: string
+  preferences?: ModelPreferences
+  input?: StartupInput
+  current?: ModelConfiguration | null
+  selectionScope?: string | null
+}
+
+/**
+ * The shaping floor's effect on a startup's auto-compaction window: the
+ * parameter as it was requested and the tokens in force after the floor.
+ */
+export type AutoCompactWindowElevation = {
+  requested: AutoCompactWindow
+  effectiveTokens: number | bigint
+}
+
+/**
+ * The `prepareStartup` reply: the model to adopt and the admission a Session
+ * must retain (or release) once creation settles.
+ */
+export type PrepareStartupReply = {
+  model: ModelSelection
+  admissionId?: string | null
+  autoCompactWindowElevation?: AutoCompactWindowElevation | null
+}
+
+/**
+ * The `retainStartup` request: the generation that adopted `model` keeps the
+ * startup connection until the caller releases it or the Session ends.
+ */
+export type RetainStartupRequest = {
+  sessionId: string
+  generation?: string | null
+  model: ModelSelection
+  admissionId?: string | null
+}
+
+/**
+ * The `releaseStartup` request: give up an admission the caller did not
+ * retain (a failed Session creation or an unloaded caller).
+ */
+export type ReleaseStartupRequest = {
+  admissionId: string
+}
+
+/**
+ * The `mediaRoute` request: the target and the `<category>.<operation>` a
+ * non-conversational use serves.
+ */
+export type MediaRouteRequest = {
+  target: ModelId
+  operation: string
+}
+
+/**
+ * The realtime transport a catalog model declares in its entry's
+ * `metadata.raw.realtime`: the protocol the adapter speaks and the path under
+ * the connection's base URL. The path is declared, never derived from the
+ * base URL.
+ */
+export type RealtimeDeclaration = {
+  protocol: string
+  path: string
+}
+
+/** The route facts a media adapter needs; it carries no credential value. */
+export type MediaRouteReply = {
+  protocol: ModelProtocol
+  /** The model id the route sends to the provider. */
+  model: string
+  realtime?: RealtimeDeclaration | null
+  /** The owner that answers this route's `credential` operation. */
+  credentialOwner: string
+}
+
+/**
+ * The `credential` request: the same target and operation a media route was
+ * resolved for.
+ */
+export type CredentialRequest = {
+  target: ModelId
+  operation: string
+}
+
+/**
+ * A route's credential value with its generation. The value is an answer,
+ * not a handle: the caller releases nothing, and a rejected generation never
+ * signs out its successor.
+ */
+export type CredentialReply = {
+  generation: string
+  protocol?: ModelProtocol | null
+  baseUrl?: string | null
+  headers?: Record<string, string>
+  bearer?: string | null
+  apiKey?: string | null
+}
+
+/**
+ * The `providerService` face: one owner's operations behind the name every
+ * profile serves.
+ */
+export interface ProviderService {
+  /**
+   * The model one request resolves to, with the model's declared
+   * defaults: a consumer never inherits a person's chat preference.
+   * @throws {ModelPortErrorThrown}
+   */
+  resolve(request: ResolveRequest): Promise<ModelSelection>
+  /**
+   * Applies a preference patch to the adopted model without reselecting
+   * defaults.
+   * @throws {ModelPortErrorThrown}
+   */
+  preferences(request: PreferencesRequest): Promise<ModelSelection>
+  /**
+   * One snapshot of the candidates, the target a request with no explicit
+   * model resolves to, and the models a non-conversational use could
+   * select.
+   * @throws {ModelPortErrorThrown}
+   */
+  selectable(request: SelectableRequest): Promise<SelectableReply>
+  /**
+   * Runs one complete model request under the mode's retry policy. The
+   * caller's `cancelled` completes when it stops waiting; the owner then
+   * cancels and settles the call.
+   * @throws {ModelPortErrorThrown}
+   */
+  invoke(request: InvokeRequest, cancelled: () => void | Promise<void>): Promise<InvokeReply>
+  /**
+   * Resolves a startup model and admits its Session-only declarations,
+   * returning the admission the caller retains or releases.
+   * @throws {ModelPortErrorThrown}
+   */
+  prepareStartup(request: PrepareStartupRequest): Promise<PrepareStartupReply>
+  /**
+   * Keeps a startup admission for the Session generation that adopted it.
+   * @throws {ModelPortErrorThrown}
+   */
+  retainStartup(request: RetainStartupRequest): Promise<void>
+  /**
+   * Gives up a startup admission the caller did not retain.
+   * @throws {ModelPortErrorThrown}
+   */
+  releaseStartup(request: ReleaseStartupRequest): Promise<void>
+  /**
+   * The route a non-conversational call uses, without its credential.
+   * @throws {ModelPortErrorThrown}
+   */
+  mediaRoute(request: MediaRouteRequest): Promise<MediaRouteReply>
+  /**
+   * The route's credential value and generation.
+   * @throws {ModelPortErrorThrown}
+   */
+  credential(request: CredentialRequest): Promise<CredentialReply>
+}
+
 /** Identifies the call an event belongs to. */
 export type CallContext = {
   turnId: string
@@ -1605,75 +2027,6 @@ export type DirectoryDisplay = {
   /** The first line of the creation prompt its parent recorded. */
   purpose?: string | null
   end?: BranchEndData | null
-}
-
-export type SchemaType = "object" | "array" | "string" | "number" | "integer" | "boolean" | "null"
-
-/**
- * A tool input schema.
- *
- * Deserialization accepts the JSON Schema forms an MCP server may send and
- * stores the canonical shape the v22 format defines: a `type` array of one
- * name becomes that name, two or more names become `anyOf` branches (under
- * `allOf` when the node already has an `anyOf`), and a boolean subschema
- * becomes `{}` or `{"not": {}}`. Keywords the struct does not type, such as
- * `anyOf` branches or `$defs`, stay verbatim in `extensions` and are never
- * walked. A rejected node's error names its path under `inputSchema`.
- */
-export type JsonSchema = {
-  type?: SchemaType | null
-  properties?: Record<string, JsonSchema> | null
-  items?: JsonSchema | null
-  required?: string[] | null
-  enum?: import('./plugin.js').BridgeJsonValue[] | null
-  description?: string | null
-} & import('./plugin.js').BridgeJsonObject
-
-export type ToolSource = "static" | "builtin" | "extension" | "dynamic"
-
-export type ToolMetadata = {
-  version?: string | null
-  author?: string | null
-  docsUrl?: string | null
-  sourcePluginId?: string | null
-  mcpServerId?: string | null
-  mcpOriginalToolName?: string | null
-} & import('./plugin.js').BridgeJsonObject
-
-export type ToolFilePathSelector = "path" | "affectedPaths"
-
-export type ToolPreExecutePaths = {
-  selector: ToolFilePathSelector
-}
-
-export type ToolFileChangeDeclaration = {
-  preExecutePaths?: ToolPreExecutePaths | null
-  postExecutePaths?: ToolFilePathSelector | null
-}
-
-export type ToolDefinition = {
-  name: string
-  description: string
-  inputSchema: JsonSchema
-  source: ToolSource
-  risk?: string | null
-  metadata?: ToolMetadata | null
-  fileChanges?: ToolFileChangeDeclaration | null
-}
-
-export type ToolSourceVersion = {
-  key: string
-  version: string
-}
-
-export type ModelConfiguration = {
-  providerId: string
-  modelId: string
-  capabilitySnapshot?: ModelCapabilitySnapshot | null
-  tools?: ToolDefinition[] | null
-  toolSources?: ToolSourceVersion[]
-  config?: import('./plugin.js').ModelConfig | null
-  metadata?: RequestMetadata | null
 }
 
 /** The configuration a line adopted, and the cutoff it was read at. */
@@ -2668,6 +3021,261 @@ export interface TimelineStoreFace {
   batchEndAt(request: TimelinePositionRequest): Promise<number | bigint>
 }
 
+export type AvailabilityReply = {
+  available: boolean
+}
+
+/** An account operation's failure: the code a caller acts on and its message. */
+export type AccountError = {
+  code: string
+  message: string
+}
+
+export type AccountView = {
+  issuer: string
+  subject: string
+  /**
+   * The issuer's canonical account identifier, when it reports one.
+   * Identity checks keep comparing `issuer` and `subject`.
+   */
+  uid?: string | null
+  email?: string | null
+  name?: string | null
+  grantedScopes: string[]
+}
+
+export type AccountSnapshot = {
+  credentialEpoch: string
+  generation: number | bigint
+  account?: AccountView | null
+}
+
+export type ModelStatus = "active" | "beta" | "deprecated" | "unavailable"
+
+/**
+ * The capabilities of a catalog entry. It has the same fields as
+ * [`ModelCapabilities`], but either limit is absent until a source declares
+ * it (the provider descriptor, a bundled-catalog match, or a user override).
+ */
+export type CatalogCapabilities = {
+  inputLimits?: ModelInputLimits | null
+  modalities: string[]
+  toolCalling: boolean
+  streaming: boolean
+  structuredOutput: boolean
+  vision: boolean
+  audio: boolean
+  reasoning: boolean
+  contextWindow?: number | bigint | null
+  maxOutputTokens?: number | bigint | null
+  providerState?: import('./plugin.js').BridgeJsonObject | null
+}
+
+export type ModelPricing = {
+  inputTokenPrice?: number | null
+  outputTokenPrice?: number | null
+  currency?: string | null
+}
+
+export type RateLimit = {
+  requestsPerMinute?: number | bigint | null
+  tokensPerMinute?: number | bigint | null
+}
+
+/** One row an ambiguity named. */
+export type CandidateId = {
+  providerId: string
+  modelId: string
+}
+
+/**
+ * A limit an entry did not declare, the entry that supplied it and how that
+ * entry was identified, so a filled value never reads as a declaration.
+ */
+export type FilledLimit = {
+  /** `contextWindow` or `maxOutputTokens`. */
+  field: string
+  value: number | bigint
+  providerId: string
+  modelId: string
+  /** How the supplying entry was identified. */
+  rule: string
+}
+
+/** The one model an id named, and the numbers something else supplied. */
+export type ModelIdentification = {
+  /** The step that named the row, as `Rule`'s own word. */
+  rule: string
+  /** Step 3's display name settled several canonical hits. */
+  narrowedByDisplayName: boolean
+  /** The rows a step still disagreed on, when it reported an ambiguity. */
+  candidates?: CandidateId[]
+  /** The limits this entry did not declare and something else supplied. */
+  filled?: FilledLimit[]
+}
+
+export type ModelMetadata = {
+  description?: string | null
+  releaseDate?: string | null
+  pricing?: ModelPricing | null
+  rateLimit?: RateLimit | null
+  reasoning?: ModelReasoning | null
+  serviceTier?: ModelServiceTier | null
+  metadataSource?: string | null
+  matchedProviderId?: string | null
+  matchedModelId?: string | null
+  matchStrategy?: string | null
+  matchScore?: number | null
+  metadataMatchReason?: string | null
+  /**
+   * How this entry was identified, and what supplied a limit it does not
+   * declare. Absent when nothing named the model.
+   */
+  identification?: ModelIdentification | null
+  capabilityOverrideFields?: string[]
+  raw?: import('./plugin.js').BridgeJsonObject
+}
+
+export type ModelEntry = {
+  modelId: string
+  displayName: string
+  status: ModelStatus
+  capabilities: CatalogCapabilities
+  modelGuidePrompt?: string | null
+  metadata?: ModelMetadata | null
+  /**
+   * Set on a stored descriptor override whose pin set is complete (#2189):
+   * every capability the user edited is named in the metadata's
+   * `capability_override_fields`, so neither a read nor a row-replacing
+   * write may infer further edits from it. Absent on a clone written
+   * before this normalization existed, which the inference treats as a
+   * legacy clone. Only overrides carry it; catalog rows and user models
+   * never do — it is the server's own normalization record, so the inputs
+   * that adopt a client descriptor clear it at the boundary instead of
+   * storing or echoing what the client wrote. The flag sits beside the
+   * descriptor rather than inside the metadata, which the stored record
+   * validates field by field: a record an older release reads back ignores
+   * the flag and the clone it marks reads as a legacy one, so a downgrade
+   * degrades to the conservative inference instead of refusing the record.
+   */
+  normalizedOverride?: boolean
+}
+
+export type ManagedModel = {
+  entry: ModelEntry
+  protocol: ModelProtocol
+  unavailableReason?: string | null
+  zdr: boolean
+}
+
+export type CatalogReply = {
+  account: AccountSnapshot
+  models: ManagedModel[]
+}
+
+export type CredentialRequest2 = {
+  providerId: string
+  modelId: string
+}
+
+/**
+ * A route's credential value and its generation. `ticket` is the value a
+ * rejection names; the caller holds nothing it must release.
+ */
+export type CredentialReply2 = {
+  generation: string
+  ticket: string
+  protocol: ModelProtocol
+  baseUrl: string
+  headers: Record<string, string>
+  bearer: string
+  account: AccountSnapshot
+}
+
+export type RejectedRequest = {
+  generation: string
+  ticket: string
+}
+
+export type WebSearchRequest = {
+  query: string
+  count: number
+}
+
+export type WebSearchHit = {
+  title: string
+  url: string
+  snippet: string
+  publishedAt?: string | null
+}
+
+export type WebSearchResponse = {
+  results: WebSearchHit[]
+}
+
+export type TitleRequest = {
+  providerId: string
+  text: string
+}
+
+export type TitleUnavailableReason =
+  | "unsupported_provider"
+  | "account_unavailable"
+  | "disabled"
+  | "not_entitled"
+  | "quota_exhausted"
+  | "service_reloading"
+
+export type TitleReply =
+  | { kind: "generated"; title: string }
+  | { kind: "unavailable"; reason: TitleUnavailableReason }
+  | { kind: "failed" }
+  | { kind: "cancelled" }
+
+/**
+ * The Dim account face. Its `search` and `title` operations are the former
+ * `managedSearch` and `sessionTitleGenerator` bindings; the rest are the
+ * account operations shared with the other account owners.
+ */
+export interface DimAccount {
+  /**
+   * Whether the owner currently stores a signed-in account.
+   * @throws {AccountErrorThrown}
+   */
+  availability(): Promise<AvailabilityReply>
+  /**
+   * Resolves on the owner's next account availability change.
+   * @throws {AccountErrorThrown}
+   */
+  subscribe(cancelled: () => void | Promise<void>): Promise<AvailabilityReply>
+  /**
+   * The account's relay model catalog.
+   * @throws {AccountErrorThrown}
+   */
+  catalog(cancelled: () => void | Promise<void>): Promise<CatalogReply>
+  /**
+   * One route's credential value and generation.
+   * @throws {AccountErrorThrown}
+   */
+  credential(request: CredentialRequest2, cancelled: () => void | Promise<void>): Promise<CredentialReply2>
+  /**
+   * Settles a rejection of `request.ticket`. A stale generation is a
+   * no-op, so rejecting it never signs out its successor.
+   * @throws {AccountErrorThrown}
+   */
+  rejected(request: RejectedRequest, cancelled: () => void | Promise<void>): Promise<void>
+  /**
+   * Searches with the signed-in account.
+   * @throws {AccountErrorThrown}
+   */
+  search(request: WebSearchRequest, cancelled: () => void | Promise<void>): Promise<WebSearchResponse>
+  /**
+   * One title generation for the signed-in account.
+   * @throws {AccountErrorThrown}
+   */
+  title(request: TitleRequest, cancelled: () => void | Promise<void>): Promise<TitleReply>
+}
+
 /** A branch of a Session. */
 export type SessionRef = {
   sessionId: string
@@ -2805,8 +3413,6 @@ export type McpWidgetResult = {
   blob?: string | null
   app?: import('./plugin.js').BridgeJsonObject | null
 }
-
-export type ToolContent = string | ContentBlock[]
 
 /**
  * A view's tool result (MCP Apps §4.2), `_meta` included. It is the reply to
@@ -3353,6 +3959,9 @@ export interface UiResources {
   withdraw(reference: ResourceRef): Promise<void>
 }
 
+/** What a method returning `Err(AccountError)` throws. */
+export type AccountErrorThrown = RustError<"AccountError", string, AccountError>
+
 /** What a method returning `Err(AgentError)` throws. */
 export type AgentErrorThrown = RustError<"AgentError", "InvalidInput" | "Closed" | "UnknownBranch" | "InputBlocked" | "BranchEnded" | "BranchRefused" | "Storage" | "PublicationUnknown" | "Build" | "Cancelled" | "Reloading" | "AmbiguousSubmission" | "PartialSubmission" | "Fault" | "Framework" | "Multiple", undefined>
 
@@ -3388,6 +3997,9 @@ export type McpAppErrorThrown = RustError<"McpAppError", "Absent" | "Unsupported
 
 /** What a method returning `Err(McpError)` throws. */
 export type McpErrorThrown = RustError<"McpError", "Settings" | "InvalidId" | "UnknownServer" | "InvalidEntry" | "MoveConflict" | "MovePartial" | "CredentialsAreUserScoped" | "StaleSecretRecord" | "ImportConflict" | "ImportPartial" | "Disabled" | "Unavailable" | "Server" | "Auth" | "Closed" | "Cancelled" | "Worker", undefined>
+
+/** What a method returning `Err(ModelPortError)` throws. */
+export type ModelPortErrorThrown = RustError<"ModelPortError", "invalid_request" | "model_unavailable" | "cancelled" | "owner_closed" | "failed", ModelPortError>
 
 /** What a method returning `Err(OutputPageError)` throws. */
 export type OutputPageErrorThrown = RustError<"OutputPageError", "read" | "unknown" | "unavailable" | "closed" | "invalidLimit", OutputPageError>
@@ -3468,6 +4080,7 @@ export interface Services {
   initialPromptConfiguration: InitialPromptConfiguration
   prompt: Prompt
   sessionLanguage: SessionLanguage
+  providerService: ProviderService
   shellSession: ShellSession
   skillsConfig: SkillsConfig
   timelineTree: TimelineTree
@@ -3485,6 +4098,7 @@ export interface Services {
   sessionLoader: SessionLoader
   timelineContext: TimelineContext
   timelineStore: TimelineStoreFace
+  dimAccount: DimAccount
   sessionPermissions: SessionPermissions
   processActivity: ProcessActivity
   executionSettings: ExecutionSettingsOwner

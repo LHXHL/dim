@@ -1,8 +1,6 @@
-use super::{
-    CredentialAuthority, ProviderService, ProviderSummary, StaticAuth,
-    startup::{self, StartupConnectionInput},
-};
+use super::{CredentialAuthority, ProviderService, ProviderSummary, StaticAuth, startup};
 use dim_agent_capabilities::methods::{Caller, RpcError};
+use dim_agent_capabilities::provider_service::StartupConnectionInput;
 use dim_agent_types::{ModelProtocol, ModelSelection, RequestMetadata, StartupConnectionSource};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::Arc};
@@ -116,9 +114,7 @@ impl ProviderService {
         if request.connection.api_format != row.protocol {
             return Err(RpcError::invalid("Unsupported Provider protocol"));
         }
-        let (source, mut connection) = request
-            .connection
-            .admit()
+        let (source, mut connection) = startup::admit(request.connection)
             .map_err(|error| RpcError::invalid(error.to_string()))?;
         // A temporary route on the built-in xai provider is still xAI: the
         // route replaces the endpoint, not the vendor the protocol does not

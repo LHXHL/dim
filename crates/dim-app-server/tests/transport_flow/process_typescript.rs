@@ -1232,8 +1232,8 @@ async fn node_workflow_files_enforces_project_and_original_row_package_authority
 async fn node_reads_the_five_host_ports_through_the_product_owners() {
     use dim_agent_capabilities::{
         execution_settings::ExecutionSettingsRead,
-        host::{ModelSelectionHost, ModelSelectionRequest, SelectableModelsHost},
         prompt_suggestion::PromptSuggestionSettingsRead,
+        provider_service::{ProviderService, ResolveRequest, SelectableRequest},
         toolchain::ToolchainSourceHost,
     };
     let home = home();
@@ -1252,19 +1252,19 @@ async fn node_reads_the_five_host_ports_through_the_product_owners() {
     };
     let mut reply = files_available(&mut client, "hostports.read", json!({"model":model})).await;
     let cancel = CancellationToken::new();
-    let models = server.service::<SelectableModelsHost>().unwrap();
+    let models = server.service::<ProviderService>().unwrap();
     let selection: dim_agent_types::ModelSelection =
         serde_json::from_value(reply.as_object_mut().unwrap().remove("selection").unwrap())
             .unwrap();
     assert_eq!(
         selection,
         server
-            .service::<ModelSelectionHost>()
+            .service::<ProviderService>()
             .unwrap()
-            .resolve(
-                ModelSelectionRequest::at(Some(model), None).unwrap(),
-                cancel.clone()
-            )
+            .resolve(ResolveRequest {
+                explicit: Some(model),
+                cwd: None,
+            })
             .await
             .unwrap()
     );
@@ -1274,8 +1274,8 @@ async fn node_reads_the_five_host_ports_through_the_product_owners() {
             "execution": server.service::<dyn ExecutionSettingsRead>().unwrap().read(cancel.clone()).await.unwrap(),
             "toolchains": server.service::<ToolchainSourceHost>().unwrap().list(dim_agent_capabilities::Empty {}).unwrap(),
             "suggestions": server.service::<dyn PromptSuggestionSettingsRead>().unwrap().read(cancel.clone()).await.unwrap(),
-            "models": models.selectable_models(cancel.clone()).await.unwrap(),
-            "modalities": models.selectable_for_modality(cancel).await.unwrap()
+            "models": models.selectable(SelectableRequest {}).await.unwrap().models,
+            "modalities": models.selectable(SelectableRequest {}).await.unwrap().modality
         })
     );
     drop(client);

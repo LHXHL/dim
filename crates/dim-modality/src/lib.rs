@@ -40,11 +40,9 @@ pub use adapter::{
     RemoteCancel, Submitted,
 };
 use dim_agent_capabilities::{
-    host::{
-        HostError, HostErrorKind, ModelPortError, ModelSelectionHost, ModelSelectionRequest,
-        SelectableModelsHost,
-    },
+    host::{HostError, HostErrorKind, ModelPortError},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, params, reply},
+    provider_service::{ProviderService, ResolveRequest, SelectableRequest},
 };
 use dim_agent_runtime::{AgentBuilder, Names};
 use dim_agent_types::{ModalityModelSnapshot, ModelCapabilitySnapshot, ModelId, ModelProtocol};
@@ -1077,8 +1075,7 @@ pub(crate) enum OcrLookup {
 
 pub(crate) async fn evaluate(
     settings: &Settings,
-    selectable: &SelectableModelsHost,
-    selection: &ModelSelectionHost,
+    model: &ProviderService,
     ctx: &Ctx,
     ocr_helper: Option<&std::path::Path>,
     cancel: &CancellationToken,
@@ -1091,21 +1088,12 @@ pub(crate) async fn evaluate(
     )
     .await
     .map_err(settings_error)?;
-    let selectable_models = selectable
-        .selectable_models(cancel.clone())
+    let selectable = model
+        .selectable(SelectableRequest {})
         .await
-        .map_err(port_error)?
-        .models;
-    let declared = selectable
-        .selectable_for_modality(cancel.clone())
-        .await
-        .map_err(port_error)?
-        .models;
-    let global = selection
-        .resolve(
-            ModelSelectionRequest::at(None, None).map_err(port_error)?,
-            cancel.clone(),
-        )
+        .map_err(port_error)?;
+    let global = model
+        .resolve(ResolveRequest::default())
         .await
         .ok()
         .map(|selection| ModelId {
@@ -1116,8 +1104,8 @@ pub(crate) async fn evaluate(
         snapshot.revision,
         Evaluation {
             defaults: snapshot.document.defaults,
-            selectable: selectable_models,
-            declared,
+            selectable: selectable.models,
+            declared: selectable.modality,
             global,
             ctx: ctx.clone(),
             has_resolved_adapter: OnceLock::new(),
@@ -1232,8 +1220,7 @@ fn selection_refusal(
 pub struct ModalityPlugin {
     settings: Key<Settings>,
     methods: Key<ManagementMethods>,
-    selection: Key<ModelSelectionHost>,
-    selectable: Key<SelectableModelsHost>,
+    model: Key<ProviderService>,
     files: Key<dim_app_server::plugin_files::PluginFiles>,
     options: InstallOptions,
 }
@@ -1242,8 +1229,7 @@ impl ModalityPlugin {
         Ok(Self {
             settings: names.key()?,
             methods: names.key()?,
-            selection: names.key()?,
-            selectable: names.key()?,
+            model: names.key()?,
             files: names.key()?,
             options,
         })
@@ -1257,8 +1243,7 @@ impl DynPlugin for ModalityPlugin {
         vec![
             self.settings.erase(),
             self.methods.erase(),
-            self.selection.erase(),
-            self.selectable.erase(),
+            self.model.erase(),
             self.files.erase(),
         ]
     }
@@ -1266,8 +1251,7 @@ impl DynPlugin for ModalityPlugin {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
             let methods = ctx.require_at(&self.methods)?;
-            let selection = ctx.require_at(&self.selection)?;
-            let selectable = ctx.require_at(&self.selectable)?;
+            let model = ctx.require_at(&self.model)?;
             let files = ctx.require_at(&self.files)?;
             dim_app_server::settings::register_typed::<ModalitySettings>(&settings, ctx)?;
             // The task layer: one state for the methods, the scheduler and
@@ -1275,8 +1259,7 @@ impl DynPlugin for ModalityPlugin {
             let shared = Arc::new(engine::Shared::new(
                 files,
                 settings.clone(),
-                selection.clone(),
-                selectable.clone(),
+                model.clone(),
                 ctx.clone(),
                 self.options.clock.clone(),
                 self.options.ocr_helper.clone(),
@@ -1296,12 +1279,7 @@ impl DynPlugin for ModalityPlugin {
                 cleanup.shutdown().await;
                 Ok(())
             })?;
-            let targets = Arc::new(ModalityTargets::new(shared.clone()));
-            ctx.provide_at(Key::<ModalityTargets>::of(), targets.clone())?;
-            ctx.provide_at(
-                rutis_bridge::session::host_key("modalityTargets"),
-                targets as Arc<dyn rutis_bridge::session::HostDispatch>,
-            )?;
+            ctx.provide(ModalityTargets::new(shared.clone()))?;
             shared.spawn_scheduler();
             // Startup on every apply (A.6): settle the records this
             // generation cannot continue before the methods are visible.
@@ -1339,8 +1317,7 @@ impl DynPlugin for ModalityPlugin {
                         origin,
                     } = call;
                     let settings = settings.clone();
-                    let selection = selection.clone();
-                    let selectable = selectable.clone();
+                    let model = model.clone();
                     let context = context.clone();
                     let tasks = task_handle.clone();
                     let ocr_helper = ocr_helper.clone();
@@ -1351,8 +1328,7 @@ impl DynPlugin for ModalityPlugin {
                                 let _: Empty = params(value)?;
                                 let (revision, evaluation) = evaluate(
                                     &settings,
-                                    &selectable,
-                                    &selection,
+                                    &model,
                                     &context,
                                     ocr_helper.as_deref(),
                                     &stopping,
@@ -1366,15 +1342,14 @@ impl DynPlugin for ModalityPlugin {
                             "modality.configure" => {
                                 let params: Configure = params(value)?;
                                 let configured = configured_operation(&params)?;
-                                let Some(model) = &params.model else {
+                                let Some(selected) = &params.model else {
                                     return Err(RpcError::invalid(
                                         "model is required; use null to clear the default",
                                     ));
                                 };
                                 let (_, mut evaluation) = evaluate(
                                     &settings,
-                                    &selectable,
-                                    &selection,
+                                    &model,
                                     &context,
                                     ocr_helper.as_deref(),
                                     &stopping,
@@ -1383,7 +1358,7 @@ impl DynPlugin for ModalityPlugin {
                                     OcrLookup::Read,
                                 )
                                 .await?;
-                                if let Some(model) = model {
+                                if let Some(chosen) = selected {
                                     // A category-wide save is valid when any
                                     // of the category's rows offers the model.
                                     let rows: &[OperationRow] = if configured.category_wide {
@@ -1391,29 +1366,29 @@ impl DynPlugin for ModalityPlugin {
                                     } else {
                                         std::slice::from_ref(configured.row)
                                     };
-                                    let selected = rows.iter().any(|row| {
+                                    let offered = rows.iter().any(|row| {
                                         evaluation.configurable(
                                             configured.category.name,
                                             row,
-                                            model,
+                                            chosen,
                                         )
                                     });
-                                    if !selected {
+                                    if !offered {
                                         return Err(selection_refusal(
                                             &evaluation,
                                             &configured,
-                                            model,
+                                            chosen,
                                         ));
                                     }
                                 }
                                 let mut document = ModalitySettings {
                                     defaults: evaluation.defaults.clone(),
                                 };
-                                match model {
-                                    Some(model) => {
+                                match selected {
+                                    Some(chosen) => {
                                         document
                                             .defaults
-                                            .insert(configured.key.into(), model.clone());
+                                            .insert(configured.key.into(), chosen.clone());
                                     }
                                     None => {
                                         document.defaults.remove(configured.key);
@@ -1548,6 +1523,7 @@ impl std::fmt::Debug for InstallOptions {
 /// host executable to observe the OCR path.
 pub fn install_with(builder: &mut AgentBuilder, options: InstallOptions) {
     dim_agent_runtime::names::register::<ModalityAdapterService>(builder.catalog_mut(), None);
+    dim_agent_runtime::names::register::<ModalityTargets>(builder.catalog_mut(), None);
     builder.catalog_mut().register_shared("modalityTargets");
     builder.optional_plugin(move |names| {
         Ok(Box::new(ModalityPlugin::new(names, options.clone())?) as Box<dyn DynPlugin>)

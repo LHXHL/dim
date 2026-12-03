@@ -9,9 +9,9 @@ use management::{
 };
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, Key, TypeKey};
-use rutis_bridge::session::{Error as BridgeError, HostDispatch, Reply, Value as ServiceValue};
+
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, Weak},
@@ -65,7 +65,7 @@ pub struct AccountView {
     pub name: Option<String>,
     pub granted_scopes: Vec<String>,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ManagedModel {
     pub entry: ModelEntry,
@@ -124,43 +124,6 @@ pub struct WebSearchHit {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WebSearchResponse {
     pub results: Vec<WebSearchHit>,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
-#[serde(rename_all = "snake_case")]
-pub enum ManagedSearchError {
-    #[error("Managed search is unavailable")]
-    Unavailable,
-    #[error("Managed search failed")]
-    SearchFailed,
-}
-impl From<ManagedError> for ManagedSearchError {
-    fn from(error: ManagedError) -> Self {
-        match error {
-            ManagedError::TokenMissing
-            | ManagedError::RefreshRejected
-            | ManagedError::PlanNotGranted
-            | ManagedError::InvalidStore
-            | ManagedError::UnsupportedSchema
-            | ManagedError::AccountRecoveryRequired
-            | ManagedError::AccountResetBlocked
-            | ManagedError::IdentityRejected
-            | ManagedError::ConfigError => Self::Unavailable,
-            ManagedError::AccountChanged
-            | ManagedError::StorageError
-            | ManagedError::Transient
-            | ManagedError::InvalidResponse
-            | ManagedError::InvalidCallback
-            | ManagedError::AttemptNotFound
-            | ManagedError::AttemptClosed
-            | ManagedError::Cancelled
-            | ManagedError::ServiceReloading
-            | ManagedError::InvalidInput
-            | ManagedError::ResetDenied
-            | ManagedError::UnknownModel
-            | ManagedError::LeaseNotFound
-            | ManagedError::LeaseCapacity => Self::SearchFailed,
-        }
-    }
 }
 
 /// Canonical managed-provider failures. Only fixed public diagnostics derived
@@ -443,12 +406,7 @@ impl ManagedProviders {
         self.usable.subscribe()
     }
     /// Observes the bound provider's account once and returns whether it is
-    /// signed in. The provider reads its own store and publishes through its
-    /// watch; only that watch is published here. Without a binding, while
-    /// `cancel` ends the wait, after the bounded wait, or when the observation
-    /// fails, the last value stays: a failed read is not a confirmed signed-out
-    /// account. The wait is bounded so a stalled read cannot hold assembly or
-    /// Settings reconciliation past [`ACCOUNT_OBSERVATION_TIMEOUT`].
+    /// signed in. A failed or timed-out observation keeps the last value.
     pub async fn refresh_usable(&self, cancel: &CancellationToken) -> bool {
         let Ok(bound) = self.bound(cancel) else {
             return self.usable();
@@ -462,8 +420,6 @@ impl ManagedProviders {
                     bound.provider.observe_account(&descriptor.provider_id),
                 ) => observation,
             };
-            // A failed or timed-out observation leaves the watch as it was,
-            // which is what this publishes below.
             let _ = observation;
         }
         if !cancel.is_cancelled() {
@@ -852,14 +808,14 @@ fn checked_lease(lease: CredentialLease) -> Result<CredentialLease, ManagedProvi
 }
 
 /// The managed provider's implementation handle for the App Server's own
-/// parts. `managedProviders` is no service: the face is `managedSearch`, and
-/// the account surface is the `account` method namespace, so the owner is
-/// provided under a key with no catalog name.
+/// parts. `managedProviders` is no service: the account faces own the public
+/// operations and the `account` method namespace, so the owner is provided
+/// under a key with no catalog name.
 pub fn owner_key() -> Key<ManagedProviders> {
     Key::named("managedProviderOwner")
 }
 
-/// Provides the managed provider implementation behind `managedSearch`, and
+/// Provides the managed provider implementation behind the account faces, and
 /// the `account` namespace where the profile hosts it.
 pub struct ManagedProvidersPlugin {
     account: Option<Key<crate::methods::ManagementMethods>>,
@@ -935,85 +891,10 @@ impl DynPlugin for ManagedProvidersPlugin {
                     chatgpt::provide(ctx, &methods, chatgpt.clone())?;
                 }
             }
-            let search = Arc::new(ManagedSearch(service.clone()));
             ctx.provide_at(owner_key(), service)?;
-            ctx.provide_as::<ManagedSearch>(search.clone())?;
-            ctx.provide_at(rutis_bridge::session::host_key("managedSearch"), search)?;
             Ok(Effect::Done)
         })
     }
-}
-
-/// The `managedSearch` data face ([service faces](../../../docs/design/service-faces.md)
-/// §4.6): only the account's search operation crosses; its login and tokens
-/// stay on the owner implementation behind it.
-#[derive(Clone)]
-pub struct ManagedSearch(Arc<ManagedProviders>);
-
-impl ManagedSearch {
-    /// The account availability the bound provider last reported, read
-    /// in-process by capabilities that depend on a usable signed-in account.
-    pub fn usable(&self) -> bool {
-        self.0.usable()
-    }
-    /// Notified when [`Self::usable`] changes.
-    pub fn subscribe_usable(&self) -> watch::Receiver<bool> {
-        self.0.subscribe_usable()
-    }
-    /// Re-reads the bound provider's account and publishes the result.
-    pub async fn refresh_usable(&self, cancel: &CancellationToken) -> bool {
-        self.0.refresh_usable(cancel).await
-    }
-    /// Searches with the current managed provider. Dropping or cancelling the
-    /// call cancels its provider request without cancelling the caller's token.
-    pub async fn search(
-        &self,
-        request: WebSearchRequest,
-        cancel: &CancellationToken,
-    ) -> Result<WebSearchResponse, ManagedSearchError> {
-        let child = cancel.child_token();
-        let _dropped = child.clone().drop_guard();
-        let provider = self
-            .0
-            .provider(&child)
-            .map_err(|_| ManagedSearchError::Unavailable)?;
-        Ok(provider.web_search(request, child).await?)
-    }
-}
-
-impl HostDispatch for ManagedSearch {
-    fn methods(&self) -> Option<Value> {
-        Some(json!({ "search": "async" }))
-    }
-
-    fn invoke(&self, method: &str, args: ServiceValue) -> Reply {
-        if method != "search" {
-            return Err(BridgeError::value(format!(
-                "unknown managedSearch method {method}"
-            )));
-        }
-        let [request]: [WebSearchRequest; 1] =
-            serde_json::from_value(args.json()?).map_err(|error| {
-                BridgeError::value(format!(
-                    "expected one managedSearch request object: {error}"
-                ))
-            })?;
-        let search = self.clone();
-        Ok(ServiceValue::cancellable_future(async move {
-            match search.search(request, &CancellationToken::new()).await {
-                Ok(reply) => rutis_bridge::session::arg(&reply),
-                Err(error) => Err(failure(error)),
-            }
-        }))
-    }
-}
-
-fn failure(error: ManagedSearchError) -> BridgeError {
-    let code = match error {
-        ManagedSearchError::Unavailable => "unavailable",
-        ManagedSearchError::SearchFailed => "search_failed",
-    };
-    rutis_bridge::exports::failure("ManagedSearchError", code, error.to_string(), None)
 }
 
 /// Publishes a provider to the managed provider owner while both are active.
