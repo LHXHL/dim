@@ -78,7 +78,6 @@ Preserve the owner's cancellation, ordering and lifecycle semantics when moving 
 | 名字 | 处理 |
 | --- | --- |
 | `managementMethods` | 数据面，shared 名字与 dispatcher 一同注册。 |
-| `localId` | 数据面，由 root 提供 `get`。 |
 | `rutis/loader` | 插件管理数据面；`LoaderService` 是提供方的私有 Rust 类型，不是另一个服务名。 |
 | `PluginMounter` 类型键 | rutis-loader 与 rutis-bridge 内部挂载插件定义的装配键，不是公共服务目录项。 |
 
@@ -88,19 +87,17 @@ Preserve the owner's cancellation, ordering and lifecycle semantics when moving 
 
 | 名字 | 目标 | 备注 |
 | --- | --- | --- |
-| `scheduleJobs` | `scheduleJobs.call(JobRequest)` | 按 [Scheduler](plugins/Scheduler.md#a2-tool-schedule) 的 flat `JobRequest`/`JobReply`（[#1396](https://github.com/arcships/dim/pull/1396)）。 |
-| `loops` | `loops.start/next/list/stop` | 形状按 [Scheduler](plugins/Scheduler.md#126-interfaces) §12.6；`start`、`next`、`stop` 是迁改，`list` 是读取。投递 pass、恢复与 `settle_delivering` 不在此面。 |
+| `scheduleJobs` | `scheduleJobs.create/update/list/get/delete/setEnabled/runNow/history` | 每次调用一个作业操作，按 [Scheduler](plugins/Scheduler.md#a3-management-methods) A.3；不再是 `call` 的 action 菜单。 |
 | `sessionFiles` | `sessionFiles.put/import/read/size/register/owns/owned_paths` | 形状按 [Session files](appserver/session-files.md) §9.1，`SessionFiles` 是进程内绑定。 |
 | `commandRules` | `commandRules.read` | Session 命令规则读取，按 [命令规则](appserver/permission-command-rules.md#41-language-neutral-adr-002-d5) §4.1。 |
-| `managedSearch` | `managedSearch.search` | 凭据由实现持有，见 §4.6。 |
+| `dimAccount` | `dimAccount.search` | 凭据由实现持有，见 §4.6。 |
 | `sessionScope` | `sessionScope.describe()` | 形状见 §4.8。 |
 | `sessionLanguage` | `sessionLanguage.get()` | 形状见 §4.8。 |
 | `skillsConfig` | `skillsConfig.get()` | 形状见 §4.8。 |
-| `collaborationConfig` | `collaborationConfig.get()` | 形状见 §4.8。 |
 | `worktreeAssociations` | `store.associateWorktree` | 形状见 §4.8。 |
 | `toolSourcesView` | `toolSourcesView.get/observe` | 同一 ToolRegistry owner 的独立只读观察面；贡献注册仍由 `toolRegistry` 负责，见 [工具贡献 §7.5](../architecture/rust-agent/tool-contributions.md#75-服务接口)。 |
 
-宿主读取端口的数据面（§4.10）包括 `executionSettingsHost`、`execShellSettingsHost`、`toolchainSourceHost`、`promptSuggestionSettingsHost`。模型选择与列表统一由 `providerService` 提供；调用方和配置见[进程操作](contracts/process-owner-operations.md)；其余读取端口沿用现名。
+宿主读取端口的数据面（§4.10）包括 `executionSettings`、`execShellSettingsHost`、`toolchainSourceHost`、`promptSuggestionSettings`。模型选择与列表统一由 `providerService` 提供；调用方和配置见[进程操作](contracts/process-owner-operations.md)；其余读取端口沿用现名。
 
 ### 3.3 所有者 API，已有数据兄弟
 
@@ -110,7 +107,7 @@ Preserve the owner's cancellation, ordering and lifecycle semantics when moving 
 | --- | --- | --- |
 | `agentIndex` | `sessions` | 目录查询走 `sessions` |
 | `settingsService` | `settings` | GoalBranch 的取消契约见 §4.1。 |
-| `modelHost` | `modelHost` | 完整模型请求直接调用所选配置的执行入口；辅助请求使用 `providerService.complete`。 |
+| `modelHost` | `modelHost` | 完整模型请求直接调用所选配置的执行入口；辅助请求使用 `providerService.invoke`（`once`）。 |
 | `loader` | `rutis/loader` | 插件管理走数据面 |
 | `sessionStore` | `store`、`sessionFiles`、`timelineStore` | 标题与 worktree 关联直接调 store |
 | `timelineTree`、`timelineTreeControl` | `timelineTree` | 分支操作直接调用 Session 的树；不保留别名 |
@@ -187,11 +184,10 @@ Proposed target operations: [Session and branch operations](contracts/runtime-ow
 
 ### 3.6 入口、凭据与宿主资源
 
-按 #1292 逐批确定各项的公共操作，并按 §2.6 迁移登记。状态、资源和凭据留在各自的 owner。`managedSearch` 的搜索操作见 §4.6。`skillsCatalog` 的插件内容操作见 [Skills owner 契约](../architecture/rust-agent/plugins/Skills.md#plugin-content-data-face)。
+按 #1292 逐批确定各项的公共操作，并按 §2.6 迁移登记。状态、资源和凭据留在各自的 owner。`dimAccount` 的搜索操作见 §4.6。`skillsCatalog` 的插件内容操作见 [Skills owner 契约](../architecture/rust-agent/plugins/Skills.md#plugin-content-data-face)。
 
 | 名字 | scope | provider | reason |
 | --- | --- | --- | --- |
-| `serverControl` | process | ServerControl | control |
 | `connectionHub` | process | Connection | control |
 | `grokOAuthService` | process | GrokOAuth | secret |
 | `openAICodexOAuthService` | process | OpenAICodexOAuth | secret |
@@ -199,7 +195,7 @@ Proposed target operations: [Session and branch operations](contracts/runtime-ow
 | `mentionIndex` | process | WorkspaceToolsOwner | host-resource |
 | `mcpService` | process | Mcp | host-resource |
 | `hooksService` | process | HooksSettings | host-resource |
-| `providerService` | process | Provider | 当前为 secret，迁移后通过数据操作使用凭据 |
+| `providerService` | process | Provider / ConfiguredModels | 数据面：`resolve`、`preferences`、`selectable`、`invoke`、`prepareStartup`、`retainStartup`、`releaseStartup`、`mediaRoute`、`credential`；凭据留在所有者内部 |
 | `providerConnectionResolver` | process | Provider | host-resource |
 | `timelineFactory` | session | SessionScope | control |
 
@@ -218,20 +214,25 @@ PromptSettings 的三个只读端口按 [prompt overrides §3.1](appserver/promp
 
 ### 4.2 `modelHost`：保留完整模型请求
 
-迁移前 `PromptSuggestion` 继续用类型化调用。模型 owner 在 #1292 的批次内定义能承载完整 `ModelRequest` 的公开操作，保留当轮 provider、model、system、tools、config、cached prefix、流式回复与取消。精简请求迁往 `providerService.complete`，随后移除 `auxiliaryModel`。PromptSuggestion 切到同一数据契约的 Rust 绑定时，覆盖 tools、config 和缓存前缀。
+迁移前 `PromptSuggestion` 继续用类型化调用。模型 owner 在 #1292 的批次内定义能承载完整 `ModelRequest` 的公开操作，保留当轮 provider、model、system、tools、config、cached prefix、流式回复与取消。精简请求迁往 `providerService.invoke`（`once`），`auxiliaryModel` 已移除。PromptSuggestion 切到同一数据契约的 Rust 绑定时，覆盖 tools、config 和缓存前缀。
 
 ### 4.3 `scheduleJobs`
 
-按 [Scheduler](plugins/Scheduler.md) 已接受的形状，不在这里重定义：
+按 [Scheduler](plugins/Scheduler.md#a3-management-methods) A.3 的形状，不在这里重定义：
 
 ```text
-scheduleJobs.call(JobRequest)
-  JobRequest = {action, job_id?, job?, enabled?, limit?, caller: {sessionId, branchId, cwd}}
-  -> JobReply = {content, records}
-  -> error {code, message}
+scheduleJobs.list {} -> {jobs: [作业…]}
+scheduleJobs.get {jobId} -> {job}
+scheduleJobs.create {caller?, name?, schedule?, prompt?, inputMode?, target?, enabled?} -> {job}
+scheduleJobs.update {caller?, jobId, revision?, name?, schedule?, prompt?, inputMode?, target?, enabled?} -> {job}
+scheduleJobs.delete {jobId} -> {jobId}
+scheduleJobs.setEnabled {jobId, enabled} -> {job}
+scheduleJobs.runNow {jobId} -> 运行记录
+scheduleJobs.history {jobId, limit?} -> {runs: [运行记录…]}
+  -> error {code: schedule_invalid | schedule_not_found | schedule_conflict | ..., message}
 ```
 
-本地绑定与 wire 共用 flat `JobRequest` 的操作语义，保留调用者身份及取消。用 Scheduler 的 Session 工具流程验证。
+`create`/`update` 的 `caller` 是工具的身份：给出时目标由调用 Session 与分支构成，请求不带 `target`，也不允许 launch；省略时是管理端调用，显式给出目标与 `revision`。`schedule` 工具与 `schedule.*` 管理命名空间调用同一组操作；工具只把回复渲染成模型读的 `content`。
 
 ### 4.4 `workflowRuns`：已经是数据面
 
@@ -252,19 +253,21 @@ workflowRuns.call(RunRequest)
 
 进程内绑定和 wire 的行为一致性由 `session_files_flow.rs` 与 `attachments_flow.rs` 验证。
 
-### 4.6 `managedSearch`
+### 4.6 `dimAccount`
 
-`managedSearch` 只公开搜索操作：
+`dimAccount` 是账户所有者的数据面：`availability`、`subscribe`、`catalog`、`credential`、`rejected`，DimOAuth 另有 `search` 与 `title`。
+
+搜索操作：
 
 ```text
-managedSearch.search {query, count}
+dimAccount.search {query, count}
   -> {results: [{title, url, snippet, publishedAt?}]}
   -> error {code: unavailable | search_failed, message}
 ```
 
 - 取消是协议动作（调用方丢弃调用或发 bridge cancel），不是请求字段。
-- `ManagedProviders` 在 owner 内处理登录、凭据和租约。搜索调用迁到 `managedSearch` 后，批次按 §2.6 收敛旧登记（[#1398](https://github.com/arcships/dim/pull/1398)）。
-- Web 的搜索使用 `managedSearch`；进程内绑定直接调用同一类型化操作，wire 在边界解码与编码。绑定与 wire 共用取消行为，丢弃调用取消本次搜索，不取消调用方的父 token。Web 的 settings 仍走 `settings`。
+- `ManagedProviders` 在 owner 内处理登录、凭据和租约；`dimAccount.credential` 返回带 generation 的值与 rejection ticket，`rejected` 只结算同一代。
+- Web 的搜索使用 `dimAccount`；进程内绑定直接调用同一类型化操作，wire 在边界解码与编码。绑定与 wire 共用取消行为，丢弃调用取消本次搜索，不取消调用方的父 token。Web 的 settings 仍走 `settings`。
 
 ### 4.7 `wakeups`
 
@@ -272,17 +275,7 @@ managedSearch.search {query, count}
 
 ### 4.7b `loops`
 
-注册为 shared，在 `host_key("loops")` 提供 dispatcher，原生 `Loops` 在类型键继续提供。按 Scheduler §12.6：
-
-```text
-loops.start {sessionId, branchId?, prompt, everySeconds?} -> {loopId, branchId, state, round, prompt, nextAt?, lastRoundAt?, expiresAt, stoppedReason?, settledAt?}
-loops.next {sessionId, loopId, delaySeconds?} -> 同一记录形状
-loops.list {sessionId, branchId?} -> {loops: [记录…]}
-loops.stop {sessionId, loopId} -> 记录形状，未结算时另带 {settled: false}
-  -> error {code: invalid_params | loop_not_found | loop_limit | loop_invalid | ..., message}
-```
-
-`branchId` 默认 `main`；`delaySeconds` 缺省取工具的默认值。校验与 `session.loop.*` 共用同一个解析函数，所以两端对同一请求给出同一个错误码。投递 pass、恢复与 `settle_delivering` 是内部实现，不在此面。
+`loops` 名字已退役：loop 记录没有跨语言调用方，只有本功能的 Session 部件读取。Scheduler 的 Session 部件直接调用 owner 的 Rust 操作，客户端入口是 `session.loop.*`（[Scheduler](plugins/Scheduler.md#126-interfaces) §12.6）。投递 pass、恢复与 `settle_delivering` 是内部实现。
 
 ### 4.8 旧主机端口：`sessionScope` 等五个
 
@@ -295,27 +288,27 @@ sessionLanguage.get() -> {language?}
   -- 只读：更新还要写 Session 记录并让 Prompt 采用来源，仍走 session.language.update
 skillsConfig.get() -> {instructions?}
   -- Skills 的 factory 文本；null 表示内置
-collaborationConfig.get() -> {leaderDescription?, memberDescription?}
-  -- Collaboration 的 factory 文本；null 表示内置
+collaborationSession.agentDescriptions() -> {leader?, member?}
+  -- Collaboration 的 factory 文本；缺省表示内置（[#2020](https://github.com/arcships/dim/issues/2020)）
 store.associateWorktree {sessionId, repository, root, subtree} -> {}
   -> error {code: failed, message}
   -- 路径按 §1 是 UTF-8 字符串；一次写入仍由 SessionStore 的原子事务保证
 ```
 
 - `sessionScope` 在 runtime 的 catalog 注册 shared instance；`SessionScope` 已经提供值，`describe()` 返回 `{sessionId, restored, config, agent}` 快照。 配置快照直接使用所有者的数据定义，接收端允许未知字段；公开类型名称的迁移见[插件配置类型兼容性说明](../release/README.md#plugin-configuration-type-compatibility)。
-- `skillsConfig`、`collaborationConfig` 的注册从 typed 改成 shared instance；值仍由 `install_with_config` 的 `session_value` 提供。
+- `skillsConfig` 的注册从 typed 改成 shared instance；值仍由 `install_with_config` 的 `session_value` 提供。`collaborationConfig` 不再是数据面：它仍是 `install_with_config` 提供的 Session 值，`collaborationSession.agentDescriptions()` 读同一份值。
 - `sessionLanguage` 只把读做成面；值由 PromptSources 的 Session part 提供，branch 通过 `PromptSourcesBranch::language()` 读同一个 cell。写入不暴露，避免绕过 Session 记录和 Prompt 的采用。
 - FileAccess 通过 `store.associateWorktree` 调用 SessionStore；Rust 与跨语言调用共享同一写入操作。迁移调用方时移除 `worktreeAssociations`。路径校验和原子关联由 SessionStore 负责。
-- 测试：`crates/dim-agent-capabilities/tests/legacy_session_faces.rs` 与 `crates/dim-app-server/tests/legacy_session_faces.rs` 比较 typed binding 与 wire 的同一操作。
+- 测试：`crates/dim-agent-capabilities/tests/legacy_session_faces.rs` 比较 typed binding 与 wire 的同一操作。
 
 ### 4.9 旧主机端口：`credentialVariablesHost` 等六个
 
-六个进程端口的内容本来就是数据，所有者各自把读绑定成端口类型上的 operation，`#[rutis::service]` 生成 dispatcher，名字 shared；Rust 调用方直接调同一个方法，不另写适配层。`eventSubscriptions` 手写 `HostDispatch`，因为 owner 的错误是带动态 `code` 的 struct，生成面会把 `code` 写成类型名。
+六个进程端口的内容本来就是数据，所有者各自把读绑定成端口类型上的 operation，`#[rutis::service]` 生成 dispatcher，名字 shared；Rust 调用方直接调同一个方法，不另写适配层。
 
 ```text
 credentialVariablesHost.variables() -> {variables: [string]}
   -- 只给变量名，永不给凭据值
-sessionClientsHost.presences {sessionId} -> {presences: [{channel, label?}]}
+connection.presences {sessionId} -> {presences: [{channel, label?}]}
   -- channel 是 tui/cli/web/acp/remote/desktop/unknown；label 是 hello.clientName，不是身份
 listenAddresses.read() -> {unixPath?, pipeName?, websocketAddress?}
   -> error {code: invalid_path, message}
@@ -323,17 +316,9 @@ listenAddresses.read() -> {unixPath?, pipeName?, websocketAddress?}
 reservedMethods.check {namespace, declarations: [{name, mutating, notifications}]}
   -> {} | error {code: reserved, message}
   -- interruption/progress 只属于真实注册，不属于这个问题
-collaborationDirectory.relations() -> {relations: [{memberSessionId, leaderSessionId, memberAgentId}]}
-  -- 只读：Team 关系的写入仍由 Collaboration 的准入决定，数据面不提供第二个写入者
-eventSubscriptions.sources() -> sources
-eventSubscriptions.subscribe {sessionId, branchId?, types, match?, mode?} -> reply
-eventSubscriptions.unsubscribe {sessionId, subscriptionId} -> reply
-eventSubscriptions.list {sessionId} -> reply
-  -> error {code, message}
-  -- subscribe 将 EventHub A.3 的 target.sessionId/branchId 展开到请求顶层；sessionId 是值，不是授权
 ```
 
-`eventSubscriptions` 的 `sources`、`list` 在 dispatcher 里是 sync，其余是 async。测试：`crates/dim-agent-capabilities/tests/legacy_port_faces.rs`、`crates/dim-app-server/tests/legacy_port_faces.rs` 和 EventHub 的 `fixture_flow.rs` 证明 typed binding 与 wire 返回同一结果。
+订阅操作属于 EventHub 的 `eventHub` 面（[EventHub](plugins/EventHub.md#appendix-f-跨语言)），不在这里另列：`sources`、`subscribe`、`unsubscribe`、`list` 与 `declare`、`publish` 是同一个所有者的操作。测试：EventHub 的 `fixture_flow.rs` 证明 typed binding 与 wire 返回同一结果。
 
 `reservedMethods` 的 owner 是 App Server 的根值：它从 `process_value`（每个 Agent 一份）改为进程根上的一份，因为 shared 名字的 isolate 只覆盖 dispatcher key，而 `process_value` 的按 Agent 隔离覆盖的是类型 key；一份进程值对所有 Session 表等价，且只有一个 dispatcher。
 
@@ -342,7 +327,7 @@ eventSubscriptions.list {sessionId} -> reply
 这些读取操作持有 owner 的闭包，Rust 绑定直接调用类型化操作；dispatcher 只在跨语言边界解码请求、调用同一个操作并编码回复，不写第二份业务逻辑。Rust 调用不经过 JSON，也不为读取另起桥接任务。每次异步调用持有独立的子取消 token：取消或丢弃调用会取消该次 owner 读取，不取消调用方的父 token。跨语言回复使用 `cancellable_future`，放弃等待会丢弃同一个读取；owner 的生命周期仍约束其工作。
 
 ```text
-executionSettingsHost.read({}) -> {sandbox, network}
+executionSettings.read({}) -> {sandbox, network}
   -> error {code: failed, message}
 execShellSettingsHost.read({}) -> {revision, executablePath, shells, configError}
   -> error {code, message}
@@ -354,7 +339,7 @@ hostPlatform.stderrTail({taskId, limit?}) -> {data, truncated}
   -> error {code, message}
 toolchainSourceHost.list({}) -> {toolchains: [{bin, root}]}             # sync
   -> error {code: failed, message}
-promptSuggestionSettingsHost.read({}) -> {enabled, maxChars}
+promptSuggestionSettings.read({}) -> {enabled, maxChars}
   -> error {code: failed, message}
 providerService.selectableModels({}) -> {models: [ModelCapabilitySnapshot]}
 providerService.selectableForModality({}) -> {models: [ModalityModelSnapshot]}
@@ -364,7 +349,7 @@ providerService.resolve({explicit?: ModelId, cwd?}) -> ModelSelection
 
 - 每个 operation 只收一个请求对象；没有输入的写 `{}`（`provider-management.md` §3.6 的形状），多一个参数或未知字段都是 `invalid_request`。
 - 取消是协议动作：调用方丢弃等待，或被取消的绑定调用不再进入 owner；owner 自己的生命周期仍然约束它启动的 worker。
-- 回复就是 owner 的类型：`ExecutionSettings`、`PromptSuggestionSettings`、`ModelCapabilitySnapshot`、`ModalityModelSnapshot`、`ModelSelection` 都是 serde camelCase 数据。`InstalledToolchain` 的 `PathBuf` 换成 UTF-8 字符串（`{bin, root}`）：某个 runtime 的目录不是 UTF-8 时只跳过那一项，其余照常给子进程用；`cwd` 的请求方向同理，`ModelSelectionRequest::at` 是 Rust 调用方换字段的唯一一处。
+- 回复就是 owner 的类型：`ExecutionSettings`、`PromptSuggestionSettings`、`ModelCapabilitySnapshot`、`ModalityModelSnapshot`、`ModelSelection` 都是 serde camelCase 数据。`InstalledToolchain` 的 `PathBuf` 换成 UTF-8 字符串（`{bin, root}`）：某个 runtime 的目录不是 UTF-8 时只跳过那一项，其余照常给子进程用；`cwd` 的请求方向同理，`ResolveRequest.cwd` 是 Rust 调用方换字段的唯一一处。
 - 提供方仍是原来的部件（App Server 的 `ExecutionSettings`、`ToolchainSource`、`PromptSuggestionSettings`、`Provider`，以及 aimux 的 `ConfiguredModels`）：`provide` 一次给出类型键上的绑定和 `host_key(name)` 上的 face；没有适配层，也没有第二份业务逻辑。
 - 测试：`host_port_faces.rs` 比对 Rust binding 与 wire 的结果、请求形状、错误与取消；`provider_flow.rs` 等既有流程验证真实 owner 的读取。
 

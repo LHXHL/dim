@@ -257,7 +257,7 @@ Rows follow the sections of the [feature list](../feature-list.md), which descri
 | Switch model | done | done | `session.model.update` |
 | Reasoning effort, fast mode | done (`/effort`, `/fast`, and ←/→ in `/models`) | — | [Model configuration](model-configuration.md) |
 | Subagent model policy | done (`/models` → `Subagent models` section) | — | [Subagent model policy](subagent-model-policy.md), [#263](https://github.com/arcships/dim/issues/263) |
-| Auxiliary models | designed server-side per owner (e.g. SessionTitle); no client UI | — | [AuxiliaryModel](appserver/auxiliary-model.md) |
+| Auxiliary models | designed server-side per owner (e.g. SessionTitle); no client UI | — | [providerService.invoke](appserver/auxiliary-model.md) |
 
 ### 3.2 Session management
 

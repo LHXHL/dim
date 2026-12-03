@@ -51,7 +51,7 @@ impl rutis::host::DynPlugin for RecordPlugin {
         Box::pin(async move {
             let timeline = ctx.require_at(&self.timeline)?;
             let lifecycle = ctx.require_at(&self.lifecycle)?;
-            if lifecycle.branch_id() == "main" {
+            if lifecycle.identity().branch_id == "main" {
                 *self.probe.0.lock().unwrap() = Some(timeline);
             }
             Ok(rutis::host::Effect::Done)

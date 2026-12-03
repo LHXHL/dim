@@ -24,8 +24,6 @@ flowchart LR
     Prod["Producer rows: plugins, external sources"]
     Hub["EventHub process part: catalog, subscriptions, delivery"]
     Ready["Announcer: eventhub/ready, one per generation"]
-    MM["managementMethods: namespace eventhub"]
-    Rpc["Rpc"]
     Agents["Agents: timelineContext.input, sessions.exists"]
     Files["pluginFiles: eventhub/subscriptions.json"]
     SF["SessionStore: sessionFiles.put"]
@@ -39,25 +37,23 @@ flowchart LR
   Hub -->|"input/message with the dim-event marker"| Agents
   Agents --> TL
   Hub -->|"body over the marker limit"| SF
-  Rpc -->|"eventhub.* per call"| MM
-  MM --> Hub
   Hub --> Ready
   TL --> IQ
 ```
 
 | Part | Scope | Holds |
 | --- | --- | --- |
-| EventHub process part | Process | the catalog of declared sources and event types, in memory, each declaration tied to its declaring row; the subscriptions, durable; publish and delivery; the `eventHub` service; the `eventhub` management namespace |
+| EventHub process part | Process | the catalog of declared sources and event types, in memory, each declaration tied to its declaring row; the subscriptions, durable; publish and delivery; the `eventHub` face, whose operations are `declare`, `publish`, `sources`, `subscribe`, `unsubscribe` and `list` |
 | EventHub announcer | Process, one per generation | the `eventhub/ready` notice; a child fiber the process part creates in its `apply`, not a loader row |
-| EventHub Session part | Session | the guide entry for its markers, registered through `guideEntries`; the `events` tool, which reaches the process part through `eventSubscriptions` |
+| EventHub Session part | Session | the guide entry for its markers, registered through `guideEntries`; the `events` tool, which calls the process part's subscription operations through the `eventHub` face |
 
-There is no branch part: EventHub folds no branch fact and holds no branch state. The `events` tool reaches the process part's subscription core through `eventSubscriptions`, the process service the process part declares ([design rules §4 rule 7](../../architecture/rust-agent/principles.md)), not through shared state.
+There is no branch part: EventHub folds no branch fact and holds no branch state. The `events` tool reaches the process part's operations through the `eventHub` face, the one name the process part provides ([design rules §4 rule 7](../../architecture/rust-agent/principles.md)), not through shared state.
 
 EventHub is a built-in native plugin in a new crate, `crates/dim-event-hub`. The product profile installs it the way it installs Scheduler (`dim_agent_scheduler::install`, `crates/dimcode/src/main.rs:31`), as an optional feature through `AgentBuilder::optional_plugin` (`crates/dim-agent-runtime/src/assembly.rs:300-311`), so a host without the services it needs still starts and opens Sessions. Its plugin row is named `eventhub`, the row id PluginManager uses, so PluginManager turns it off like any other built-in ([PluginManager §2](PluginManager.md)). Without it, producers get no `eventHub` service, and nothing else changes.
 
 The process part creates one child fiber in every `apply`: the announcer that emits `eventhub/ready` once the service is readable. It is not a loader row and has no row of its own; `ctx.plugin` gives it the generation's lifetime, the way AgentScope creates its `Sessions` child (`crates/dim-app-server/src/agents.rs:2153`) and the runtime's assembly creates its `PartMounter` (`crates/dim-agent-runtime/src/assembly.rs:1055`). ADR 002 D2 does not forbid it: it wires no other plugin and adapts no other plugin's interface. It announces the service its own parent provides, and a producer reads that service, optionally in Rust and Cordis rows and through an injected name in a `definePlugin` row (2.1).
 
-The process part injects `pluginFiles`, so without a subscription-file root it does not load: the host then has no `eventHub` service, no `eventhub.*` methods and no guide entry. EventHub keeps no in-memory subscriptions, so nothing is silently lost. A host that wants EventHub supplies the root it already supplies for Scheduler (`crates/dim-app-server/src/cli.rs:519-522`).
+The process part injects `pluginFiles`, so without a subscription-file root it does not load: the host then has no `eventHub` face and no guide entry. EventHub keeps no in-memory subscriptions, so nothing is silently lost. A host that wants EventHub supplies the root it already supplies for Scheduler (`crates/dim-app-server/src/cli.rs:519-522`).
 
 **The receiver is not a new component.** The layer that receives an event for an agent and activates its Session is Agents' `timelineContext.input`: it acquires the Session, restoring an unloaded one, writes `input/message` with the given mode, and InputQueue and Loop decide what the input becomes ([session access A.1](../contracts/session-access.md#a1-the-sessions-service), [sessions service §6.2](../appserver/sessions-service.md#62-input)). EventHub never opens, keeps or closes a Session. Lifecycle stays with Agents. EventHub keeps no heartbeat, no queue of undelivered events and no retry.
 
@@ -73,7 +69,7 @@ A producer declares a source before it publishes anything. The declaration is pr
 | `guide` | at most 4096 bytes: the source's manual for the model, saying what its events mean and how to act on one, for example which tool replies to an IM message |
 | `types` | 1 to 64 entries, each `{type, description, mode}`: `type` is `<source>.<name>` with `name` matching `[a-z][a-z0-9_-]{0,31}`, `description` is at most 512 bytes, and `mode` is the type's default delivery mode |
 
-**The state's owner.** `install` creates one instance state and the row builder captures it, as `PluginManagerPlugin` takes its `Arc<State>` (`crates/dim-app-server/src/lib.rs:941-951`). The state holds the catalog, the subscription view (A.5), the Session locks (3.3), the event locks (2.4) and the delivery budget (2.5). It survives every reapply of the row — after a reload of Agents, `pluginFiles`, `managementMethods` or `partRegistry`, and after the `eventhub` row is turned off and on — and it ends with the process. Two behaviours follow and are stated once: turning EventHub off and on keeps every declaration, so a producer does not declare again; while EventHub is off, a producer finds no service and cannot publish. A publish admitted before the row turned off runs to completion (2.4). A declaration ends only with its producer's row, through the effect registered when it was made. A repeated declaration by the same row replaces the guide and types in place: it keeps the declaration's token and registers no second effect, so a producer may declare again on every notice. Another row's source is still `duplicate_source` (A.1).
+**The state's owner.** `install` creates one instance state and the row builder captures it, as `PluginManagerPlugin` takes its `Arc<State>` (`crates/dim-app-server/src/lib.rs:941-951`). The state holds the catalog, the subscription view (A.5), the Session locks (3.3), the event locks (2.4) and the delivery budget (2.5). It survives every reapply of the row — after a reload of Agents, `pluginFiles` or `partRegistry`, and after the `eventhub` row is turned off and on — and it ends with the process. Two behaviours follow and are stated once: turning EventHub off and on keeps every declaration, so a producer does not declare again; while EventHub is off, a producer finds no service and cannot publish. A publish admitted before the row turned off runs to completion (2.4). A declaration ends only with its producer's row, through the effect registered when it was made. A repeated declaration by the same row replaces the guide and types in place: it keeps the declaration's token and registers no second effect, so a producer may declare again on every notice. Another row's source is still `duplicate_source` (A.1).
 
 A Rust part or a Cordis row declares without requiring EventHub. It registers a listener for `eventhub/ready` first and then reads the service; it declares whenever it finds the service, at its own `apply` or on that notice, and declares again when a `publish` answers `unknown_source`. Listening first means a notice emitted between the two steps is not missed; a missed notice only delays the declaration, because the `unknown_source` answer recovers it, as [plugin contract §5.3](../plugin-contract.md#53-bus-events) allows. `eventhub/ready` remains for one case: a producer that applied before EventHub's first apply in the process. With `unknown_source`, that notice is the only path by which such a producer declares. It is announced once every `apply` has provided the service and that provision is readable: a row reads another row's service only while its provider is active, and a part becomes active when its `apply` returns, so the notice comes from the dependent announcer row the process part creates in `apply`, which rutis loads the moment the service is readable (1, 6).
 
@@ -128,7 +124,7 @@ GuideRecord {
 - A target whose omitted `branchId` could not be resolved carries no `branchId` in its `failed` entry: the target names no line, and the code is what that read answered (`session_closed`, `reloading`, `transport`, or another `sessions` code).
 - `repeated: true` says the branch already held this event's input, from a publish in this process; `inputId` and `sequence` name that input, and `truncated` is absent (2.4, 3.2).
 - A `failed` outcome is not a refusal: the input was not written, except in two cases where the write itself is in doubt: `publication_unknown`, where it was committed and its publication is in doubt, and `transport`, where the `sessions` call failed or its reply could not be read. A producer that retries with the same `id` gets the same receipt (2.4).
-- A subscription's `lastFailure` is written only when it changes: set to a new code, or cleared after a stored failure. All of one publish's `lastFailure` changes go in one transaction, after its deliveries settle. `eventhub.subscriptions` shows it, so a subscription that stopped working is visible without reading a receipt a producer no longer sends.
+- A subscription's `lastFailure` is written only when it changes: set to a new code, or cleared after a stored failure. All of one publish's `lastFailure` changes go in one transaction, after its deliveries settle. `eventHub.list` shows it, so a subscription that stopped working is visible without reading a receipt a producer no longer sends.
 
 ### 2.4 One event, one input per branch
 
@@ -203,7 +199,7 @@ The marker and the entry are unchanged.
 
 ### 3.3 Subscribe, and the source's guide
 
-A subscription is created through `eventhub.subscribe` or the `events` tool. Creation does three things in this order:
+A subscription is created through `eventHub.subscribe` or the `events` tool. Creation does three things in this order:
 
 1. Checks the arguments, the types (`unknown_type`) and the limits (`limit_reached`).
 2. Writes one `append` input to the target branch for every source the subscription names, submission id `eventhub-guide:<subscriptionId>:<source>`, whose single raw block is `<dim-event-guide source="im">guide</dim-event-guide>` with the key `eventhub:guide:<source>` and `use: live`. The write validates the target: a missing or ended branch, a closed Session or any other `sessions` error refuses the creation and stores nothing; `publication_unknown` is the exception, because it says the input was committed, so the subscription is stored (A.3).
@@ -230,7 +226,7 @@ A deleted Session answers `session_closed`, and a closed but restorable Session 
 - EventHub listens to the process notice `agent/session-deleted {agentId, sessionId}` and removes every subscription whose target is that Session, under that Session's lock (3.3). The notice requirement is §9.1. It stays the prompt path.
 - The authoritative state is Agents' own: whether the id has an owner or SessionStore records, which is what `acquire` reads (`crates/dim-app-server/src/agents.rs:832-843`). §9.2 asks Agents for `sessions.exists {sessionId} → {exists}`, a read that never acquires or restores: `false` means the Session was deleted, and a closed, restorable Session is `true`.
 - EventHub reads it in two places: once its service is provided, in the generation, for each Session its stored subscriptions target, at most eight reads at a time; and once after a delivery fails `session_closed`. Reload stops admitting further reconciliation reads and awaits the reads and subscription writes already admitted. A `false` removes that Session's subscriptions in one transaction, under its lock; any error keeps them.
-- A notice missed while EventHub was off is therefore repaired at the next apply, or at the first failed delivery. A delivery to a dead subscription in between fails `session_closed`, and `eventhub.subscriptions` shows the last failure. That is the repair path's cost, not a lost subscription left behind.
+- A notice missed while EventHub was off is therefore repaired at the next apply, or at the first failed delivery. A delivery to a dead subscription in between fails `session_closed`, and `eventHub.list` shows the last failure. That is the repair path's cost, not a lost subscription left behind.
 
 ## 4. Timing and conflicts
 
@@ -264,14 +260,8 @@ The marker is the only channel an event uses. Nothing is injected into a request
 
 | Interface | Kind | Purpose |
 | --- | --- | --- |
-| `eventHub` | Process service, no key ([§3.1](../overview.md#31-contract-form)) | `declare` and `publish` for producers; subscription operations belong to `eventSubscriptions`. Clients use the management plane (§7). The `events` tool and the `eventhub.*` methods call the process part's own subscription core, not the service; the `events` tool reaches that core through `eventSubscriptions`, the process service the process part declares ([design rules §4 rule 7](../../architecture/rust-agent/principles.md)), not through shared state |
-| `eventSubscriptions` | Process service, no key, a data face (shared, with a host dispatch) | Trusted plugins call `sources`, `subscribe`, `unsubscribe` and `list` for the Session named in the request; the `events` tool supplies its own Session. `subscribe` puts A.3's `target.sessionId` and `target.branchId` at the request top level ([service faces §4.9](../service-faces.md#49-旧主机端口credentialvariableshost-等六个)) |
-| `eventhub.sources`, `eventhub.subscriptions`, `eventhub.subscribe`, `eventhub.unsubscribe` | `managementMethods`, namespace `eventhub` | Clients read the catalog and manage any Session's subscriptions |
-| `eventhub/ready` | Process bus event, no key | Tells a producer that applied before EventHub's first apply in the process that the `eventHub` service is provided and readable, so it declares now (2.1) |
-| `events` | Tool registered with `toolRegistry` (Session) | The model reads the catalog and manages its own Session's subscriptions |
-| `dim-event`, `dim-event-guide` | Raw-block markers written by EventHub | The only model-visible form of an event and of a source's guide |
-
-Names EventHub owns: the service name `eventSubscriptions`, the marker elements, the key prefix `eventhub:guide:`, the id prefix `eventhub:`, the submission ids `eventhub:<source>:<eventId>`, `eventhub-guide:<subscriptionId>:<source>`, `eventhub-guide-retire:<subscriptionId>:<source>` and `eventhub-guide-refresh:<source>:<uuid>`, the storage file `eventhub/subscriptions.json`, the Session file name `event.txt`, and the bus event `eventhub/ready`.
+| `eventHub` | Process service, no key, a data face: shared name and a `#[rutis::service]` dispatcher at `host_key("eventHub")` | One owner, six operations. Producers call `declare` and `publish`, which take the calling row from the binding (`&Ctx`), not from the request. `sources`, `subscribe`, `unsubscribe` and `list` manage the subscriptions of the Session named in the request; the `events` tool supplies its own Session and `origin: "tool"`, and a client that calls the face names any Session, whose id is data and not authorization ([service faces §1](../service-faces.md#1-通用约定)). A subscription's `origin` is request data, so the entry point does not fix it |
+Names EventHub owns: the service name `eventHub`, the marker elements, the key prefix `eventhub:guide:`, the id prefix `eventhub:`, the submission ids `eventhub:<source>:<eventId>`, `eventhub-guide:<subscriptionId>:<source>`, `eventhub-guide-retire:<subscriptionId>:<source>` and `eventhub-guide-refresh:<source>:<uuid>`, the storage file `eventhub/subscriptions.json`, the Session file name `event.txt`, and the bus event `eventhub/ready`.
 
 The `eventHub` service is the only name a producer needs. A Rust part reads it only if present with `ctx.get_at` and the process key, and a Cordis row does the same with `ctx.get`; neither injects it ([rutis usage §3.5](../rutis-usage.md#35-how-each-runtime-resolves-a-name), A.3). A row written with the TypeScript SDK's `definePlugin` injects it instead, because it cannot read a name it does not inject (2.1). EventHub depends on no producer.
 
@@ -281,8 +271,8 @@ The `eventHub` service is the only name a producer needs. A Rust part reads it o
 - **Escaping.** Every attribute value, the title and the body are escaped with the one function EventHub and Scheduler both call, `dim_agent_types::markup::escaped`, so an id or a title cannot open or close a tag. Attribute names are restricted, and the reserved names `source`, `type`, `id`, `file`, `bytes` and `truncated` are refused in a producer's attributes (`invalid_event`), so a producer cannot forge the runtime's own fields.
 - **No authority from writing input.** A delivered event confers no authority: the turns it starts and the tools they call are admitted by Approval and Permission under the Session's policy, exactly as for any other input ([session access §7](../contracts/session-access.md#7-security)).
 - **Subscription changes are configuration.** `subscribe` and `unsubscribe` change where future external text enters a Session, so the `events` tool declares `persistent_configuration` for those two actions and the definition's `session` risk for `sources` and `list`; risk is per call in the binding (`crates/dim-agent-capabilities/src/tool_registry.rs:54-58`), and Permission treats an unclassified risk as deny, ask or allow by preset (`crates/dim-agent-capabilities/src/permission.rs:610-618,643-675`), as Scheduler's `schedule` tool does (`crates/dim-agent-scheduler/src/session.rs:82,102`).
-- **Management plane.** `eventhub.*` is served only on protected-local connections, the `managementMethods` rule ([methods §3.2](../contracts/session-boundary.md#32-management-method)). It reaches any Session, so it is a host-administrator surface, not a Session-scoped one.
-- **Plugin subscription access.** `eventSubscriptions` is available to trusted plugins, including foreign-runtime parts, for any explicitly named Session. A Session id is data, not authorization. The face adds no caller-row scope and is not a client RPC. The `events` tool still scopes requests to its own Session.
+- **Subscription access.** The `eventHub` face is available to trusted plugins, including foreign-runtime parts, for any explicitly named Session. A Session id is data, not authorization. The face adds no caller-row scope and is not a client RPC. The `events` tool still scopes requests to its own Session.
+- **No management namespace.** Nothing about EventHub is reachable as a `managementMethods` namespace: a client manages subscriptions through the `events` tool of the Session it acts on, and EventHub's producer operations are not client calls.
 - **Producers are trusted host code.** A loaded row may address any Session through `to` and may publish any declared type. EventHub sandboxes no producer (AGENTS rule 11); `declare` bounds only what a row may claim as its own source.
 - **No credentials in events.** Inputs are replayed into model context and written to history, so a producer must not put credentials or host security settings into an event, as with any input.
 - **Session files.** A stored body is a Session file of the target Session: read-only, owned by that Session, and deleted with it ([session files §10](../appserver/session-files.md#10-errors-limits-and-immutability), §11). Another Session cannot read it.
@@ -297,7 +287,7 @@ The `eventHub` service is the only name a producer needs. A Rust part reads it o
 | §4 rule 4 No business meaning in core | Timeline, Dispatcher, InputQueue, Loop and Rpc gain nothing. The marker is text EventHub writes and only EventHub's entry explains; the core never parses it |
 | §4 rule 5 Read the whole batch before deciding | Not applicable: EventHub takes no decision on a Timeline fact; its targets come from its own subscription store |
 | §4 rule 6 Context only from handed-over events | The only model-visible content is the input EventHub writes and the guide entry it registers through Prompt's route; nothing is injected into a request |
-| §4 rule 7 Public events and services only | EventHub uses `sessions`, `sessionFiles`, `pluginFiles`, `managementMethods`, `partRegistry`, `guideEntries` and `toolRegistry`, and its `events` tool reaches its own process part through `eventSubscriptions`, the data face the process part provides, not through shared state. It reads no other plugin's state; producers reach `eventHub` by its public name, if present |
+| §4 rule 7 Public events and services only | EventHub uses `sessions`, `sessionFiles`, `pluginFiles`, `processActivity`, `partRegistry`, `guideEntries` and `toolRegistry`, and its `events` tool reaches its own process part through the `eventHub` face, the data face the process part provides, not through shared state. It reads no other plugin's state; producers reach `eventHub` by its public name, if present |
 | §4 rule 8 Infrastructure unchanged | Nothing is asked of the runtime, rutis or the loader. The one requirement, the Agents deletion notice (§9), comes from the mechanism's own responsibility: Agents already announces one kind of deletion and not the other |
 | §4 rule 9 Only facts later decisions use | No Timeline event is added. Subscriptions, the catalog and the failure records are process state in EventHub's own store. The only facts written are ordinary inputs |
 | §1 Capability and App Server boundary | No part is a Capability: the process part folds nothing and the Session part registers a guide entry and a tool. No business code goes into the App Server |
@@ -305,7 +295,7 @@ The `eventHub` service is the only name a producer needs. A Rust part reads it o
 | ADR 002 D2 No wiring modules | EventHub is not one: it owns business state, the subscriptions and the catalog, whose lifetime spans Sessions and producers, and it adapts no other plugin's interface. Scheduler is the precedent of a process plugin that owns state and writes inputs into Sessions |
 | ADR 002 D3 Dependencies follow scope | EventHub depends on core services of the process and writes inputs through Agents; producers read that one `eventHub` name, injected in a `definePlugin` row and optional in Rust and Cordis rows. Nothing in the core depends on EventHub, and a reload or failure of EventHub affects only its own features |
 | ADR 002 D4 Structural and business configuration | The row's enablement is PluginManager's. Subscriptions are business state in EventHub's own store, read at use time, with no Settings source and no reload; they are writable only through EventHub's interfaces because every change must write the guide input with it |
-| ADR 002 D5 Language-neutral contracts | `eventHub`, `eventhub.*` and the markers are stated as names, scopes, data methods and `{code, message}` errors; the Rust spelling is Appendix F |
+| ADR 002 D5 Language-neutral contracts | `eventHub` and the markers are stated as a name, a scope, data operations and `{code, message}` errors; the Rust spelling is Appendix F |
 | ADR 008 D2 No delivery status | The document states the design only |
 
 ## 9. Requirements raised to mechanism owners
@@ -335,7 +325,7 @@ Nothing else is asked of another owner. The guide entry uses Prompt's existing `
 - **Pull-style previews**, an id the model resolves later. Resolving one would make EventHub keep the event and answer reads on it, which is the queue and retention 2.5 excludes; the overflow file already gives the model the whole body.
 - **Moving Collaboration's, Scheduler's or BackgroundExec's own inputs onto EventHub.** Each keeps its own path; a migration is its owner's decision.
 - **A client UI.** Clients read and manage subscriptions through the `eventhub` methods; how a client shows them is the client's own.
-- **`eventhub.publish` as a management method.** Publishing belongs to a producer row, which holds a source and receives the receipt. The management plane manages subscriptions, not producers.
+- **Producer operations as client calls.** Publishing belongs to a producer row, which holds a source and receives the receipt. A client manages subscriptions through the `events` tool, not the producer face.
 - **Waking a wait on a queued delivery.** A queued event that ended a wait would still arrive only after the turn ends, so a subscriber that must be woken uses `steer`. A generic arrival marker on the input contract would be the input owner's design, and EventHub would only set it.
 
 ## Appendix A. Interface details
@@ -383,20 +373,25 @@ publish { source: "im",
 
 `Delivery` is one of the three rows of 2.3: a `delivered` entry carries `repeated: true` and no `truncated` when the branch already held the input, and `truncated: true` only from the publish that wrote the input (2.4, 3.2). A malformed field other than an oversized body is `invalid_event`. Zero targets replies `deliveries: []`.
 
-### A.3 The `eventhub` namespace
+### A.3 The `eventHub` face
 
-| Method | Request | Reply | Errors |
+One process face, `eventHub`, whose operations are data. `declare` and `publish` act for the calling row, so the binding supplies that row and the request does not name it.
+
+| Operation | Request | Reply | Errors |
 | --- | --- | --- | --- |
-| `eventhub.sources` | `{}` | `{sources: [{source, guide, types: [{type, description, mode}]}]}` | `invalid_params` |
-| `eventhub.subscriptions` | `{sessionId?}` | `{subscriptions: [Subscription]}` | `invalid_params` |
-| `eventhub.subscribe` | `{types, match?, target: {sessionId, branchId?}, mode?}` | `{subscriptionId}` | `invalid_params`, `unknown_type`, `limit_reached`, `session_closed`, `branch_missing`, `branch_ended`, `reloading`, `rejected`, `ambiguous`, `failed`, `transport`, `storage` |
-| `eventhub.unsubscribe` | `{subscriptionId}` | `{}` | `invalid_params`, `subscription_unknown`, `storage` |
+| `declare` | `{source, guide, types: [{type, description, mode}]}` | — | `invalid_params`, `invalid_declaration`, `duplicate_source`, `no_caller_row` |
+| `publish` | `{source, type, id?, title?, body, attributes?, to?}` | `{eventId, deliveries: [Delivery]}` | `invalid_event`, `too_large`, `unknown_source`, `unknown_type`, `no_caller_row`; per-target outcomes are in the reply |
+| `sources` | — | `{sources: [{source, guide, types: [{type, description, mode}]}]}` | — |
+| `subscribe` | `{origin: "tool" \| "client", types, match?, target: {sessionId, branchId?}, mode?}` | `{subscriptionId}` | `invalid_params`, `unknown_type`, `limit_reached`, `session_closed`, `branch_missing`, `branch_ended`, `reloading`, `rejected`, `ambiguous`, `failed`, `transport`, `storage` |
+| `unsubscribe` | `{sessionId, subscriptionId}` | — | `invalid_params`, `subscription_unknown`, `storage` |
+| `list` | `{sessionId?}` | `{subscriptions: [Subscription]}` | `invalid_params` |
 
-- `subscribe` records `origin: "client"`; the tool records `"tool"`.
+- `subscribe` records the `origin` the request names; the `events` tool sends `"tool"`, and a client or a trusted plugin sends `"client"`.
+- `unsubscribe` answers `subscription_unknown` for a subscription of another Session, in the same words as for an unknown id, so the caller learns nothing about it.
 - `types` is 1 to 16 entries, each an exact type or `<source>.*`; `match` is at most 16 pairs, with A.2's attribute-name grammar; `mode` is one of the three input modes.
 - The creation order is 3.3's: a target that cannot take the guide input is refused with the `sessions` error and nothing is stored. `publication_unknown` is not one of its errors: it says the guide input was committed, so the subscription is stored and the call answers its id.
-- `eventhub.subscriptions` without `sessionId` lists every subscription on the host.
-- For external clients, the management plane is the authorization: a client may remove any subscription, as it may create one for any Session (7).
+- `list` without `sessionId` lists every subscription on the host.
+- The error's code travels as the first field of its data, so a binding reports the owner's code and not the error type's name.
 
 ### A.4 The `events` tool
 
@@ -417,7 +412,7 @@ The schema is closed (`additionalProperties: false`). An argument the action doe
 
 | Action | Arguments | Result |
 | --- | --- | --- |
-| `sources` | none | the declared sources and their types, as `eventhub.sources` |
+| `sources` | none | the declared sources and their types, as `eventHub.sources` |
 | `subscribe` | `{types, match?, mode?, branchId?}` | `{subscriptionId}`; `branchId` defaults to the caller's branch and must name a branch of its own Session (`branch_missing` otherwise) |
 | `unsubscribe` | `{subscriptionId}` | `{}`; another Session's id answers `subscription_unknown` |
 | `list` | none | every subscription of its own Session |
@@ -503,7 +498,7 @@ The handler's two closing sentences (A.4) are protocol too: each says what the g
 | Publish to a closed or deleted Session | — | `failed: session_closed`; each listed subscription stays until the notice, or until an `apply` or the first failed delivery reconciles it (3.4) | EventHub |
 | Delete a loaded Session | close < delete | The notice removes its subscriptions under the Session lock; a delivery in flight ends `session_closed` or stands | Agents, EventHub |
 | Delete an unloaded Session | — | The notice removes its subscriptions | Agents |
-| Notice missed while EventHub was off | — | A delivery in between fails `session_closed` and `eventhub.subscriptions` shows it; the next `apply`, or that first failed delivery, reads `sessions.exists` and removes the dead subscription | EventHub, Agents |
+| Notice missed while EventHub was off | — | A delivery in between fails `session_closed` and `eventHub.list` shows it; the next `apply`, or that first failed delivery, reads `sessions.exists` and removes the dead subscription | EventHub, Agents |
 | `sessions.exists` fails during reconciliation | — | The subscriptions stay; the next `apply` or failed delivery asks again | EventHub |
 | A retry whose first publish wrote no file (the put failed) | first publish < retry | The first input carries the preview with `truncated: true`; the retry answers `repeated: true`, the same input id and sequence, no `truncated`, and writes no file (3.2) | EventHub |
 | A body over 5120 bytes, `sessionFiles` present | — | One Session file per target Session; `file` and `bytes` in the marker | EventHub |
@@ -521,7 +516,7 @@ The handler's two closing sentences (A.4) are protocol too: each says what the g
 | A producer applied before EventHub's first apply | — | It found no service; on `eventhub/ready` it declares, and its events arrive | Producer |
 | A repeated declaration by the same row | — | It replaces the guide and types in place and keeps its token, so the row gains no effect | EventHub |
 | EventHub is off | — | Producers read no service and publish nothing; stored subscriptions stay and deliver again once it is back, without a new declaration. A publish admitted before the row turned off runs to completion (2.4) | Producer, EventHub |
-| EventHub part fails to start | — | Producers read no service; the last `eventhub.*` calls report the row's status | EventHub |
+| EventHub part fails to start | — | Producers read no service and the `events` tool is not offered; the row's status says why | EventHub |
 | Producer unloads with subscriptions live | — | The catalog loses its declaration; stored subscriptions stay, and their events stop arriving until a producer declares again | EventHub |
 | Two creators race the last subscription slot | — | One creation succeeds and one is `limit_reached`, decided under the store's lock | EventHub |
 
@@ -538,7 +533,7 @@ The handler's two closing sentences (A.4) are protocol too: each says what the g
 | `invalid_event` | `publish` | A malformed or reserved field |
 | `limit_reached` | `subscribe` | 32 subscriptions for that Session, or 1024 in total |
 | `subscription_unknown` | `unsubscribe`, the tool | No such subscription, or none of that Session |
-| `invalid_params` | `eventhub.*`, the tool | Shape, types or an empty field |
+| `invalid_params` | the `eventHub` face, the tool | Shape, types or an empty field |
 | `session_closed`, `branch_missing`, `branch_ended`, `reloading`, `rejected`, `ambiguous`, `failed` | `subscribe` | The target cannot take the guide input; nothing is stored |
 | `publication_unknown` | `subscribe` | The guide input was committed although its publication is unconfirmed; the subscription is stored |
 | `transport` | `publish`, `subscribe` | The `sessions` call failed or its reply could not be read, so whether the write happened is unknown. A `publish` keeps the subscription and records `transport` in `lastFailure`; a `subscribe` stores nothing and retires the guide in doubt together with the guides it wrote |
@@ -546,7 +541,7 @@ The handler's two closing sentences (A.4) are protocol too: each says what the g
 
 Recovery:
 
-- **A lost `subscribe` reply** leaves the subscription recorded or not; the caller reads `eventhub.subscriptions` to find out. A repeated `subscribe` is a new subscription, not an idempotent one, so a client that is unsure reads first.
+- **A lost `subscribe` reply** leaves the subscription recorded or not; the caller reads `eventHub.list` to find out. A repeated `subscribe` is a new subscription, not an idempotent one, so a client that is unsure reads first.
 - **A lost `publish` reply** is resolved by republishing with the same `id`: the branch accepts it once and the reply is the first input's receipt; a branch that already holds the input answers `repeated: true` (2.4).
 - **A `transport` receipt** is resolved by republishing with the same `id`: delivery is idempotent per branch, so the retry either writes the input or answers `repeated: true`.
 - **An `unknown_source` answer** means the calling row holds no declaration: it applied before EventHub's first apply, or it never declared. The producer declares again on the `eventhub/ready` path and retries with the same `id`; a source that is not declared stays `unknown_source` (2.1).
@@ -563,10 +558,10 @@ The implementation's flow tests cover:
 1. A fixture producer row declares a source and publishes; a branch subscribed to `im.*` receives one Queue input with the `dim-event` marker carrying the source, type, id and attributes, and the receipt says `delivered` with the input's `inputId` and `sequence`.
 2. A republish with the same `id` writes nothing and replies the first input's receipt; a branch reached by `to` and by a subscription receives the event once.
 3. `to` targets and subscriptions combine; zero targets reply `deliveries: []`; the mode is a `to` entry's own, otherwise the strongest effective mode of the matching subscriptions (`steer` over `queue` over `append`), and an `append` delivery never starts a turn. Two subscriptions on one branch, one `append` and one `steer`, produce one `steer` input and a receipt listing both ids.
-4. A delivery to an unloaded Session restores it and is `delivered`; a delivery to an ended branch is `gone: branch_ended` and removes each listed subscription; a delivery to a Session closed with rows is `failed: session_closed` and keeps each listed subscription, with `lastFailure` visible in `eventhub.subscriptions`; one publish's `lastFailure` changes land in one transaction.
+4. A delivery to an unloaded Session restores it and is `delivered`; a delivery to an ended branch is `gone: branch_ended` and removes each listed subscription; a delivery to a Session closed with rows is `failed: session_closed` and keeps each listed subscription, with `lastFailure` visible in `eventHub.list`; one publish's `lastFailure` changes land in one transaction.
 5. A body over 5120 bytes stores one Session file per target Session, the marker carries `file` and `bytes`, the model's read of that path returns the whole body, and a host without `sessionFiles` reports `truncated: true`.
 6. Subscribing writes the guide input with the key `eventhub:guide:<source>`, the key survives compaction, the last unsubscribe of that source on that branch retires it with an empty guide, and a subscribe naming an ended branch is refused and stores nothing; a `subscribe` whose subscription-file write fails retires the guide it wrote before it answers `storage`.
-7. `eventhub.sources`, `eventhub.subscriptions`, `eventhub.subscribe` and `eventhub.unsubscribe` are management methods, reachable only through an entry that admits management methods: they are not in the web entry's `WEB_MANAGEMENT_METHODS` (`crates/dim-app-server/src/protocol.rs:194`), and a protected bare entry answers `local_transport_required` (`crates/dim-app-server/src/connection.rs:533-542`). The 32-per-Session and 1024 limits answer `limit_reached`.
+7. `eventHub.sources`, `eventHub.subscribe`, `eventHub.unsubscribe` and `eventHub.list` are face operations, not management methods: no `eventhub` namespace is registered, nothing of EventHub is in the web entry's `WEB_MANAGEMENT_METHODS` (`crates/dim-app-server/src/protocol.rs:194`), and a client manages its own subscriptions through the `events` tool. The 32-per-Session and 1024 limits answer `limit_reached`.
 8. A declared type is required to subscribe and to publish (`unknown_type`); another row's source is `duplicate_source`; a source that unloads loses its types while stored subscriptions remain.
 9. Deleting a target Session removes its subscriptions through `agent/session-deleted` whether it was loaded or unloaded, and a missed notice leaves a subscription that fails `session_closed` and shows its failure.
 10. The `events` tool's `subscribe` and `unsubscribe` calls are admitted under `persistent_configuration` and `sources` and `list` under `session`; the tool refuses another Session's `subscriptionId`, and a request carrying the `dim-event` marker carries the order-130 entry with its trust-class and reply-path sentences ([model-facing prompts §9.2](../model-prompts.md#92-every-capability-that-writes-model-facing-text)).
@@ -592,11 +587,6 @@ The implementation's flow tests cover:
 The contract is §6, A.1 to A.4; this section is its spelling ([rutis usage appendix A](../rutis-usage.md#appendix-a-rust-binding)).
 
 - **The service.** `EventHub` is a Rust type whose name is `eventHub` (`names::name_of`, `crates/dim-agent-runtime/src/names.rs:24-53`), registered at the process by its install function (`names::register::<EventHub>(builder.catalog_mut(), None)`, `crates/dim-agent-runtime/src/names.rs:63-89`, as Scheduler registers its names at `crates/dim-agent-scheduler/src/lib.rs:70-71`). The process part provides it at `names.key::<EventHub>()` for Rust callers and a `HostDispatch` at `host_key("eventHub")` for other languages, the form `guideEntries` uses (`crates/dim-agent-capabilities/src/prompt_guide.rs:376-382`).
-- **The subscription service.** `EventSubscriptions` is a Rust type whose name is `eventSubscriptions`, registered shared (`builder.catalog_mut().register_shared(name_of::<EventSubscriptions>())`) and provided by the process part with `provide_as` beside a hand-written `HostDispatch` at `host_key("eventSubscriptions")`. The operations are data: `sources()`, `subscribe(SubscriptionCall)` with origin `tool`, `unsubscribe(UnsubscribeCall)` and `list(ListCall)`, each naming the Session it manages in the call. `SubscriptionCall` places A.3's `target.sessionId` and `target.branchId` at the top level. Every caller is trusted local code, so a Session id is a value and not an authorization (ADR 006 rule 11); the face adds no scope of its own. A row of another language reaches the same operations by name, and the Rust caller calls them in process.
-- **Identity.** `declare` and `publish` take the caller's `ctx`: `EventHub::declare(&self, ctx: &Ctx, request)`. The dispatch reads `rutis_bridge::session::caller_row()` inside `invoke` and uses that row's context, as `ForeignGuideEntries` does (`crates/dim-agent-capabilities/src/prompt_guide.rs:266-298`); a call with no row is `no_caller_row`. The declaration is registered as an effect of the caller's context, so it ends with that row.
-- **An optional read.** A Rust producer keeps `Key<EventHub>` and reads it per call with `ctx.get_at(&key)`, which answers `None` while EventHub is not installed, Pending or reloading, so the dependency gates nothing ([rutis usage A.3](../rutis-usage.md#a3-settled-questions)). A `definePlugin` row injects the name instead (2.1). The same pattern reads `sessionFiles` (`Key<SessionFiles>`, `crates/dim-agent-capabilities/src/host.rs:1002-1038`) and `sessions` (`Key<dyn HostDispatch>` at `host_key("sessions")`, `crates/dim-agent-scheduler/src/methods.rs:44,56`).
-- **The declaration notice.** A Rust or Cordis producer listens before it reads: `ctx.listen::<dim_event_hub::Ready>()`, the public `Event` whose name is `eventhub/ready`, then `ctx.get_at(&key)`; on the notice it reads the key again and declares (2.1). A `definePlugin` row needs no notice: it injects the name and declares at `apply` (2.1). The listener holds a type, not a running EventHub, so a producer that applied before EventHub still hears the first `apply` that provides it. The notice comes from a dependent row of the process part, not from inside its `apply`: a part's services are readable to other rows only while the part is active, and a part becomes active when its `apply` returns. Declaring on every notice adds no effect, because a repeated declaration replaces in place (A.1).
-- **Delivery.** `timelineContext.input` is one `invoke("call", json!([{sessionId, lineId, service: "timelineContext", method: "input", args}]))` over `Key<dyn HostDispatch>`; the reply is `InputWrite {event, written}` at commit, followed by `timelineContext.waitPublished(event.sequence)`, and a wait that fails after the commit is `publication_unknown`. The error codes are [session access A.6](../contracts/session-access.md#a6-errors).
-- **Storage.** Subscription updates use `scope.withLock` on a caller-managed pluginFiles scope. An admitted publish retains that scope until settlement, including across a row restart.
-- **The Session part** injects `guideEntries`, `toolRegistry`, `sessionScope` and `eventSubscriptions`, and registers the entry and the `events` tool from `apply` as Scheduler's part does (`crates/dim-agent-scheduler/src/session.rs:147-201`).
+- **The face.** `EventHub` is one owner type marked `#[rutis::service]`, so its `declare`, `publish`, `sources`, `subscribe`, `unsubscribe` and `list` methods are the face, and `names::name_of::<EventHub>()` is `eventHub`, registered shared and provided with `provide_as`. `declare` and `publish` take the calling row as a `&Ctx` parameter, which the macro fills from the calling row and the request does not carry; a row of another language reaches the same operations by name, and a Rust caller calls them in process. A subscription's `origin` is request data (ADR 006 rule 11: a Session id is a value, not an authorization).
+- **The Session part** injects `guideEntries`, `toolRegistry`, `sessionScope` and `eventHub`, and registers the entry and the `events` tool from `apply` as Scheduler's part does (`crates/dim-agent-scheduler/src/session.rs:147-201`).
 - **TypeScript.** `npm/plugin.d.ts` declares the service beside `sessions`: `EventHub` with `declare` and `publish`, the request and reply types of A.1 and A.2, and `EventHubErrorThrown` with every code of Appendix C. A `definePlugin` row injects `eventHub` and reads it with `ctx.use<EventHub>('eventHub')`; it declares at `apply`. A raw Cordis row reads it with `ctx.get('eventHub')` instead ([rutis usage §3.5](../rutis-usage.md#35-how-each-runtime-resolves-a-name)).

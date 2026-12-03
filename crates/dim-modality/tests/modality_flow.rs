@@ -31,6 +31,42 @@ use tokio::net::{TcpStream, UnixStream};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 use tokio_util::sync::CancellationToken;
 
+/// Holds one FileStorage file's key until the returned task is aborted: a
+/// write pulls its source only after taking the key, and never yields a chunk.
+fn hold_file(
+    storage: &Arc<FileStorage>,
+    path: String,
+) -> (
+    tokio::task::JoinHandle<()>,
+    tokio::sync::oneshot::Receiver<()>,
+) {
+    let storage = storage.clone();
+    let (entered, entered_rx) = tokio::sync::oneshot::channel();
+    let entered = Arc::new(Mutex::new(Some(entered)));
+    let task = tokio::spawn(async move {
+        let entered = entered;
+        let _ = storage
+            .write(
+                dim_agent_capabilities::file_storage::WriteRequest {
+                    path,
+                    permissions: dim_agent_capabilities::file_storage::Permissions::Preserve,
+                },
+                move || {
+                    let entered = entered.clone();
+                    Box::pin(async move {
+                        if let Some(entered) = entered.lock().unwrap().take() {
+                            let _ = entered.send(());
+                        }
+                        std::future::pending::<()>().await;
+                        Ok(None)
+                    })
+                },
+            )
+            .await;
+    });
+    (task, entered_rx)
+}
+
 enum Transport {
     Unix(BufReader<UnixStream>),
     Ws(Box<WebSocketStream<MaybeTlsStream<TcpStream>>>),
@@ -1047,7 +1083,7 @@ async fn cancelling_target_reads_releases_only_the_callers_pending_work() {
             operation: "recognize".into(),
             model: None,
         },
-        cancel,
+        dim_agent_capabilities::host::cancelled_by(cancel),
     );
     tokio::pin!(native);
     let activity = fixture.activity();
@@ -1078,6 +1114,7 @@ async fn cancelling_target_reads_releases_only_the_callers_pending_work() {
             "resolve",
             ServiceValue::List(vec![
                 json!({"category":"ocr", "operation":"recognize"}).into(),
+                never_callback(),
             ]),
         )
         .unwrap();
@@ -1122,12 +1159,21 @@ async fn cancelling_target_reads_releases_only_the_callers_pending_work() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
+fn never_callback() -> ServiceValue {
+    ServiceValue::callback(|_| {
+        Ok(ServiceValue::cancellable_future(async {
+            std::future::pending::<()>().await;
+            Ok(ServiceValue::Undefined)
+        }))
+    })
+}
+
 async fn resolve_target(ctx: &Ctx, request: Value) -> Value {
     let targets = ctx.get::<ModalityTargets>().unwrap();
     let native = targets
         .resolve(
             serde_json::from_value(request.clone()).unwrap(),
-            CancellationToken::new(),
+            dim_agent_capabilities::host::cancelled_by(CancellationToken::new()),
         )
         .await
         .unwrap();
@@ -1135,8 +1181,11 @@ async fn resolve_target(ctx: &Ctx, request: Value) -> Value {
         .get_at::<dyn HostDispatch>(&host_key("modalityTargets"))
         .unwrap();
     let wire = rutis_bridge::session::settle(
-        face.invoke("resolve", ServiceValue::List(vec![request.into()]))
-            .unwrap(),
+        face.invoke(
+            "resolve",
+            ServiceValue::List(vec![request.into(), never_callback()]),
+        )
+        .unwrap(),
     )
     .await
     .unwrap()
@@ -1261,7 +1310,7 @@ async fn target_reads_follow_defaults_and_provider_changes_without_media_executi
     let after_removal = targets
         .resolve(
             serde_json::from_value(understand.clone()).unwrap(),
-            CancellationToken::new(),
+            dim_agent_capabilities::host::cancelled_by(CancellationToken::new()),
         )
         .await
         .unwrap();
@@ -1291,7 +1340,10 @@ async fn target_reads_follow_defaults_and_provider_changes_without_media_executi
     cancel.cancel();
     assert_eq!(
         targets
-            .resolve(serde_json::from_value(understand.clone()).unwrap(), cancel)
+            .resolve(
+                serde_json::from_value(understand.clone()).unwrap(),
+                dim_agent_capabilities::host::cancelled_by(cancel),
+            )
             .await
             .unwrap_err()
             .code,
@@ -1304,7 +1356,10 @@ async fn target_reads_follow_defaults_and_provider_changes_without_media_executi
     };
     assert_eq!(
         targets
-            .resolve(unknown, CancellationToken::new())
+            .resolve(
+                unknown,
+                dim_agent_capabilities::host::cancelled_by(CancellationToken::new()),
+            )
             .await
             .unwrap_err()
             .code,
@@ -1333,7 +1388,10 @@ async fn target_reads_follow_defaults_and_provider_changes_without_media_executi
     };
     assert_eq!(
         targets
-            .resolve(stopped, CancellationToken::new())
+            .resolve(
+                stopped,
+                dim_agent_capabilities::host::cancelled_by(CancellationToken::new()),
+            )
             .await
             .unwrap_err()
             .code,
@@ -3454,15 +3512,14 @@ async fn progress_is_streamed_to_wait_and_written_at_most_once_per_second() {
     )
     .await;
     let storage = server.service::<FileStorage>().unwrap();
-    let cancel = CancellationToken::new();
-    let root = storage
-        .register_root(home.canonicalize().unwrap(), &cancel)
-        .await
-        .unwrap();
-    let path = storage
-        .path(root, format!("modality/tasks/{task_id}/task.json"))
-        .unwrap();
-    let lease = storage.lock(&path, &cancel).await.unwrap();
+    let path = home
+        .canonicalize()
+        .unwrap()
+        .join(format!("modality/tasks/{task_id}/task.json"))
+        .to_string_lossy()
+        .into_owned();
+    let (hold, entered) = hold_file(&storage, path);
+    entered.await.unwrap();
     let id = client
         .send(
             "modality.task.wait",
@@ -3498,7 +3555,7 @@ async fn progress_is_streamed_to_wait_and_written_at_most_once_per_second() {
         reply["result"]["task"]["progress"].is_null(),
         "live progress does not wait for the record lock: {reply}"
     );
-    drop(lease);
+    hold.abort();
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     let record = loop {
         let record = task_status(&mut client, &task_id).await;
@@ -4576,18 +4633,23 @@ async fn retention_keeps_the_newest_two_hundred_terminal_tasks() {
         .await
         .unwrap();
     let storage = root.get::<FileStorage>().unwrap();
-    let mut leases = Vec::new();
+    let mut holds = Vec::new();
     for index in [0, 100, 199] {
-        let path = storage
-            .path(0, format!("modality/tasks/{}/task.json", ids[index]))
-            .unwrap();
-        leases.push(storage.lock(&path, &cancel).await.unwrap());
+        let path = home
+            .canonicalize()
+            .unwrap()
+            .join(format!("modality/tasks/{}/task.json", ids[index]))
+            .to_string_lossy()
+            .into_owned();
+        let (hold, entered) = hold_file(&storage, path);
+        entered.await.unwrap();
+        holds.push(hold);
     }
     let started = std::time::Instant::now();
     let release = tokio::spawn(async move {
-        for lease in leases {
+        for hold in holds {
             tokio::time::sleep(Duration::from_secs(6)).await;
-            drop(lease);
+            hold.abort();
         }
     });
     let fixture = Arc::new(FixtureAdapter::default());

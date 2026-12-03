@@ -1,6 +1,6 @@
-//! The wire shapes of the `eventHub` service and the `eventhub` namespace,
-//! and the field bounds Appendix A.1–A.3 states.
-use crate::{error::EventHubError, text::one_line};
+//! The wire shapes of the `eventHub` service and the field bounds Appendix
+//! A.1–A.3 states.
+use crate::{catalog::SourceReport, error::EventHubError, store::Subscription, text::one_line};
 use dim_agent_types::InputMode;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -64,10 +64,12 @@ pub struct ToTarget {
     pub mode: Option<InputMode>,
 }
 
-/// `eventhub.subscribe` (design A.3).
+/// `eventHub.subscribe` (design A.3): the origin is the request's, so the
+/// entry point does not fix it in its binding.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SubscribeRequest {
+    pub origin: Origin,
     pub types: Vec<String>,
     #[serde(default, rename = "match")]
     pub matches: Option<BTreeMap<String, String>>,
@@ -88,7 +90,7 @@ pub struct SubscribeTarget {
     pub branch_id: Option<String>,
 }
 
-/// `eventhub.subscriptions` (design A.3).
+/// `eventHub.list` (design A.3).
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ListRequest {
@@ -96,10 +98,32 @@ pub struct ListRequest {
     pub session_id: Option<String>,
 }
 
-/// `eventhub.unsubscribe` (design A.3).
+/// `eventHub.unsubscribe` (design A.3).
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UnsubscribeRequest {
+    pub session_id: String,
+    pub subscription_id: String,
+}
+
+/// `eventHub.sources` (design A.3).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourcesReply {
+    pub sources: Vec<SourceReport>,
+}
+
+/// `eventHub.list` (design A.3).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionsReply {
+    pub subscriptions: Vec<Subscription>,
+}
+
+/// `eventHub.subscribe` (design A.3).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscribeReply {
     pub subscription_id: String,
 }
 

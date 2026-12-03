@@ -232,10 +232,15 @@ impl rutis::host::DynPlugin for CaptureStop {
         Box::pin(async move {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let observed = self.observed.clone();
-            dispatcher.subscribe(ctx, self.name(), &["stop/interrupt"], move |_| {
-                observed.lock().unwrap().push(Instant::now());
-                Box::pin(async { Ok(()) })
-            })?;
+            dispatcher.listen(
+                ctx,
+                self.name().to_owned(),
+                vec!["stop/interrupt".to_owned()],
+                Arc::new(move |_| {
+                    observed.lock().unwrap().push(Instant::now());
+                    Box::pin(async { Ok(()) })
+                }),
+            )?;
             Ok(rutis::host::Effect::Done)
         })
     }

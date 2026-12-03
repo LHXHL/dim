@@ -208,28 +208,27 @@ async fn the_environment_value_wins_over_the_configured_identity() {
         );
 
         let settings = server
-            .service::<dim_app_server::settings::SettingsService>()
+            .service::<dim_app_server::settings::Settings>()
             .expect("the Server serves settings");
         let cancel = CancellationToken::new();
-        let current = settings
-            .read_declared(
-                "provider",
-                dim_app_server::settings::SettingsScope::User,
-                &cancel,
-            )
-            .await
-            .unwrap();
-        settings
-            .update_declared(
-                "provider",
-                dim_app_server::settings::SettingsScope::User,
-                &current.revision,
-                json!({}),
-                dim_app_server::settings::Writer::Client,
-                &cancel,
-            )
-            .await
-            .unwrap();
+        let current = dim_app_server::settings::read_user(
+            &settings,
+            "provider",
+            dim_app_server::settings::SettingsScope::User,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        dim_app_server::settings::replace_user(
+            &settings,
+            "provider",
+            dim_app_server::settings::SettingsScope::User,
+            &current.revision,
+            json!({}),
+            &cancel,
+        )
+        .await
+        .unwrap();
         let user_agent = sent_user_agent(&server, &seen, &base).await;
         assert!(
             user_agent.starts_with("private-client/7"),

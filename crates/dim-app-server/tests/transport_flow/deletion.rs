@@ -548,9 +548,8 @@ async fn require_inactive_deletes_a_session_whose_line_failed() {
         .unwrap()
         .as_ref()
         .unwrap()
-        .fail(dim_agent_runtime::AgentError::fault(
-            "deletion test",
-            "line failed",
+        .fail(dim_agent_runtime::SessionFault::from(
+            dim_agent_runtime::AgentError::fault("deletion test", "line failed"),
         ));
     let loaded = agent.get_session(&sid).unwrap();
     eventually("failed line", || {

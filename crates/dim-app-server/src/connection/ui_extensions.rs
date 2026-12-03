@@ -9,14 +9,15 @@ impl Connection {
     /// now serves. A row reload also wakes the read, so a replaced owner is
     /// read from the new generation.
     pub(crate) fn follow_ui_extensions(self: &Arc<Self>, ctx: &Ctx) -> rutis::Result<()> {
-        let (changed, mut availability) = watch::channel(());
-        let availability_wake = changed.clone();
+        let (wake, mut availability) = watch::channel(());
+        let mut changes = wake.subscribe();
+        let availability_wake = wake.clone();
         let listener = ctx.on::<FiberStatusChanged>(move |_event, _call| {
             availability_wake.send_replace(());
             async { Ok(None) }
         })?;
-        let changes_wake = changed.clone();
-        let changes = ctx.on::<ExtensionsChanged>(move |_event, _call| {
+        let changes_wake = wake.clone();
+        let revision_listener = ctx.on::<ExtensionsChanged>(move |_event, _call| {
             changes_wake.send_replace(());
             async { Ok(None) }
         })?;
@@ -31,7 +32,7 @@ impl Connection {
                 tokio::select! {
                     _ = connection.closed.cancelled() => break,
                     result = availability.changed() => if result.is_err() { break; },
-                    result = changed.changed() => if result.is_err() { break; },
+                    result = changes.changed() => if result.is_err() { break; },
                 }
                 let revision = ctx
                     .get::<UiExtensions>()
@@ -50,7 +51,7 @@ impl Connection {
                 }
             }
             let _ = listener.dispose().await;
-            let _ = changes.dispose().await;
+            let _ = revision_listener.dispose().await;
         });
         Ok(())
     }

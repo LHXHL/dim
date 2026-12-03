@@ -7,7 +7,7 @@ use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::toolchain::ToolchainSourceHost;
 use dim_agent_capabilities::{
     adapters::DefaultPrepareModelPlugin,
-    execution_settings::{ExecutionSettings, ExecutionSettingsHost},
+    execution_settings::{ExecutionSettingsRead, Switches, fixed},
     file_storage::FileStoragePlugin,
     history::HistoryRenderer,
     host::*,
@@ -270,7 +270,7 @@ impl DynPlugin for Probe {
             let identity = ctx.require_at(&self.identity)?;
             let tree = ctx.require_at(&self.tree)?;
             self.seen.timelines.lock().unwrap().push((
-                identity.branch_id().clone(),
+                identity.identity().branch_id.clone(),
                 timeline.clone(),
                 ctx.clone(),
             ));
@@ -310,7 +310,7 @@ async fn platform(extra: &[(&str, &str)]) -> HostFacts {
     env.retain(|(key, _)| key != "SHELL");
     env.push(("SHELL".into(), "/bin/bash".into()));
     let mut facts = HostFacts::from_process(resolve_shell(Ok(None), &env).await).unwrap();
-    facts.execution = Some(ExecutionSettingsHost::fixed(ExecutionSettings::default()));
+    facts.execution = Some(fixed(Switches::default()));
     facts.env.extend(
         extra
             .iter()
@@ -409,9 +409,10 @@ impl Harness {
             Ok(Box::new(Probe::new(names, hook, probes.clone())?))
         }));
         let agent = MinimalHost::start_with(&builder, |root, _| {
-            root.provide_as::<ExecutionSettingsHost>(Arc::new(ExecutionSettingsHost::fixed(
-                ExecutionSettings::default(),
-            )))?;
+            root.provide_at::<dyn ExecutionSettingsRead>(
+                Key::of(),
+                Arc::clone(&fixed(Switches::default())),
+            )?;
             root.provide_as::<ToolchainSourceHost>(Arc::new(ToolchainSourceHost::fixed(vec![])))?;
             Ok(())
         })
@@ -1721,7 +1722,10 @@ async fn stop_and_completion_settle_once_in_dispatch_order() {
     let events = until(&session, "start", |events| count(events, "turn/end") == 1).await;
     let task = task_of(&results(&events)[0]);
     let pid = pid_in(&pid_file).await;
-    let background = session.service::<BackgroundExec>("main").unwrap();
+    let background = session
+        .line("main")
+        .and_then(|owner| owner.service::<BackgroundExec>())
+        .unwrap();
     let (first, second) =
         tokio::join!(background.stop(task.clone()), background.stop(task.clone()));
     let (first, second) = (first.unwrap(), second.unwrap());
@@ -1972,7 +1976,8 @@ async fn idle_unload_waits_for_tasks_and_a_restart_wakes_for_every_unreported_en
         .unwrap();
     assert_eq!(
         session
-            .service::<BackgroundExec>("main")
+            .line("main")
+            .and_then(|owner| owner.service::<BackgroundExec>())
             .unwrap()
             .output(task.to_owned())
             .await
@@ -2036,7 +2041,8 @@ async fn idle_unload_waits_for_tasks_and_a_restart_wakes_for_every_unreported_en
     for task in ["exec-orphan", "exec-lost"] {
         assert!(matches!(
             restored
-                .service::<BackgroundExec>("main")
+                .line("main")
+                .and_then(|owner| owner.service::<BackgroundExec>())
                 .unwrap()
                 .output(task.to_owned())
                 .await,
@@ -2059,7 +2065,8 @@ async fn idle_unload_waits_for_tasks_and_a_restart_wakes_for_every_unreported_en
     // recovery terminal has no `outputTruncated` flag, so truncation comes
     // from the file's size there: this file is small.
     let page = restored
-        .service::<BackgroundExec>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<BackgroundExec>())
         .unwrap()
         .output_page("exec-orphan".into(), 0, 64)
         .await
@@ -2073,7 +2080,8 @@ async fn idle_unload_waits_for_tasks_and_a_restart_wakes_for_every_unreported_en
     // carries no `nextCursor` rather than indexing past the read.
     std::fs::write(&orphan_path, [0xe2, 0x82]).unwrap();
     let partial = restored
-        .service::<BackgroundExec>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<BackgroundExec>())
         .unwrap()
         .output_page("exec-orphan".into(), 0, 64)
         .await
@@ -2084,7 +2092,8 @@ async fn idle_unload_waits_for_tasks_and_a_restart_wakes_for_every_unreported_en
     // A task whose registered file is gone answers the read's own error.
     assert!(matches!(
         restored
-            .service::<BackgroundExec>("main")
+            .line("main")
+            .and_then(|owner| owner.service::<BackgroundExec>())
             .unwrap()
             .output_page("exec-lost".into(), 0, 64)
             .await,
@@ -2100,7 +2109,8 @@ async fn idle_unload_waits_for_tasks_and_a_restart_wakes_for_every_unreported_en
     expected.sort();
     assert_eq!(woken, expected);
     let settled = restored
-        .service::<BackgroundExec>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<BackgroundExec>())
         .unwrap()
         .stop("exec-orphan".into())
         .await
@@ -2145,7 +2155,10 @@ async fn output_page_advances_by_served_bytes_past_a_partial_character() {
         })
         .unwrap();
     session.idle("main").await.unwrap();
-    let background = session.service::<BackgroundExec>("main").unwrap();
+    let background = session
+        .line("main")
+        .and_then(|owner| owner.service::<BackgroundExec>())
+        .unwrap();
     std::fs::write(harness.cwd.join("go"), b"go").unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -2239,7 +2252,10 @@ async fn running_tasks_hold_the_session_until_the_last_one_ends() {
     let stopped = task_of(&results(&events)[0]);
     session.idle("main").await.unwrap();
     assert!(!session.unload_if_idle().await.unwrap());
-    let background = session.service::<BackgroundExec>("main").unwrap();
+    let background = session
+        .line("main")
+        .and_then(|owner| owner.service::<BackgroundExec>())
+        .unwrap();
     assert_eq!(
         background.stop(stopped.clone()).await.unwrap().status,
         ExecStatus::Cancelled
@@ -2402,7 +2418,8 @@ async fn a_new_generation_can_start_its_first_background_task_after_an_old_close
     let task = task_of(&results(&events)[0]);
     assert_eq!(
         restored
-            .service::<BackgroundExec>("main")
+            .line("main")
+            .and_then(|owner| owner.service::<BackgroundExec>())
             .unwrap()
             .stop(task.clone())
             .await
@@ -2424,7 +2441,8 @@ async fn a_before_hook_owns_the_task_identity() {
     let task = task_of(&results(&events)[0]);
     assert!(task.ends_with("-hooked"), "{task}");
     let stopped = session
-        .service::<BackgroundExec>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<BackgroundExec>())
         .unwrap()
         .stop(task.clone())
         .await
@@ -2607,7 +2625,8 @@ async fn wait_ends_on_a_steer_or_a_stop_and_refuses_a_second_wait() {
     let harness = Harness::new(platform(&[]).await, Hook::None).await;
     let session = harness.session().await;
     let mut waiter = session
-        .service::<wait::Wait>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<wait::Wait>())
         .unwrap()
         .subscription();
     harness
@@ -2629,7 +2648,8 @@ async fn wait_ends_on_a_steer_or_a_stop_and_refuses_a_second_wait() {
     session.idle("main").await.unwrap();
 
     let mut waiter = session
-        .service::<wait::Wait>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<wait::Wait>())
         .unwrap()
         .subscription();
     harness
@@ -2829,7 +2849,10 @@ async fn wait_reports_a_task_whose_notice_the_model_already_read() {
 async fn wait_reload_settles_the_tool_call_without_a_user_stop() {
     let harness = Harness::new(platform(&[]).await, Hook::None).await;
     let session = harness.session().await;
-    let old = session.service::<wait::Wait>("main").unwrap();
+    let old = session
+        .line("main")
+        .and_then(|owner| owner.service::<wait::Wait>())
+        .unwrap();
     let mut waiter = old.subscription();
     harness
         .run(&session, &[("wait", json!({"timeoutMs": 60000}))])
@@ -2908,7 +2931,10 @@ async fn wait_service_reload_ends_native_and_face_calls_and_refuses_old_handles(
     let harness = Harness::new(platform(&[]).await, Hook::None).await;
     let session = harness.session().await;
     let ctx = harness.seen.ctx("main");
-    let old = session.service::<wait::Wait>("main").unwrap();
+    let old = session
+        .line("main")
+        .and_then(|owner| owner.service::<wait::Wait>())
+        .unwrap();
     let mut call = Box::pin(old.wait(None, 60000, Arc::new(|| Box::pin(std::future::pending()))));
     assert!(futures_util::poll!(call.as_mut()).is_pending());
     let id = session
@@ -2932,7 +2958,10 @@ async fn wait_service_reload_ends_native_and_face_calls_and_refuses_old_handles(
         Err(wait::WaitCallError::Reloading)
     );
 
-    let current = session.service::<wait::Wait>("main").unwrap();
+    let current = session
+        .line("main")
+        .and_then(|owner| owner.service::<wait::Wait>())
+        .unwrap();
     let mut dropped =
         Box::pin(current.wait(None, 60000, Arc::new(|| Box::pin(std::future::pending()))));
     assert!(futures_util::poll!(dropped.as_mut()).is_pending());
@@ -2991,7 +3020,10 @@ async fn wait_service_reload_ends_native_and_face_calls_and_refuses_old_handles(
         .invoke("wait", BridgeValue::List(arguments()))
         .expect_err("retired face cannot resolve its service generation");
     assert_eq!(error.code(), Some("unavailable"));
-    let current = session.service::<wait::Wait>("main").unwrap();
+    let current = session
+        .line("main")
+        .and_then(|owner| owner.service::<wait::Wait>())
+        .unwrap();
     assert!(matches!(
         current
             .wait(None, 0, Arc::new(|| Box::pin(std::future::pending())))
@@ -3071,7 +3103,10 @@ async fn background_exec_face_answers_as_the_typed_service() {
     let task = task_of(&results(&events)[0]);
     session.idle("main").await.unwrap();
 
-    let background = session.service::<BackgroundExec>("main").unwrap();
+    let background = session
+        .line("main")
+        .and_then(|owner| owner.service::<BackgroundExec>())
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if matches!(
@@ -3240,7 +3275,10 @@ async fn background_exec_face_answers_as_the_typed_service() {
         .await
         .unwrap();
     restored.idle("main").await.unwrap();
-    let background = restored.service::<BackgroundExec>("main").unwrap();
+    let background = restored
+        .line("main")
+        .and_then(|owner| owner.service::<BackgroundExec>())
+        .unwrap();
     let ctx = harness.seen.ctx("main");
     let instance = group_instance(&restored.branch_diagnostics("main").unwrap(), "BranchScope");
     let terminal = serde_json::to_value(&typed).unwrap();

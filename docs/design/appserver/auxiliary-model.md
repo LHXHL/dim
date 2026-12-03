@@ -1,14 +1,16 @@
 # AuxiliaryModel
 
-Status: implemented (S4 native operation and named binding). Roadmap item S4 ([#53](https://github.com/arcships/dim/issues/53)).
+Status: superseded by `providerService.invoke` ([providerService face](../contracts/process-owner-operations.md), #2019). This page records the S4 design; the `auxiliaryModel` name, `AuxiliaryModel` type and `CompleteAuxiliary` trait are retired. Roadmap item S4 ([#53](https://github.com/arcships/dim/issues/53)).
 Overview: [Appendix B.2 Provider row](../overview.md#b2-app-server-process-plugins). Scope:
 [ADR 002](../../adr/002-plugin-scope.md) (process, provided by Provider and, in the
 model-config profile, by ConfiguredModels).
 
 ## 1. Summary
 
-The `auxiliaryModel` service has one async method `complete(model, request)`. It makes a
-single non-streaming model call outside any Session: the owner of model selection resolves
+The retired `auxiliaryModel` service had one async method `complete(model, request)`.
+Its operation is now `providerService.invoke({request, mode})` with `mode: "once"`: it
+makes a single paid model call outside any Session, with one request and no retry or
+model replacement. It still makes a single non-streaming model call: the owner of model selection resolves
 the connection for the given model, calls the existing `ModelHost`, and returns the text.
 It writes no Timeline, and credentials never leave that owner.
 
@@ -97,42 +99,27 @@ profile).
 
 ### 4.2 Rust binding
 
-In `dim-agent-capabilities::host`, next to `ModelSelectionHost`:
-
-```rust
-pub struct AuxiliaryRequest { pub system: Option<String>, pub messages: Vec<Message>,
-                              pub max_output_tokens: Option<u32> }
-pub struct AuxiliaryReply { pub text: String, pub stop_reason: ModelStopReason,
-                            pub usage: Option<Usage> }
-pub enum AuxiliaryErrorCode { InvalidRequest, ModelUnavailable, Failed, Cancelled }
-pub struct AuxiliaryError { pub code: AuxiliaryErrorCode, pub message: String }
-pub trait CompleteAuxiliary: Send + Sync + 'static {
-    fn complete(&self, model: ModelId, request: AuxiliaryRequest, cancel: CancellationToken)
-        -> Pin<Box<dyn Future<Output = Result<AuxiliaryReply, AuxiliaryError>> + Send + '_>>;
-}
-pub struct AuxiliaryModel(pub Arc<dyn CompleteAuxiliary>);
-```
-
-`auxiliary_model::provide` publishes one `AuxiliaryModel` at the Rust type key and
-`host_key("auxiliaryModel")`. Each owner's `apply` calls it with its own `CompleteAuxiliary`
-implementation; its `Deps` gain `Arc<ModelHost>`.
+The face is `dim_agent_capabilities::provider_service::ProviderService`. Its `invoke`
+operation takes `InvokeRequest { request: ModelRequest, mode: InvokeMode }` and the
+caller's `CancelledFn`, and answers `InvokeReply { text, stop_reason, usage }` or
+`ModelPortError`. The owner fills the adopted configuration and capability snapshot when
+the request carries none, clamps the output allowance, and keeps the credential inside
+its own connection resolution. `Mode::Once` forbids retries; a rejected credential is
+still recovered once with the same request. SessionTitle and ImageUnderstanding call
+this operation directly.
 
 ### 4.3 Named binding
 
-The [target process binding](../contracts/process-owner-operations.md) moves callers of `auxiliaryModel.complete` to `providerService.complete` with the same request and stream. Retire the former catalog entry with its consumers. The binding below is the pre-migration name.
+The face is provided under `providerService` by Provider in the product profile and by
+ConfiguredModels in the model-config profile. An ordinary C4 row injects
+`providerService` and calls `invoke`; a Rust caller reads the same operation through the
+`ProviderService` binding without serialization. The SDK declares it as `ProviderService`
+in [`dimcode/plugin`](../../../npm/plugin.d.ts). The former `auxiliaryModel` name and
+`AuxiliaryModel` binding do not exist.
 
-The same owner-provided operation implements `HostDispatch` at
-`host_key("auxiliaryModel")` through that shared `provide`; the process catalog registers
-that shared name. An ordinary C4 row injects `auxiliaryModel` and calls
-`complete({model, request})`; Rust SessionTitle names the same `auxiliaryModel` service
-through its `AuxiliaryModel` binding and calls the owner directly without serialization.
-The SDK declares it as `AuxiliaryModel` in
-[`dimcode/plugin`](../../../npm/plugin.d.ts). This is the existing operation's binding,
-not another plugin or a second model runner.
-
-The call takes one data object with `model` and `request`. Decode the native request once
+The call takes one data object with `request` and `mode`. Decode the native request once
 at this boundary; unknown fields, invalid message data and invalid argument shapes reject
-with `invalid_request`. Optional `system` and `maxOutputTokens` may be absent or null.
+with `invalid_request`.
 The reply uses the native `AuxiliaryReply` serialization, with camelCase fields and snake_case
 stop reasons; absent usage is omitted. Errors reject with an Error carrying the existing
 `code` and `message`, without a new reply envelope. Provider's calls use its admission,

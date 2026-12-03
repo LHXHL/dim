@@ -4,7 +4,7 @@
 use dim_agent_capabilities::defaults;
 use dim_agent_runtime::testing::MinimalHost;
 use dim_agent_runtime::{
-    AgentBuilder, AgentConfig, CreateSessionOptions, SessionConfig, SessionLifecycle, SessionPhase,
+    AgentBuilder, AgentConfig, CreateSessionOptions, SessionConfig, SessionPhase, SessionScope,
 };
 use rutis::Ctx;
 use rutis::Plugin;
@@ -23,7 +23,7 @@ struct Probe {
     mounted: Arc<AtomicUsize>,
     closed: Arc<AtomicUsize>,
     published_at_apply: Arc<AtomicUsize>,
-    lifecycle: Key<SessionLifecycle>,
+    scope: Key<SessionScope>,
 }
 impl Plugin for Probe {
     type Deps = ();
@@ -33,8 +33,8 @@ impl Plugin for Probe {
     async fn apply(&self, ctx: &Ctx, (): Self::Deps) -> rutis::Result {
         self.mounted.fetch_add(1, Ordering::SeqCst);
         if ctx
-            .get_at(&self.lifecycle)
-            .is_some_and(|lifecycle| lifecycle.phase() == SessionPhase::Active)
+            .get_at(&self.scope)
+            .is_some_and(|scope| scope.phase() == SessionPhase::Active)
         {
             self.published_at_apply.fetch_add(1, Ordering::SeqCst);
         }
@@ -69,7 +69,7 @@ async fn a_requested_extension_mounts_before_publication_and_leaves_with_its_ses
                     mounted: mounted.clone(),
                     closed: closed.clone(),
                     published_at_apply: published_at_apply.clone(),
-                    lifecycle: names.key()?,
+                    scope: names.key()?,
                 }) as Box<dyn DynPlugin>)
             }
         });

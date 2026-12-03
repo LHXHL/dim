@@ -4,40 +4,39 @@
 //! The process owner keeps the catalog of declared sources in memory, holds
 //! the subscriptions in `eventhub/subscriptions.json`, and delivers each
 //! published event to its target branches through Agents' `sessions.input`.
-//! The Session part registers the guide entry that explains the markers and
-//! the `events` tool.
-mod bridge;
+//! One `eventHub` data face serves the owner's operations; the Session part
+//! registers the guide entry that explains the markers and the `events` tool.
 mod catalog;
 mod error;
+mod face;
 mod hub;
-mod management;
 mod model;
 mod publish;
 mod session;
 mod state;
 mod store;
 mod subscribe;
-mod subscriptions;
 mod text;
 
 use dim_agent_runtime::{AgentBuilder, Names, PartRegistry, PartScope};
-use dim_app_server::{ProcessActivity, methods::ManagementMethods};
+use dim_app_server::ProcessActivity;
+pub use face::EventHub;
 use hub::Shared;
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis_bridge::session::{HostDispatch, host_key};
 use std::sync::Arc;
 
-pub use bridge::EventHub;
 pub use catalog::{SourceReport, TypeReport};
 pub use error::EventHubError;
 pub use model::{
-    DeclareRequest, ListRequest, PublishRequest, SubscribeRequest, SubscribeTarget, ToTarget,
-    TypeDeclaration, UnsubscribeRequest,
+    DeclareRequest, ListRequest, Origin, PublishRequest, SourcesReply, SubscribeReply,
+    SubscribeRequest, SubscribeTarget, SubscriptionsReply, ToTarget, TypeDeclaration,
+    UnsubscribeRequest,
 };
+pub use publish::{Delivery, Receipt};
 pub use state::InstanceState;
 pub use store::{GuideRecord, LastFailure, SUBSCRIPTIONS_FILE, Subscription};
-pub use subscriptions::{EventSubscriptions, ListCall, SubscriptionCall, UnsubscribeCall};
 pub use text::{ENTRY, EventHubTexts};
 
 /// The process bus event that says the `eventHub` service is provided and
@@ -82,9 +81,9 @@ impl DynPlugin for ReadyAnnouncer {
 
 /// Installs EventHub as an optional feature: the process owner and the guide
 /// entry. Neither is required, so a host without the App Server services it
-/// needs (pluginFiles, managementMethods, sessions and partRegistry), or with
-/// an unreadable subscription file, still starts and opens Sessions; only the
-/// `eventHub` name, `eventhub.*` and the entry are unavailable.
+/// needs (pluginFiles, sessions and partRegistry), or with an unreadable
+/// subscription file, still starts and opens Sessions; only the `eventHub`
+/// name and the entry are unavailable.
 pub fn install(builder: &mut AgentBuilder) {
     install_with(builder, EventHubTexts::default());
 }
@@ -94,11 +93,8 @@ pub fn install(builder: &mut AgentBuilder) {
 /// code keeps no second copy (design A.4, A.6, model-prompts §8.1).
 pub fn install_with(builder: &mut AgentBuilder, texts: EventHubTexts) {
     dim_agent_runtime::names::register::<EventHub>(builder.catalog_mut(), None);
-    builder
-        .catalog_mut()
-        .register_shared(dim_agent_runtime::names::name_of::<EventSubscriptions>());
     // Producers of every language read the service (design Appendix F): the
-    // shared name lets a row of another runtime be leased the dispatcher this
+    // shared name lets a row of another runtime be leased the service this
     // part provides at `host_key("eventHub")`.
     builder
         .catalog_mut()
@@ -118,7 +114,6 @@ pub fn install_with(builder: &mut AgentBuilder, texts: EventHubTexts) {
 
 pub struct EventHubPlugin {
     files: Key<dim_app_server::plugin_files::PluginFiles>,
-    methods: Key<ManagementMethods>,
     sessions: Key<dyn HostDispatch>,
     parts: Key<PartRegistry>,
     hub: Key<EventHub>,
@@ -139,7 +134,6 @@ impl EventHubPlugin {
     ) -> rutis::Result<Self> {
         Ok(Self {
             files: names.key()?,
-            methods: names.key()?,
             sessions: host_key("sessions"),
             parts: names.key()?,
             hub: names.key()?,
@@ -157,7 +151,6 @@ impl DynPlugin for EventHubPlugin {
     fn injects(&self) -> Vec<TypeKey> {
         vec![
             self.files.erase(),
-            self.methods.erase(),
             self.sessions.erase(),
             self.parts.erase(),
             self.activity.erase(),
@@ -165,7 +158,7 @@ impl DynPlugin for EventHubPlugin {
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
-            let files = ctx.require_at(&self.files)?.scope(Some(ctx.clone()));
+            let files = ctx.require_at(&self.files)?;
             let sessions = ctx.require_at(&self.sessions)?;
             let store = Arc::new(store::Store::new(files, self.state.clone()));
             // The file is read once, into the install's view; a corrupt one
@@ -183,23 +176,7 @@ impl DynPlugin for EventHubPlugin {
                 store,
                 stop: ctx.cancellation_token(),
             });
-            ctx.provide_as::<EventHub>(Arc::new(EventHub {
-                shared: shared.clone(),
-            }))?;
-            let subscriptions = Arc::new(EventSubscriptions::new(shared.clone()));
-            ctx.provide_as::<EventSubscriptions>(subscriptions.clone())?;
-            ctx.provide_at::<dyn HostDispatch>(
-                host_key("eventSubscriptions"),
-                Arc::new(bridge::ForeignEventSubscriptions {
-                    service: subscriptions,
-                }),
-            )?;
-            ctx.provide_at::<dyn HostDispatch>(
-                host_key("eventHub"),
-                Arc::new(bridge::ForeignEventHub {
-                    shared: shared.clone(),
-                }),
-            )?;
+            ctx.provide_as::<EventHub>(Arc::new(EventHub::new(shared.clone())))?;
             {
                 let shared = shared.clone();
                 let reconciliation = tokio::spawn(publish::reconcile(shared));
@@ -212,12 +189,6 @@ impl DynPlugin for EventHubPlugin {
                     Ok(())
                 })?;
             }
-            ctx.require_at(&self.methods)?.register(
-                ctx,
-                management::NAMESPACE,
-                management::declarations(),
-                management::handler(shared.clone()),
-            )?;
             // A deleted Session's subscriptions are removed through the
             // process notice (design §3.4).
             {

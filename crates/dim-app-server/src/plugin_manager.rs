@@ -11,7 +11,7 @@ mod tools;
 use crate::hooks_settings::HooksService;
 use crate::mcp::{McpError, McpServiceBinding};
 use crate::methods::ManagementMethods;
-use crate::settings::{Settings, SettingsError, SourceDeclaration};
+use crate::settings::{Settings, SettingsError};
 use crate::ui_extensions::UiExtensions;
 use acquire::PluginsDir;
 use dim_agent_capabilities::methods::{Interruption, MethodCall, MethodDecl, Progress, RpcError};
@@ -2168,7 +2168,7 @@ impl Manager {
     pub(crate) fn sources(
         &self,
         name: &str,
-    ) -> Result<(Option<Arc<Settings>>, Vec<SourceDeclaration>), PluginError> {
+    ) -> Result<(Option<Arc<Settings>>, Vec<crate::settings::DeclaredSource>), PluginError> {
         let record = self.state.record.lock().unwrap().clone();
         if !names(&record, &self.state.defaults, self.builtins()).contains(name) {
             return Err(not_found(name));
@@ -2185,7 +2185,9 @@ impl Manager {
             .loader
             .get(&row)
             .and_then(|entry| entry.view)
-            .map(|view| settings.declared_by(&view.instance().to_string()))
+            .map(|view| {
+                crate::settings::declared_sources(&settings, Some(&view.instance().to_string()))
+            })
             .unwrap_or_default();
         Ok((Some(settings), sources))
     }

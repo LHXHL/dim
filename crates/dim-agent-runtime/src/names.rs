@@ -271,8 +271,8 @@ impl<'a> Names<'a> {
         }
         Ok(typed)
     }
-    /// The key of this branch's state cell of type `S`, which the Session
-    /// and branch facades read (`Session::get`/`on`). State cells are keyed
+    /// The key of this branch's state cell of type `S`, which a caller reads
+    /// through that line's handle (`Session::line(id)?.get`/`on`). State cells are keyed
     /// by type in their branch, not named; only a branch part provides one.
     pub fn state_cell<S: Clone + Send + Sync + 'static>(&self) -> Result<Key<StateCell<S>>, Error> {
         let instance = self.instance(BRANCH_GROUP).map_err(|_| {

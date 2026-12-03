@@ -1801,8 +1801,7 @@ async fn local_product_operations_use_real_tools_and_survive_rpc_reload() {
         let mut observed = None;
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
-                let Ok(skills) = session
-                    .service::<dim_agent_capabilities::skills::SkillsBranch>("main")
+                let Ok(skills) = session.line("main").and_then(|owner| owner.service::<dim_agent_capabilities::skills::SkillsBranch>())
                     .unwrap()
                     .list()
                 else {
@@ -2360,7 +2359,8 @@ async fn local_product_operations_use_real_tools_and_survive_rpc_reload() {
     use dim_agent_capabilities::prompt_state::PromptSnapshot;
     let adopted = || {
         session
-            .get::<PromptSnapshot>("main")
+            .line("main")
+            .map(|owner| owner.get::<PromptSnapshot>())
             .unwrap()
             .unwrap()
             .configuration
@@ -2437,7 +2437,8 @@ async fn local_product_operations_use_real_tools_and_survive_rpc_reload() {
     assert_eq!(adopted(), selected);
     assert!(
         !session
-            .get::<PromptSnapshot>("main")
+            .line("main")
+            .map(|owner| owner.get::<PromptSnapshot>())
             .unwrap()
             .unwrap()
             .system
@@ -2494,7 +2495,8 @@ async fn local_product_operations_use_real_tools_and_survive_rpc_reload() {
     assert_ok(&client.rpc("session.prompt.refresh", branch.clone()).await);
     assert!(
         session
-            .get::<PromptSnapshot>("main")
+            .line("main")
+            .map(|owner| owner.get::<PromptSnapshot>())
             .unwrap()
             .unwrap()
             .system
@@ -2517,7 +2519,8 @@ async fn local_product_operations_use_real_tools_and_survive_rpc_reload() {
     );
     assert!(
         !session
-            .get::<PromptSnapshot>("main")
+            .line("main")
+            .map(|owner| owner.get::<PromptSnapshot>())
             .unwrap()
             .unwrap()
             .entries
@@ -2570,7 +2573,8 @@ async fn local_product_operations_use_real_tools_and_survive_rpc_reload() {
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             if session
-                .get::<dim_agent_capabilities::permission::PermissionState>("main")
+                .line("main")
+                .map(|owner| owner.get::<dim_agent_capabilities::permission::PermissionState>())
                 .unwrap()
                 .unwrap()
                 .policy

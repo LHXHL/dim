@@ -4,7 +4,7 @@
 use crate::{
     methods::ManagementMethods,
     protocol::Empty,
-    settings::{BusinessDocument, SettingsError, SettingsScope, SettingsService},
+    settings::{BusinessDocument, Settings, SettingsError, SettingsScope},
 };
 use dim_agent_capabilities::methods::{
     Interruption, MethodCall, MethodDecl, RpcError, params, reply,
@@ -95,7 +95,7 @@ fn error(error: SettingsError) -> RpcError {
 /// Process owner of the `collaboration` source and its management methods,
 /// apart from Collaboration so it reloads without unloading Rpc.
 pub struct CollaborationModelPolicyPlugin {
-    settings: Key<SettingsService>,
+    settings: Key<Settings>,
     methods: Key<ManagementMethods>,
 }
 impl CollaborationModelPolicyPlugin {
@@ -117,7 +117,7 @@ impl DynPlugin for CollaborationModelPolicyPlugin {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
             let methods = ctx.require_at(&self.methods)?;
-            settings.register::<ModelPolicy>(ctx)?;
+            crate::settings::register_typed::<ModelPolicy>(&settings, ctx)?;
             methods.register(
                 ctx,
                 "collaboration",
@@ -145,10 +145,13 @@ impl DynPlugin for CollaborationModelPolicyPlugin {
                         match method.as_str() {
                             "collaboration.model_policy" => {
                                 let _: Empty = params(value)?;
-                                let snapshot = settings
-                                    .read::<ModelPolicy>(SettingsScope::User, &stopping)
-                                    .await
-                                    .map_err(error)?;
+                                let snapshot = crate::settings::read_typed::<ModelPolicy>(
+                                    &settings,
+                                    SettingsScope::User,
+                                    &stopping,
+                                )
+                                .await
+                                .map_err(error)?;
                                 reply(PolicyView {
                                     revision: snapshot.revision,
                                     policy: snapshot.document,
@@ -159,15 +162,15 @@ impl DynPlugin for CollaborationModelPolicyPlugin {
                                 if let Err(SettingsError::Invalid(reason)) = p.policy.validate() {
                                     return Err(RpcError::invalid(reason));
                                 }
-                                let snapshot = settings
-                                    .update(
-                                        SettingsScope::User,
-                                        &p.expected_revision,
-                                        p.policy,
-                                        &stopping,
-                                    )
-                                    .await
-                                    .map_err(error)?;
+                                let snapshot = crate::settings::replace_typed(
+                                    &settings,
+                                    SettingsScope::User,
+                                    &p.expected_revision,
+                                    p.policy,
+                                    &stopping,
+                                )
+                                .await
+                                .map_err(error)?;
                                 reply(Revision {
                                     revision: snapshot.revision,
                                 })

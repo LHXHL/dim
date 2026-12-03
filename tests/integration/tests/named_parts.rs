@@ -80,11 +80,11 @@ impl DynPlugin for BranchPart {
             let session = ctx.require_at(&self.session)?;
             let branch = ctx.require_at(&self.branch)?;
             let timeline = ctx.require_at(&self.timeline)?;
-            assert_eq!(session.session_id(), branch.session_id());
+            assert_eq!(session.session_id(), branch.identity().session_id);
             self.log.lock().unwrap().push(format!(
                 "branch {}/{} at {}",
-                branch.session_id(),
-                branch.branch_id(),
+                branch.identity().session_id,
+                branch.identity().branch_id,
                 timeline.sequence()
             ));
             Ok(Effect::Done)
@@ -150,10 +150,11 @@ impl DynPlugin for GreetedPart {
         Box::pin(async move {
             let greeting = ctx.require_at(&self.greeting)?;
             let branch = ctx.require_at(&self.branch)?;
-            self.log
-                .lock()
-                .unwrap()
-                .push(format!("{} in {}", greeting.0, branch.session_id()));
+            self.log.lock().unwrap().push(format!(
+                "{} in {}",
+                greeting.0,
+                branch.identity().session_id
+            ));
             Ok(Effect::Done)
         })
     }
@@ -229,7 +230,7 @@ impl DynPlugin for GreeterReader {
             self.log.lock().unwrap().push(format!(
                 "{} for {}",
                 greeter.provider().unwrap(),
-                branch.session_id()
+                branch.identity().session_id
             ));
             Ok(Effect::Done)
         })

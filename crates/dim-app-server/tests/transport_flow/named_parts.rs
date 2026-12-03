@@ -85,7 +85,7 @@ impl rutis::host::DynPlugin for MethodsReader {
                 "{} {} for {}",
                 methods.provider().unwrap_or_default(),
                 methods.methods().unwrap_or_default(),
-                branch.session_id()
+                branch.identity().session_id
             ));
             Ok(rutis::host::Effect::Done)
         })

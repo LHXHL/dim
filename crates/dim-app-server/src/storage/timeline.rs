@@ -5,13 +5,13 @@ use super::{
         WireEvent,
     },
     files,
-    metadata::{self, Titles},
+    metadata::Titles,
     sqlite::{LaunchKeyInput, error, record_launch_key},
 };
 use crate::protocol::SessionOrigin;
 use dim_agent_capabilities::{
     file_access::{WorktreeAssociation, WorktreeAssociationError, WorktreeAssociations},
-    host::SessionFiles,
+    host::SessionFilesHost,
 };
 use dim_agent_runtime::Names;
 use dim_agent_runtime::{
@@ -2562,7 +2562,7 @@ fn config_cwd(config: &str) -> Option<PathBuf> {
 }
 
 /// The Session directory, the `sessionFiles` service and the
-/// `sessionMetadata` service. Session files live below the FileStorage root
+/// `store` title operations. Session files live below the FileStorage root
 /// `files_root`, which is the database directory.
 pub struct SessionStorePlugin {
     files_root: usize,
@@ -2597,9 +2597,10 @@ impl DynPlugin for SessionStorePlugin {
             })?;
             files.start();
             ctx.provide_as::<SessionStore>(store.clone())?;
-            let binding = Arc::new(super::Store(store.clone()));
-            ctx.provide_as::<super::Store>(binding.clone())?;
-            ctx.provide_at(host_key("store"), binding as Arc<dyn HostDispatch>)?;
+            ctx.provide_at(
+                host_key("store"),
+                Arc::new((*store).clone()) as Arc<dyn HostDispatch>,
+            )?;
             let associations = store.clone();
             ctx.provide_as::<WorktreeAssociations>(Arc::new(WorktreeAssociations::new(Arc::new(
                 move |request: WorktreeAssociation| {
@@ -2618,18 +2619,12 @@ impl DynPlugin for SessionStorePlugin {
                     })
                 },
             ))))?;
-            let binding = Arc::new(SessionFiles(Arc::new(files)));
+            let binding = Arc::new(SessionFilesHost::new(Arc::new(files)));
             ctx.provide_at(
                 host_key("sessionFiles"),
                 binding.clone() as Arc<dyn HostDispatch>,
             )?;
-            ctx.provide_as::<SessionFiles>(binding)?;
-            let metadata = Arc::new(metadata::SessionMetadataService(store));
-            ctx.provide_as::<metadata::SessionMetadataService>(metadata.clone())?;
-            ctx.provide_at(
-                host_key("sessionMetadata"),
-                metadata as Arc<dyn HostDispatch>,
-            )?;
+            ctx.provide_as::<SessionFilesHost>(binding)?;
             Ok(Effect::Done)
         })
     }

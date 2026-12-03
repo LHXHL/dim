@@ -838,10 +838,12 @@ fn instances(
         };
         let status = session.state(&branch.id)?;
         let phase = session
-            .get::<LoopSnapshot>(&branch.id)?
+            .line(&branch.id)
+            .map(|owner| owner.get::<LoopSnapshot>())?
             .map_or(LoopPhase::Idle, |s| s.phase);
         let queued = session
-            .get::<InputSnapshot>(&branch.id)?
+            .line(&branch.id)
+            .map(|owner| owner.get::<InputSnapshot>())?
             .map_or(0, |s| s.queued);
         let parent = branch
             .parent

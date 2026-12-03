@@ -15,13 +15,13 @@
 //! prefix below. A replacement writes a temporary file named after its key in
 //! that physically protected namespace, so only the key's holder touches it.
 //! Listing hides those resources; removing a directory removes them with it.
-use rutis::host::{CtxHost, ErrorKind};
-use rutis::{Ctx, Disposer, Plugin};
+use rutis::host::ErrorKind;
+use rutis::{Ctx, Plugin};
 use std::{
     collections::HashMap,
     ffi::{OsStr, OsString},
-    fs::{File, Permissions, TryLockError},
-    io::{self, Read, Seek, SeekFrom, Write},
+    fs::{File, Permissions as FsPermissions, TryLockError},
+    io::{self, Read, Write},
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex, Weak},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -30,23 +30,18 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-mod face;
-pub use face::{FsHost, FsPermissions, FsRemove, OpenRead};
+mod service;
+pub use service::{
+    AddRoot, AddedRoot, Bytes, ClaimRequest, Claimed, Entry, FileError, ImportRequest, Listing,
+    Name, PAGE_LIMIT, PathRequest, Permissions, ReadReply, ReadRequest, ReleaseRequest,
+    RemoveTarget, RootPathReply, RootRef, Stat, StatKind, UpdateRequest, Updated, WHOLE_LIMIT,
+    WriteRequest, Written,
+};
 
-/// Read-only reader lifetime observations for filesystem flow tests.
+/// Read-only lifetime observations for filesystem flow tests.
 #[cfg(feature = "testing")]
 pub mod testing {
-    use super::{FileReader, FileStorage, Root};
-
-    pub fn reader_id(reader: &FileReader) -> String {
-        reader.0.id.to_string()
-    }
-
-    pub fn reader_released(storage: &FileStorage, id: &str) -> impl Fn() -> bool + use<> {
-        let id = uuid::Uuid::parse_str(id).unwrap();
-        let reader = storage.state.lock().unwrap().readers[&id].reader.clone();
-        move || reader.strong_count() == 0
-    }
+    use super::{FileStorage, Root};
 
     pub fn root_held(storage: &FileStorage, root: usize) -> bool {
         storage
@@ -76,10 +71,10 @@ const RESOURCE_PREFIX: &str = ".dim-file-storage-";
 const LOCK_DIRECTORY: &str = ".dim-file-storage-locks";
 const TEMPORARY_DIRECTORY: &str = ".dim-file-storage-temps";
 
-pub type Result<T> = std::result::Result<T, FileStorageError>;
+pub(crate) type Result<T> = std::result::Result<T, FileStorageError>;
 
 #[derive(Debug, thiserror::Error)]
-pub enum FileStorageError {
+pub(crate) enum FileStorageError {
     #[error("invalid storage path: {0}")]
     InvalidPath(&'static str),
     #[error("file storage is closed")]
@@ -111,7 +106,7 @@ pub enum FileStorageError {
 
 /// A relative path bound to one authorized root and one service generation.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FilePath {
+pub(crate) struct FilePath {
     generation: Uuid,
     root: usize,
     relative: PathBuf,
@@ -120,14 +115,14 @@ pub struct FilePath {
 /// One entry of a directory listing: a single component as the filesystem
 /// stores it.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
-pub struct DirectoryEntry {
+pub(crate) struct DirectoryEntry {
     #[serde(serialize_with = "crate::os_string::serialize")]
     pub name: OsString,
     pub kind: EntryKind,
 }
 
 /// What a directory entry is, without following links.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EntryKind {
     File,
@@ -137,9 +132,8 @@ pub enum EntryKind {
     Other,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
-#[serde(tag = "kind", rename_all = "lowercase")]
-pub enum FileStat {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FileStat {
     File { size: u64 },
     Directory,
     Other,
@@ -165,9 +159,20 @@ struct State {
     /// One slot per authorized root, in registration order.
     roots: Vec<Root>,
     active: usize,
-    leases: HashMap<Uuid, LeaseEntry>,
-    readers: HashMap<Uuid, ReaderEntry>,
+    claims: HashMap<Uuid, Arc<Claim>>,
     cleanup_errors: Vec<io::Error>,
+}
+
+/// A held account marker: the published `auth.json.lock` and the nonce it
+/// carries. `gate` settles an `update` that runs under the claim before a
+/// release removes the marker.
+struct Claim {
+    path: FilePath,
+    parent: File,
+    name: OsString,
+    nonce: Vec<u8>,
+    marker: Mutex<Option<File>>,
+    gate: tokio::sync::Mutex<()>,
 }
 
 /// What this generation holds for one authorized root. A released slot holds
@@ -297,19 +302,8 @@ impl Root {
     }
 }
 
-type SharedLease = tokio::sync::Mutex<Option<FileLease>>;
-
-struct LeaseEntry {
-    lease: Weak<Lease>,
-    binding: Option<(Weak<SharedLease>, Disposer)>,
-}
-
-struct ReaderEntry {
-    reader: Weak<ReadFile>,
-    release: Option<Disposer>,
-}
-
 pub struct FileStorage {
+    own: Weak<FileStorage>,
     generation: Uuid,
     roots: Arc<Mutex<Vec<PathBuf>>>,
     state: Mutex<State>,
@@ -317,118 +311,11 @@ pub struct FileStorage {
     drained: Notify,
 }
 
-struct Operation(Arc<FileStorage>);
+pub(crate) struct Operation(Arc<FileStorage>);
 impl Drop for Operation {
     fn drop(&mut self) {
         self.0.state.lock().unwrap().active -= 1;
         self.0.drained.notify_waiters();
-    }
-}
-
-struct LeaseResources {
-    _lock: PhysicalLock,
-    parent: File,
-    name: OsString,
-}
-struct Lease {
-    id: Uuid,
-    owner: Weak<FileStorage>,
-    path: FilePath,
-    /// The generation of the directory the lease locked. A mutation reaches
-    /// only the directory the root serves at that generation: none once the
-    /// path names another one, and none while the path did not open.
-    generation: u64,
-    resources: Mutex<Option<LeaseResources>>,
-}
-impl Drop for Lease {
-    fn drop(&mut self) {
-        if let Some(owner) = self.owner.upgrade() {
-            owner.state.lock().unwrap().leases.remove(&self.id);
-        }
-    }
-}
-
-/// Owns one physical file lock across a business read-modify-write operation.
-/// Mutable methods prevent concurrent operations through the same lease.
-pub struct FileLease(Option<Arc<Lease>>);
-
-/// What a lease operation reaches: a read keeps the file the lease pinned,
-/// while a mutation must still be the directory the root serves.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum LeaseWork {
-    Read,
-    Mutation,
-}
-
-struct ReadFile {
-    id: Uuid,
-    owner: Weak<FileStorage>,
-    file: Mutex<Option<File>>,
-    len: u64,
-}
-
-impl Drop for ReadFile {
-    fn drop(&mut self) {
-        if let Some(owner) = self.owner.upgrade() {
-            let entry = owner.state.lock().unwrap().readers.remove(&self.id);
-            drop(entry);
-        }
-    }
-}
-
-/// A pinned regular file. Reads have independent offsets and return at most 64 KiB.
-/// Storage closure releases even retained readers; subsequent reads fail Closed.
-#[derive(Clone)]
-pub struct FileReader(Arc<ReadFile>);
-
-impl FileReader {
-    pub fn len(&self) -> u64 {
-        self.0.len
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.len == 0
-    }
-
-    pub async fn read_at(
-        &self,
-        offset: u64,
-        limit: usize,
-        cancel: &CancellationToken,
-    ) -> Result<Vec<u8>> {
-        let owner = self.0.owner.upgrade().ok_or(FileStorageError::Closed)?;
-        let operation = {
-            let mut state = owner.state.lock().unwrap();
-            owner.check(cancel)?;
-            state.active += 1;
-            Operation(owner.clone())
-        };
-        let reader = self.0.clone();
-        let cancel = cancel.clone();
-        tokio::task::spawn_blocking(move || {
-            let _operation = operation;
-            owner.check(&cancel)?;
-            let mut guard = reader.file.lock().unwrap();
-            let file = guard.as_mut().ok_or(FileStorageError::Closed)?;
-            let limit = (limit.min(64 * 1024) as u64).min(reader.len.saturating_sub(offset));
-            let mut bytes = vec![0; limit as usize];
-            file.seek(SeekFrom::Start(offset))?;
-            file.read_exact(&mut bytes)?;
-            owner.check(&cancel)?;
-            Ok(bytes)
-        })
-        .await?
-    }
-}
-impl Drop for FileLease {
-    fn drop(&mut self) {
-        let Some(lease) = self.0.take() else { return };
-        let cleanup = lease.owner.upgrade().map(|owner| {
-            owner.state.lock().unwrap().active += 1;
-            Operation(owner)
-        });
-        drop(lease);
-        drop(cleanup);
     }
 }
 
@@ -443,14 +330,14 @@ impl FileStorage {
             .iter()
             .map(|root| native::open_root(root))
             .collect::<Result<Vec<_>>>()?;
-        Ok(Arc::new(Self {
+        Ok(Arc::new_cyclic(|own| Self {
+            own: own.clone(),
             generation: Uuid::new_v4(),
             roots,
             state: Mutex::new(State {
                 roots: handles.into_iter().map(Root::held).collect(),
                 active: 0,
-                leases: HashMap::new(),
-                readers: HashMap::new(),
+                claims: HashMap::new(),
                 cleanup_errors: Vec::new(),
             }),
             stopping: CancellationToken::new(),
@@ -469,18 +356,14 @@ impl FileStorage {
     /// that path is registered again or after a release, not by every operation.
     /// Observations of one root are serialized, so a registration publishes what
     /// its open reached without overtaking or being overtaken by another.
-    pub async fn register_root(
-        self: &Arc<Self>,
-        root: PathBuf,
-        cancel: &CancellationToken,
-    ) -> Result<usize> {
+    async fn register_root(&self, root: PathBuf, cancel: &CancellationToken) -> Result<usize> {
+        let owner = self.owner()?;
         let operation = {
             let mut state = self.state.lock().unwrap();
             self.check(cancel)?;
             state.active += 1;
-            Operation(self.clone())
+            Operation(owner.clone())
         };
-        let owner = self.clone();
         let cancel = cancel.clone();
         tokio::task::spawn_blocking(move || {
             let _operation = operation;
@@ -539,7 +422,7 @@ impl FileStorage {
     /// A released root serves the same directory, so leases locked before it
     /// stay valid; an open that began before it installs no descriptor. A root
     /// an observation could not open stays unavailable: a release reads no path.
-    pub fn release_root(&self, root: usize) {
+    fn release_root(&self, root: usize) {
         let mut state = self.state.lock().unwrap();
         if let Some(slot) = state.roots.get_mut(root) {
             slot.releases += 1;
@@ -588,7 +471,7 @@ impl FileStorage {
         opened.map(|handle| (handle, generation))
     }
 
-    pub fn root_path(&self, root: usize) -> Result<PathBuf> {
+    fn root_path_of(&self, root: usize) -> Result<PathBuf> {
         if self.stopping.is_cancelled() {
             return Err(FileStorageError::Closed);
         }
@@ -600,7 +483,7 @@ impl FileStorage {
             .ok_or(FileStorageError::InvalidPath("unknown authorized root"))
     }
 
-    pub fn path(&self, root: usize, relative: impl AsRef<Path>) -> Result<FilePath> {
+    fn path(&self, root: usize, relative: impl AsRef<Path>) -> Result<FilePath> {
         {
             let state = self.state.lock().unwrap();
             if self.stopping.is_cancelled() {
@@ -638,7 +521,7 @@ impl FileStorage {
 
     /// Resolves a trusted caller's absolute path inside an already authorized root.
     /// Does not follow links or add roots; opening retains the root-handle boundary.
-    pub fn resolve(&self, absolute: &Path) -> Result<FilePath> {
+    fn resolve(&self, absolute: &Path) -> Result<FilePath> {
         let found = self
             .roots
             .lock()
@@ -658,39 +541,6 @@ impl FileStorage {
         self.path(index, relative)
     }
 
-    /// Pins a regular file through the authorized directory handle.
-    /// The producer must keep its bytes immutable until all readers are released.
-    pub async fn open_read(
-        self: &Arc<Self>,
-        path: &FilePath,
-        cancel: &CancellationToken,
-    ) -> Result<FileReader> {
-        let relative = path.relative.clone();
-        self.run(path, cancel, move |root, _, owner, cancel| {
-            let (parent, name) = native::parent(root, &relative)?;
-            let file = native::read_user_file(&parent, &name)?;
-            let len = file.metadata()?.len();
-            let reader = Arc::new(ReadFile {
-                id: Uuid::new_v4(),
-                owner: Arc::downgrade(&owner),
-                file: Mutex::new(Some(file)),
-                len,
-            });
-            let mut state = owner.state.lock().unwrap();
-            owner.check(&cancel)?;
-            state.readers.insert(
-                reader.id,
-                ReaderEntry {
-                    reader: Arc::downgrade(&reader),
-                    release: None,
-                },
-            );
-            drop(state);
-            Ok(FileReader(reader))
-        })
-        .await
-    }
-
     fn check(&self, cancel: &CancellationToken) -> Result<()> {
         if self.stopping.is_cancelled() {
             Err(FileStorageError::Closed)
@@ -701,50 +551,20 @@ impl FileStorage {
         }
     }
 
+    fn owner(&self) -> Result<Arc<Self>> {
+        self.own.upgrade().ok_or(FileStorageError::Closed)
+    }
+
     /// The checks an accepted operation passes before it runs, with its
     /// operation guard: the storage is open, the caller is not cancelled and
     /// `path` belongs to this generation.
-    fn admit(self: &Arc<Self>, path: &FilePath, cancel: &CancellationToken) -> Result<Operation> {
+    fn admit(&self, path: &FilePath, cancel: &CancellationToken) -> Result<Operation> {
         let mut state = self.state.lock().unwrap();
-        self.admitted(&mut state, path, cancel)
-    }
-
-    /// Admission for a mutation through a lease: the root must still serve the
-    /// directory the lease locked, or the descriptor it holds reaches one the
-    /// path no longer names. Only an Open root at the lease's generation admits
-    /// it: a root released since still serves the same directory, while one
-    /// that named another directory, or an observation that could not open the
-    /// path, refuses. A read keeps the file it pinned and passes
-    /// [`admit`](Self::admit).
-    fn admit_locked(
-        self: &Arc<Self>,
-        lease: &Lease,
-        cancel: &CancellationToken,
-    ) -> Result<Operation> {
-        self.check(cancel)?;
-        let path = &lease.path;
-        let mut state = self.state.lock().unwrap();
-        let Some(slot) = state.roots.get(path.root) else {
-            return Err(FileStorageError::InvalidPath("unknown authorized root"));
-        };
-        match &slot.slot {
-            Slot::Open { generation, .. } if *generation == lease.generation => {}
-            Slot::Open { .. } => {
-                return Err(FileStorageError::InvalidPath(
-                    "the root serves another directory",
-                ));
-            }
-            Slot::Unavailable { .. } => {
-                return Err(FileStorageError::InvalidPath(
-                    "the root's path did not open after the lease was locked",
-                ));
-            }
-        }
         self.admitted(&mut state, path, cancel)
     }
 
     fn admitted(
-        self: &Arc<Self>,
+        &self,
         state: &mut State,
         path: &FilePath,
         cancel: &CancellationToken,
@@ -756,22 +576,38 @@ impl FileStorage {
             ));
         }
         state.active += 1;
-        Ok(Operation(self.clone()))
+        Ok(Operation(self.owner()?))
     }
 
-    async fn run<T, A>(
-        self: &Arc<Self>,
+    /// The directory handle and entry name a path names, with the operation
+    /// guard that settles when its caller drops the result.
+    async fn locate(
+        &self,
         path: &FilePath,
         cancel: &CancellationToken,
-        action: A,
-    ) -> Result<T>
+    ) -> Result<(Operation, File, OsString)> {
+        let operation = self.admit(path, cancel)?;
+        let root = path.root;
+        let relative = path.relative.clone();
+        let owner = self.owner()?;
+        let cancel = cancel.clone();
+        let (parent, name) = tokio::task::spawn_blocking(move || -> Result<(File, OsString)> {
+            owner.check(&cancel)?;
+            let (root, _) = owner.root_handle(root)?;
+            Ok(native::parent(root, &relative)?)
+        })
+        .await??;
+        Ok((operation, parent, name))
+    }
+
+    async fn run<T, A>(&self, path: &FilePath, cancel: &CancellationToken, action: A) -> Result<T>
     where
         T: Send + 'static,
         A: FnOnce(File, u64, Arc<Self>, CancellationToken) -> Result<T> + Send + 'static,
     {
         let operation = self.admit(path, cancel)?;
         let root = path.root;
-        let owner = self.clone();
+        let owner = self.owner()?;
         let cancel = cancel.clone();
         tokio::task::spawn_blocking(move || {
             let _operation = operation;
@@ -782,167 +618,22 @@ impl FileStorage {
         .await?
     }
 
-    pub async fn read(
-        self: &Arc<Self>,
-        path: &FilePath,
-        cancel: &CancellationToken,
-    ) -> Result<Vec<u8>> {
-        self.read_limited(path, usize::MAX, cancel).await
-    }
-
-    /// Rejects larger files before allocation and enforces the limit while reading.
-    /// Exceeding the byte limit returns Io(InvalidData), without partial bytes.
-    pub async fn read_limited(
-        self: &Arc<Self>,
-        path: &FilePath,
-        limit: usize,
-        cancel: &CancellationToken,
-    ) -> Result<Vec<u8>> {
-        let relative = path.relative.clone();
-        self.run(path, cancel, move |root, _, owner, cancel| {
-            let (parent, name) = native::parent(root, &relative)?;
-            read(&parent, &name, &owner, &cancel, limit)
-        })
-        .await
-    }
-
-    /// Attempts admission immediately; retry policy belongs to the consumer.
-    pub async fn lock(
-        self: &Arc<Self>,
-        path: &FilePath,
-        cancel: &CancellationToken,
-    ) -> Result<FileLease> {
-        let path = path.clone();
-        self.run(
-            &path.clone(),
-            cancel,
-            move |root, generation, owner, cancel| {
-                let (parent, name) = native::parent(root, &path.relative)?;
-                let (name, lock) = physical_lock(&parent, &name, &owner)?;
-                let lease = Arc::new(Lease {
-                    id: Uuid::new_v4(),
-                    owner: Arc::downgrade(&owner),
-                    path,
-                    generation,
-                    resources: Mutex::new(Some(LeaseResources {
-                        _lock: lock,
-                        parent,
-                        name,
-                    })),
-                });
-                {
-                    let mut state = owner.state.lock().unwrap();
-                    owner.check(&cancel)?;
-                    state.leases.insert(
-                        lease.id,
-                        LeaseEntry {
-                            lease: Arc::downgrade(&lease),
-                            binding: None,
-                        },
-                    );
-                }
-                Ok(FileLease(Some(lease)))
-            },
-        )
-        .await
-    }
-
-    /// Replaces bytes under the same lock used by explicit read-modify-write leases.
-    pub async fn replace(
-        self: &Arc<Self>,
-        path: &FilePath,
-        bytes: Vec<u8>,
-        permissions: Option<Permissions>,
-        cancel: &CancellationToken,
-    ) -> Result<()> {
-        self.lock(path, cancel)
-            .await?
-            .replace(bytes, permissions, cancel)
-            .await
-    }
-
-    /// Copies an authorized source into `path`, with bounded memory and atomic publication.
-    /// The source must be a regular file and stay at its initial length during copying.
-    pub async fn import(
-        self: &Arc<Self>,
-        path: &FilePath,
-        source: std::path::PathBuf,
-        limit: u64,
-        permissions: Option<Permissions>,
-        cancel: &CancellationToken,
-    ) -> Result<u64> {
-        self.check(cancel)?;
-        let (source, length) = tokio::task::spawn_blocking(move || {
-            let mut options = std::fs::OpenOptions::new();
-            options.read(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
-            }
-            let file = options.open(source)?;
-            let metadata = file.metadata()?;
-            if !metadata.is_file() || metadata.len() > limit {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "Source is not a regular file within the size limit",
-                ));
-            }
-            let length = metadata.len();
-            Ok::<_, std::io::Error>((
-                ImportReader {
-                    file,
-                    remaining: length,
-                },
-                length,
-            ))
-        })
-        .await??;
-        self.lock(path, cancel)
-            .await?
-            .replace_from(source, permissions, cancel)
-            .await?;
-        Ok(length)
-    }
-
-    /// Makes `path` an existing business directory: a missing one is created
-    /// with mode 0700 (Windows inherits the parent's DACL), an existing one
-    /// counts as created, and any other existing entry fails `Io` untouched.
-    /// The parent must exist; there is no recursive creation. Aliases of the
-    /// reserved directory or the account marker fail `InvalidPath` before
-    /// anything is created. The parent is synced before returning, in both
-    /// cases, so a retry after `Unsynced` confirms durability. Cancellation is
-    /// checked up to the creation.
-    pub async fn create_directory(
-        self: &Arc<Self>,
-        path: &FilePath,
-        cancel: &CancellationToken,
-    ) -> Result<()> {
-        let relative = path.relative.clone();
-        self.run(path, cancel, move |root, _, owner, cancel| {
-            let (parent, name) = native::parent(root, &relative)?;
-            create_business_directory(&parent, &name, &owner, &cancel)?;
-            Ok(())
-        })
-        .await
-    }
-
     /// Makes `path` an existing business directory and every missing parent
     /// beneath the authorized root one, level by level, with the mode and
-    /// durability [`create_directory`](Self::create_directory) gives each, and
-    /// returns the absolute path that names the result. An existing business
-    /// directory counts as created; a link, file or other non-directory at any
-    /// existing component fails `InvalidPath` and is left untouched, so the
-    /// returned path names the result without following a link. Aliases of the
-    /// reserved directory or the account marker fail `InvalidPath` too.
-    /// Cancellation is checked before each level.
-    pub async fn create_directories(
-        self: &Arc<Self>,
+    /// durability [`create_business_directory`] gives each, and returns the
+    /// absolute path that names the result. An existing business directory
+    /// counts as created; a link, file or other non-directory at any existing
+    /// component fails `InvalidPath` and is left untouched, so the returned
+    /// path names the result without following a link. Aliases of the reserved
+    /// directory or the account marker fail `InvalidPath` too. Cancellation is
+    /// checked before each level.
+    async fn create_directories(
+        &self,
         path: &FilePath,
         cancel: &CancellationToken,
     ) -> Result<PathBuf> {
         let relative = path.relative.clone();
-        let root_path = self.root_path(path.root)?;
+        let root_path = self.root_path_of(path.root)?;
         self.run(path, cancel, move |mut parent, _, owner, cancel| {
             for component in relative.components() {
                 let Component::Normal(name) = component else {
@@ -964,8 +655,8 @@ impl FileStorage {
     /// Lists a directory below an authorized root, sorted by name. This
     /// module's own lock, temporary and account-marker entries are omitted,
     /// including filesystem aliases of them. Links are listed, never followed.
-    pub async fn list(
-        self: &Arc<Self>,
+    async fn list_path(
+        &self,
         path: &FilePath,
         cancel: &CancellationToken,
     ) -> Result<Vec<DirectoryEntry>> {
@@ -981,19 +672,12 @@ impl FileStorage {
 
     /// Removes the entry at `path` and, for a directory, everything beneath
     /// it, including this module's resources there. Files are removed under
-    /// the lock leases use, so removing a leased file, or a directory with a
-    /// lease held beneath it, fails with `Locked`; a link is removed itself.
-    /// An absent entry counts as removed, so retrying is safe. Removal is not
-    /// atomic: an error or cancellation can leave part of a tree removed. The
-    /// directory's owner orders removal after its writers; entries or leases
-    /// created beneath it meanwhile make removal fail. Once the entry is
-    /// absent its parent is synced, also when it already was, so a retry
+    /// the key other writers use, waiting for it until cancellation. An absent
+    /// entry counts as removed, so retrying is safe. Removal is not atomic: an
+    /// error or cancellation can leave part of a tree removed. Once the entry
+    /// is absent its parent is synced, also when it already was, so a retry
     /// after `Unsynced` confirms durability.
-    pub async fn remove(
-        self: &Arc<Self>,
-        path: &FilePath,
-        cancel: &CancellationToken,
-    ) -> Result<()> {
+    async fn remove_path(&self, path: &FilePath, cancel: &CancellationToken) -> Result<()> {
         let relative = path.relative.clone();
         self.run(path, cancel, move |root, _, owner, cancel| {
             let (parent, name) = match native::parent(root, &relative) {
@@ -1018,33 +702,21 @@ impl FileStorage {
         self.stopping.cancel();
         loop {
             let changed = self.drained.notified();
-            let resources = {
+            let claims = {
                 let mut state = self.state.lock().unwrap();
                 if state.active == 0 {
                     state.roots.clear();
-                    Some((
-                        state
-                            .leases
-                            .drain()
-                            .filter_map(|(_, entry)| entry.lease.upgrade())
-                            .collect::<Vec<_>>(),
-                        state
-                            .readers
-                            .drain()
-                            .map(|(_, entry)| entry)
-                            .collect::<Vec<_>>(),
-                    ))
+                    Some(std::mem::take(&mut state.claims))
                 } else {
                     None
                 }
             };
-            if let Some((leases, readers)) = resources {
-                for lease in leases {
-                    lease.resources.lock().unwrap().take();
-                }
-                for entry in readers {
-                    if let Some(reader) = entry.reader.upgrade() {
-                        reader.file.lock().unwrap().take();
+            if let Some(claims) = claims {
+                for claim in claims.into_values() {
+                    let _gate = claim.gate.lock().await;
+                    let marker = claim.marker.lock().unwrap().take();
+                    if let Some(marker) = marker {
+                        release_account(&claim.parent, &marker, Some(&claim.nonce))?;
                     }
                 }
                 let errors = std::mem::take(&mut self.state.lock().unwrap().cleanup_errors);
@@ -1160,229 +832,14 @@ mod roots {
     }
 }
 
-impl FileLease {
-    async fn run<T: Send + 'static>(
-        &mut self,
-        cancel: &CancellationToken,
-        work: LeaseWork,
-        action: impl FnOnce(File, OsString, Arc<FileStorage>, CancellationToken) -> Result<T>
-        + Send
-        + 'static,
-    ) -> Result<T> {
-        let lease = self.0.as_ref().expect("live file lease").clone();
-        let owner = lease.owner.upgrade().ok_or(FileStorageError::Closed)?;
-        let operation = match work {
-            LeaseWork::Read => owner.admit(&lease.path, cancel)?,
-            LeaseWork::Mutation => owner.admit_locked(&lease, cancel)?,
-        };
-        let cancel = cancel.clone();
-        tokio::task::spawn_blocking(move || {
-            let _operation = operation;
-            let resources = lease.resources.lock().unwrap();
-            let resource = resources.as_ref().ok_or(FileStorageError::Closed)?;
-            let parent = resource.parent.try_clone()?;
-            let name = resource.name.clone();
-            owner.check(&cancel)?;
-            let result = action(parent, name, owner, cancel);
-            drop(resources);
-            result
-        })
-        .await?
-    }
-
-    pub async fn read(&mut self, cancel: &CancellationToken) -> Result<Vec<u8>> {
-        self.read_limited(usize::MAX, cancel).await
-    }
-
-    /// The lease's [`FileStorage::read_limited`]: the file's contents, refusing
-    /// one over `limit` before allocating them.
-    pub async fn read_limited(
-        &mut self,
-        limit: usize,
-        cancel: &CancellationToken,
-    ) -> Result<Vec<u8>> {
-        self.run(
-            cancel,
-            LeaseWork::Read,
-            move |parent, name, owner, cancel| read(&parent, &name, &owner, &cancel, limit),
-        )
-        .await
-    }
-
-    /// Creates a durable, exclusive sibling copy while retaining this lease.
-    /// An existing or partially written backup is never overwritten or removed.
-    pub async fn backup(
-        &mut self,
-        suffix: &str,
-        permissions: Option<Permissions>,
-        cancel: &CancellationToken,
-    ) -> Result<()> {
-        self.backup_with(suffix, permissions, false, cancel).await
-    }
-
-    async fn backup_with(
-        &mut self,
-        suffix: &str,
-        permissions: Option<Permissions>,
-        preserve: bool,
-        cancel: &CancellationToken,
-    ) -> Result<()> {
-        if suffix.is_empty()
-            || !suffix
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        {
-            return Err(FileStorageError::InvalidPath("invalid backup suffix"));
-        }
-        let suffix = suffix.to_owned();
-        self.run(
-            cancel,
-            LeaseWork::Mutation,
-            move |parent, name, owner, cancel| {
-                let bytes = read(&parent, &name, &owner, &cancel, usize::MAX)?;
-                let mut backup = name.clone();
-                backup.push(format!(".{suffix}"));
-                let permissions = if preserve {
-                    native::permissions(&parent, &name)?
-                } else {
-                    permissions
-                };
-                let mut file =
-                    native::create_temp(&parent, &backup, &parent, &name, permissions.as_ref())?;
-                file.write_all(&bytes)?;
-                if preserve && let Some(mode) = permissions {
-                    file.set_permissions(mode)?;
-                }
-                file.sync_all()?;
-                native::sync_replacement(&file, &parent, &parent)?;
-                Ok(())
-            },
-        )
-        .await
-    }
-
-    /// Permissions are supplied by the business owner; absent permissions preserve
-    /// an existing file's mode/readonly attribute. New files use Unix umask or the
-    /// Windows business parent DACL; existing Windows DACLs are preserved.
-    /// Cancellation is checked through preparation. Once rename starts, the
-    /// rename and host-supported flush settle before storage can be unloaded.
-    pub async fn replace(
-        &mut self,
-        bytes: Vec<u8>,
-        permissions: Option<Permissions>,
-        cancel: &CancellationToken,
-    ) -> Result<()> {
-        self.replace_with(bytes, ReplacementMode::Native(permissions), cancel)
-            .await
-    }
-
-    async fn replace_with(
-        &mut self,
-        bytes: Vec<u8>,
-        permissions: ReplacementMode,
-        cancel: &CancellationToken,
-    ) -> Result<()> {
-        self.run(
-            cancel,
-            LeaseWork::Mutation,
-            move |parent, name, owner, cancel| {
-                replace_file(
-                    &parent,
-                    &name,
-                    permissions,
-                    &owner,
-                    &cancel,
-                    |temp, owner, cancel| {
-                        for chunk in bytes.chunks(64 * 1024) {
-                            owner.check(cancel)?;
-                            temp.write_all(chunk)?;
-                        }
-                        Ok(())
-                    },
-                )
-            },
-        )
-        .await
-    }
-
-    /// [`replace`](Self::replace) from a reader, which is read to its end one
-    /// 64 KiB chunk at a time on the blocking worker, so the replacement need
-    /// not be held whole. The temporary file, permissions, atomic rename,
-    /// durability and cancellation rules are the same.
-    pub async fn replace_from<R: Read + Send + 'static>(
-        &mut self,
-        mut source: R,
-        permissions: Option<Permissions>,
-        cancel: &CancellationToken,
-    ) -> Result<()> {
-        self.run(
-            cancel,
-            LeaseWork::Mutation,
-            move |parent, name, owner, cancel| {
-                replace_file(
-                    &parent,
-                    &name,
-                    ReplacementMode::Native(permissions),
-                    &owner,
-                    &cancel,
-                    |temp, owner, cancel| {
-                        let mut chunk = [0; 64 * 1024];
-                        loop {
-                            owner.check(cancel)?;
-                            let count = source.read(&mut chunk)?;
-                            if count == 0 {
-                                return Ok(());
-                            }
-                            temp.write_all(&chunk[..count])?;
-                        }
-                    },
-                )
-            },
-        )
-        .await
-    }
-}
-
-struct ImportReader {
-    file: File,
-    remaining: u64,
-}
-impl Read for ImportReader {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        if buffer.is_empty() {
-            return Ok(0);
-        }
-        if self.remaining == 0 {
-            let mut extra = [0];
-            if self.file.read(&mut extra)? != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Source grew during import",
-                ));
-            }
-            return Ok(0);
-        }
-        let limit = buffer.len().min(self.remaining as usize);
-        let count = self.file.read(&mut buffer[..limit])?;
-        if count == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "Source shrank during import",
-            ));
-        }
-        self.remaining -= count as u64;
-        Ok(count)
-    }
-}
-
-enum ReplacementMode {
-    Native(Option<Permissions>),
+pub(crate) enum ReplacementMode {
+    Native(Option<FsPermissions>),
     #[cfg(not(unix))]
     ReadOnly,
 }
 
 /// Writes the replacement of `name` in `parent` through `write` and makes it
-/// `name`, with the permissions and durability rules [`FileLease::replace`]
+/// `name`, with the permissions and durability rules [`FileStorage::update`]
 /// documents. A failure before the rename removes the temporary file and
 /// leaves `name` as it was.
 fn replace_file(
@@ -1496,6 +953,24 @@ fn create_business_directory(
     Ok(directory)
 }
 
+/// Locks a regular or missing file under the name its filesystem resolves,
+/// waiting while another writer holds it until `cancel` ends the wait. Blocking
+/// callers run this on their worker thread.
+fn physical_lock_waiting(
+    parent: &File,
+    name: &OsString,
+    owner: &Arc<FileStorage>,
+    cancel: &CancellationToken,
+) -> Result<(OsString, PhysicalLock)> {
+    loop {
+        owner.check(cancel)?;
+        match physical_lock(parent, name, owner) {
+            Err(FileStorageError::Locked) => std::thread::sleep(Duration::from_millis(50)),
+            result => return result,
+        }
+    }
+}
+
 /// Locks a regular or missing file under the name its filesystem resolves.
 fn physical_lock(
     parent: &File,
@@ -1577,7 +1052,7 @@ fn lock_key(
 fn create_temporary(
     parent: &File,
     name: &OsString,
-    permissions: Option<&Permissions>,
+    permissions: Option<&FsPermissions>,
 ) -> Result<(File, File)> {
     for attempt in 0..2 {
         let (locks, temporary) = native::directories(parent)?;
@@ -1718,7 +1193,7 @@ fn clear_lock_leftovers(
 /// use, a link or special file itself, never followed, and only while it is
 /// still one. A file whose key the filesystem equates with the temporary
 /// directory, as a leftover of that name or a case alias of it, cannot be
-/// locked, so no lease holds it; it is unlinked without a lock, but never
+/// locked, so no writer holds it; it is unlinked without a lock, but never
 /// when it is the account marker under another name.
 fn remove_entry(
     parent: &File,
@@ -1730,7 +1205,7 @@ fn remove_entry(
     if kind != EntryKind::File {
         return Ok(native::remove_other(parent, name)?);
     }
-    match physical_lock(parent, name, owner) {
+    match physical_lock_waiting(parent, name, owner, cancel) {
         Ok((name, _lock)) => {
             owner.check(cancel)?;
             Ok(native::remove(parent, &name)?)
@@ -1957,6 +1432,13 @@ fn absent_is_removed(result: std::result::Result<(), impl Into<FileStorageError>
     }
 }
 
+/// Drops the descriptor the generation holds for `root`; the index, its path
+/// and every path naming it stay valid. The host calls this when the last
+/// Session using an authorized project settles.
+pub fn release_root(files: &FileStorage, root: usize) {
+    files.release_root(root);
+}
+
 /// Clones share authorized root identities; each apply opens fresh I/O resources.
 #[derive(Clone)]
 pub struct FileStoragePlugin {
@@ -1987,12 +1469,6 @@ impl Plugin for FileStoragePlugin {
                 .await
                 .map_err(|error| rutis::Error::from(ErrorKind::PluginFailed(error.into())))
         })?;
-        let binding = Arc::new(FsHost::new(storage.clone()));
-        ctx.provide_as::<FsHost>(binding.clone())?;
-        ctx.provide_at(
-            rutis_bridge::session::host_key("fsHost"),
-            binding as Arc<dyn rutis_bridge::session::HostDispatch>,
-        )?;
         ctx.provide_as::<FileStorage>(storage)?;
         Ok(())
     }
@@ -2628,7 +2104,7 @@ mod native {
         name: &OsString,
         _: &File,
         _: &OsString,
-        permissions: Option<&Permissions>,
+        permissions: Option<&FsPermissions>,
     ) -> io::Result<File> {
         let mode = permissions.map_or(0o666, |permissions| permissions.mode() & 0o777);
         regular(open(
@@ -2659,7 +2135,7 @@ mod native {
         }
         Ok(Some(unsafe { stat.assume_init() }))
     }
-    pub fn permissions(parent: &File, name: &OsString) -> io::Result<Option<Permissions>> {
+    pub fn permissions(parent: &File, name: &OsString) -> io::Result<Option<FsPermissions>> {
         let Some(stat) = stat(parent, name)? else {
             return Ok(None);
         };
@@ -2683,7 +2159,7 @@ mod native {
             reason = "`st_mode` is `u16` on macOS and `u32` on Linux: the cast is needed on one and lints on the other"
         )]
         let mode = stat.st_mode as u32 & 0o7777;
-        Ok(Some(Permissions::from_mode(mode)))
+        Ok(Some(FsPermissions::from_mode(mode)))
     }
     pub fn sync_replacement(_: &File, source: &File, target: &File) -> io::Result<()> {
         let target_sync = target.sync_all();
@@ -2780,7 +2256,7 @@ mod native {
                 0o755
             );
             for (name, permissions, expected) in [
-                ("private", Some(Permissions::from_mode(0o600)), 0o600),
+                ("private", Some(FsPermissions::from_mode(0o600)), 0o600),
                 ("new", None, 0o644),
             ] {
                 let name = OsString::from(name);
@@ -2800,7 +2276,7 @@ mod native {
         }
         let directory = std::env::temp_dir().join(format!("file-storage-{}", Uuid::new_v4()));
         std::fs::create_dir(&directory).unwrap();
-        std::fs::set_permissions(&directory, Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&directory, FsPermissions::from_mode(0o755)).unwrap();
         let child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -2972,7 +2448,7 @@ mod unsupported {
     pub fn linked(_: &File, _: &OsStr, _: &File) -> io::Result<bool> {
         Err(unsupported())
     }
-    pub fn permissions(_: &File, _: &OsString) -> io::Result<Option<Permissions>> {
+    pub fn permissions(_: &File, _: &OsString) -> io::Result<Option<FsPermissions>> {
         Err(unsupported())
     }
     pub fn replace(_: &File, _: &File, _: &OsString, _: &File, _: &OsString) -> io::Result<()> {

@@ -316,7 +316,8 @@ pub struct Caller(Arc<CallerInner>);
 
 struct CallerInner {
     connection: Arc<dyn CallerConnection>,
-    notifications: Arc<HashSet<String>>,
+    /// The serving generation, whose declaration answers `Undeclared`.
+    provider: Weak<MethodProvider>,
     /// The serving generation's stopping signal: after it fires, a
     /// notification is `Gone`, as it is for the foreign binding, whose
     /// entries the same unload removes (A.2).
@@ -350,7 +351,10 @@ impl Caller {
         if self.0.stopping.is_cancelled() {
             return Err(NotifyError::Gone);
         }
-        if !self.0.notifications.contains(method) {
+        let Some(provider) = self.0.provider.upgrade() else {
+            return Err(NotifyError::Gone);
+        };
+        if !provider.declares(method) {
             return Err(NotifyError::Undeclared);
         }
         self.0.connection.notify(method, params)
@@ -383,16 +387,18 @@ pub struct CallSite {
 /// writer and the calls whose replies are not written yet.
 struct ConnectionEntry {
     connection: Arc<dyn CallerConnection>,
+    /// The generation that last admitted a call from this connection; its
+    /// declaration answers a notification's name.
+    provider: Weak<MethodProvider>,
     calls: HashMap<String, Weak<dyn CallerConnection>>,
 }
 
 /// The caller index under [`Callers`]' one lock.
 #[derive(Default)]
 struct CallerIndex {
-    /// Per row instance, the notification names its generation declared.
-    /// They outlive the connections that called it, so a name the provider
-    /// did not declare answers `Undeclared` rather than `Gone`.
-    declared: HashMap<InstanceId, HashSet<String>>,
+    /// Per row instance, the generation that registered it: its declaration
+    /// answers `Undeclared` before the connection is looked at.
+    providers: HashMap<InstanceId, Weak<MethodProvider>>,
     /// Per row instance and connection id, the connection's direct writer
     /// and its unfinished calls.
     entries: HashMap<(InstanceId, String), ConnectionEntry>,
@@ -402,12 +408,17 @@ struct CallerIndex {
 /// connection id (methods contract A.2, foreign `notify`): the process's only
 /// caller index. A native provider keeps its own [`Caller`] and records
 /// nothing here. Entries are removed when the connection closes, when the
-/// admitting Rpc load unloads and when the row's generation unloads; the
-/// instance's declared names are removed with its generation. No write
+/// admitting Rpc load unloads and when the row's generation unloads. No write
 /// happens under this index's lock: `notify` looks up and clones the target
 /// connection and lets go of the lock before it encodes or sends anything.
 #[derive(Default)]
-pub struct Callers(Mutex<CallerIndex>);
+pub struct Callers(Arc<Mutex<CallerIndex>>);
+
+impl Clone for Callers {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
 
 /// One foreign call's record in [`Callers`]: its entry exists exactly while
 /// its sink holds frames, and [`finish`](Self::finish) removes it after the
@@ -448,25 +459,24 @@ impl Callers {
         connection: &Arc<dyn CallerConnection>,
         direct: Arc<dyn CallerConnection>,
         call: &str,
-        notifications: &HashSet<String>,
+        provider: &Arc<MethodProvider>,
         closed: &CancellationToken,
     ) -> CallRegistration {
         let connection_id = connection.id().to_owned();
         let mut index = self.0.lock().expect("caller index");
-        index
-            .declared
-            .entry(instance)
-            .or_default()
-            .extend(notifications.iter().cloned());
+        index.providers.insert(instance, Arc::downgrade(provider));
         if !closed.is_cancelled() {
+            let provider = Arc::downgrade(provider);
             let entry = index
                 .entries
                 .entry((instance, connection_id.clone()))
                 .or_insert_with(|| ConnectionEntry {
                     connection: direct.clone(),
+                    provider: provider.clone(),
                     calls: HashMap::new(),
                 });
             entry.connection = direct;
+            entry.provider = provider;
             entry
                 .calls
                 .insert(call.to_owned(), Arc::downgrade(connection));
@@ -495,10 +505,10 @@ impl Callers {
         // taking the sink's lock must not hold the process's index.
         let target = {
             let index = self.0.lock().expect("caller index");
-            let Some(declared) = index.declared.get(&instance) else {
+            let Some(provider) = index.providers.get(&instance).and_then(Weak::upgrade) else {
                 return Err(NotifyError::Gone);
             };
-            if !declared.contains(method) {
+            if !provider.declares(method) {
                 return Err(NotifyError::Undeclared);
             }
             let Some(entry) = index.entries.get(&(instance, connection.to_owned())) else {
@@ -538,11 +548,11 @@ impl Callers {
             .entries
             .retain(|(_, id), _| id != connection);
     }
-    /// The row generation `instance` unloaded: its entries and declared names
+    /// The row generation `instance` unloaded: its entries and declaration
     /// are gone.
     pub fn forget_instance(&self, instance: InstanceId) {
         let mut index = self.0.lock().expect("caller index");
-        index.declared.remove(&instance);
+        index.providers.remove(&instance);
         index.entries.retain(|(owner, _), _| *owner != instance);
     }
     #[cfg(test)]
@@ -724,8 +734,13 @@ impl MethodProvider {
     /// language also records the call
     /// under its `callId`, so a notification follows this call's reply until
     /// [`Accepted::registration`] ends it.
+    /// Whether this generation declared `method` for its notifications.
+    pub fn declares(&self, method: &str) -> bool {
+        self.notifications.contains(method)
+    }
+
     pub fn accept(
-        &self,
+        self: &Arc<Self>,
         method: String,
         params: Value,
         site: Option<CallSite>,
@@ -750,7 +765,7 @@ impl MethodProvider {
             let call = self.foreign.then(|| uuid::Uuid::new_v4().to_string());
             let caller = Caller(Arc::new(CallerInner {
                 connection: site.connection.clone(),
-                notifications: self.notifications.clone(),
+                provider: Arc::downgrade(self),
                 stopping: self.stopping.clone(),
                 call: call.clone(),
             }));
@@ -761,7 +776,7 @@ impl MethodProvider {
                     &site.connection,
                     site.direct,
                     &call,
-                    &self.notifications,
+                    self,
                     &site.closed,
                 ));
             }
@@ -1013,9 +1028,53 @@ impl MethodTable {
         Ok(())
     }
 
+    /// Dispatches one call of `name` through the namespace that holds it. A
+    /// registered namespace admits the call; a withdrawn one answers
+    /// `unknown_method`, which is what a table without loader rows can say.
+    pub fn call(
+        &self,
+        name: String,
+        params: Value,
+        site: Option<CallSite>,
+        entry_stopping: CancellationToken,
+        progress: impl Fn(Value) + Send + Sync + 'static,
+    ) -> Result<Accepted, RpcError> {
+        self.call_with_withdrawn(name, params, site, entry_stopping, progress, |_| {
+            Err(RpcError::unknown_method())
+        })
+    }
+
+    /// Dispatches one call of `name`, answering for a withdrawn namespace
+    /// from the row that registered it: `withdrawn` reads that row's status,
+    /// which is where a reloading row is told apart from an unavailable one.
+    /// The lookup, the admission and that answer are one operation of this
+    /// table.
+    pub fn call_with_withdrawn(
+        &self,
+        name: String,
+        params: Value,
+        site: Option<CallSite>,
+        entry_stopping: CancellationToken,
+        progress: impl Fn(Value) + Send + Sync + 'static,
+        withdrawn: impl Fn(Option<&str>) -> Result<(), RpcError>,
+    ) -> Result<Accepted, RpcError> {
+        let provider = match self.owner(&name) {
+            Owner::Active(provider) => provider,
+            Owner::Left { row } => {
+                withdrawn(row.as_deref())?;
+                match self.owner(&name) {
+                    Owner::Active(provider) => provider,
+                    _ => return Err(RpcError::unknown_method()),
+                }
+            }
+            Owner::None => return Err(RpcError::unknown_method()),
+        };
+        provider.accept(name, params, site, entry_stopping, progress)
+    }
+
     /// The owner of `name`: the longest registered or withdrawn namespace
     /// that holds it. A name outside the declaration grammar has none.
-    pub fn owner(&self, name: &str) -> Owner {
+    fn owner(&self, name: &str) -> Owner {
         if !valid_name(name) {
             return Owner::None;
         }
@@ -1040,14 +1099,6 @@ impl MethodTable {
             (Some(entry), None) => Owner::Active(entry.value.provider.clone()),
             (_, Some((_, row))) => Owner::Left { row },
             (None, None) => Owner::None,
-        }
-    }
-
-    /// The provider of `name` registered now, if any.
-    pub fn provider(&self, name: &str) -> Option<Arc<MethodProvider>> {
-        match self.owner(name) {
-            Owner::Active(provider) => Some(provider),
-            Owner::Left { .. } | Owner::None => None,
         }
     }
 
@@ -1099,51 +1150,42 @@ impl MethodTable {
 }
 
 /// `register(namespace, declarations, call)` for other languages: the
-/// registration belongs to the calling row.
-pub struct ForeignMethods(pub Arc<MethodTable>);
-impl HostDispatch for ForeignMethods {
-    fn methods(&self) -> Option<serde_json::Value> {
-        Some(json!({ "register": "async" }))
+/// registration belongs to the calling row. The tables that own a namespace
+/// set expose this operation themselves, so no second type exposes it.
+pub fn register_foreign(table: &MethodTable, args: BridgeValue) -> Reply {
+    let caller = rutis_bridge::session::caller_row()
+        .map(|row| row.ctx().clone())
+        .ok_or_else(|| {
+            BridgeError::value(
+                "register needs the calling row's context: only a row of a language runtime can call it",
+            )
+        })?;
+    let mut args = match args {
+        BridgeValue::Undefined => Vec::new(),
+        args => args.list()?,
+    };
+    if args.len() > 3 {
+        return Err(BridgeError::value(format!(
+            "expected at most 3 arguments, received {}",
+            args.len()
+        )));
     }
-    fn invoke(&self, method: &str, args: BridgeValue) -> Reply {
-        if method != "register" {
-            return Err(BridgeError::value(format!("no method {method}")));
-        }
-        let caller = rutis_bridge::session::caller_row()
-            .map(|row| row.ctx().clone())
-            .ok_or_else(|| {
-                BridgeError::value(
-                    "register needs the calling row's context: only a row of a language runtime can call it",
-                )
-            })?;
-        let mut args = match args {
-            BridgeValue::Undefined => Vec::new(),
-            args => args.list()?,
-        };
-        if args.len() > 3 {
-            return Err(BridgeError::value(format!(
-                "expected at most 3 arguments, received {}",
-                args.len()
-            )));
-        }
-        args.resize(3, BridgeValue::Undefined);
-        let mut args = args.into_iter();
-        let namespace: String = rutis_bridge::session::decode_value(args.next().expect("three"))?;
-        let declarations = args.next().expect("three").json()?;
-        let Some(BridgeValue::Reference(call)) = args.next().filter(
-            |call| matches!(call, BridgeValue::Reference(reference) if reference.is_function()),
-        ) else {
-            return Err(BridgeError::value(
-                "register needs a namespace, its declarations and its call function",
-            ));
-        };
-        let registered = self
-            .0
-            .register_foreign(&caller, &namespace, declarations, call)
-            .map(|()| BridgeValue::Undefined)
-            .map_err(|error| BridgeError::value(error.to_string()));
-        Ok(BridgeValue::future(async move { registered }))
-    }
+    args.resize(3, BridgeValue::Undefined);
+    let mut args = args.into_iter();
+    let namespace: String = rutis_bridge::session::decode_value(args.next().expect("three"))?;
+    let declarations = args.next().expect("three").json()?;
+    let Some(BridgeValue::Reference(call)) = args.next().filter(
+        |call| matches!(call, BridgeValue::Reference(reference) if reference.is_function()),
+    ) else {
+        return Err(BridgeError::value(
+            "register needs a namespace, its declarations and its call function",
+        ));
+    };
+    let registered = table
+        .register_foreign(&caller, &namespace, declarations, call)
+        .map(|()| BridgeValue::Undefined)
+        .map_err(|error| BridgeError::value(error.to_string()));
+    Ok(BridgeValue::future(async move { registered }))
 }
 
 /// One declared method as the reservation question reads it: the name, whether
@@ -1187,12 +1229,6 @@ impl ReservedMethods {
     pub fn new(check: Check) -> Self {
         Self(check)
     }
-
-    /// The check a [`MethodTable`] consults for the Session's own
-    /// registrations.
-    pub(crate) fn check_type(&self) -> Check {
-        self.0.clone()
-    }
 }
 
 #[rutis::service]
@@ -1230,6 +1266,24 @@ impl std::ops::Deref for SessionMethods {
     }
 }
 
+/// The `register` operation both method tables expose to other languages:
+/// the registration belongs to the calling row, and its `call` function
+/// crosses by reference. The generated face cannot carry that reference with
+/// the cancellation and progress callbacks the call channel passes it, so the
+/// table's owner binds the operation by hand ([session boundary A.1](../../../docs/design/contracts/session-boundary.md#a1-method-contributions)).
+pub struct MethodRegistration(pub Arc<MethodTable>);
+impl HostDispatch for MethodRegistration {
+    fn methods(&self) -> Option<serde_json::Value> {
+        Some(json!({ "register": "async" }))
+    }
+    fn invoke(&self, method: &str, args: BridgeValue) -> Reply {
+        if method != "register" {
+            return Err(BridgeError::value(format!("no method {method}")));
+        }
+        register_foreign(&self.0, args)
+    }
+}
+
 /// Session part: the Session's method table, at its native key and, for
 /// other languages, at its dispatcher key.
 pub struct SessionMethodsPlugin {
@@ -1262,18 +1316,40 @@ impl DynPlugin for SessionMethodsPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let check: Check = match &self.reserved {
-                Some(reserved) => ctx.require_at(reserved)?.check_type(),
+                Some(reserved) => {
+                    let reserved = ctx.require_at(reserved)?;
+                    Arc::new(move |namespace, declarations| {
+                        reserved
+                            .check(ReservedMethodsRequest {
+                                namespace: namespace.to_owned(),
+                                declarations: declarations
+                                    .iter()
+                                    .map(|decl| ReservedMethod {
+                                        name: decl.name.clone(),
+                                        mutating: decl.mutating,
+                                        notifications: decl.notifications.clone(),
+                                    })
+                                    .collect(),
+                            })
+                            .map_err(|error| {
+                                rutis::Error::from(ErrorKind::PluginFailed(
+                                    error.to_string().into(),
+                                ))
+                            })
+                    })
+                }
                 None => Arc::new(|_, _| Ok(())),
             };
             let table = Arc::new(MethodTable::new(check));
+            let methods = Arc::new(SessionMethods(table.clone()));
             ctx.provide_at::<dyn HostDispatch>(
                 host_key_in(
                     &dim_agent_runtime::names::name_of::<SessionMethods>(),
                     self.session,
                 ),
-                Arc::new(ForeignMethods(table.clone())),
+                Arc::new(MethodRegistration(table)),
             )?;
-            ctx.provide_at(self.table.clone(), Arc::new(SessionMethods(table)))?;
+            ctx.provide_at(self.table.clone(), methods)?;
             Ok(Effect::Done)
         })
     }
@@ -1319,8 +1395,18 @@ mod tests {
             writes: writes.clone(),
         })
     }
-    fn names() -> HashSet<String> {
-        HashSet::from(["notes.changed".to_owned()])
+    /// A generation that declares `notes.changed` for its notifications.
+    fn provider(ctx: &Ctx) -> Arc<MethodProvider> {
+        let mut declaration = MethodDecl::new("notes.read", false, Interruption::Drain);
+        declaration.notifications = vec!["notes.changed".to_owned()];
+        MethodProvider::new(
+            ctx,
+            "notes",
+            vec![declaration],
+            Arc::new(|_, _, _| Box::pin(async { Ok(json!({})) })),
+            true,
+        )
+        .unwrap()
     }
 
     /// F2: the index holds a connection entry only until the connection
@@ -1338,7 +1424,7 @@ mod tests {
             &sink,
             channel("first", "direct", &writes),
             "call-1",
-            &names(),
+            &provider(&first),
             &CancellationToken::new(),
         );
         assert_eq!(callers.count(), 1);
@@ -1408,7 +1494,7 @@ mod tests {
             &other,
             channel("second", "direct", &writes),
             "call-2",
-            &names(),
+            &provider(&second),
             &CancellationToken::new(),
         );
         assert_eq!(callers.count(), 2);
@@ -1470,7 +1556,7 @@ mod tests {
             &channel("first", "held", &writes),
             channel("first", "direct", &writes),
             "call-1",
-            &names(),
+            &provider(&root),
             &closed,
         );
         assert_eq!(callers.count(), 0);

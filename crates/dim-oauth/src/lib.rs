@@ -3,6 +3,7 @@
 //! token refresh, the relay model catalog and request credential leases, and
 //! publishes them as the process's `ManagedProvider`. The account build's
 //! `dimcode` executable installs it through [`row`].
+mod account;
 mod http;
 mod models;
 pub mod remote_host;
@@ -246,6 +247,9 @@ struct Inner {
     tasks: TaskTracker,
     attempts: Mutex<HashMap<String, Attempt>>,
     leases: Mutex<HashMap<String, HeldLease>>,
+    /// Leases the `dimAccount` face hands out as values, kept until the
+    /// caller rejects them or they are replaced.
+    face_leases: Mutex<HashMap<String, CredentialLease>>,
     catalog_flight: Mutex<Option<Arc<AccountFlight<ManagedCatalog>>>>,
     usage_read: Mutex<Option<UsageRead>>,
     /// Wakes the background refresher after this process signs an account in.
@@ -259,6 +263,7 @@ impl LeaseOwner for Inner {
     }
 }
 
+#[derive(Clone)]
 pub struct DimOAuth(Arc<Inner>);
 impl DimOAuth {
     /// Runs an accepted operation as owned work: a caller dropping the
@@ -847,7 +852,7 @@ impl Inner {
         }
     }
 
-    async fn catalog(
+    pub(crate) async fn catalog(
         self: Arc<Self>,
         provider: String,
         cancel: CancellationToken,
@@ -1514,7 +1519,7 @@ impl DynPlugin for DimOAuthPlugin {
                 .build()
                 .map_err(|e| rutis::Error::from(ErrorKind::PluginFailed(e.to_string().into())))?;
             let service = Arc::new(DimOAuth(Arc::new(Inner {
-                store: Store::new(files, self.root, client.clone()),
+                store: Store::new(files, ctx.clone(), self.root, client.clone()),
                 client,
                 ids: self.ids.clone(),
                 bundled: OnceLock::new(),
@@ -1523,6 +1528,7 @@ impl DynPlugin for DimOAuthPlugin {
                 tasks: TaskTracker::new(),
                 attempts: Mutex::new(HashMap::new()),
                 leases: Mutex::new(HashMap::new()),
+                face_leases: Mutex::new(HashMap::new()),
                 catalog_flight: Mutex::new(None),
                 usage_read: Mutex::new(None),
                 signed_in: tokio::sync::Notify::new(),
@@ -1538,10 +1544,7 @@ impl DynPlugin for DimOAuthPlugin {
                 .0
                 .tasks
                 .spawn(service.0.clone().initialize_account());
-            ctx.provide_at(
-                rutis_bridge::session::host_key(dim_session_title::GENERATOR),
-                service.clone() as Arc<dyn rutis_bridge::session::HostDispatch>,
-            )?;
+            ctx.provide(service.face())?;
             ctx.provide_as::<dyn ManagedProvider>(service)?;
             Ok(Effect::Done)
         })

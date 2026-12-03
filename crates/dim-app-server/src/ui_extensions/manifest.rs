@@ -48,7 +48,7 @@ pub enum Package {
 }
 
 /// The registered package as a data face carries it: the root is a UTF-8
-/// host path ([service faces §1](../../../docs/design/service-faces.md#1-规则)).
+/// host path ([service faces §1](../../../../docs/design/service-faces.md#1-规则)).
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", tag = "kind", deny_unknown_fields)]
 pub enum PackageData {

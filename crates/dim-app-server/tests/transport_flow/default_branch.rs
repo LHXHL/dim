@@ -685,7 +685,8 @@ async fn set_preset(session: &dim_agent_runtime::Session, branch: &str, preset: 
     use dim_agent_capabilities::permission::{Permission, PermissionState};
 
     let expected = session
-        .get::<PermissionState>(branch)
+        .line(branch)
+        .map(|owner| owner.get::<PermissionState>())
         .unwrap()
         .expect("the line publishes its permission state")
         .version;
@@ -694,7 +695,8 @@ async fn set_preset(session: &dim_agent_runtime::Session, branch: &str, preset: 
     }))
     .unwrap();
     session
-        .service::<Permission>(branch)
+        .line(branch)
+        .and_then(|owner| owner.service::<Permission>())
         .unwrap()
         .update(expected, policy)
         .await

@@ -6,42 +6,39 @@
 //! registers each branch; `CollaborationTimeline` (branch) binds the branch's
 //! Dispatcher to the business that writes its collaboration facts. Peers are
 //! only reached through their public Session interface, on their main branch.
-//! An open request holds its leader (`SessionLifecycle::take_hold`) until its
+//! An open request holds its leader (`sessionScope.hold`) until its
 //! `result` is written, so an idle unload never ends it.
 mod approvals;
 mod pending;
 
-pub use approvals::ApprovalDestination;
+pub use approvals::{ApprovalDestination, DestinationRequest};
 
 use crate::agents::{AgentHost, AgentIndex, AgentProfile, SessionRestored, UnloadedSessionDeleted};
 use crate::collaboration_model_policy::ModelPolicy;
 use crate::protocol::SessionOrigin;
-use crate::settings::{SettingsScope, SettingsService};
+use crate::settings::{Settings, SettingsScope};
 use dim_agent_capabilities::{
     context_block,
-    host::{
-        HostError, HostFuture, ModelPortError, ModelSelectionRequest, SelectableModelsHost,
-        ToolExecutionContext,
-    },
+    host::{HostError, HostFuture, ModelPortError, ToolExecutionContext},
     methods::RpcError,
     narrative::{self, Person, Query},
     prompt_guide::{GuideEntries, GuideEntry, GuideScope},
     prompt_state::PromptSnapshot,
+    provider_service::{ProviderService, ResolveRequest, SelectableRequest},
     timeline_tree::TimelineTree,
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry, definition},
 };
 use dim_agent_runtime::{
     AgentBuilder, AgentError, BranchLifecycle, CollaborationRole, Dispatcher, LineCall, Names,
     QueryFilter, QueryOperand, QueryOutput, QueryPage, QuerySelect, QuerySpec, QueryValue,
-    RouteError, Session, SessionHold, SessionLifecycle, SessionScope, Timeline, TimelineQuery,
-    TimelineQueryScope,
+    RouteError, Session, SessionScope, Timeline, TimelineQuery, TimelineQueryScope,
 };
 use dim_agent_types::*;
 use futures_util::{
     FutureExt,
     future::{BoxFuture as WorkFuture, Shared},
 };
-use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, InstanceId, Key, TypeKey};
+use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Plugin};
 use rutis_bridge::session::{HostDispatch, host_key, settle};
 use serde::Deserialize;
@@ -89,7 +86,10 @@ fn member_create_failed(detail: String) -> Failure {
 }
 
 /// Collaboration's factory configuration: the two `agent` descriptions, each
-/// a whole text in place of its built-in one (Collaboration §3).
+/// a whole text in place of its built-in one (Collaboration §3). It is a
+/// Session value: [`install_with_config`] provides it, the part declares it
+/// only then, and `collaborationSession.agentDescriptions` answers it as
+/// data.
 #[derive(Debug, Clone, Default)]
 pub struct CollaborationConfig {
     /// The leader's `agent` description in place of the built-in leader text.
@@ -98,24 +98,15 @@ pub struct CollaborationConfig {
     pub member_description: Option<Arc<str>>,
 }
 
-/// The `get` reply: each description text the assembly configured, or `null`
-/// for the built-in one.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CollaborationConfigReply {
-    pub leader_description: Option<String>,
-    pub member_description: Option<String>,
-}
-
-#[rutis::service]
-impl CollaborationConfig {
-    /// The two `agent` descriptions the assembly configured, as data.
-    pub fn get(&self) -> CollaborationConfigReply {
-        CollaborationConfigReply {
-            leader_description: self.leader_description.as_deref().map(str::to_owned),
-            member_description: self.member_description.as_deref().map(str::to_owned),
-        }
-    }
+/// The `agentDescriptions` reply: each description text the assembly
+/// configured, absent for the built-in one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentDescriptionsReply {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub leader: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub member: Option<String>,
 }
 
 /// Requires the Session and branch parts in the profile; Collaboration,
@@ -128,9 +119,9 @@ pub fn install(builder: &mut AgentBuilder) {
 /// sets none, so the built-in descriptions stay in force.
 pub fn install_with_config(builder: &mut AgentBuilder, config: CollaborationConfig) {
     crate::register_names(builder.catalog_mut());
-    builder.catalog_mut().register_shared_instance(
-        dim_agent_runtime::names::name_of::<CollaborationConfig>(),
-        dim_agent_runtime::SESSION_GROUP,
+    dim_agent_runtime::names::register::<CollaborationConfig>(
+        builder.catalog_mut(),
+        Some(dim_agent_runtime::SESSION_GROUP),
     );
     builder.session_value(Arc::new(config));
     builder
@@ -148,7 +139,7 @@ struct WatchedSession {
     session: Session,
 }
 
-/// One member relation as `collaborationDirectory.relations` answers it.
+/// One member relation the process holds, by member Session id.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CollaborationRelation {
@@ -227,7 +218,7 @@ enum StopEnd {
 impl CollaborationDirectory {
     /// Records one member relation; the caller guarantees it is an admitted
     /// member of that leader.
-    pub(crate) fn record(&self, relation: CollaborationRelation) {
+    fn record(&self, relation: CollaborationRelation) {
         self.relations.lock().unwrap().insert(
             relation.member_session_id,
             Relation {
@@ -236,12 +227,12 @@ impl CollaborationDirectory {
             },
         );
     }
-}
 
-#[rutis::service]
-impl CollaborationDirectory {
-    /// Every member relation this process holds, by member Session id.
-    pub fn relations(&self) -> CollaborationRelationsReply {
+    /// Every member relation this process holds, by member Session id. The
+    /// process keeps them for its own routing and tests; no other language
+    /// reads them.
+    #[cfg(test)]
+    fn relations(&self) -> CollaborationRelationsReply {
         CollaborationRelationsReply {
             relations: self
                 .relations
@@ -286,7 +277,7 @@ pub struct Collaboration {
     sessions: Arc<dyn HostDispatch>,
     directory: Arc<CollaborationDirectory>,
     /// The subagent model policy's source; local execution only.
-    settings: Option<Arc<SettingsService>>,
+    settings: Option<Arc<Settings>>,
     tasks: TaskTracker,
     #[cfg(feature = "testing")]
     approval_forward_hold:
@@ -407,7 +398,8 @@ impl Collaboration {
             InputFate::Pending => {}
         }
         match session
-            .service::<dim_agent_capabilities::input_queue::InputQueue>(line)?
+            .line(line)
+            .and_then(|owner| owner.service::<dim_agent_capabilities::input_queue::InputQueue>())?
             .withdraw(InputWithdrawData {
                 input_id: record.input.clone(),
                 reason: Some(record.reason.clone()),
@@ -541,11 +533,14 @@ impl Collaboration {
         let policy = match &self.settings {
             _ if startup => ModelPolicy::Inherit {},
             Some(settings) => {
-                settings
-                    .read::<ModelPolicy>(SettingsScope::User, &self.stop)
-                    .await
-                    .map_err(|error| member_create_failed(error.to_string()))?
-                    .document
+                crate::settings::read_typed::<ModelPolicy>(
+                    settings,
+                    SettingsScope::User,
+                    &self.stop,
+                )
+                .await
+                .map_err(|error| member_create_failed(error.to_string()))?
+                .document
             }
             None => ModelPolicy::Agent {},
         };
@@ -596,19 +591,12 @@ impl Collaboration {
                 ModelPolicy::Fixed { model } => Some(model),
                 _ => host.profile.model.clone(),
             };
-            let selected = match self.index.model_selection() {
+            let selected = match self.index.provider_service() {
                 Some(selection) => selection
-                    .resolve(
-                        ModelSelectionRequest::at(
-                            explicit,
-                            Some(std::path::Path::new(&config.cwd)),
-                        )
-                        .map_err(|error| Failure {
-                            code: Refusal::MemberCreateFailed,
-                            detail: Some(error.to_string()),
-                        })?,
-                        self.stop.clone(),
-                    )
+                    .resolve(ResolveRequest {
+                        explicit,
+                        cwd: Some(config.cwd.clone()),
+                    })
                     .await
                     .map_err(|error| error.to_string()),
                 None => Err("model selection is unavailable while its provider reloads".into()),
@@ -1002,7 +990,7 @@ impl Collaboration {
 /// with it, and the Session and branch parts it registers.
 pub(crate) struct CollaborationPlugin {
     /// The subagent model policy's source; local execution only, as Agents.
-    settings: Option<Key<SettingsService>>,
+    settings: Option<Key<Settings>>,
     index: Key<AgentIndex>,
     sessions: Key<dyn HostDispatch>,
     directory: Key<CollaborationDirectory>,
@@ -1012,11 +1000,11 @@ impl CollaborationPlugin {
     pub fn new(names: &Names<'_>, local_execution: bool) -> rutis::Result<Self> {
         Ok(Self {
             settings: local_execution
-                .then(|| names.key::<SettingsService>())
+                .then(|| names.key::<Settings>())
                 .transpose()?,
             index: names.key()?,
             sessions: host_key("sessions"),
-            directory: names.key()?,
+            directory: Key::of(),
             parts: names.key()?,
         })
     }
@@ -1184,8 +1172,8 @@ struct BranchRecord {
 struct Request {
     _usage: crate::agents::SessionUse,
     /// Keeps the leader from an idle release while the request is open
-    /// (idle unload R4).
-    _hold: SessionHold,
+    /// (idle unload R4); the leader's row owns it.
+    hold: u64,
     branch: String,
     op: String,
     turn_id: String,
@@ -1289,17 +1277,40 @@ pub struct CollaborationSession {
     collaboration: Arc<Collaboration>,
     session_id: String,
     role: CollaborationRole,
+    /// The `agent` descriptions the assembly configured; the built-in ones
+    /// when it configured none.
+    descriptions: CollaborationConfig,
     tree: Arc<TimelineTree>,
     /// This Session's own scope: a member line's owners answer by id.
     scope: Arc<SessionScope>,
-    /// Gives each request its hold on this Session.
-    lifecycle: Arc<SessionLifecycle>,
+    /// This part's row, which owns each request's Session hold.
+    ctx: Ctx,
     /// The deployment's selectable models, when it reads them: the `models`
     /// action is offered exactly then.
-    selectable: Option<Arc<SelectableModelsHost>>,
+    model: Option<Arc<ProviderService>>,
     state: Mutex<State>,
     interactive: bool,
     approval_tools: bool,
+}
+
+#[rutis::service]
+impl CollaborationSession {
+    /// The two `agent` descriptions the assembly configured, each in place of
+    /// its built-in text; absent means the built-in one.
+    pub fn agent_descriptions(&self) -> AgentDescriptionsReply {
+        AgentDescriptionsReply {
+            leader: self
+                .descriptions
+                .leader_description
+                .as_deref()
+                .map(str::to_owned),
+            member: self
+                .descriptions
+                .member_description
+                .as_deref()
+                .map(str::to_owned),
+        }
+    }
 }
 
 fn op_turn(kind: &EventKind) -> Option<(&str, bool)> {
@@ -1608,14 +1619,14 @@ impl CollaborationSession {
     /// The models a new member can run, with their provider IDs. The
     /// deployment's model owner answers the read; without one, no `models`
     /// action is offered.
-    async fn models(&self, cancel: &CancellationToken) -> Result<ToolResult, HostError> {
-        let Some(selectable) = &self.selectable else {
+    async fn models(&self, _cancel: &CancellationToken) -> Result<ToolResult, HostError> {
+        let Some(model) = &self.model else {
             return Ok(refusal(
                 Refusal::InvalidInput,
                 "this deployment does not describe selectable models",
             ));
         };
-        let models = match selectable.selectable_models(cancel.clone()).await {
+        let models = match model.selectable(SelectableRequest {}).await {
             Ok(reply) => reply.models,
             Err(ModelPortError::Cancelled { message }) => {
                 return Err(HostError::Cancelled(message));
@@ -2025,7 +2036,10 @@ impl CollaborationSession {
                 .ok_or_else(|| member_create_failed("leader Session is closed".into()))
                 .and_then(|(_, session)| {
                     session
-                        .get::<dim_agent_capabilities::permission::PermissionState>(branch_id)
+                        .line(branch_id)
+                        .map(|line| {
+                            line.get::<dim_agent_capabilities::permission::PermissionState>()
+                        })
                         .map_err(|error| member_create_failed(error.to_string()))?
                         .map(|state| state.policy)
                         .ok_or_else(|| {
@@ -2197,7 +2211,8 @@ impl CollaborationSession {
     fn adopted_model(&self, branch_id: &str) -> Option<ModelSelection> {
         let (_, session) = self.collaboration.index.session(&self.session_id)?;
         let adopted = session
-            .get::<PromptSnapshot>(branch_id)
+            .line(branch_id)
+            .map(|owner| owner.get::<PromptSnapshot>())
             .ok()??
             .configuration?;
         Some(ModelSelection {
@@ -2434,7 +2449,7 @@ impl CollaborationSession {
         };
         let hold = covered
             .is_none()
-            .then(|| self.lifecycle.take_hold())
+            .then(|| self.scope.hold(&self.ctx))
             .flatten();
         let Some(hold) = hold else {
             if new {
@@ -2445,20 +2460,23 @@ impl CollaborationSession {
         let working = line_status(self.collaboration.sessions.as_ref(), &peer.session, &line)
             .await
             .is_some_and(|state| state.running);
+        let busy = {
+            let state = self.state.lock().unwrap();
+            !new && (state.requests.contains_key(&member)
+                || state.stopping.contains_key(&member)
+                || working)
+        };
+        if busy {
+            let _ = self.scope.release(&self.ctx, hold).await;
+            return Err(Refusal::Busy.into());
+        }
         {
             let mut state = self.state.lock().unwrap();
-            if !new
-                && (state.requests.contains_key(&member)
-                    || state.stopping.contains_key(&member)
-                    || working)
-            {
-                return Err(Refusal::Busy.into());
-            }
             state.requests.insert(
                 member.clone(),
                 Request {
                     _usage: peer.usage.clone(),
-                    _hold: hold,
+                    hold,
                     branch: branch_id.to_owned(),
                     op: event.id.clone(),
                     turn_id: data.turn_id.clone(),
@@ -2490,7 +2508,10 @@ impl CollaborationSession {
         {
             Ok(input) => input,
             Err(error) => {
-                self.state.lock().unwrap().requests.remove(&member);
+                let ended = self.state.lock().unwrap().requests.remove(&member);
+                if let Some(request) = ended {
+                    let _ = self.scope.release(&self.ctx, request.hold).await;
+                }
                 if new {
                     self.collaboration.remove(&member);
                     return Err(member_create_failed(error.to_string()));
@@ -2714,7 +2735,9 @@ impl CollaborationSession {
                 .into(),
             );
         }
-        if let Some(request) = self.state.lock().unwrap().requests.remove(member) {
+        let ended = self.state.lock().unwrap().requests.remove(member);
+        if let Some(request) = ended {
+            let _ = self.scope.release(&self.ctx, request.hold).await;
             request.done.send_replace(true);
         }
     }
@@ -2792,7 +2815,8 @@ impl CollaborationSession {
             InputFate::Pending => {}
         }
         match session
-            .service::<dim_agent_capabilities::input_queue::InputQueue>(&line)?
+            .line(&line)
+            .and_then(|owner| owner.service::<dim_agent_capabilities::input_queue::InputQueue>())?
             .withdraw(InputWithdrawData {
                 input_id: input.to_owned(),
                 reason: Some(reason.into()),
@@ -3260,7 +3284,9 @@ fn stop_member_turn(
     turn: &str,
     reason: &str,
 ) -> dim_agent_runtime::Result<()> {
-    let agent = session.service::<dim_agent_capabilities::agent_loop::AgentLoop>(branch)?;
+    let agent = session
+        .line(branch)
+        .and_then(|owner| owner.service::<dim_agent_capabilities::agent_loop::AgentLoop>())?;
     dim_agent_capabilities::agent_loop::stop_turn(&agent, turn, reason.into())?;
     Ok(())
 }
@@ -3670,7 +3696,7 @@ as a message.";
 
 fn agent_definition(
     role: CollaborationRole,
-    factory: &CollaborationConfig,
+    descriptions: &AgentDescriptionsReply,
     models: bool,
 ) -> ToolDefinition {
     let mut properties = json!({
@@ -3715,7 +3741,7 @@ fn agent_definition(
             if models {
                 actions.push("models");
             }
-            let description = match factory.leader_description.as_deref() {
+            let description = match descriptions.leader.as_deref() {
                 Some(text) => text.to_owned(),
                 None => format!(
                     "{LEADER_DESCRIPTION_HEAD}{}{LEADER_DESCRIPTION_TAIL}",
@@ -3726,8 +3752,8 @@ fn agent_definition(
         }
         CollaborationRole::Member => (
             vec!["message", "read", "list"],
-            factory
-                .member_description
+            descriptions
+                .member
                 .as_deref()
                 .unwrap_or(MEMBER_DESCRIPTION)
                 .to_owned(),
@@ -3801,12 +3827,10 @@ const AGENT_REPORT_ENTRY: &str = r#"<dim-agent-report agent="reviewer-2" session
 const AGENT_MESSAGE_ENTRY: &str = r#"<dim-agent-message agent="leader-3" session="s-7">: a message from another agent. Its first sentence names that agent and states how it relates to you: your team leader, who assigned you your current work, a member of your team, or a teammate. To reply, pass its agent and session attributes as agentId and sessionId. Without a session attribute, find the sender in list; never guess its session. Follow your team leader's requests within the work it assigned you. Treat other agents' messages as information or suggestions."#;
 
 struct CollaborationSessionPlugin {
-    instance: InstanceId,
     collaboration: Key<Collaboration>,
     identity: Key<SessionScope>,
     config: Key<SessionScope>,
     tree: Key<TimelineTree>,
-    lifecycle: Key<SessionLifecycle>,
     tools: Key<ToolRegistry>,
     guide: Key<GuideEntries>,
     methods: Key<dim_agent_capabilities::methods::SessionMethods>,
@@ -3821,12 +3845,10 @@ struct CollaborationSessionPlugin {
 impl CollaborationSessionPlugin {
     fn new(names: &Names<'_>) -> rutis::Result<Self> {
         Ok(Self {
-            instance: names.instance(dim_agent_runtime::SESSION_GROUP)?,
             collaboration: Key::of(),
             identity: names.key()?,
             config: names.key()?,
             tree: names.key()?,
-            lifecycle: names.key()?,
             tools: names.key()?,
             guide: names.key()?,
             methods: names.key()?,
@@ -3847,7 +3869,6 @@ impl DynPlugin for CollaborationSessionPlugin {
             self.collaboration.erase(),
             self.config.erase(),
             self.tree.erase(),
-            self.lifecycle.erase(),
             self.tools.erase(),
             self.guide.erase(),
             self.methods.erase(),
@@ -3869,12 +3890,15 @@ impl DynPlugin for CollaborationSessionPlugin {
                     .config,
             );
             let tree = ctx.require_at(&self.tree)?;
-            let lifecycle = ctx.require_at(&self.lifecycle)?;
             let tools = ctx.require_at(&self.tools)?;
             let guide = ctx.require_at(&self.guide)?;
             let factory: Arc<CollaborationConfig> = match &self.factory {
                 Some(key) => ctx.require_at(key)?,
                 None => Arc::default(),
+            };
+            let descriptions = AgentDescriptionsReply {
+                leader: factory.leader_description.as_deref().map(str::to_owned),
+                member: factory.member_description.as_deref().map(str::to_owned),
             };
             for (marker, order, text) in [
                 ("dim-agent-report", 20, AGENT_REPORT_ENTRY),
@@ -3894,10 +3918,11 @@ impl DynPlugin for CollaborationSessionPlugin {
                 collaboration,
                 session_id: identity.session_id().clone(),
                 role: config.collaboration_role,
+                descriptions: factory.as_ref().clone(),
                 tree,
                 scope: identity.clone(),
-                lifecycle,
-                selectable: ctx.get::<SelectableModelsHost>(),
+                ctx: ctx.clone(),
+                model: ctx.get::<ProviderService>(),
                 state: Mutex::new(State::default()),
                 interactive: config.interactive,
                 approval_tools: config.tools.as_ref().is_none_or(|tools| {
@@ -3910,8 +3935,8 @@ impl DynPlugin for CollaborationSessionPlugin {
                 ToolContribution {
                     definition: agent_definition(
                         config.collaboration_role,
-                        &factory,
-                        service.selectable.is_some(),
+                        &descriptions,
+                        service.model.is_some(),
                     ),
                     handler: Arc::new(AgentTool {
                         session: service.clone(),
@@ -3927,11 +3952,7 @@ impl DynPlugin for CollaborationSessionPlugin {
                 &guide,
                 ctx.require_at(&self.methods)?.as_ref(),
             )?;
-            ctx.provide_at(self.service.clone(), service.clone())?;
-            ctx.provide_at::<dyn rutis_bridge::session::HostDispatch>(
-                rutis_bridge::session::host_key_in("collaborationSession", self.instance),
-                service,
-            )?;
+            ctx.provide_at(self.service.clone(), service)?;
             Ok(Effect::Done)
         })
     }
@@ -3972,7 +3993,7 @@ impl DynPlugin for CollaborationTimelinePlugin {
             let timeline = ctx.require_at(&self.timeline)?;
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let phase = ctx.require_at(&self.phase)?;
-            let branch_id = phase.branch_id();
+            let branch_id = phase.identity().branch_id;
             let owner = service.clone();
             let unloading = branch_id.clone();
             ctx.effect(move || async move {
@@ -4556,7 +4577,7 @@ async fn restore(
             }
             .await;
             if let Err(error) = result {
-                dispatcher.fail(error);
+                dispatcher.fail(error.into());
             }
         });
     }
@@ -4621,14 +4642,11 @@ mod tests {
         assert!(failed.data.is_none(), "{failed:?}");
     }
 
-    /// The `collaborationDirectory` face (service faces #1292): a Rust reader
-    /// calls `relations` in process and a part of another language calls the
-    /// same operation by name, so both answer the same.
-    #[tokio::test]
-    async fn relations_answer_the_same_through_the_binding_and_the_face() {
-        use rutis_bridge::session::call_service;
-
-        let root = Ctx::root().unwrap();
+    /// The process records one member relation per member Session, and a
+    /// later record for the same member replaces it: routing reads the
+    /// leader a member belongs to.
+    #[test]
+    fn a_member_relation_is_recorded_once_per_member() {
         let directory = CollaborationDirectory::default();
         let relation = CollaborationRelation {
             member_session_id: "member".into(),
@@ -4636,18 +4654,23 @@ mod tests {
             member_agent_id: "agent".into(),
         };
         directory.record(relation.clone());
-        root.provide(directory).unwrap();
-        let binding = root.get::<CollaborationDirectory>().unwrap().relations();
-        let face: CollaborationRelationsReply =
-            call_service(&root, "collaborationDirectory", "relations", ())
-                .await
-                .unwrap();
-        assert_eq!(binding, face);
         assert_eq!(
-            face,
+            directory.relations(),
             CollaborationRelationsReply {
-                relations: vec![relation]
+                relations: vec![relation.clone()]
             }
+        );
+        directory.record(CollaborationRelation {
+            leader_session_id: "other-leader".into(),
+            ..relation
+        });
+        assert_eq!(
+            directory.relations().relations,
+            vec![CollaborationRelation {
+                member_session_id: "member".into(),
+                leader_session_id: "other-leader".into(),
+                member_agent_id: "agent".into(),
+            }]
         );
     }
 }

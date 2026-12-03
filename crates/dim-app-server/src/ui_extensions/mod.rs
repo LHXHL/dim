@@ -7,7 +7,9 @@ pub use resources::{
 
 use crate::methods::ManagementMethods;
 use dim_agent_capabilities::{
-    file_storage::{EntryKind, FileStorage},
+    file_storage::{
+        AddRoot, EntryKind, FileStorage, Listing, PathRequest, ReadRequest, RootRef, StatKind,
+    },
     methods::{Interruption, MethodCall, MethodDecl, params, reply},
 };
 use dim_agent_runtime::{Names, PartRegistry, PartScope};
@@ -347,27 +349,37 @@ impl UiExtensions {
         let cancel = &self.reads.stop;
         let source = self
             .files
-            .register_root(
-                root.parent().ok_or("UI root needs a parent")?.to_path_buf(),
-                cancel,
-            )
+            .add_root(AddRoot {
+                path: root
+                    .parent()
+                    .ok_or("UI root needs a parent")?
+                    .to_string_lossy()
+                    .into_owned(),
+            })
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| error.to_string())?
+            .root;
+        let source_path = self
+            .files
+            .root_path(RootRef { root: source })
+            .await
+            .map_err(|error| error.to_string())?
+            .path;
         let base = PathBuf::from(root.file_name().ok_or("UI root needs a basename")?);
         let mut pending = vec![base.clone()];
         let mut paths = BTreeSet::new();
         while let Some(directory) = pending.pop() {
-            let path = self
+            let path = Path::new(&source_path)
+                .join(&directory)
+                .to_string_lossy()
+                .into_owned();
+            let Listing { entries } = self
                 .files
-                .path(source, &directory)
-                .map_err(|error| error.to_string())?;
-            for entry in self
-                .files
-                .list(&path, cancel)
+                .list(PathRequest { path })
                 .await
-                .map_err(|error| error.to_string())?
-            {
-                let relative = directory.join(&entry.name);
+                .map_err(|error| error.to_string())?;
+            for entry in entries {
+                let relative = directory.join(entry.name.as_os());
                 let target = relative.strip_prefix(&base).expect("descendant of UI root");
                 match entry.kind {
                     EntryKind::Directory => {
@@ -383,21 +395,24 @@ impl UiExtensions {
                         {
                             continue;
                         }
-                        let path = self
-                            .files
-                            .path(source, &relative)
-                            .map_err(|error| error.to_string())?;
+                        let path = Path::new(&source_path)
+                            .join(&relative)
+                            .to_string_lossy()
+                            .into_owned();
                         let name = target
                             .to_str()
                             .ok_or("UI resources must have UTF-8 paths")?
                             .replace(std::path::MAIN_SEPARATOR, "/");
                         manifest::relative(&name)?;
                         let copied: Result<(), String> = async {
-                            let file = self
+                            let stat = self
                                 .files
-                                .open_read(&path, cancel)
+                                .stat(PathRequest { path: path.clone() })
                                 .await
                                 .map_err(|error| error.to_string())?;
+                            if stat.kind != StatKind::File {
+                                return Err("UI resource is not a regular file".into());
+                            }
                             let mut output = tokio::fs::OpenOptions::new()
                                 .write(true)
                                 .create_new(true)
@@ -405,11 +420,25 @@ impl UiExtensions {
                                 .await
                                 .map_err(|error| error.to_string())?;
                             let mut offset = 0;
-                            while offset < file.len() {
-                                let bytes = file
-                                    .read_at(offset, 65536, cancel)
+                            while offset < stat.size {
+                                let page = self
+                                    .files
+                                    .read(ReadRequest {
+                                        path: path.clone(),
+                                        offset: Some(offset),
+                                        length: Some(
+                                            dim_agent_capabilities::file_storage::PAGE_LIMIT,
+                                        ),
+                                    })
                                     .await
                                     .map_err(|error| error.to_string())?;
+                                let Some(data) = page.data else {
+                                    return Err("UI resource disappeared".into());
+                                };
+                                let bytes = data.decode().map_err(|error| error.to_string())?;
+                                if bytes.is_empty() {
+                                    break;
+                                }
                                 output
                                     .write_all(&bytes)
                                     .await
@@ -452,44 +481,57 @@ impl UiExtensions {
             tracing::warn!(%error, "UI snapshot cleanup failed");
         }
     }
-    pub(crate) async fn read(
-        &self,
-        generation: &str,
-        relative: &str,
-    ) -> Result<Read, ResourceError> {
-        manifest::relative(relative).map_err(|error| ResourceError::invalid(&error))?;
-        let snapshot = self
-            .catalog
-            .lock()
-            .unwrap()
-            .entries
-            .values()
-            .find(|entry| entry.extension.generation == generation)
-            .cloned()
-            .ok_or_else(gone)?;
-        let token = snapshot.reads.enter()?;
-        if !snapshot.paths.contains(relative) {
-            return Err(gone());
-        }
-        let path = self
-            .files
-            .resolve(&snapshot.directory.join(relative))
-            .map_err(file_error)?;
-        let file = self
-            .files
-            .open_read(&path, &snapshot.reads.stop)
-            .await
-            .map_err(file_error)?;
-        let (media_type, attachment) = mime(relative);
-        Ok(Read {
-            file,
-            stop: snapshot.reads.stop.clone(),
-            token,
-            media_type: media_type.into(),
-            attachment,
-            etag: Some(format!("\"{generation}\"")),
-        })
+}
+
+/// One UI content file of a published generation: the read handle the HTTP
+/// route streams. A free function of the owner's module, not a method on the
+/// service type: the face is the data operations above.
+pub(crate) async fn open_content(
+    owner: &UiExtensions,
+    generation: &str,
+    relative: &str,
+) -> Result<Read, ResourceError> {
+    manifest::relative(relative).map_err(|error| ResourceError::invalid(&error))?;
+    let snapshot = owner
+        .catalog
+        .lock()
+        .unwrap()
+        .entries
+        .values()
+        .find(|entry| entry.extension.generation == generation)
+        .cloned()
+        .ok_or_else(gone)?;
+    let token = snapshot.reads.enter()?;
+    if !snapshot.paths.contains(relative) {
+        return Err(gone());
     }
+    let path = snapshot
+        .directory
+        .join(relative)
+        .to_string_lossy()
+        .into_owned();
+    let stat = owner
+        .files
+        .stat(PathRequest { path: path.clone() })
+        .await
+        .map_err(file_error)?;
+    if stat.kind != StatKind::File {
+        return Err(gone());
+    }
+    let (media_type, attachment) = mime(relative);
+    Ok(Read {
+        files: owner.files.clone(),
+        path,
+        total: stat.size,
+        stop: snapshot.reads.stop.clone(),
+        token,
+        media_type: media_type.into(),
+        attachment,
+        etag: Some(format!("\"{generation}\"")),
+    })
+}
+
+impl UiExtensions {
     async fn close(&self) {
         self.reads.close().await;
         let _update = self.updating.lock().await;
@@ -595,9 +637,11 @@ impl DynPlugin for UiExtensionsPlugin {
             })?;
             service
                 .files
-                .register_root(self.configuration.cache.clone(), &ctx.cancellation_token())
+                .add_root(AddRoot {
+                    path: self.configuration.cache.to_string_lossy().into_owned(),
+                })
                 .await
-                .map_err(|error| ErrorKind::PluginFailed(error.into()))?;
+                .map_err(|error| ErrorKind::PluginFailed(error.to_string().into()))?;
             let sources = self.configuration.sources.lock().unwrap().clone();
             for (plugin, (name, package)) in sources {
                 if let Err(error) = service
@@ -630,10 +674,10 @@ impl DynPlugin for UiExtensionsPlugin {
                             }
                             "ui.extensions.read" => {
                                 let request: ExtensionRead = params(value)?;
-                                let read = service
-                                    .read(&request.generation, &request.path)
-                                    .await
-                                    .map_err(|error| error.wire())?;
+                                let read =
+                                    open_content(&service, &request.generation, &request.path)
+                                        .await
+                                        .map_err(|error| error.wire())?;
                                 reply(
                                     read_page(read, request.offset, request.limit, stop)
                                         .await

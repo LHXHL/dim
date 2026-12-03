@@ -1063,7 +1063,8 @@ async fn a_final_request_transform_does_not_calibrate_the_canonical_context() {
         .unwrap();
     dim_agent_capabilities::prompt::configure_loaded(
         session
-            .service::<dim_agent_capabilities::prompt::Prompt>("main")
+            .line("main")
+            .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
             .unwrap(),
         Some(ModelSelection {
             provider_id: "test".into(),
@@ -1082,7 +1083,10 @@ async fn a_final_request_transform_does_not_calibrate_the_canonical_context() {
         .unwrap();
     session.idle("main").await.unwrap();
     let usage = session
-        .service::<dim_agent_capabilities::context_preparation::ContextPreparation>("main")
+        .line("main")
+        .and_then(|line| {
+            line.service::<dim_agent_capabilities::context_preparation::ContextPreparation>()
+        })
         .unwrap()
         .usage(CancellationToken::new())
         .await
@@ -1119,8 +1123,7 @@ async fn provider_usage_baseline_counts_new_history_and_ignores_unusable_measure
             .await
             .unwrap();
         session.idle("main").await.unwrap();
-        session
-            .service::<dim_agent_capabilities::context_preparation::ContextPreparation>("main")
+        session.line("main").and_then(|owner| owner.service::<dim_agent_capabilities::context_preparation::ContextPreparation>())
             .unwrap()
             .usage(CancellationToken::new())
             .await
@@ -1132,8 +1135,7 @@ async fn provider_usage_baseline_counts_new_history_and_ignores_unusable_measure
             .await
             .unwrap();
         session.idle("main").await.unwrap();
-        session
-            .service::<dim_agent_capabilities::context_preparation::ContextPreparation>("main")
+        session.line("main").and_then(|owner| owner.service::<dim_agent_capabilities::context_preparation::ContextPreparation>())
             .unwrap()
             .usage(CancellationToken::new())
             .await
@@ -1205,8 +1207,7 @@ async fn provider_usage_baseline_counts_new_history_and_ignores_unusable_measure
             budgets[1].estimated_input_tokens,
             123. + budgets[1].delta_tokens.unwrap()
         );
-        let usage = session
-            .service::<dim_agent_capabilities::context_preparation::ContextPreparation>("main")
+        let usage = session.line("main").and_then(|owner| owner.service::<dim_agent_capabilities::context_preparation::ContextPreparation>())
             .unwrap()
             .usage(CancellationToken::new())
             .await
@@ -1246,8 +1247,7 @@ async fn provider_usage_baseline_counts_new_history_and_ignores_unusable_measure
         changed.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store));
         let agent = MinimalHost::start(&changed).await.unwrap();
         let session = agent.restore_session(id, Default::default()).await.unwrap();
-        let usage = session
-            .service::<dim_agent_capabilities::context_preparation::ContextPreparation>("main")
+        let usage = session.line("main").and_then(|owner| owner.service::<dim_agent_capabilities::context_preparation::ContextPreparation>())
             .unwrap()
             .usage(CancellationToken::new())
             .await
@@ -1736,7 +1736,8 @@ async fn restoring_each_preparation_handoff_settles_without_replaying_work() {
         );
         assert_eq!(
             session
-                .get::<LoopSnapshot>("main")
+                .line("main")
+                .map(|owner| owner.get::<LoopSnapshot>())
                 .unwrap()
                 .unwrap()
                 .turn_id,

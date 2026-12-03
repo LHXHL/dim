@@ -2,7 +2,6 @@
 //! (`docs/design/plugins/Hooks.md`, appendix D).
 use dim_agent_capabilities::{
     defaults,
-    execution_settings::ExecutionSettingsHost,
     history::HistoryRenderer,
     hooks::{
         HookSourceId, HookSourceSnapshot, HookSourceState, HookSourcesHost, HookSourcesSnapshot,
@@ -17,7 +16,7 @@ use dim_agent_capabilities::{
     input_queue::{Withdrawal, WithdrawalOutcome},
     methods::{RpcError, SessionMethods},
     model_provider::ModelProviderPlugin,
-    permission::{CommandRules, ReadCommandRules},
+    permission::ReadCommandRules,
     skill_settings::SkillSettingsHost,
     skills::{MemorySkillSettings, SkillsCatalogPlugin},
     tool_registry::{ToolContribution, ToolHandler, ToolProvider, ToolRegistry, ToolSourceSet},
@@ -555,7 +554,9 @@ impl Env {
         }))
         .unwrap();
         facts.home = dir.join("home");
-        facts.execution = Some(ExecutionSettingsHost::fixed(Default::default()));
+        facts.execution = Some(dim_agent_capabilities::execution_settings::fixed(
+            Default::default(),
+        ));
         let platform = testing::platform_with(facts);
         let sources = Arc::new(Sources::default());
         *sources.home.lock().unwrap() = Some(dir.join("home"));
@@ -569,7 +570,7 @@ impl Env {
             .process_value(Arc::new(ModelHost(model.clone())))
             .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
             .session_value(Arc::new(ContextModelHost(context_model)))
-            .session_data_value(Arc::new(CommandRules(rules.clone())))
+            .session_value(rules.clone() as Arc<dyn ReadCommandRules>)
             .session_value(Arc::new(CompactionStrategyHost(compaction)))
             .session_value(Arc::new(HookSourcesHost(sources.clone())))
             .require_feature(Feature::new("PrepareModelHost").session(
@@ -1903,7 +1904,8 @@ async fn a_user_answer_cancels_the_hook_and_does_not_delay_the_next_point() {
     .await;
     wait_file(&pid, "the PermissionRequest hook did not start").await;
     session
-        .service::<dim_agent_capabilities::approval::Approval>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::approval::Approval>())
         .unwrap()
         .respond(&approval_id, ApprovalDecision::Deny)
         .await
@@ -2016,7 +2018,8 @@ async fn a_permission_request_does_not_wait_for_a_running_post_tool_hook() {
         "the PostToolUse hook ended before the permission marker: {seen:?}"
     );
     session
-        .service::<dim_agent_capabilities::approval::Approval>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::approval::Approval>())
         .unwrap()
         .respond(&approval_id, ApprovalDecision::Deny)
         .await
@@ -2062,7 +2065,8 @@ async fn notification_runs_on_an_approval_and_writes_nothing() {
     .await;
     wait_file(&seen, "Notification did not run").await;
     session
-        .service::<dim_agent_capabilities::approval::Approval>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::approval::Approval>())
         .unwrap()
         .respond(&approval_id, ApprovalDecision::Deny)
         .await
@@ -2824,13 +2828,10 @@ async fn withdraw_in(
     params: serde_json::Value,
     entry: CancellationToken,
 ) -> std::result::Result<serde_json::Value, RpcError> {
-    let methods = session
+    let accepted = session
         .session_service::<SessionMethods>()
         .unwrap()
-        .provider("session.input.withdraw")
-        .unwrap();
-    let accepted = methods
-        .accept("session.input.withdraw".into(), params, None, entry, |_| {})
+        .call("session.input.withdraw".into(), params, None, entry, |_| {})
         .unwrap();
     accepted.reply.await.unwrap()
 }
@@ -4128,7 +4129,8 @@ async fn approval_request_count(session: &Session) -> usize {
 /// Answers the request `approval_id` on `main`.
 async fn answer(session: &Session, approval_id: &str, decision: ApprovalDecision) {
     session
-        .service::<dim_agent_capabilities::approval::Approval>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::approval::Approval>())
         .unwrap()
         .respond(approval_id, decision)
         .await

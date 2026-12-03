@@ -192,7 +192,7 @@ owner changes its own document.
 - **Ordering impact.** None: composed per request with the other entries.
 - **Owner and issue.** Prompt, [#798](https://github.com/arcships/dim/issues/798).
 
-**No requirement raised to Provider or the assembly.** The `auxiliaryModel` host already takes the model for one call ([AuxiliaryModel](../appserver/auxiliary-model.md)); the product assembly only installs this part next to the other Session parts.
+**No requirement raised to Provider or the assembly.** `providerService.invoke` already takes the model for one call ([providerService.invoke](../appserver/auxiliary-model.md)); the product assembly only installs this part next to the other Session parts.
 
 **M4 TimelineTree: published branch-chain queries for Session parts.**
 

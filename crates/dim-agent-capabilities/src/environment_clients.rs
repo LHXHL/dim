@@ -1,7 +1,7 @@
 //! Session client presence as a model-facing snapshot.
 //!
 //! The App Server owns the connection and UI registries and provides the
-//! read-only `SessionClientsHost`. This capability appends a snapshot of the
+//! read-only `Connection`. This capability appends a snapshot of the
 //! attached connections at branch open and on every `ClientsChanged` fact.
 use crate::{
     branch_input::{append_own, append_own_dispatched},
@@ -119,13 +119,13 @@ pub struct SessionPresencesReply {
 /// one operation.
 pub type SessionPresences = Arc<dyn Fn(&str) -> Vec<ClientPresence> + Send + Sync>;
 
-/// The `sessionClientsHost` face: the connections attached to each Session,
+/// The `connection` face: the connections attached to each Session,
 /// as data. The App Server binds its connection and UI registries; a Rust
 /// reader calls [`Self::presences`] directly and a part of another language
 /// calls the same operation by name.
-pub struct SessionClientsHost(SessionPresences);
+pub struct Connection(SessionPresences);
 
-impl SessionClientsHost {
+impl Connection {
     /// Binds an owner's read as the face's operation.
     pub fn new(presences: SessionPresences) -> Self {
         Self(presences)
@@ -133,7 +133,7 @@ impl SessionClientsHost {
 }
 
 #[rutis::service]
-impl SessionClientsHost {
+impl Connection {
     /// The connections attached to `request.session_id` now.
     pub fn presences(&self, request: SessionPresenceRequest) -> SessionPresencesReply {
         SessionPresencesReply {
@@ -143,7 +143,7 @@ impl SessionClientsHost {
 }
 
 /// Registers the presence branch plugin on behalf of the process plugin that
-/// provides `SessionClientsHost`.
+/// provides `Connection`.
 pub fn register_parts(ctx: &Ctx, parts: &Arc<PartRegistry>) -> Result<(), Error> {
     parts.register(ctx, PartScope::Branch, BRANCH_PART, |mount| {
         Ok(Some(Box::new(ClientsBranchPlugin::new(mount.names)?)))
@@ -210,7 +210,7 @@ fn input(body: String) -> InputMessageData {
 }
 
 struct ClientsBranchPlugin {
-    clients: Key<SessionClientsHost>,
+    clients: Key<Connection>,
     identity: Key<SessionScope>,
     timeline: Key<Timeline>,
     phase: Key<BranchLifecycle>,

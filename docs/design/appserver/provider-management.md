@@ -3,7 +3,7 @@
 Status: **Implemented**. Process-owned Provider management for
 [#329](https://github.com/arcships/dim/issues/329).
 [中文](../../zh/design/appserver/provider-management.md).
-The [S4 auxiliaryModel](auxiliary-model.md) contract remains unchanged.
+The former S4 `auxiliaryModel` binding is now `providerService.invoke` ([providerService face](../contracts/process-owner-operations.md)); its one-call arguments and credential ownership are unchanged.
 
 ## 1. Scope
 
@@ -45,11 +45,11 @@ with its existing owner; management never writes another owner's state.
 | --- | --- |
 | `managementMethods`, process, namespace `provider` | Local v3 Desktop/CLI and trusted process callers; §3 extends this existing namespace |
 | Provider module boundary `stored_selection` (Rust) | Native data-boundary consumers such as Migration; §3.7 adds one pure function over an admitted record, not an RPC, host port or management method |
-| Provider host port `SelectableModelsHost` (core `dim-agent-capabilities`), provided by the profile's model owner (Provider, or the configured model file) | In-process owners that route by model capability (Modality) and the `agent` tool's `models` action; §3.6 adds two reads, not a management method or RPC method |
+| `providerService` data face (service faces §2), provided by the profile's model owner (Provider, or the configured model file) | In-process owners that route by model capability (Modality), the `agent` tool's `models` action and the Session/Agents model-selection callers; §3.6 defines one `selectable` snapshot, not a management method or RPC method |
 | Provider host port `ModalityConnectionHost` (core `dim-agent-capabilities`), provided by the profile's model owner | Modality's process adapters for image generation, editing and enhancement; §3.6 defines one per-call resolution, not a management method or RPC method |
 | Account namespaces | Account owners provide login, usage and logout. The [ChatGPT plan provider](chatgpt-plan.md) owns `account.chatgpt`. |
-| `ProviderConnectionResolver`, `ModelSelectionHost` | Provider implements catalog/route decisions through existing types; no new core port |
-| `auxiliaryModel.complete` | Existing caller-selected S4 contract, unchanged |
+| `ProviderConnectionResolver` | Provider implements catalog/route decisions through existing types; no new core port |
+| `providerService.invoke` | One complete model request in `once` or `dialogue` mode; credentials stay with the owner |
 | `provider` Settings source, user scope (`provider.json`) | The Provider part registers it; it holds `userAgent`, the User-Agent override (§2, Model request identity), so a user's choice is a declared, validated document rather than a request-local input |
 | Native CLI Provider flows | Migrate discovery, create, update and disconnect together with the new owner methods |
 
@@ -1112,7 +1112,7 @@ Aimux applies it at its [HTTP send boundary](../../../crates/dim-agent-aimux/REA
 
 ### 3.6 Selectable models for process owners
 
-The [target process binding](../contracts/process-owner-operations.md) moves `modelSelectionHost.resolve`, both `selectableModelsHost` reads and `auxiliaryModel.complete` to the data face `providerService` on the configured profile. Consumers switch their injection and retain the operation arguments, results and credential ownership. The separate binding names below describe the pre-migration catalog.
+The model owner serves the `providerService` data face on every profile: Provider in the product profile, ConfiguredModels in the API-key profile. Its `resolve`, `preferences`, `selectable`, `invoke`, `prepareStartup`, `retainStartup`, `releaseStartup`, `mediaRoute` and `credential` operations are the contract; consumers inject the face and never a connection or a credential. The `selectable` operation answers one snapshot with the candidates, the default target and the non-conversational candidates.
 
 A process owner that routes work by model capability cannot keep its own copy of
 the availability rules of the models it routes to. The port below has one provider
@@ -1215,8 +1215,8 @@ it reads the one selection already applies. The modality read is that same rule
 minus the four requirements above, and both catalog builders derive an entry's
 conversational and modality reasons from one classification of the entry, so a
 new exclusion reason states its class once and the two reads cannot drift apart.
-A model appears only if `select`, `configuration`, `apply_preferences`, the
-per-request check and `auxiliaryModel` accept it at the same read. Execution
+A model appears only if `select`, `resolve`, `preferences`, the per-request
+check and `invoke` accept it at the same read. Execution
 remains authoritative: a later write can make a model unselectable, and the
 consumer passes the ID back to Provider, which re-checks.
 
@@ -1300,28 +1300,27 @@ the call completes or is abandoned, without cancelling the caller's token. The
 operation maps the owner's `HostError` into the public `ModelPortError` codes;
 the dispatcher invokes that same operation and encodes its reply or error.
 
-The port is `SelectableModelsHost` in
-`crates/dim-agent-capabilities/src/host.rs` beside `ModelSelectionHost`. Its two
-reads are the operations §3.6 states: the port type holds the owner's closures,
-its dispatcher writes the wire shape, and a Rust reader calls the same
-operations through the binding. Provider provides it with
-`provide_selectable_models` in `ProviderPlugin::apply`, and the configured model
-profile (`dim-agent-aimux`) provides it from the entries of its model file, so
-both deployments answer the same reads; that profile declares no modality
-operation, so its `selectableForModality` read answers none
-([aimux](../../../crates/dim-agent-aimux/README.md)). The catalog registers the
-name shared ([service faces §4.10](../service-faces.md#410-宿主读取端口与-provider-选择)).
+The face is `ProviderService` in
+`crates/dim-agent-capabilities/src/provider_service.rs`; `#[rutis::service(name =
+"providerService")]` writes its wire shape and a Rust reader calls the same
+operations through the binding. Provider provides it in `ProviderPlugin::apply`,
+and the configured model profile (`dim-agent-aimux`) provides it from the entries
+of its model file, so both deployments answer the same operations; that profile
+declares no modality operation, so its `selectable` reply carries no
+non-conversational candidate and its `mediaRoute` and `credential` operations
+refuse the target ([aimux](../../../crates/dim-agent-aimux/README.md)). The
+catalog registers the name shared ([service faces §4.10](../service-faces.md#410-宿主读取端口与-provider-选择)).
 
-The owner implementations are `ProviderService::selectable_models` and
-`ProviderService::selectable_modality_models`; `ProductResolver` delegates to
-both. A consumer that needs the read declares
-`Keyed<SelectableModelsHost>` in its `Deps` and gates on it (Modality). A consumer
-that must load without Provider reads the name when it is provided and gates
-nothing (Collaboration's `models` action); it takes a snapshot at load, so a
-Provider reload does not reload it. No consumer reads `ProviderService` directly.
-A non-Rust consumer calls `selectableModelsHost` by name, with the operations §3.6
-states; the face delegates to the same owner read, so a consumer of either language
-gets the models execution would.
+The owner reads behind `selectable` are the existing
+`ProviderService::selectable_models` and
+`ProviderService::selectable_modality_models`; the face adds the default target.
+A consumer that needs the snapshot declares `Keyed<ProviderService>` in its
+`Deps` and gates on it (Modality). A consumer that must load without Provider
+reads the name when it is provided and gates nothing (Collaboration's `models`
+action); it takes a snapshot at load, so a Provider reload does not reload it.
+A non-Rust consumer calls `providerService.selectable` by name; the face
+delegates to the same owner read, so a consumer of either language gets the
+models execution would.
 
 **Connection contract.** Provider resolves one non-conversational connection for a trusted
 in-process adapter. This is a native port beside `ProviderConnectionResolver`, not a

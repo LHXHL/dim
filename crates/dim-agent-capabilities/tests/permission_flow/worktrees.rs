@@ -169,7 +169,10 @@ async fn concurrent_discovery_is_shared_caller_cancellation_is_local_and_cache_i
         )
         .await
         .unwrap();
-    let permission = session.service::<Permission>("main").unwrap();
+    let permission = session
+        .line("main")
+        .and_then(|owner| owner.service::<Permission>())
+        .unwrap();
     assert!(matches!(
         permission
             .decide(
@@ -262,7 +265,8 @@ async fn concurrent_discovery_is_shared_caller_cancellation_is_local_and_cache_i
         .unwrap();
     assert_eq!(
         other
-            .service::<Permission>("main")
+            .line("main")
+            .and_then(|owner| owner.service::<Permission>())
             .unwrap()
             .decide(
                 &probes.call("other.txt"),
@@ -296,7 +300,10 @@ async fn a_policy_tightened_during_git_discovery_decides_the_waiting_call() {
         .create_session(config_in(&probes.repo, writable()), Default::default())
         .await
         .unwrap();
-    let permission = session.service::<Permission>("main").unwrap();
+    let permission = session
+        .line("main")
+        .and_then(|owner| owner.service::<Permission>())
+        .unwrap();
     std::fs::write(probes.root.join("pause"), "").unwrap();
     let mut pending = {
         let permission = permission.clone();
@@ -342,7 +349,10 @@ async fn git_unavailability_timeout_reload_and_session_close_do_not_publish_perm
         .create_session(config_in(&probes.repo, writable()), Default::default())
         .await
         .unwrap();
-    let permission = session.service::<Permission>("main").unwrap();
+    let permission = session
+        .line("main")
+        .and_then(|owner| owner.service::<Permission>())
+        .unwrap();
     std::fs::remove_file(probes.root.join("bin/git")).unwrap();
     assert!(
         matches!(permission.decide(&probes.call("missing.txt"), Some("write_filesystem"), &CancellationToken::new()).await.unwrap(), Decision::Ask { reason } if reason.contains("Worktree discovery unavailable"))
@@ -391,7 +401,10 @@ async fn git_unavailability_timeout_reload_and_session_close_do_not_publish_perm
         .restore_session(session.id().to_owned(), Default::default())
         .await
         .unwrap();
-    let permission = restored.service::<Permission>("main").unwrap();
+    let permission = restored
+        .line("main")
+        .and_then(|owner| owner.service::<Permission>())
+        .unwrap();
     let calls = probes.count();
     let pending = {
         let permission = permission.clone();
@@ -461,7 +474,10 @@ async fn a_source_that_becomes_a_git_worktree_is_rechecked_after_a_negative_prob
         .create_session(config_in(&probes.repo, writable()), Default::default())
         .await
         .unwrap();
-    let permission = session.service::<Permission>("main").unwrap();
+    let permission = session
+        .line("main")
+        .and_then(|owner| owner.service::<Permission>())
+        .unwrap();
     std::fs::rename(probes.repo.join(".git"), probes.repo.join("saved-git")).unwrap();
     assert!(matches!(
         permission

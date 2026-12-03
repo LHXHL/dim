@@ -1,6 +1,6 @@
 //! The model-config profile titles a Session: the configured catalog owns the
 //! auxiliary model, the SessionTitle part injects it, and the request reaches
-//! the configured model ([AuxiliaryModel](../../../docs/design/appserver/auxiliary-model.md)
+//! the configured model ([providerService.invoke](../../../docs/design/appserver/auxiliary-model.md)
 //! §11.8, [SessionTitle](../../../docs/design/plugins/SessionTitle.md)).
 use crate::support;
 use axum::{Router, routing::post};

@@ -51,7 +51,7 @@ decision by an LLM. `agent` means the existing request/profile selection behavio
 | --- | --- |
 | Own the decision | `Collaboration::establish`, reached for both named and temporary new members |
 | Identify the requesting branch | `CollaborationSession::request` already receives `branch_id`; pass it within Collaboration, without changing an event or tool request |
-| Read the adopted leader model | `Session::get<PromptSnapshot>(branch_id)` while consuming `collaboration/request`, before starting its delivery task |
+| Read the adopted leader model | `Session::line(branch_id)?.get::<PromptSnapshot>()` while consuming `collaboration/request`, before starting its delivery task |
 | Resolve an explicit model | The existing `AgentIndex` model-selection host and configured/non-catalog profile paths |
 | Persist and edit policy | Native `BusinessDocument`, `SettingsService::read/update`, source CAS and owner management methods, as used by `permission_rules.rs` |
 | Start/restore and retain members | Existing Agents/Collaboration Session creation, usage holds and cleanup, including idle unloading |
