@@ -511,6 +511,7 @@ const RUN_TOOLS: &[&str] = &[
     "agent",
     "ask_user",
     "branch",
+    "codemode",
     "events",
     "goal_update",
     "image_understand",
