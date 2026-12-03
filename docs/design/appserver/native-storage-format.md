@@ -1,5 +1,10 @@
 # Rust 会话存储格式
 
+## v58：已发送引用的展示元数据
+
+v58 是 `(57, &[])`：只在原生准入事务内更新格式标记，不修改业务表和索引，也不回填历史引用。
+新的 `input/message` 以及携带替代输入的 `input/withdraw` 可写入可选的 `user.citations`（[Session 输入契约](../contracts/session-access.md#citation-presentation)）。没有引用时字段省略，旧行照常读取。v57 的严格事件解码器不认识该字段，故旧程序在打开 v58 库时拒绝启动，而不是等到恢复事件才失败。此升级不可降级。
+
 ## #2417 v57：sessions.launch 幂等键
 
 v57 是格式决定 `(56, &["session_launch_keys"])`：新增 `session_launch_keys` 表，保存 `launchId`、请求指纹、Session id、生效 policy、worktree 回复、`published` 标记与 reservation 时间。创建 Session 的事务同时写入该行；用户删除 Session 会先把映射标为已发布再删除 Session 行，因此键回答 `session_closed`；回滚的创建删除未发布行。旧 v56 库原样升级，不扫描或重写业务行。

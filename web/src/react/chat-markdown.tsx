@@ -1,8 +1,8 @@
 import { fromHtml } from "hast-util-from-html"
 import { defaultSchema, sanitize } from "hast-util-sanitize"
-import { toJsxRuntime, type Components } from "hast-util-to-jsx-runtime"
+import { toJsxRuntime, type Components, type ExtraProps } from "hast-util-to-jsx-runtime"
 import type { Element, ElementContent, Nodes } from "hast"
-import { Copy } from "lucide-react"
+import { Copy, WrapText } from "lucide-react"
 import { createContext, Fragment, lazy, memo, Suspense, use, useEffect, useId, useMemo, useState, type ReactNode } from "react"
 import { jsx, jsxs } from "react/jsx-runtime"
 import { copyText } from "../clipboard"
@@ -11,22 +11,55 @@ import { skillSegments } from "../skill-token"
 import { translate } from "./i18n"
 import { appearance, useStoreValue } from "./stores"
 
-const words = import("@pierre/words").then(({ renderToHtml }) => renderToHtml, () => null)
+const words = import("@pierre/words").catch(() => null)
+type Words = NonNullable<Awaited<typeof words>>
 const Mermaid = lazy(() => import("./mermaid-diagram"))
 const streamingBlock = createContext(false)
+const closedFences = new WeakSet<Element>()
+const citationCards = new WeakMap<Element, ReactNode>()
 const decoder = new TextDecoder()
+const encoder = new TextEncoder()
 const cache = new Map<string, string>()
 const cacheLimit = 500_000
 let cachedSize = 0
 
+type MarkdownEmbed = { start: number; end: number; content: ReactNode }
+
 const schema = {
   ...defaultSchema,
+  attributes: {
+    ...defaultSchema.attributes,
+    pre: ["dataSourcepos"],
+    code: [...(defaultSchema.attributes?.code ?? []), "dataMeta"],
+    li: [...(defaultSchema.attributes?.li ?? []), "dataSourcepos", "value"],
+    span: ["dataLeadingWhitespace"],
+  },
   protocols: { ...defaultSchema.protocols, href: ["http", "https", "mailto", "file"] },
 }
 
 function plainText(node: Nodes): string {
   if (node.type === "text") return node.value
-  return "children" in node ? node.children.map(plainText).join("") : ""
+  return "children" in node ? node.children.map(plainText).join(node.type === "root" ? " " : "") : ""
+}
+
+function markdownOptions(user: boolean) {
+  return { cjk: true, autolinkBoundaries: true, windowsPaths: true, codeMeta: true, sourcePositions: true,
+    singleTilde: !user, leadingWhitespace: user, escapeHtml: user }
+}
+
+export function MarkdownPreview({ text, user = false }: { text: string; user?: boolean }) {
+  const engine = use(words)
+  return useMemo(() => {
+    const source = text.slice(0, 1500).replace(/[\uD800-\uDBFF]$/, "")
+    if (engine) {
+      try {
+        const html = decoder.decode(engine.renderToHtml(source, markdownOptions(user)))
+        const tree = sanitize(fromHtml(html, { fragment: true }), schema)
+        return plainText(tree).replace(/\s+/g, " ").trim()
+      } catch {}
+    }
+    return source.replace(/\s+/g, " ").trim()
+  }, [engine, text, user])
 }
 
 function ClipboardButton({ text, label }: { text: string; label: string }) {
@@ -39,7 +72,7 @@ function ClipboardButton({ text, label }: { text: string; label: string }) {
   </span>
 }
 
-function CodeSource({ code, language, streaming }: { code: string; language: string; streaming: boolean }) {
+function CodeSource({ code, language, streaming, wrap }: { code: string; language: string; streaming: boolean; wrap: boolean }) {
   const theme = useStoreValue(() => appearance.resolvedTheme)
   const [highlight, setHighlight] = useState<{ code: string; language: string; theme: string; content: ReactNode }>()
   useEffect(() => {
@@ -52,13 +85,16 @@ function CodeSource({ code, language, streaming }: { code: string; language: str
     }).catch(() => {})
     return () => { stale = true }
   }, [code, language, streaming, theme])
-  return <div className="rw-code-source" tabIndex={0} dir="ltr" aria-label="Code block">
+  return <div className="rw-code-source" data-wrap={wrap || undefined} tabIndex={0} dir="ltr" aria-label={translate("chat.codeBlock")}>
     {!streaming && highlight?.code === code && highlight.language === language && highlight.theme === theme
       ? highlight.content : <pre><code>{code}</code></pre>}
   </div>
 }
 
-const components: Partial<Components> = {
+const components = {
+  "dim-citation": function MarkdownCitation({ node }: ExtraProps) {
+    return node && citationCards.get(node)
+  },
   a: function MarkdownLink({ node: _node, children, href, ...props }) {
     const [feedback, setFeedback] = useState("")
     const external = href !== undefined && /^(?:https?:)?\/\//i.test(href)
@@ -83,31 +119,61 @@ const components: Partial<Components> = {
   pre: function MarkdownFence({ node, children }) {
     const code = (node as Element | undefined)?.children.find((child: ElementContent): child is Element => child.type === "element" && child.tagName === "code")
     const streaming = use(streamingBlock)
+    const [wrap, setWrap] = useState(false)
     if (!code) return <pre>{children}</pre>
     const language = ((Array.isArray(code.properties.className) ? code.properties.className : [])
       .find((name) => String(name).startsWith("language-"))?.toString().slice(9) ?? "").toLowerCase()
     const text = plainText(code).replace(/\n$/, "")
-    const source = <CodeSource code={text} language={language} streaming={streaming} />
-    const copy = !streaming && <ClipboardButton text={text} label={translate("chat.copyCode")} />
-    const fence = <div className="rw-code-fence">
-      {(language || !streaming) && <div className="rw-code-header"><span>{language}</span>
-        {copy}
+    const settled = !streaming || (node !== undefined && closedFences.has(node))
+    const meta = typeof code.properties.dataMeta === "string" ? code.properties.dataMeta : ""
+    const titleMatch = /(?:^|\s)(?:title|file(?:name)?)=(?:"([^"]+)"|'([^']+)'|(\S+))/i.exec(meta)
+    const title = titleMatch?.[1] ?? titleMatch?.[2] ?? titleMatch?.[3]
+      ?? meta.split(/\s+/).find((token) => /^[\w@][\w@./-]*\.[a-z\d]+$/i.test(token))
+    const source = <CodeSource code={text} language={language} streaming={!settled} wrap={wrap} />
+    const wrapButton = settled && <button type="button" title={translate("chat.wrapCode")} aria-label={translate("chat.wrapCode")}
+      aria-pressed={wrap} onClick={() => setWrap(!wrap)}><WrapText size={15} /></button>
+    const copy = settled && <ClipboardButton text={text} label={translate("chat.copyCode")} />
+    const fence = <div className="rw-code-fence" data-citation-ignore={language === "mermaid" || undefined}>
+      {(language || settled) && <div className="rw-code-header"><span>{title ?? (language || "text")}</span>
+        {wrapButton}{copy}
       </div>}
       {source}
     </div>
-    return language === "mermaid" && !streaming && text.trim() ? <Suspense fallback={fence}>
-      <Mermaid code={text} source={source} copy={copy} />
+    return language === "mermaid" && settled && text.trim() ? <Suspense fallback={fence}>
+      <Mermaid code={text} source={source} title={title} wrap={wrapButton} copy={copy} />
     </Suspense> : fence
   },
-}
+} satisfies Partial<Components> & { "dim-citation": (props: ExtraProps) => ReactNode }
 
-function renderMarkdown(text: string, streaming: boolean, id: string, user: boolean, renderToHtml: NonNullable<Awaited<typeof words>>) {
-  let html = streaming ? undefined : cache.get(text)
+function renderMarkdown(original: string, streaming: boolean, id: string, user: boolean, engine: Words,
+  session: ReturnType<Words["createHtmlSession"]>, embeds?: readonly MarkdownEmbed[]) {
+  let text = original
+  let slots: Map<string, ReactNode> | undefined
+  if (embeds?.length) {
+    slots = new Map()
+    const fence = "```\n```"
+    const block = fence + "\n\n"
+    let cursor = 0
+    let bytes = 0
+    text = ""
+    for (const { start, end, content } of embeds) {
+      const before = original.slice(cursor, start) + "\n\n"
+      bytes += encoder.encode(before).length
+      slots.set(`${bytes}-${bytes + fence.length}`, content)
+      text += before + block
+      bytes += block.length
+      cursor = end
+    }
+    text += original.slice(cursor)
+  }
+  const key = `${user ? "u" : "a"}${text}`
+  let html = streaming ? undefined : cache.get(key)
   if (html === undefined) {
-    html = decoder.decode(renderToHtml(text, { cjk: true, incomplete: streaming, allowedHtml: { details: ["open"], summary: [], br: [], kbd: [] } }))
-    const size = text.length + html.length + 200
+    const options = markdownOptions(user)
+    html = streaming ? session.render(text, { ...options, incomplete: true }).html : decoder.decode(engine.renderToHtml(text, options))
+    const size = key.length + html.length + 200
     if (!streaming && size <= cacheLimit / 4) {
-      cache.set(text, html)
+      cache.set(key, html)
       cachedSize += size
       for (const [oldest, markup] of cache) {
         if (cachedSize <= cacheLimit) break
@@ -117,12 +183,55 @@ function renderMarkdown(text: string, streaming: boolean, id: string, user: bool
     }
   }
   const tree = sanitize(fromHtml(html, { fragment: true }), { ...schema, clobberPrefix: id })
+  if (slots && tree.type === "root") {
+    for (const child of tree.children) {
+      if (child.type !== "element" || child.tagName !== "pre") continue
+      const position = child.properties.dataSourcepos
+      if (typeof position !== "string" || !slots.has(position)) continue
+      citationCards.set(child, slots.get(position))
+      slots.delete(position)
+      child.tagName = "dim-citation"
+      child.children = []
+    }
+  }
+  if (slots?.size) return renderMarkdown(original, streaming, id, user, engine, session)
   const fragments = new Set<string>()
   const links: Element[] = []
+  const headings: Element[] = []
+  let bytes: Uint8Array | undefined
+  function sourceRange(position: unknown) {
+    if (typeof position !== "string") return
+    const range = /^(\d+)-(\d+)$/.exec(position)
+    if (!range) return
+    bytes ??= encoder.encode(text)
+    return decoder.decode(bytes.subarray(Number(range[1]), Number(range[2])))
+  }
   function prepare(node: Nodes, inCode = false) {
     if (node.type === "element") {
       if (typeof node.properties.id === "string") fragments.add(node.properties.id)
       if (node.tagName === "a") links.push(node)
+      if (/^h[1-6]$/.test(node.tagName)) headings.push(node)
+      if (node.tagName === "pre" && streaming) {
+        const source = sourceRange(node.properties.dataSourcepos)
+        const opening = source && /^(`{3,}|~{3,})/.exec(source)?.[1]
+        const closing = source && /[\r\n][ \t>]*(`{3,}|~{3,})[ \t\r]*$/.exec(source)?.[1]
+        if (source && opening && closing && opening[0] === closing[0] && closing.length >= opening.length &&
+          source.replace(/\r$/, "").split(/\r\n|\r|\n/).length > plainText(node).split(/\r\n|\r|\n/).length) {
+          closedFences.add(node)
+        }
+      }
+      if (node.tagName === "ol" && user) {
+        let expected = Number(node.properties.start ?? 1)
+        for (const item of node.children) {
+          if (item.type !== "element" || item.tagName !== "li") continue
+          const source = sourceRange(item.properties.dataSourcepos)
+          const marker = source && /^[ \t]*(\d{1,9})[.)]/.exec(source)?.[1]
+          const value = marker ? Number(marker) : expected
+          if (value !== expected) item.properties.value = String(value)
+          expected = value + 1
+        }
+      }
+      delete node.properties.dataSourcepos
       inCode ||= node.tagName === "code" || node.tagName === "a"
     }
     if (node.type !== "root" && node.type !== "element") return
@@ -138,31 +247,44 @@ function renderMarkdown(text: string, streaming: boolean, id: string, user: bool
     }
   }
   prepare(tree)
+  for (const heading of headings) {
+    if (heading.properties.id) continue
+    const slug = plainText(heading).trim().toLowerCase().replace(/[^\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\p{Join_Control} -]/gu, "").replace(/ /g, "-")
+    if (!slug) continue
+    let fragment = id + slug
+    for (let suffix = 1; fragments.has(fragment); suffix++) fragment = `${id}${slug}-${suffix}`
+    heading.properties.id = fragment
+    fragments.add(fragment)
+  }
   for (const link of links) {
     const href = link.properties.href
-    if (typeof href === "string" && href.startsWith("#") && fragments.has(id + href.slice(1))) link.properties.href = `#${id}${href.slice(1)}`
+    if (typeof href !== "string" || !href.startsWith("#")) continue
+    let fragment: string
+    try { fragment = id + decodeURIComponent(href.slice(1)) } catch { continue }
+    if (fragments.has(fragment)) link.properties.href = `#${fragment}`
   }
   return toJsxRuntime(tree, { Fragment, jsx, jsxs, components, passNode: true, passKeys: true })
 }
 
-type Props = { text: string; streaming?: boolean; user?: boolean }
+type Props = { text: string; streaming?: boolean; user?: boolean; embeds?: readonly MarkdownEmbed[] }
 
-function MarkdownContent({ text, streaming = false, user = false }: Props) {
+function MarkdownContent({ text, streaming = false, user = false, embeds }: Props) {
   const engine = use(words)
+  const [session] = useState(() => engine?.createHtmlSession())
   const id = useId()
   const content = useMemo(() => {
-    if (engine) {
-      try { return renderMarkdown(text, streaming, `message-${id}-`, user, engine) } catch {}
+    if (engine && session) {
+      try { return renderMarkdown(text, streaming, `message-${id}-`, user, engine, session, embeds) } catch {}
     }
     return <div className="rw-markdown-source">{text}</div>
-  }, [text, streaming, user, id, engine])
+  }, [text, streaming, user, id, engine, session, embeds])
   return <streamingBlock.Provider value={streaming}>{content}</streamingBlock.Provider>
 }
 
-export const Markdown = memo(function Markdown({ text, streaming, user }: Props) {
+export const Markdown = memo(function Markdown({ text, streaming, user, embeds }: Props) {
   return <div className="rw-markdown" data-streaming={streaming || undefined} dir="auto">
     <Suspense fallback={<div className="rw-markdown-source">{text}</div>}>
-      <MarkdownContent text={text} streaming={streaming} user={user} />
+      <MarkdownContent text={text} streaming={streaming} user={user} embeds={embeds} />
     </Suspense>
   </div>
 })

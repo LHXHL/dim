@@ -1,7 +1,7 @@
-import { act, createElement, Fragment } from "react"
+import { act, createElement, Fragment, type ComponentProps } from "react"
 import { createRoot } from "react-dom/client"
 import { afterEach, expect, test, vi } from "vitest"
-import { Markdown } from "./chat-markdown"
+import { Markdown, MarkdownPreview } from "./chat-markdown"
 
 vi.hoisted(() => vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {} })))
 vi.mock("#workspace-store", () => import("./define-store"))
@@ -15,7 +15,7 @@ afterEach(async () => {
   vi.unstubAllGlobals()
 })
 
-async function render(...messages: Array<{ text: string; streaming?: boolean; user?: boolean }>) {
+async function render(...messages: ComponentProps<typeof Markdown>[]) {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true)
   host ??= document.body.appendChild(document.createElement("div"))
   root ??= createRoot(host)
@@ -24,6 +24,15 @@ async function render(...messages: Array<{ text: string; streaming?: boolean; us
     ...messages.map((message, key) => createElement(Markdown, { ...message, key })))))
   return host
 }
+
+test("a turn preview shows readable text without adding links or loading embeds", async () => {
+  const element = await render()
+  await act(() => root?.render(createElement(MarkdownPreview, {
+    text: "## Check **history**\n\nSee [the results](https://example.com/run). ![Photo](https://example.com/photo.png)",
+  })))
+  expect(element.textContent).toBe("Check history See the results.")
+  expect(element.childElementCount).toBe(0)
+})
 
 test("references resolve across fences in live and settled messages with independent footnotes", async () => {
   const prefix = "**中文。**接上 [Setup][guide] and a footnote[^note].\n\n```\nresult\n```"
@@ -42,6 +51,41 @@ test("references resolve across fences in live and settled messages with indepen
   expect(messages[0]!.querySelector("sup a")?.getAttribute("href")).not.toBe(messages[1]!.querySelector("sup a")?.getAttribute("href"))
 })
 
+test("citation cards keep one document for links, footnotes and headings", async () => {
+  const prefix = "中文🧪 [Setup][guide], [jump](#说明), and a footnote[^note]. [Ignored][comment]\r\n\r\n"
+  const first = "> First quote\n\nComment: don't parse this\n[comment]: https://example.com/ignored"
+  const between = "\n\n```\n```\n\n> Ordinary quote\n\n"
+  const second = "> Second quote"
+  const suffix = "\n\n## 说明\n\n[guide]: https://example.com/setup\n[^note]: After both cards."
+  const secondStart = prefix.length + first.length + between.length
+  const host = await render({ user: true, text: prefix + first + between + second + suffix, embeds: [
+    { start: prefix.length, end: prefix.length + first.length, content: createElement("button", null, "First citation") },
+    { start: secondStart, end: secondStart + second.length, content: createElement("button", null, "Second citation") },
+  ] })
+
+  const message = host.querySelector(".rw-markdown")!
+  const children = [...message.children]
+  expect(children.map(({ tagName }) => tagName)).toEqual(["P", "BUTTON", "DIV", "BLOCKQUOTE", "BUTTON", "H2", "SECTION"])
+  expect(children[1]?.textContent).toBe("First citation")
+  expect(children[4]?.textContent).toBe("Second citation")
+  expect(children[3]?.textContent).toContain("Ordinary quote")
+  expect(message.querySelector('a[href="https://example.com/setup"]')?.textContent).toBe("Setup")
+  expect(message.querySelector('a[href="https://example.com/ignored"]')).toBeNull()
+  const headingLink = [...message.querySelectorAll("a")].find((link) => link.textContent === "jump")
+  expect(headingLink?.getAttribute("href")).toBe(`#${children[5]?.id}`)
+  const footnote = message.querySelector("sup a")?.getAttribute("href")?.slice(1) ?? ""
+  expect(document.getElementById(footnote)?.textContent).toContain("After both cards.")
+})
+
+test("a citation span inside literal Markdown leaves the original content intact", async () => {
+  const text = "~~~\n> Literal quote\n~~~"
+  const host = await render({ user: true, text, embeds: [
+    { start: 4, end: 19, content: createElement("button", null, "Not a card") },
+  ] })
+  expect(host.querySelector("pre")?.textContent).toBe("> Literal quote")
+  expect(host.textContent).not.toContain("Not a card")
+})
+
 test("chat markup keeps workspace paths inert and rejects script and remote images", async () => {
   const host = await render({ user: true, text: [
     "/skill:review [a file](file:///workspace/file.ts)",
@@ -57,4 +101,30 @@ test("chat markup keeps workspace paths inert and rejects script and remote imag
     "/api/sessions/session/files/file%201",
   ])
   expect(host.textContent).toContain("Image description")
+})
+
+test("sent and assistant messages render the same source with their own Markdown rules", async () => {
+  const text = "~keep~ <kbd>Enter</kbd>\n\n1. first\n4. fourth\n5. fifth\n\n[Go](#中文)\n\n## 中文"
+  const host = await render({ text, user: true }, { text }, { text, user: true })
+  const [sent, assistant, repeated] = [...host.querySelectorAll(".rw-markdown")]
+  expect(sent?.querySelector("del, kbd")).toBeNull()
+  expect(sent?.textContent).toContain("~keep~ <kbd>Enter</kbd>")
+  expect(assistant?.querySelector("del")?.textContent).toBe("keep")
+  expect(assistant?.querySelector("kbd")?.textContent).toBe("Enter")
+  expect([...sent!.querySelectorAll("li")].map(item => item.getAttribute("value"))).toEqual([null, "4", null])
+  expect(sent?.querySelector("a")?.getAttribute("href")).toBe(`#${sent?.querySelector("h2")?.id}`)
+  expect(sent?.querySelector("h2")?.id).not.toBe(repeated?.querySelector("h2")?.id)
+})
+
+test("a quoted Mermaid fence waits for its real closer, not the end of the response", async () => {
+  const open = '中文。\r\n\r\n> ````mermaid title="Deployment flow"\r\n> graph TD\r\n> A --> B'
+  const tooShort = `${open}\r\n> \`\`\``
+  const closed = `${open}\r\n> \`\`\`\`\r\n\r\nStill streaming`
+  const host = await render({ text: tooShort, streaming: true })
+  expect(host.querySelector('button[aria-label="Copy code"]')).toBeNull()
+  expect(host.querySelector(".rw-code-source")?.textContent).toContain("```")
+  await render({ text: closed, streaming: true })
+  expect(host.querySelector('button[aria-label="Copy code"]')).not.toBeNull()
+  expect(host.querySelector(".rw-code-header")?.textContent).toContain("Deployment flow")
+  expect(host.textContent).toContain("Still streaming")
 })

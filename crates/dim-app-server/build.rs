@@ -36,6 +36,7 @@ fn main() {
     let web = manifest.join("../../web").canonicalize().unwrap();
     for input in [
         "src",
+        "deps",
         "licenses",
         "../NOTICE",
         "index.html",

@@ -2315,6 +2315,7 @@ async fn hook_output_is_dropped_after_an_interrupt() {
                     retire: false,
                 }],
                 user: Some(UserInput {
+                    citations: vec![],
                     content: vec![ContentBlock::Text {
                         text: format!("tool:read {{\"path\":{:?}}}", note.to_str().unwrap()),
                     }],
@@ -2425,6 +2426,7 @@ async fn a_source_input_with_user_content_does_not_drop_the_output() {
                     retire: false,
                 }],
                 user: Some(UserInput {
+                    citations: vec![],
                     content: vec![ContentBlock::Text {
                         text: "scheduler note".into(),
                     }],
@@ -3499,6 +3501,7 @@ async fn a_source_input_runs_no_prompt_hook() {
         .input(
             InputMessageData {
                 user: Some(UserInput {
+                    citations: vec![],
                     content: vec![ContentBlock::Text {
                         text: "continue the goal".into(),
                     }],

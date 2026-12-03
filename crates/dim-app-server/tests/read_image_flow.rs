@@ -281,6 +281,7 @@ async fn accumulated_user_and_read_images_follow_model_routing() {
 
     let image_inputs = encoded[..2].iter().map(|data| InputMessageData {
         user: Some(UserInput {
+            citations: vec![],
             content: vec![ContentBlock::Image {
                 source: ImageSource {
                     file_id: None,

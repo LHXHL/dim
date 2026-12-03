@@ -123,5 +123,8 @@ pub(crate) async fn upload(
             }
         });
     }
-    Ok(UserInput { content })
+    Ok(UserInput {
+        content,
+        citations: vec![],
+    })
 }

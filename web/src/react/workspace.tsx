@@ -30,7 +30,7 @@ import { Lines } from "../lines"
 import { readBranchDetail, readBranches } from "../rpc/read"
 import { SkillSettings } from "./skill-settings"
 import { ScheduledSettings, type SchedulePage } from "./scheduled-settings"
-import { Timeline } from "./timeline"
+import { Timeline, type TimelineHandle } from "./timeline"
 
 const archive = useArchiveStore()
 const ui = useUiStore()
@@ -647,7 +647,7 @@ function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDire
   </div>
 }
 
-type ConversationAction = { kind: "fork" | "branch"; cut: number; text: string; onApply?: () => void }
+type ConversationAction = { kind: "fork" | "branch"; cut: number; text: string; afterTurn?: true; onApply?: () => void }
 
 function BranchConversation({ session, branchId, active, sessionReadOnly, connected, openLine, openSession, newSession, scheduled, openSettings }: {
   session: SessionView
@@ -662,6 +662,7 @@ function BranchConversation({ session, branchId, active, sessionReadOnly, connec
   openSettings: (path: string) => void
 }) {
   const composer = useRef<ComposerHandle>(null)
+  const timeline = useRef<TimelineHandle>(null)
   const [action, setAction] = useState<ConversationAction>()
   const isDefault = branchId === session.defaultBranchId
   const branch = isDefault ? session : session.branches[branchId]
@@ -676,6 +677,7 @@ function BranchConversation({ session, branchId, active, sessionReadOnly, connec
   const pending = session.approvals.some((entry) => entry.branchId === branchId) || session.questions.some((entry) => entry.branchId === branchId)
   const canCompose = ready && !readOnly && !sessionReadOnly && !pending
   const canBranch = canCompose && (branchId === ROOT_BRANCH_ID || branchId === session.defaultBranchId) && connection.supports("session.branch_create")
+  const canForkMessage = ready && !sessionReadOnly && branchId === ROOT_BRANCH_ID && connection.supports("session.fork")
   const forkCut = branch?.lastTurnEnd
 
   async function perform(selected: ConversationAction, prompt: string, form: HTMLFormElement) {
@@ -689,13 +691,14 @@ function BranchConversation({ session, branchId, active, sessionReadOnly, connec
     setAction(undefined)
   }
 
-  return <><Timeline sessionId={session.sessionId} active={active} rows={branch?.rows ?? []} queued={branch?.queued ?? []} earlier={branch?.earlier ?? false}
+  return <><Timeline ref={timeline} sessionId={session.sessionId} active={active} rows={branch?.rows ?? []} queued={branch?.queued ?? []} earlier={branch?.earlier ?? false}
     loadingEarlier={branch?.loadingEarlier ?? false} historyError={branch?.historyError ?? ""} connected={connected} retry={branch?.retry}
     actions={{
-      quote: canCompose ? (text) => composer.current?.quote(text) : undefined,
+      quote: canCompose ? (text, origin) => composer.current?.quote(text, origin) : undefined,
       branch: canBranch
         ? (row) => setAction({ kind: "branch", cut: row.cut, text: row.text }) : undefined,
-      fork: ready && !sessionReadOnly && branchId === ROOT_BRANCH_ID && connection.supports("session.fork") ? (row) => setAction({ kind: "fork", cut: row.cut, text: row.text }) : undefined,
+      fork: canForkMessage ? (row) => setAction({ kind: "fork", cut: row.cut, text: row.text }) : undefined,
+      forkTurn: canForkMessage ? (cut, text) => setAction({ kind: "fork", cut, text, afterTurn: true }) : undefined,
     }}
     loadEarlier={() => chat.loadEarlier(session.sessionId, branchId)}>
     {loading && !failed && !retrying && <p role="status">Loading conversation…</p>}
@@ -706,7 +709,8 @@ function BranchConversation({ session, branchId, active, sessionReadOnly, connec
         {translate(retrying ? "lines.retrying" : "lines.retryLoading")}
       </Button>
     </div>}
-    {!sessionReadOnly && <Composer ref={composer} session={session} branchId={branchId} connected={connected} active={active} readOnly={readOnly} actions={{
+    {!sessionReadOnly && <Composer ref={composer} session={session} branchId={branchId} connected={connected} active={active} readOnly={readOnly}
+      revealCitation={(origin) => timeline.current?.revealCitation(origin) === true} actions={{
       newSession, scheduled,
       branch: canBranch ? async (words) => {
         if (branch?.lastTurnEnd === undefined) throw new Error(translate("lines.noFinishedTurn"))
@@ -753,7 +757,8 @@ function ConversationActionDialog({ action, close, run }: {
             <Modal.Body>
               {!branch && action.text && <blockquote>{action.text}</blockquote>}
               {branch ? <label>Line prompt<textarea required value={prompt} onChange={(event) => setPrompt(event.target.value)} /></label>
-                : <p>{action.text ? "Copy the root conversation up to the point before this message." : "Copy the root conversation through its last finished turn."}</p>}
+                : <p>{action.afterTurn ? translate("chat.forkTurnDescription")
+                  : action.text ? "Copy the root conversation up to the point before this message." : "Copy the root conversation through its last finished turn."}</p>}
               {error && <p className="rw-error" role="alert">{error}</p>}
             </Modal.Body>
             <Modal.Footer>

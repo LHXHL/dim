@@ -169,25 +169,32 @@ For a Scheduler tool call, the transcript summary identifies the recorded action
 PinaCode's Web chat is the presentation reference for the main conversation and each Line. Dim's Session and Line projection and commands remain the source of truth. The React timeline does not depend on the separate desktop chat package.
 
 ```text
+                                          [find loaded messages  ↑ ↓ ×]
                                           [user message + attachments]
                                                    [message actions]
    [work group ▸ thinking, tool calls, output and diffs]
-   Assistant Markdown, with code controls and contained tables
+   [turn map]  Assistant Markdown, with code controls and contained tables
    [Mermaid fence · diagram/source]  (click diagram to enlarge)
    [message actions]
                  [return to latest]   (only while away from the end)
    [queue / approval / question, when present]
-   [composer                                      send / stop]
+   [stash drawer: Up/Down · Enter · Ctrl/Cmd+Backspace · Esc]
+   [composer: [❞ source | pencil] [@ file] [/ skill]  attachments / stash / send]
+              [quoted excerpt · comment field · Cancel / Save]
 ```
 
 | Surface | Behavior |
 | --- | --- |
 | Message bodies | Adopt PinaCode's Words-based rendering for sent text, live and settled assistant text, and reasoning. Render Markdown with document context: references or footnotes must not disappear because the definition arrives in a later block. Keep code, tables, and other wide content within the message column. Text is untrusted: sanitize parsed markup before rendering it, scope fragment IDs to the message, and keep Dim's workspace paths as copy actions rather than browser navigation. |
-| Mermaid | Use Pele, as PinaCode does. Show source while a message streams, then offer the diagram, a source toggle, and click-to-enlarge preview. Failure leaves the source readable. Preserve the author’s direction, fit the inline width, disable diagram links and external resources, keep output SVG in an image context, and support zoom, pan, and Escape in the preview. |
-| Rows and actions | Match PinaCode's message, attachment and expandable work-group layout, including actions at the message rather than in a global toolbar. Keep Dim's available actions and their eligibility, including copy, quote, Branch and Fork; do not present PinaCode's destructive rewind as a Dim action or bypass confirmation. Keep pending prompts and composer state backed by the same Dim commands. |
-| Scrolling | Match PinaCode's reading experience with a virtualized transcript: follow live output only at the end, keep the reader's anchor during history prepend and disclosure changes, and offer a jump back to live output. Preserve Dim's bounded history window and per-Line draft and reading position. |
+| Mermaid | Use Pele, as PinaCode does. Show source while a fence is incomplete; a closed fence can display the diagram before the rest of the message finishes. Offer a source toggle and click-to-enlarge preview. Failure leaves the source readable and offers a retry. Preserve the author’s direction, fit the inline width, disable diagram links and external resources, keep output SVG in an image context, and support zoom, pan, and Escape in the preview. |
+| Rows and actions | Match PinaCode's message, attachment and expandable work-group layout, including actions at the message rather than in a global toolbar. Keep Dim's available actions and their eligibility, including copy, quote, Branch and Fork. Starting a Line from a user message branches from before that message and pre-fills its text in the confirmation. It leaves the original conversation intact and does not restore workspace files. |
+| Scrolling | Match PinaCode's reading experience with a virtualized transcript: follow live output only at the end, keep the reader's anchor during history prepend and disclosure changes, and offer a jump back to live output. The wide conversation gutter shows a turn minimap with previews and keyboard navigation; narrow conversations retain the Outline. Find can jump to and unfold matching messages in the loaded window even when they are not mounted. Preserve Dim's bounded history window and per-Line draft and reading position. |
+| Composer | Use Tiptap for the Session and Line prompt editor, with rich text serialized to Markdown for Dim's existing commands. Slash commands, file mentions, IME, and pasted attachments keep their existing behavior. The mobile editor rests at one line and expands when its controls are in use. Pending questions retain their separate answer controls. |
+| Draft stash | Save prompts and attachments locally in the browser for the active Session and Line. Ctrl/Cmd+S saves a nonempty draft; from an empty editor it restores a single saved draft directly, or toggles the drawer when there are zero or multiple drafts. It does not act in another editable control, an open modal or menu, an approval or question, or during composition. The nonmodal drawer keeps the editor usable: Up/Down cycle the highlight, Enter restores, Ctrl/Cmd+Backspace deletes, and Escape closes and returns focus to the opener. Holding Enter or Backspace after an action must not send or edit the active draft. Clear after a successful save; restore appends and consumes the entry, and delete does not change the active draft. The stash does not upload, send, or synchronize drafts, and failures leave both the draft and the saved entry intact. |
 
 Words uses the workspace document's [WebAssembly policy](#23-http-surface). A browser that cannot compile WebAssembly still shows readable message source. The renderer consumes the existing projection, adding no service face or protocol operation.
+
+The last assistant response of a finished turn on `main` can open a fork confirmation when the turn's end is present in the projection. It uses that turn end's sequence, not a text delta's sequence, and follows the existing [`session.fork` cut contract](appserver/session-deletion-and-fork.md#62-the-cut).
 
 Verify the packaged Web entry in desktop and narrow layouts and in both themes. Replay the same transcript live and from history; include cross-block references, Chinese emphasis, a long code line, a wide table, Mermaid source/diagram/preview and parse failure, tool calls across a page boundary, attachment-only messages, message actions, and a switched Line that has received new output. Check that rendered content cannot execute script or load a diagram resource and that active prompts retain their draft and send/stop behavior.
 
@@ -410,10 +417,52 @@ unshadowed, user-invocable Skill whose name the `/skill:` token can carry. A Ski
 typing `/skill:` narrows the menu to Skills. A draft that begins with `/skill:` is sent as a
 message and never run as a command, the draft draws the token as one chip, and the transcript
 shows it as one unit ([Skills §9](plugins/Skills.md#9-references-load-with-the-operators-input)).
-The input draws that chip on a highlight layer behind the textarea, which repeats the field's
-font, wrapping and width and moves with its scroll, so a typed, filled, wrapped or scrolled
-token stays one unit while the caret, selection and IME composition remain the browser's.
+The React Session editor represents completed Skills and selected files as atomic chips. A directory
+remains an editable search prefix. Selecting text in one settled assistant reply offers a floating
+Cite action (Tab focuses it; Escape dismisses it). The message action quotes selected text within
+that message, or the whole message when nothing is selected. The quote chip opens the source in the
+loaded history of the same line, or reports when the source is not loaded. A recorded selection
+scrolls to and highlights that exact occurrence when the excerpt still matches at its recorded
+position; a whole-message quote or an unusable position falls back to the source message. The pencil
+opens the excerpt and an optional comment. Enter saves, Shift+Enter adds a line, Ctrl/Cmd+Enter saves
+and submits, Escape or Cancel discards the change, and clicking outside saves it without submitting. Draft stash keeps the
+source and saved comment; submission and plain-text copy use the existing Markdown quote followed by
+`Comment: …` if present, without internal message identifiers. No new service face or protocol
+operation is used.
+
+```text
+  [sent prompts on this Line]  ←  ↑ at the first line  [empty editor / recalled prompt]
+                              →  ↓ at the last line   [newer prompt / empty editor]
+  ```lang + Enter  →  [language ▾ | editable code]  →  closing fence + Enter  →  [prose]
+```
+
+An opening backtick or tilde fence followed by Enter starts an editable code block. Enter
+continues the line's indentation; Tab and Shift+Tab indent and outdent with two spaces. Enter
+after a matching closing fence or two trailing blank lines returns to prose without sending.
+The language picker uses the transcript highlighter's languages and changes the outgoing fence's
+language, not its code. The input still goes through the existing Session submission contract.
+
+On an empty composer, ArrowUp recalls the latest sent prompt on the current Line. At the first
+or last visual line of an unchanged recall, ArrowUp or ArrowDown walks older or newer prompts;
+ArrowDown past the newest clears the composer. Duplicate adjacent prompts count once. Recall
+uses the transcript's existing history pages and restores citation chips, not attachments.
+It does not replace an unsent draft or run while inputs are held, a menu handles the key, or the
+editor is composing text. Editing the recalled prompt exits history browsing.
+
 A daemon that does not serve `session.skills` shows the commands alone.
+
+**Sent citation cards.** A sent quote appears in the operator's message as a compact card at the
+quote's position, with the comment beneath it. Clicking a card whose source is loaded reveals the
+original selection or message in the current line, as the draft chip does. If the source is not
+loaded or is absent from a copied history, the card still shows the excerpt and comment without
+pointing to another message. Quotes without recorded provenance remain ordinary Markdown. The
+text around citation cards shares one Markdown document, including reference links, footnotes,
+and heading anchors. Card comments remain plain text.
+
+The [input owner's citation presentation data](contracts/session-access.md#citation-presentation)
+survives reload, another browser opening the same Session, and a queued input converted to Steer.
+The copy action still copies Markdown with the optional comment, not a citation ID. On a daemon
+that does not advertise citation submission, the editor sends the Markdown without metadata.
 
 | Category | Command | Action and availability |
 | --- | --- | --- |

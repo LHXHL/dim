@@ -652,6 +652,7 @@ async fn compaction_chunks_images_as_markers_and_legacy_screenshots_as_text() {
         .input(
             InputMessageData {
                 user: Some(UserInput {
+                    citations: vec![],
                     content: vec![ContentBlock::Image {
                         source: ImageSource {
                             file_id: None,

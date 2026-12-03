@@ -76,10 +76,26 @@ pub enum FinishReason {
     StopSequence,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Presentation metadata for a Markdown quote in an operator text block.
+/// Offsets are UTF-16 code units; the model only receives the block itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InputCitation {
+    pub source_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_offset: Option<u32>,
+    pub block: usize,
+    pub start: usize,
+    pub quote_end: usize,
+    pub end: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UserInput {
     pub content: Vec<ContentBlock>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub citations: Vec<InputCitation>,
 }
 impl UserInput {
     /// Whether the content carries anything the operator supplied: a block
@@ -93,6 +109,49 @@ impl UserInput {
         self.content
             .iter()
             .any(|block| !matches!(block, ContentBlock::Text { text } if text.is_empty()))
+    }
+
+    fn validate_citations(&self) -> Result<(), &'static str> {
+        const INVALID: &str = "invalid citation range or source";
+        if self.citations.len() > 100 {
+            return Err("at most 100 citations may be submitted");
+        }
+        let mut previous = (0, 0);
+        for group in self.citations.chunk_by(|a, b| a.block == b.block) {
+            let Some(ContentBlock::Text { text }) = self.content.get(group[0].block) else {
+                return Err(INVALID);
+            };
+            let mut chars = text.chars();
+            let mut offset = 0;
+            let mut byte_at = |index| {
+                while offset < index {
+                    offset += chars.next()?.len_utf16();
+                }
+                (offset == index).then(|| text.len() - chars.as_str().len())
+            };
+            for cite in group {
+                if (cite.block, cite.start) < previous
+                    || cite.start >= cite.quote_end
+                    || cite.quote_end > cite.end
+                    || cite.source_id.is_empty()
+                    || cite.source_id.len() > 128
+                {
+                    return Err(INVALID);
+                }
+                let start = byte_at(cite.start).ok_or(INVALID)?;
+                let quote_end = byte_at(cite.quote_end).ok_or(INVALID)?;
+                let end = byte_at(cite.end).ok_or(INVALID)?;
+                if !text[start..quote_end]
+                    .lines()
+                    .all(|line| line == ">" || line.starts_with("> "))
+                    || (end != quote_end && !text[quote_end..end].starts_with("\n\nComment: "))
+                {
+                    return Err(INVALID);
+                }
+                previous = (cite.block, cite.end);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -293,6 +352,7 @@ impl InputMessageData {
         Self {
             user: (!text.is_empty()).then(|| UserInput {
                 content: vec![ContentBlock::Text { text }],
+                ..UserInput::default()
             }),
             mode,
             ..Self::default()
@@ -319,6 +379,9 @@ impl InputMessageData {
         }
         if self.user.is_none() && self.blocks.is_empty() {
             return Err("input must contain user content or blocks");
+        }
+        if let Some(user) = &self.user {
+            user.validate_citations()?;
         }
         Ok(())
     }

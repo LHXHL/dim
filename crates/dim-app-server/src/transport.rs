@@ -721,6 +721,7 @@ async fn run_connection(
                                             "session.turn.get.inputId",
                                             "session.input.pending.blockPresence",
                                             "session.submit",
+                                            "session.submit.citations",
                                             "session.stop",
                                             "session.keys",
                                             "session.input_lookup",

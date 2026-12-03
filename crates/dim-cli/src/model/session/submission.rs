@@ -110,7 +110,10 @@ pub(crate) fn prepared_user(parts: &[DraftPart]) -> UserInput {
     if !text.is_empty() {
         content.push(ContentBlock::Text { text });
     }
-    UserInput { content }
+    UserInput {
+        content,
+        citations: vec![],
+    }
 }
 
 #[derive(Debug)]

@@ -1,21 +1,25 @@
 import { Button, Dropdown } from "@heroui/react"
-import { ArrowUp, Check, ChevronDown, FileText, Image as ImageIcon, ListOrdered, Paperclip, Square, X } from "lucide-react"
-import { useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState, type FormEvent, type Ref } from "react"
+import { ArrowUp, Bookmark, Check, ChevronDown, FileText, Image as ImageIcon, ListOrdered, Paperclip, Square, X } from "lucide-react"
+import { useCallback, useEffect, useEffectEvent, useId, useImperativeHandle, useLayoutEffect, useRef, useState, type FormEvent, type Ref } from "react"
 import { alwaysCommand, fileGrant } from "../approvals"
 import { RpcError } from "../rpc/client"
-import { quoteInto } from "../features/chat/quote"
 import { moveImageOffsets, restoreQueuedContent, type RecalledImage } from "../features/chat/recall"
 import { translate } from "./i18n"
+import { citationText, restoreCitations, type CitationOrigin, type CitationTarget, type DraftCitation } from "./citation"
 import { linkMentions, type FileMention } from "../mentions"
-import { emptyDraft, useComposerDraft } from "./composer-draft"
-import { type ApprovalRequest, type AskQuestion, type MemberApprovalDescriptor, type PendingQuestion, type QueuedInput, type QuestionAnswer, type SubmitMode } from "../rpc/protocol"
-import { SKILL_TOKEN_PREFIX, skillSegments } from "../skill-token"
+import type { TimelineRow } from "../projection"
+import { emptyDraft, useComposerDraft, type Draft } from "./composer-draft"
+import { editStash, mergeStashedDraft, stashDraft, type StashedDraft } from "./composer-stash"
+import { StashPanel } from "./composer-stash-panel"
+import { type ApprovalRequest, type AskQuestion, type CitationRange, type MemberApprovalDescriptor, type PendingQuestion, type QueuedInput, type QuestionAnswer, type SubmitMode } from "../rpc/protocol"
+import { SKILL_TOKEN_PREFIX } from "../skill-token"
 import type { SessionView } from "../stores/chat"
 import { useComposerStore } from "../stores/composer"
 import { useModels } from "../stores/models"
 import { FileMentions, useFileMentions } from "./file-mentions"
 import { CommandPalette, commandChoices, commandOrder, contextCommand, goalCommand, loopCommand, takesWords, type CommandChoice, type CommandName, type SkillChoice } from "./composer-commands"
 import { ModelPicker, PermissionPicker, type PickerHandle } from "./composer-controls"
+import { PromptEditor, type PromptEditorHandle } from "./prompt-editor"
 import { chat, connection, useStoreValue } from "./stores"
 
 const composerSettings = useComposerStore()
@@ -24,7 +28,7 @@ const inlinePasteBytes = 16 * 1024
 const maximumPasteBytes = 10 * 1024 * 1024
 const maximumImages = 20
 
-export type ComposerHandle = { quote: (text: string) => void }
+export type ComposerHandle = { quote: (text: string, origin?: CitationOrigin) => void }
 
 function DraftImage({ source, label }: { source: File | string; label: string }) {
   const [url, setUrl] = useState("")
@@ -42,12 +46,13 @@ function DraftImage({ source, label }: { source: File | string; label: string })
   </span>
 }
 
-export function Composer({ session, connected, branchId, active = true, readOnly = false, actions, ref }: {
+export function Composer({ session, connected, branchId, active = true, readOnly = false, actions, revealCitation, ref }: {
   session: SessionView
   connected: boolean
   branchId: string
   active?: boolean
   readOnly?: boolean
+  revealCitation?: (origin: CitationTarget) => boolean
   actions: {
     newSession: () => void
     scheduled: () => void
@@ -57,7 +62,7 @@ export function Composer({ session, connected, branchId, active = true, readOnly
   }
   ref?: Ref<ComposerHandle>
 }) {
-  const [{ draft, files, pastes, restored, mentions: fileMentions, literalSlash, uploadProgress, busy, failure }, store] = useComposerDraft(session.sessionId, branchId)
+  const [{ draft, files, pastes, restored, mentions: fileMentions, quotes, literalSlash, uploadProgress, busy, failure }, store] = useComposerDraft(session.sessionId, branchId)
   const [error, setError] = useState("")
   const [notice, setNotice] = useState("")
   const [stopping, setStopping] = useState(false)
@@ -68,12 +73,18 @@ export function Composer({ session, connected, branchId, active = true, readOnly
   const [composing, setComposing] = useState(false)
   const [selectedCommand, setSelectedCommand] = useState(0)
   const [skills, setSkills] = useState<readonly SkillChoice[]>([])
+  const [stash, setStash] = useState<StashedDraft[]>([])
+  const [stashOpen, setStashOpen] = useState(false)
+  const stashId = useId()
+  const stashBadge = useRef<HTMLButtonElement>(null)
   const commandId = useId()
   const picker = useRef<HTMLInputElement>(null)
-  const messageField = useRef<HTMLTextAreaElement>(null)
-  const highlights = useRef<HTMLDivElement>(null)
+  const messageField = useRef<PromptEditorHandle>(null)
+  const form = useRef<HTMLFormElement>(null)
   const modelPicker = useRef<PickerHandle>(null)
   const permissionPicker = useRef<PickerHandle>(null)
+  const recalled = useRef<{ id: string; draft: Draft } | null>(null)
+  const historyLoad = useRef<AbortController | null>(null)
   const branch = branchId === session.defaultBranchId ? session : session.branches[branchId]
   useEffect(() => {
     if (!branch?.running) {
@@ -96,6 +107,13 @@ export function Composer({ session, connected, branchId, active = true, readOnly
   }, [destination, queued])
   const canWithdraw = enabled && !readOnly && session.methods.includes("session.input.withdraw")
   const hasDraft = draft.trim() !== "" || files.length > 0 || pastes.length > 0 || restored.length > 0
+  const canStash = active && !readOnly && !prompt && !composing && !busy
+  useEffect(() => {
+    if (!active) return
+    let current = true
+    void editStash(session.sessionId, branchId).then((entries) => { if (current) setStash(entries) }, () => {})
+    return () => { current = false }
+  }, [active, session.sessionId, branchId])
   const canSendNow = enabled && branch?.running && !branch.stopping && !busy && !prompt && !readOnly
     && (hasDraft || queued.length > 0) && (queued.length === 0 || canWithdraw)
   const canChooseModel = branchId === session.defaultBranchId && connection.supports("provider.models.query") && connection.supports("session.model.update")
@@ -134,26 +152,94 @@ export function Composer({ session, connected, branchId, active = true, readOnly
     ? commandChoices(draft, available, canReadSkills ? skills : []) : []
   const menuOpen = focused && choices.length > 0
   const activeCommand = Math.min(selectedCommand, choices.length - 1)
-  const skillHighlight = skillSegments(draft)
 
-  function updateDraft(text: string, mention?: FileMention) {
+  function updateDraft(text: string, mention?: FileMention, quotes?: DraftCitation[]) {
     const positions = restored.length ? moveImageOffsets(draft, text, restored) : []
-    store.write({ draft: text, restored: restored.map((image, index) => ({ ...image, at: positions[index]! })),
+    store.write({ draft: text, quotes, restored: restored.map((image, index) => ({ ...image, at: positions[index]! })),
       literalSlash: literalSlash && text.startsWith("/"),
       mentions: mention ? [...fileMentions.filter(({ label }) => label !== mention.label), mention] : fileMentions })
   }
-  const mentions = useFileMentions(session.sessionId, enabled && !readOnly && !busy && !prompt && session.methods.includes("session.files.search"), updateDraft)
+  const mentions = useFileMentions(session.sessionId, enabled && !readOnly && !busy && !prompt && session.methods.includes("session.files.search"),
+    (from, to, text, mention) => messageField.current?.insertMention(from, to, text, mention))
 
+  const showStash = stashOpen && active && !readOnly && !prompt && !menuOpen && !mentions.open
+  useEffect(() => { setStashOpen(false) }, [draft, active, readOnly, prompt, menuOpen, mentions.open])
   useLayoutEffect(() => {
-    if (highlights.current !== null && messageField.current !== null) highlights.current.scrollTop = messageField.current.scrollTop
-  }, [draft])
+    if (recalled.current?.draft === store.read()) messageField.current?.focus("end")
+  }, [store, draft])
+  useEffect(() => () => { historyLoad.current?.abort() }, [store, active, enabled, prompt, readOnly])
+
+  function recallPrompt(event: KeyboardEvent): boolean {
+    if ((event.key !== "ArrowUp" && event.key !== "ArrowDown") || event.shiftKey || event.altKey || event.metaKey || event.ctrlKey) return false
+    const direction = event.key === "ArrowUp" ? "up" : "down"
+    const current = store.read()
+    const position = recalled.current?.draft === current ? recalled.current : null
+    if ((!position && current.draft !== "") || queued.length || current.files.length || current.pastes.length || current.restored.length ||
+      !messageField.current?.atHistoryEdge(direction)) return false
+    if (direction === "down") historyLoad.current?.abort()
+    else if (historyLoad.current && !historyLoad.current.signal.aborted) return true
+
+    function step(rows: readonly TimelineRow[]): boolean {
+      const entries: Extract<TimelineRow, { kind: "user" }>[] = []
+      for (const row of rows) {
+        if (row.kind !== "user" || row.pending === "submitted" || !row.text.trim()) continue
+        if (entries.at(-1)?.text === row.text) entries.pop()
+        entries.push(row)
+      }
+      let index = position ? entries.findIndex((row) => row.inputId === position.id) : -1
+      if (position && index < 0) {
+        for (let i = entries.length - 1; i >= 0; i--) {
+          if (entries[i]!.text === current.draft) { index = i; break }
+        }
+      }
+      if (direction === "down" && index < 0) return false
+      const entry = entries[direction === "up" ? (index < 0 ? entries.length : index) - 1 : index + 1]
+      if (!entry && direction === "up") return false
+      const text = entry?.text ?? ""
+      store.write({ draft: text, mentions: [], quotes: entry?.citations && restoreCitations(text, entry.citations), literalSlash: text.startsWith("/") })
+      recalled.current = entry ? { id: entry.inputId, draft: store.read() } : null
+      mentions.blur()
+      return true
+    }
+
+    if (step(branch?.rows ?? [])) return true
+    if (direction === "down" || !branch?.earlier) return false
+    const request = new AbortController()
+    historyLoad.current = request
+    void (async () => {
+      while (await chat.loadEarlier(session.sessionId, branchId)) {
+        if (request.signal.aborted || store.read() !== current || !messageField.current?.atHistoryEdge(direction)) break
+        const latest = chat.views[session.sessionId]
+        const line = latest?.defaultBranchId === branchId ? latest : latest?.branches[branchId]
+        if (!line || line.queued.length || step(line.rows) || !line.earlier) break
+      }
+      if (historyLoad.current === request) historyLoad.current = null
+    })()
+    return true
+  }
+
+  const onStashShortcut = useEffectEvent((event: KeyboardEvent) => {
+    if (event.key.toLowerCase() !== "s" || !(event.metaKey || event.ctrlKey) || event.shiftKey || event.altKey) return
+    event.preventDefault()
+    event.stopPropagation()
+    if (!canStash || event.repeat || event.isComposing || event.keyCode === 229 || menuOpen || mentions.open) return
+    if (document.querySelector('[role="dialog"], [role="alertdialog"], [role="menu"]')) return
+    if (event.target instanceof Element && event.target.closest('input, textarea, select, [contenteditable="true"]') &&
+      !form.current?.contains(event.target)) return
+    if (hasDraft) void updateStash("save")
+    else if (stash.length === 1) void updateStash("restore", stash[0]!.id)
+    else setStashOpen((open) => !open)
+  })
+  useEffect(() => {
+    if (!active || readOnly) return
+    const keydown = (event: KeyboardEvent) => onStashShortcut(event)
+    window.addEventListener("keydown", keydown, true)
+    return () => window.removeEventListener("keydown", keydown, true)
+  }, [active, readOnly])
 
   useImperativeHandle(ref, () => ({
-    quote(text) {
-      const current = store.read()
-      if (current.busy) return
-      store.write({ draft: quoteInto(current.draft, text) })
-      messageField.current?.focus()
+    quote(text, origin) {
+      if (!store.read().busy) messageField.current?.quote(text, origin)
     },
   }), [store])
 
@@ -173,6 +259,45 @@ export function Composer({ session, connected, branchId, active = true, readOnly
       setError(message)
     } finally {
       store.write({ busy: false, uploadProgress: undefined })
+    }
+  }
+
+  async function updateStash(action: "save" | "restore" | "remove", id?: string) {
+    const current = store.read()
+    if (!canStash || current.busy || (action === "save" && !hasDraft)) return
+    store.write({ busy: true })
+    setError("")
+    try {
+      const { entries, result: draft } = await editStash<Partial<Draft> | undefined>(session.sessionId, branchId, (saved) => {
+        if (action === "save") {
+          if (saved.length >= 100) throw "full"
+          const entries = [stashDraft(current), ...saved]
+          return { entries, result: emptyDraft }
+        }
+        const entry = saved.find((entry) => entry.id === id)
+        const entries = saved.filter((entry) => entry.id !== id)
+        if (action !== "restore" || !entry) return { entries, result: undefined }
+        const draft = mergeStashedDraft(current, entry)
+        if (draft.files.length > maximumImages) throw "images"
+        return { entries, result: draft }
+      })
+      setStash(entries)
+      const focusInDrawer = document.activeElement?.closest(".rw-stash")
+      if (draft !== undefined) {
+        store.write({ ...draft, failure: "" })
+        setStashOpen(false)
+        mentions.blur()
+        if (action === "restore" || focusInDrawer) {
+          requestAnimationFrame(() => messageField.current?.focus(draft.draft !== current.draft && action === "restore" ? "end" : undefined))
+        }
+      } else if (entries.length === 0) {
+        setStashOpen(false)
+        if (focusInDrawer) requestAnimationFrame(focusComposer)
+      }
+    } catch (cause) {
+      setError(translate(cause === "full" ? "composer.stashFull" : cause === "images" ? "composer.imageLimit" : "composer.stashFailed"))
+    } finally {
+      store.write({ busy: false })
     }
   }
 
@@ -253,18 +378,35 @@ export function Composer({ session, connected, branchId, active = true, readOnly
     return true
   }
 
-  async function submitDraft(text: string, images: RecalledImage[], mode: SubmitMode) {
+  async function submitDraft(text: string, images: RecalledImage[], mode: SubmitMode, draftQuotes: Draft["quotes"]) {
     if (!text.trim() && files.length === 0 && pastes.length === 0 && images.length === 0) return
     let cursor = 0
     let body = ""
+    const citations: CitationRange[] = []
+    function append(until: number) {
+      for (const quote of draftQuotes ?? []) {
+        if (typeof quote === "string" || quote.at === undefined || quote.at < cursor) continue
+        const payload = citationText(quote)
+        if (quote.at + payload.length > until || !text.startsWith(payload, quote.at)) continue
+        body += linkMentions(text.slice(cursor, quote.at), fileMentions)
+        const start = body.length
+        body += payload
+        if (quote.origin && citations.length < 100) {
+          const { id, sourceOffset } = quote.origin
+          citations.push({ sourceId: id, ...(sourceOffset === undefined ? {} : { sourceOffset }), start, quoteEnd: start + quote.block.length, end: body.length })
+        }
+        cursor = quote.at + payload.length
+      }
+      body += linkMentions(text.slice(cursor, until), fileMentions)
+      cursor = until
+    }
     const placements = [...images].sort((a, b) => a.at - b.at || b.batch - a.batch).map((image) => {
-      const offset = Math.max(cursor, Math.min(image.at, text.length))
-      body += linkMentions(text.slice(cursor, offset), fileMentions)
-      cursor = offset
+      append(Math.max(cursor, Math.min(image.at, text.length)))
       return { ...image, at: body.length }
     })
-    body += linkMentions(text.slice(cursor), fileMentions)
+    append(text.length)
     const id = await chat.submit(session.sessionId, branchId, body, { images: files, pastes, restored: placements,
+      ...(citations.length ? { citations } : {}),
       onProgress: (uploadProgress) => store.write({ uploadProgress }) }, mode)
     store.write({ ...emptyDraft, busy: true })
     mentions.blur()
@@ -275,7 +417,7 @@ export function Composer({ session, connected, branchId, active = true, readOnly
     if (enabled && !prompt && !readOnly && hasDraft && !store.read().busy && !composing && !handleCommand()) {
       const origin = branch?.running && mode === "queue" ? run.current : undefined
       void operate(async () => {
-        const id = await submitDraft(draft, restored, mode)
+        const id = await submitDraft(draft, restored, mode, quotes)
         if (id !== undefined && origin === run.current) setDestination(id)
       })
     }
@@ -294,11 +436,21 @@ export function Composer({ session, connected, branchId, active = true, readOnly
     void operate(async () => {
       const batch = restored.reduce((latest, image) => Math.max(latest, image.batch), 0) + 1
       let next = { draft, images: restored, next: 0 }
+      let nextQuotes = quotes ?? []
       for (const input of queued) {
         const result = await chat.withdrawInput(session.sessionId, branchId, input.id, undefined)
         if (result.status !== "deleted") continue
-        next = restoreQueuedContent(next.draft, next.images, input.content, next.next, batch)
-        store.write({ draft: next.draft, restored: next.images })
+        const insertion = next.next
+        const recalled = restoreQueuedContent(next.draft, next.images, input.content, insertion, batch)
+        const delta = recalled.next - insertion
+        nextQuotes = [
+          ...nextQuotes.map((quote) => typeof quote !== "string" && quote.at !== undefined && quote.at >= insertion
+            ? { ...quote, at: quote.at + delta } : quote),
+          ...restoreCitations(recalled.draft, recalled.citations ?? []),
+        ].sort((left, right) => (typeof left === "string" ? Infinity : left.at ?? Infinity) -
+          (typeof right === "string" ? Infinity : right.at ?? Infinity))
+        next = recalled
+        store.write({ draft: next.draft, restored: next.images, quotes: nextQuotes })
       }
       if (next.draft.trim() === "" && next.images.length === 0 && files.length === 0 && pastes.length === 0) {
         setError(translate("queue.notHeld"))
@@ -308,7 +460,7 @@ export function Composer({ session, connected, branchId, active = true, readOnly
       catch (cause) {
         throw new Error(translate("composer.sendNowFailed", { error: cause instanceof Error ? cause.message : String(cause) }))
       }
-      await submitDraft(next.draft, next.images, "queue")
+      await submitDraft(next.draft, next.images, "queue", nextQuotes)
     })
   }
 
@@ -350,9 +502,9 @@ export function Composer({ session, connected, branchId, active = true, readOnly
       </Button>
     </div>}
     {readOnly && !prompt && <p className="rw-notice">This line has ended.</p>}
-    <form className="rw-composer" hidden={prompt || readOnly} onDragOver={(event) => {
+    <form ref={form} className="rw-composer" hidden={prompt || readOnly} onDragOver={(event) => {
       if (hasAttachment && enabled && !store.read().busy && event.dataTransfer.types.includes("Files")) event.preventDefault()
-    }} onDrop={(event) => {
+    }} onDropCapture={(event) => {
       if (!hasAttachment || !event.dataTransfer.types.includes("Files")) return
       if (!enabled || store.read().busy) return
       event.preventDefault()
@@ -363,86 +515,81 @@ export function Composer({ session, connected, branchId, active = true, readOnly
     }}>
       {menuOpen && <CommandPalette id={commandId} choices={choices} selected={activeCommand}
         choose={(index) => selectCommand(choices[index]!, false)} />}
+      {showStash && <StashPanel id={stashId} form={form} badge={stashBadge} entries={stash} canEdit={canStash} canSave={hasDraft} composing={composing}
+        close={() => setStashOpen(false)} save={() => { void updateStash("save") }}
+        restore={(id) => { void updateStash("restore", id) }} remove={(id) => { void updateStash("remove", id) }} />}
       <div className="rw-message-field">
-      <div className="rw-skill-highlight" ref={highlights} aria-hidden="true">
-        {skillHighlight.map(({ text, skill }, index) => <span key={index} className={skill ? "rw-skill-mark" : undefined}>{text}</span>)}
-        {"\u200b"}
-      </div>
-      <textarea
+      {draft.trim() && <span className="rw-resting-draft" aria-hidden="true">{draft.trimStart().split(/\r?\n/, 1)[0]}</span>}
+      <PromptEditor
         ref={messageField}
-        aria-label={translate("chat.composer")}
+        label={translate("chat.composer")}
         placeholder={translate("composer.sendMessage")}
         value={draft}
-        rows={2}
-        disabled={!enabled}
-        readOnly={busy}
-        aria-controls={menuOpen ? commandId : mentions.open && mentions.options.length > 0 ? mentions.listId : undefined}
-        aria-activedescendant={menuOpen ? `${commandId}-${activeCommand}` : mentions.open && mentions.options.length > 0 ? mentions.activeId : undefined}
-        onFocus={(event) => { setFocused(true); mentions.update(event.currentTarget) }}
-        onBlur={() => { setFocused(false); mentions.blur() }}
-        onScroll={(event) => {
-          if (highlights.current) highlights.current.scrollTop = event.currentTarget.scrollTop
+        mentions={fileMentions}
+        quotes={quotes}
+        revealCitation={revealCitation}
+        sendCitation={() => {
+          const target = form.current
+          requestAnimationFrame(() => { if (target?.isConnected && !target.closest("[hidden], [inert]")) target.requestSubmit() })
         }}
-        onCompositionStart={() => setComposing(true)}
-        onCompositionEnd={(event) => {
-          setComposing(false)
-          mentions.update(event.currentTarget)
+        enabled={enabled && active && !busy && !prompt && !readOnly}
+        controls={menuOpen ? commandId : mentions.open && mentions.options.length > 0 ? mentions.listId : undefined}
+        activeOption={menuOpen ? `${commandId}-${activeCommand}` : mentions.open && mentions.options.length > 0 ? mentions.activeId : undefined}
+        onFocus={(focus) => {
+          if (!focus) historyLoad.current?.abort()
+          setFocused(focus)
         }}
-        onSelect={(event) => mentions.update(event.currentTarget)}
-        onChange={(event) => {
-          updateDraft(event.currentTarget.value)
+        onComposition={setComposing}
+        onSelection={mentions.update}
+        onChange={(text, mention, quotes) => {
+          historyLoad.current?.abort()
+          recalled.current = null
+          updateDraft(text, mention, quotes)
           setSelectedCommand(0)
-          if (!composing) mentions.update(event.currentTarget)
         }}
         onPaste={(event) => {
-          if (!hasAttachment || store.read().busy) return
+          if (!hasAttachment || store.read().busy || !event.clipboardData) return false
           const images = Array.from(event.clipboardData.files).filter((file) => file.type.startsWith("image/"))
           if (images.length > 0) {
-            event.preventDefault()
             addImages(images)
-            return
+            return true
           }
           const text = event.clipboardData.getData("text/plain")
           const bytes = new TextEncoder().encode(text).length
-          if (bytes <= inlinePasteBytes) return
-          event.preventDefault()
+          if (bytes <= inlinePasteBytes) return false
           if (bytes > maximumPasteBytes) setError(translate("composer.pasteTooLarge"))
           else store.write({ pastes: [...pastes, text] })
+          return true
         }}
         onKeyDown={(event) => {
-          if (busy || composing || event.nativeEvent.isComposing || event.keyCode === 229) return
-          if (mentions.keyDown(event)) return
+          if (busy || composing) return false
+          if (mentions.keyDown(event)) return true
           if (event.key === "Escape" && draft.startsWith("/") && !literalSlash) {
-            event.preventDefault()
             event.stopPropagation()
             if (menuOpen && draft !== "/") {
               updateDraft("/")
               setSelectedCommand(0)
             } else store.write({ literalSlash: true })
-            return
+            return true
           }
           if (menuOpen && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
-            event.preventDefault()
             setSelectedCommand((activeCommand + (event.key === "ArrowDown" ? 1 : -1) + choices.length) % choices.length)
-            return
+            return true
           }
           if (menuOpen && event.key === "Tab" && !event.shiftKey) {
-            event.preventDefault()
             selectCommand(choices[activeCommand]!, true)
-            return
+            return true
           }
-          if (event.key !== "Enter" || event.shiftKey || event.altKey) return
-          event.preventDefault()
-          if (menuOpen) {
-            selectCommand(choices[activeCommand]!, false)
-            return
-          }
+          if (!showStash && recallPrompt(event)) return true
+          if (event.key !== "Enter" || event.shiftKey || event.altKey) return false
           if (branch?.running && (event.metaKey || event.ctrlKey)) sendNow()
-          else event.currentTarget.form?.requestSubmit()
+          else if (menuOpen) selectCommand(choices[activeCommand]!, false)
+          else form.current?.requestSubmit()
+          return true
         }}
       />
       </div>
-      <FileMentions state={mentions} field={messageField} />
+      <FileMentions state={mentions} />
       {(files.length > 0 || pastes.length > 0 || restored.length > 0) && <ul className="rw-files">{files.map((file, index) => <li key={`${file.name}:${index}`}>
         <DraftImage source={file} label={file.name} />
         <Button size="sm" variant="tertiary" isIconOnly isDisabled={busy}
@@ -470,6 +617,10 @@ export function Composer({ session, connected, branchId, active = true, readOnly
           }} />
           <Button size="sm" variant="tertiary" isIconOnly aria-label={translate("composer.attachImages")} isDisabled={!enabled || busy} onPress={() => picker.current?.click()}><Paperclip size={17} /></Button>
         </>}
+        <Button ref={stashBadge} type="button" size="sm" variant="tertiary" isIconOnly={!stash.length} aria-label={translate("composer.stash")}
+          aria-controls={showStash ? stashId : undefined} aria-expanded={showStash}
+          isDisabled={!canStash || (!hasDraft && !stash.length && !showStash)}
+          onPointerDown={(event) => event.preventDefault()} onPress={() => setStashOpen((open) => !open)}><Bookmark size={16} />{stash.length || null}</Button>
         {permission !== undefined &&
           <PermissionPicker ref={permissionPicker} policy={permission} disabled={!enabled} openSettings={actions.settings} choose={async (preset) => {
             if (await chat.setPermission(session.sessionId, preset) === "conflict") throw new Error(translate("permission.conflict"))

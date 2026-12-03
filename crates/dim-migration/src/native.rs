@@ -684,7 +684,10 @@ pub(crate) fn history(data: &SessionData) -> Result<Vec<StoredEvent>> {
                 let id = push(
                     &mut events,
                     EventKind::InputMessage(InputMessageData {
-                        user: Some(UserInput { content }),
+                        user: Some(UserInput {
+                            content,
+                            citations: vec![],
+                        }),
                         mode: Some(InputMode::Append),
                         ..Default::default()
                     }),

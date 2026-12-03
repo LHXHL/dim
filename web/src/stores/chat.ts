@@ -927,11 +927,12 @@ export const useChatStore = defineStore("chat", () => {
     }
   }
 
-  async function loadEarlier(sessionId: string, branchId: string): Promise<void> {
+  /** True when the history boundary advanced (even if the page had no visible rows). */
+  async function loadEarlier(sessionId: string, branchId: string): Promise<boolean> {
     const channel = channels.get(sessionId)
-    if (channel === undefined) return
+    if (channel === undefined) return false
     const branch = ensureBranch(channel, branchId)
-    if (branch.before === undefined || branch.loadingEarlier || branch.syncing) return
+    if (branch.before === undefined || branch.loadingEarlier || branch.syncing) return false
     branch.loadingEarlier = true
     branch.historyError = ""
     const before = branch.before
@@ -939,11 +940,13 @@ export const useChatStore = defineStore("chat", () => {
     publish(channel)
     try {
       const loaded = await window(channel, branchId, before, branch.through)
-      if (branch.projection !== projection) return
+      if (branch.projection !== projection) return false
       projection.prepend(loaded.projection, `before-${before}`)
       branch.before = loaded.window.before
+      return branch.before !== before
     } catch (error) {
       if (branch.projection === projection) branch.historyError = error instanceof Error ? error.message : String(error)
+      return false
     } finally {
       if (branch.projection === projection) branch.loadingEarlier = false
       publish(channel)
@@ -1122,17 +1125,29 @@ function uploadReason(body: string): string {
         body = body === "" ? label : `${body}\n${label}`
       }
     }
-    // Recalled files keep their positions between the draft's text runs.
+    // Each recalled file keeps the draft offset it stood at; the text around
+    // them is sent as the runs those offsets split it into.
     const content: OperatorBlock[] = []
+    const citations: NonNullable<UserInput["citations"]> = []
+    const ranges = useConnectionStore().supports("session.submit.citations") ? attachments.citations ?? [] : []
     let cursor = 0
+    function appendText(end: number) {
+      if (end <= cursor) return
+      const block = content.length
+      for (const cite of ranges) {
+        if (cite.start < cursor || cite.end > end) continue
+        citations.push({ ...cite, block, start: cite.start - cursor, quoteEnd: cite.quoteEnd - cursor, end: cite.end - cursor })
+      }
+      content.push({ type: "text", text: body.slice(cursor, end) })
+      cursor = end
+    }
     for (const block of [...(attachments.restored ?? [])].sort((left, right) => left.at - right.at)) {
       const offset = Math.max(cursor, Math.min(block.at, text.length))
-      if (offset > cursor) content.push({ type: "text", text: body.slice(cursor, offset) })
+      appendText(offset)
       if ("image" in block) content.push(block.image)
       else content.push(supportsSources ? block.attachment : { type: "text", text: block.attachment.text })
-      cursor = offset
     }
-    if (cursor < body.length) content.push({ type: "text", text: body.slice(cursor) })
+    appendText(body.length)
     content.push(...pastes)
     for (const file of attachments.images) {
       let source = uploadedImages.get(file)?.get(sessionId)
@@ -1151,7 +1166,8 @@ function uploadReason(body: string): string {
       content.push({ type: "image", source })
     }
     const params: Record<string, unknown> = { sessionId, branchId, submissionId, mode }
-    if (content.every((block) => block.type === "text")) params.text = content.map((block) => block.text).join("\n")
+    if (citations.length) params.user = { content, citations } satisfies UserInput
+    else if (content.every((block) => block.type === "text")) params.text = content.map((block) => block.text).join("\n")
     else params.user = { content }
     const { event } = await client().call("session.submit", params, readSubmit)
     return event.id

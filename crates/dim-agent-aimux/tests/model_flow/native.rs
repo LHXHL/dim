@@ -3277,7 +3277,7 @@ async fn four_native_apis_preserve_signed_blocks_and_tool_continuation() {
                 .await
                 .unwrap();
             session.input(InputMessageData {
-                user: Some(UserInput { content: vec![
+                user: Some(UserInput { citations: vec![], content: vec![
                     ContentBlock::Text { text: "tool".into() },
                     ContentBlock::Image { source: ImageSource {
             file_id: None, source_type: ImageSourceType::Base64, media_type: "image/png".into(), data: Some(IMAGE.into()), url: None } },

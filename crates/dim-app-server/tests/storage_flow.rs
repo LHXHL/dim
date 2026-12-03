@@ -10622,6 +10622,36 @@ async fn a_format_54_store_reaches_the_same_schema_as_v55() {
     drop(connection);
 }
 
+#[tokio::test]
+async fn a_main_v57_store_keeps_its_session_launch_keys_after_the_citation_upgrade() {
+    let database = Database::new();
+    let connection = Connection::open(&database.0).unwrap();
+    let mut statements = schema_of(57);
+    statements.sort_by_key(|sql| {
+        !sql.starts_with("CREATE TABLE ") && !sql.starts_with("CREATE VIRTUAL TABLE ")
+    });
+    for sql in statements {
+        connection.execute_batch(&sql).unwrap();
+    }
+    connection
+        .execute_batch(
+            "INSERT INTO agent_store_format VALUES (57);
+             INSERT INTO session_launch_keys (launch_id, fingerprint, published, created_at_ms)
+             VALUES ('done', 'original-fingerprint', 1, 17);",
+        )
+        .unwrap();
+    let keys = rows(&connection, "session_launch_keys");
+    drop(connection);
+
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    assert_eq!(db.upgraded_from(), Some(57));
+    db.close().await.unwrap();
+    let connection = Connection::open(&database.0).unwrap();
+    assert_eq!(schema(&connection), schema_of(STORE_FORMAT));
+    assert_eq!(marker(&connection), [i64::from(STORE_FORMAT)]);
+    assert_eq!(rows(&connection, "session_launch_keys"), keys);
+}
+
 /// A v53 daemon must not read the store a v54 one wrote (#2235 PR 1b): the
 /// v54 rows' `auto_compact_window_explicit` fields fail its strict decode,
 /// so the marker boundary — a store whose format is beyond the daemon's —

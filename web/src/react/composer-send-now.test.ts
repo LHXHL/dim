@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client"
 import { expect, test, vi } from "vitest"
 import type { BranchView, SessionView } from "../stores/chat"
 import { Composer } from "./composer"
+import { pastePrompt, promptText } from "./prompt-field.test-support"
 import { chat } from "./stores"
 
 vi.hoisted(() => vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} })))
@@ -32,17 +33,14 @@ async function show(session: SessionView) {
     actions: { newSession: vi.fn(), scheduled: vi.fn() },
   })))
   await render(session)
-  const field = host.querySelector("textarea")!
+  const field = host.querySelector<HTMLElement>('.rw-prompt-editor')!
   const sendMenu = () => host.querySelector<HTMLButtonElement>('button[aria-label="More send actions"]')!
   return {
     host,
     root,
     field,
     render,
-    type: (text: string) => act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(field, text)
-      field.dispatchEvent(new Event("input", { bubbles: true }))
-    }),
+    type: (text: string) => act(async () => pastePrompt(field, text)),
     press: (label: string) => act(async () => {
       const button = [...host.querySelectorAll("button")].find((candidate) => candidate.textContent?.includes(label))
       expect(button, `a button labelled ${label}`).toBeDefined()
@@ -76,7 +74,7 @@ test("a withdrawal failure keeps the recalled draft and never stops the run", as
     expect(stop).not.toHaveBeenCalled()
     expect(send).not.toHaveBeenCalled()
     expect(page.alert()).toBe("withdraw failed")
-    expect(page.field.value).toBe("first message")
+    expect(promptText(page.field)).toBe("first message")
   } finally {
     await act(async () => page.root.unmount())
     page.host.remove()
@@ -105,17 +103,24 @@ test("a queue the run already adopted never stops the run", async () => {
   }
 })
 
-test("interrupt and send now sends a slash draft as a message instead of running it", async () => {
+test("interrupt and send now sends a slash draft as a message and keeps recalled citations", async () => {
   const send = vi.spyOn(chat, "submit").mockResolvedValue("submitted")
   const stop = vi.spyOn(chat, "stop").mockResolvedValue()
   const run = vi.spyOn(chat, "usage")
-  const page = await show(sessionOf(view(), ["session.context.usage"], "slashes"))
+  const withdraw = vi.spyOn(chat, "withdrawInput").mockResolvedValue({ status: "deleted" })
+  const quote = "> Retry once 🔧"
+  const prefix = `${quote}\n\n`
+  const text = `${prefix}${quote}\n\nComment: Keep the limit.`
+  const citation = { sourceId: "source", start: prefix.length, quoteEnd: prefix.length + quote.length, end: text.length }
+  const page = await show(sessionOf(view({ queued: [{ id: "held", text, user: { content: [] },
+    content: [{ type: "text", text, citations: [citation] }] }] }), ["session.context.usage", "session.input.withdraw"], "slashes"))
   try {
     await page.type("/usage")
     await page.sendNow()
+    expect(withdraw).toHaveBeenCalledExactlyOnceWith("slashes", "main", "held", undefined)
     expect(stop).toHaveBeenCalledExactlyOnceWith("slashes", "main")
     expect(run).not.toHaveBeenCalled()
-    expect(send).toHaveBeenCalledWith("slashes", "main", "/usage", expect.anything(), "queue")
+    expect(send).toHaveBeenCalledWith("slashes", "main", `${text}\n/usage`, expect.objectContaining({ citations: [citation] }), "queue")
   } finally {
     await act(async () => page.root.unmount())
     page.host.remove()
@@ -131,7 +136,7 @@ test("stopping leaves the draft editable and says it is stopping", async () => {
   try {
     await page.press("Stop response")
     expect(stop).toHaveBeenCalledTimes(1)
-    expect(page.field.readOnly).toBe(false)
+    expect(page.field.getAttribute("contenteditable")).toBe("true")
     await act(async () => page.render(sessionOf(view({ stopping: true }), [], "stopping")))
     expect([...page.host.querySelectorAll("button")].map((button) => button.textContent)).toContain("Stopping…")
     await act(async () => stopped())
@@ -157,7 +162,7 @@ test("the send menu dismisses without sending and queues a draft without changin
     expect(menu).not.toBeNull()
     await act(async () => menu.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })))
     expect(trigger.getAttribute("aria-expanded")).not.toBe("true")
-    expect(page.field.value).toBe("follow up")
+    expect(promptText(page.field)).toBe("follow up")
     expect(send).not.toHaveBeenCalled()
     expect(stop).not.toHaveBeenCalled()
     await act(async () => trigger.click())

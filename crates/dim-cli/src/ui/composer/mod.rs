@@ -1720,6 +1720,7 @@ mod tests {
             panic!("expected a draft");
         };
         let message = || dim_agent_types::UserInput {
+            citations: vec![],
             content: parts
                 .iter()
                 .map(|part| match part {

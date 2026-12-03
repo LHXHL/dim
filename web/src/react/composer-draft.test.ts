@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client"
 import { expect, test, vi } from "vitest"
 import type { BranchView, SessionView } from "../stores/chat"
 import { Composer } from "./composer"
+import { pastePrompt, promptText } from "./prompt-field.test-support"
 import { chat } from "./stores"
 
 vi.hoisted(() => vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} })))
@@ -30,11 +31,8 @@ test("leaving and reopening a conversation keeps its complete draft until its ow
   const show = (id: string, branchId = "main") => act(async () => root.render(createElement(Composer, {
     key: JSON.stringify([id, branchId]), connected: true, session: { ...session, sessionId: id }, branchId, actions,
   })))
-  const field = () => host.querySelector("textarea")!
-  const type = (text: string) => act(async () => {
-    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(field(), text)
-    field().dispatchEvent(new Event("input", { bubbles: true }))
-  })
+  const field = () => host.querySelector<HTMLElement>('.rw-prompt-editor')!
+  const type = (text: string) => act(async () => pastePrompt(field(), text))
   const submit = () => act(async () => { host.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })) })
   try {
     session.running = true
@@ -82,35 +80,36 @@ test("leaving and reopening a conversation keeps its complete draft until its ow
     session.running = false
     session.queued = []
     await show("first", "side")
-    expect(field().value).toBe("")
+    expect(promptText(field())).toBe("")
     await type("side draft")
     await show("second")
-    expect(field().value).toBe("")
+    expect(promptText(field())).toBe("")
     await type("second session draft")
     await show("first")
-    expect(field().value).toBe("queued\nread @notes.md ")
+    expect(promptText(field())).toBe("queued\nread notes.md ")
+    expect(field().querySelector('[data-kind="file"]')?.textContent).toBe("notes.md")
     expect(host.querySelectorAll(".rw-files li")).toHaveLength(3)
     await submit()
     const attachments = expect.objectContaining({ images: [image], pastes: [paste], restored: [expect.objectContaining({ image: recalled, at: 6 })] })
     const body = "queued\nread [@notes.md](/work/notes.md) "
     expect(send).toHaveBeenCalledWith("first", "main", body, attachments, "queue")
     await show("second")
-    expect(field().value).toBe("second session draft")
+    expect(promptText(field())).toBe("second session draft")
     await show("first")
-    expect(field().readOnly).toBe(true)
+    expect(field().getAttribute("contenteditable")).toBe("false")
     await submit()
     expect(send).toHaveBeenCalledTimes(1)
     await act(async () => reject(new Error("upload interrupted")))
     expect(host.querySelector('[role="alert"]')?.textContent).toBe("upload interrupted")
-    expect(field().readOnly).toBe(false)
+    expect(field().getAttribute("contenteditable")).toBe("true")
     expect(host.querySelectorAll(".rw-files li")).toHaveLength(3)
     await submit()
     expect(send).toHaveBeenNthCalledWith(2, "first", "main", body, attachments, "queue")
     await show("first", "side")
     await act(async () => accept())
-    expect(field().value).toBe("side draft")
+    expect(promptText(field())).toBe("side draft")
     await show("first")
-    expect(field().value).toBe("")
+    expect(promptText(field())).toBe("")
     expect(host.querySelector(".rw-files")).toBeNull()
   } finally {
     await act(async () => root.unmount())
@@ -145,11 +144,8 @@ test("a failure with an empty draft survives leaving the conversation until the 
     await show("other")
     await show("failing")
     expect(host.querySelector('[role="alert"]')?.textContent).toBe("withdraw failed")
-    const field = host.querySelector("textarea")!
-    await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(field, "a")
-      field.dispatchEvent(new Event("input", { bubbles: true }))
-    })
+    const field = host.querySelector<HTMLElement>('.rw-prompt-editor')!
+    await act(async () => pastePrompt(field, "a"))
     expect(host.querySelector('[role="alert"]')).toBeNull()
   } finally {
     await act(async () => root.unmount())

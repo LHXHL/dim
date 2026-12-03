@@ -151,6 +151,31 @@ Full table: Appendix B.
 
 Queue inputs are consumed when Loop starts the turn they drive. Steer inputs are consumed at the next boundary of the running turn and start a turn when the branch is idle. Append inputs are consumed with the next model request and never start a turn. Through compaction, consumed inputs survive only in the summary, except that the latest block of each live key is replayed verbatim. A child branch sees the ancestor prefix up to its cut, including the keys in effect at the cut, and never adopts the parent's pending inputs. Prompt state follows the same rule: an ancestor `prompt/changed` whose delivery inputs the prefix has not consumed does not apply to the child's state, and the child adopts the source's current value as its own change, delivered at its own consumption point; the change's `System` part comes from the prefix's configuration and applies either way. The model never sees `submissionId`, mode, `SessionConfig` fields or leases.
 
+### Citation presentation
+
+`session.submit` accepts optional `user.citations` when the daemon advertises
+`session.submit.citations`. A citation names a source event (`sourceId`) and a
+zero-based operator text block (`block`). The half-open UTF-16 ranges
+`[start, quoteEnd)` and `[quoteEnd, end)` select the existing Markdown quote
+and optional `\n\nComment: ` suffix plus comment in that block. The input
+boundary rejects more than 100 citations, empty or oversized source IDs,
+overlap, unsorted ranges, invalid Unicode boundaries and ranges that do not
+select a quote and optional prefixed comment. An optional `sourceOffset` is a
+zero-based UTF-16 display hint into the rendered source text, not an offset in
+the submitted block. Source IDs and offsets are display hints, not
+authorization or instructions to resolve another Session.
+
+The existing `sessionMethods` and `timelineContext` data faces carry the same
+input through acceptance; no new method or service is added. Native live and
+history events (including queued input and an accepted Steer replacement)
+preserve the optional field. Submit-check contexts append to the input and do
+not change these offsets. The model renderer reads only `user.content`: the
+quote and comment remain ordinary text, and the citation and source ID do not
+enter model context. An older Web client can ignore the field; a new Web client
+sends Markdown alone to an older daemon. Strict native event decoders must be
+upgraded with the daemon; the frozen text projection is unchanged. See
+[storage v57](../appserver/native-storage-format.md#v57已发送引用的展示元数据).
+
 ## 6. Interfaces (summary)
 
 | Interface | Mode | Purpose |

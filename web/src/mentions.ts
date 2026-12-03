@@ -43,7 +43,17 @@ export function fileLink(label: string, path: string): string {
  * mistake.
  */
 export function linkMentions(text: string, mentions: readonly FileMention[]): string {
-  const spans: Array<{ start: number; end: number; link: string }> = []
+  let out = ""
+  let cursor = 0
+  for (const { start, end, mention } of fileMentionSpans(text, mentions)) {
+    out += text.slice(cursor, start) + fileLink(mention.label, mention.path)
+    cursor = end
+  }
+  return out + text.slice(cursor)
+}
+
+export function fileMentionSpans(text: string, mentions: readonly FileMention[]) {
+  const spans: Array<{ start: number; end: number; mention: FileMention }> = []
   for (const mention of mentions) {
     let from = 0
     for (;;) {
@@ -52,17 +62,15 @@ export function linkMentions(text: string, mentions: readonly FileMention[]): st
       const end = start + mention.label.length
       const next = text[end]
       const leads = start === 0 || BOUNDARY.test(text[start - 1]!)
-      if (leads && (next === undefined || !QUERY_CHAR.test(next))) spans.push({ start, end, link: fileLink(mention.label, mention.path) })
+      if (leads && (next === undefined || !QUERY_CHAR.test(next))) spans.push({ start, end, mention })
       from = end
     }
   }
   spans.sort((left, right) => left.start - right.start || right.end - left.end)
-  let out = ""
   let cursor = 0
-  for (const span of spans) {
-    if (span.start < cursor) continue
-    out += text.slice(cursor, span.start) + span.link
-    cursor = span.end
-  }
-  return out + text.slice(cursor)
+  return spans.filter(({ start, end }) => {
+    if (start < cursor) return false
+    cursor = end
+    return true
+  })
 }

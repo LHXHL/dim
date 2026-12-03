@@ -307,6 +307,87 @@ fn loaded(input: &InputMessageData) -> Vec<String> {
         .collect()
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sent_citation_replays_after_restart_without_entering_model_context() {
+    let home = home("citation");
+    let database = home.join("native.sqlite");
+    let model = Arc::new(Recording::default());
+    let (server, _) = launch_in_database(&home, model.clone(), &database).await;
+    let (mut writer, id, session) = session(&server, &home, json!([])).await;
+    assert!(
+        writer
+            .features
+            .as_array()
+            .unwrap()
+            .contains(&json!("session.submit.citations"))
+    );
+    submitted(&mut writer, &id, &session, "The source message").await;
+    session.idle("main").await.unwrap();
+    let source_id = branch_events(&session, "main", ..)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|event| matches!(event.kind, EventKind::InputMessage(ref input) if input.user.is_some()))
+        .unwrap()
+        .id
+        .clone();
+
+    let text = "🧪\n\n> 🔧\n\nComment: 保留";
+    let user = json!({"content":[{"type":"text","text":text}],
+        "citations":[{"sourceId":source_id,"sourceOffset":19,"block":0,"start":4,"quoteEnd":8,"end":text.encode_utf16().count()}]});
+    let mut invalid = user.clone();
+    invalid["citations"][0]["quoteEnd"] = json!(7);
+    let rejected = writer
+        .rpc(
+            "session.submit",
+            json!({"sessionId":id,"branchId":"main","user":invalid}),
+        )
+        .await;
+    assert_eq!(
+        rejected["error"]["data"]["appError"], "session_invalid_input",
+        "{rejected}"
+    );
+    let accepted = writer
+        .rpc(
+            "session.submit",
+            json!({"sessionId":id,"branchId":"main","user":user}),
+        )
+        .await;
+    assert_ok(&accepted);
+    session.idle("main").await.unwrap();
+    assert_eq!(model.last_user_texts(), vec![text]);
+    let request = serde_json::to_string(model.0.lock().unwrap().last().unwrap().as_ref()).unwrap();
+    assert!(!request.contains(&source_id));
+    assert!(!request.contains("sourceOffset"));
+    drop(writer);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let (server, _) = launch_in_database(&home, model, &database).await;
+    let mut reader = Client::new_version(&server, false, 4).await;
+    assert_ok(
+        &reader
+            .rpc("session.attach", json!({"sessionId":id,"display":true}))
+            .await,
+    );
+    let history = reader
+        .rpc(
+            "session.history.display",
+            json!({"sessionId":id,"branchId":"main","tail":true,"transcript":true}),
+        )
+        .await;
+    assert_ok(&history);
+    let items = history["result"]["items"].as_array().unwrap();
+    assert!(items.iter().any(|event| event["id"] == source_id));
+    assert!(
+        items.iter().any(|event| event["data"]["user"] == user),
+        "{history}"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 /// Submits `text` and returns the input the server wrote for it.
 async fn submitted(
     client: &mut Client,

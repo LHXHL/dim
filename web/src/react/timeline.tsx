@@ -1,16 +1,19 @@
 import { Button, Popover } from "@heroui/react"
 import { useVirtualizer } from "@tanstack/react-virtual"
-import { ArrowDown, Check, ChevronRight, Copy, GitBranch, GitFork, List, Quote } from "lucide-react"
-import { lazy, Suspense, type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { ArrowDown, Check, ChevronDown, ChevronRight, ChevronUp, Copy, GitBranch, GitFork, List, Quote, Search, X } from "lucide-react"
+import { lazy, Suspense, type ReactNode, type Ref, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { copyText } from "../clipboard"
 import { resolveToolDisplay } from "../features/chat/tool-display"
 import type { TranslationKey } from "../i18n/en"
 import type { TimelineRow } from "../projection"
 import { failureDetails, retryAnnouncement, retrySeconds, retryStatus } from "../failures"
-import type { ModelRetryProgress, QueuedInput } from "../rpc/protocol"
-import { Markdown } from "./chat-markdown"
+import type { ImageBlock, ModelRetryProgress, QueuedInput } from "../rpc/protocol"
+import { citationCommentPrefix, citationExcerpt, type CitationOrigin, type CitationTarget } from "./citation"
+import { captureCitation, CitationSelection, citationRange } from "./citation-selection"
+import { Markdown, MarkdownPreview } from "./chat-markdown"
 import { ImagePreview } from "./image-preview"
-import { translate } from "./i18n"
+import { appLocale, translate } from "./i18n"
+import { useStoreValue } from "./stores"
 
 const ToolDiff = lazy(() => import("./tool-diff"))
 
@@ -21,9 +24,10 @@ export type UserMessage = Extract<TimelineRow, { kind: "user" }>
 type WorkStep = ToolRow | ReasoningRow
 type TimelineItem = TranscriptItem | { kind: "execution"; key: string; steps: WorkStep[] }
 type MessageActions = {
-  quote?: (text: string) => void
+  quote?: (text: string, origin?: CitationOrigin) => void
   branch?: (row: UserMessage) => void
   fork?: (row: UserMessage) => void
+  forkTurn?: (cut: number, text: string) => void
 }
 
 /** Fractional zoom and device pixel ratios leave the scroll position up to two pixels short of the end. */
@@ -55,6 +59,7 @@ function groupExecution(rows: readonly TimelineRow[], queued: readonly QueuedInp
 }
 
 type TimelineProps = {
+  ref?: Ref<TimelineHandle>
   sessionId: string
   rows: readonly TimelineRow[]
   queued: readonly QueuedInput[]
@@ -63,14 +68,16 @@ type TimelineProps = {
   loadingEarlier: boolean
   historyError: string
   connected: boolean
-  loadEarlier: () => Promise<void>
+  loadEarlier: () => Promise<unknown>
   actions?: MessageActions
   /** The model retry this line is waiting for, when one is due. */
   retry?: ModelRetryProgress
   children: ReactNode
 }
 
-export function Timeline({ sessionId, rows, queued, active, earlier, loadingEarlier, historyError, connected, loadEarlier, actions, retry, children }: TimelineProps) {
+export type TimelineHandle = { revealCitation: (target: CitationTarget) => boolean }
+
+export function Timeline({ ref, sessionId, rows, queued, active, earlier, loadingEarlier, historyError, connected, loadEarlier, actions, retry, children }: TimelineProps) {
   const viewport = useRef<HTMLDivElement>(null)
   const historyBar = useRef<HTMLDivElement>(null)
   const [historyHeight, setHistoryHeight] = useState(0)
@@ -78,13 +85,28 @@ export function Timeline({ sessionId, rows, queued, active, earlier, loadingEarl
   const [newOutput, setNewOutput] = useState(false)
   const [historyVisible, setHistoryVisible] = useState(false)
   const [outlineOpen, setOutlineOpen] = useState(false)
+  const [findOpen, setFindOpen] = useState(false)
+  const [query, setQuery] = useState("")
+  const [selectedMatch, setSelectedMatch] = useState<string>()
+  const findInput = useRef<HTMLInputElement>(null)
+  const findTrigger = useRef<HTMLButtonElement>(null)
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set())
+  const [citation, setCitation] = useState<CitationTarget>()
   const previousWorkKeys = useRef(new Map<string, string>())
   const items = useMemo(() => groupExecution(rows, queued, previousWorkKeys.current), [rows, queued])
   useLayoutEffect(() => {
     previousWorkKeys.current = new Map(items.flatMap((item) => item.kind === "execution" ? item.steps.map((step) => [step.key, item.key] as const) : []))
   }, [items])
   const markers = useMemo(() => items.flatMap((row, index) => row.kind === "user" ? [{ row, index }] : []), [items])
+  const matches = useMemo(() => {
+    const term = findOpen ? query.trim().toLowerCase() : ""
+    if (!term) return []
+    return items.flatMap((row, index) =>
+      (row.kind === "user" || row.kind === "assistant") && row.text.toLowerCase().includes(term) ? [{ index, key: row.key }] : [])
+  }, [findOpen, query, items])
+  const matchIndex = Math.max(0, matches.findIndex(({ key }) => key === selectedMatch))
+  const match = matches[matchIndex]
+  const revealMatch = match !== undefined && items[match.index]?.kind === "user"
   const showHistoryBar = earlier || historyError !== ""
   const jumping = useRef(false)
   const readInFlight = useRef(false)
@@ -124,16 +146,120 @@ export function Timeline({ sessionId, rows, queued, active, earlier, loadingEarl
     getItemKey: (index) => items[index]!.key,
     estimateSize: () => 76,
     anchorTo: "end",
-    followOnAppend: following,
-    scrollEndThreshold: following ? 96 : -1,
+    followOnAppend: following && !findOpen,
+    scrollEndThreshold: following && !findOpen ? 96 : -1,
     scrollMargin: historyHeight,
     paddingStart: 12,
-    paddingEnd: markers.length > 0 ? 44 : 12,
+    paddingEnd: items.length > 0 ? 44 : 12,
     overscan: 5,
   })
   const visibleItems = virtualizer.getVirtualItems()
+  const sources = useMemo(() => {
+    const result = new Map<string, number>()
+    items.forEach((row, index) => {
+      if (row.kind === "user") result.set(row.inputId, index)
+      if (row.kind === "assistant" && row.sourceId) result.set(row.sourceId, index)
+    })
+    return result
+  }, [items])
+  const revealCitation = useCallback((target: CitationTarget) => {
+    const index = sources.get(target.id)
+    if (!active || index === undefined) return false
+    const row = items[index]!
+    if (row.kind === "user") setExpanded((previous) => previous.has(row.key) ? previous : new Set([...previous, row.key]))
+    setFindOpen(false)
+    setFollowing(false)
+    jumping.current = false
+    setCitation(target)
+    virtualizer.scrollToIndex(index, { align: "center" })
+    return true
+  }, [active, items, sources, virtualizer])
+  useImperativeHandle(ref, () => ({ revealCitation }), [revealCitation])
+  const citationIndex = citation && sources.get(citation.id)
+  const citationMounted = visibleItems.some((entry) => entry.index === citationIndex)
+  useLayoutEffect(() => {
+    const element = viewport.current
+    if (!active || !element || !citation || citation.sourceOffset === undefined || !citationMounted ||
+      typeof Highlight === "undefined" || !CSS.highlights) return
+    const row = element.querySelector<HTMLElement>(`[data-index="${citationIndex}"]`)
+    if (!row) return
+    let highlight: Highlight | undefined
+    let frame = 0
+    const show = () => {
+      const range = citationRange(row, citation)
+      if (!range) return
+      highlight = new Highlight(range)
+      CSS.highlights.set("rw-citation", highlight)
+      row.dataset.citationExact = "true"
+      frame = requestAnimationFrame(() => {
+        const scrollable = range.startContainer.parentElement?.closest<HTMLElement>(".rw-code-source, .rw-markdown-table")
+        const rect = range.getClientRects()[0]
+        if (!rect) return
+        if (scrollable && scrollable.clientWidth < scrollable.scrollWidth) {
+          const bounds = scrollable.getBoundingClientRect()
+          if (rect.left < bounds.left || rect.right > bounds.right) scrollable.scrollLeft += rect.left - bounds.left
+        }
+        virtualizer.scrollToOffset(element.scrollTop + rect.top - element.getBoundingClientRect().top - element.clientHeight / 2)
+      })
+    }
+    show()
+    const observer = !highlight ? new MutationObserver(() => {
+      show()
+      if (highlight) observer?.disconnect()
+    }) : undefined
+    observer?.observe(row, { childList: true, subtree: true })
+    return () => {
+      observer?.disconnect()
+      cancelAnimationFrame(frame)
+      if (highlight && CSS.highlights.get("rw-citation") === highlight) CSS.highlights.delete("rw-citation")
+      delete row.dataset.citationExact
+    }
+  }, [active, citation, citationIndex, citationMounted, virtualizer])
+  useEffect(() => {
+    if (!active || !citation) return
+    const clear = () => setCitation(undefined)
+    const escape = (event: KeyboardEvent) => { if (event.key === "Escape" && !event.defaultPrevented && !event.isComposing) clear() }
+    document.addEventListener("pointerdown", clear)
+    document.addEventListener("keydown", escape)
+    return () => {
+      document.removeEventListener("pointerdown", clear)
+      document.removeEventListener("keydown", escape)
+    }
+  }, [active, citation])
+  const scrollTop = virtualizer.scrollOffset ?? 0
+  const scrollBottom = scrollTop + (virtualizer.scrollRect?.height ?? 0)
+  const firstVisible = visibleItems.find((item) => item.end > scrollTop)?.index ?? 0
+  const lastVisible = visibleItems.find((item) => item.end >= scrollBottom)?.index ?? items.length - 1
+  const matchRow = match?.index
+  const matchKey = match?.key
+  useLayoutEffect(() => {
+    if (!active || matchRow === undefined || matchKey === undefined) return
+    if (revealMatch) setExpanded((previous) => previous.has(matchKey) ? previous : new Set([...previous, matchKey]))
+    setFollowing(false)
+    jumping.current = false
+    virtualizer.scrollToIndex(matchRow, { align: "center" })
+  }, [active, matchRow, matchKey, query, revealMatch, virtualizer])
+
+  useEffect(() => {
+    if (!active) return
+    function shortcut(event: KeyboardEvent) {
+      if (event.defaultPrevented || event.altKey || event.shiftKey || event.key.toLowerCase() !== "f" || !(event.metaKey || event.ctrlKey)) return
+      if (event.target instanceof Element && event.target.closest('dialog, [role="dialog"]')) return
+      event.preventDefault()
+      setFindOpen(true)
+      findInput.current?.focus({ preventScroll: true })
+      findInput.current?.select()
+    }
+    window.addEventListener("keydown", shortcut)
+    return () => window.removeEventListener("keydown", shortcut)
+  }, [active])
+  useLayoutEffect(() => {
+    if (!active || !findOpen) return
+    findInput.current?.focus({ preventScroll: true })
+    findInput.current?.select()
+  }, [active, findOpen])
   const followsEnd = useRef(following)
-  followsEnd.current = following
+  followsEnd.current = following && !findOpen
   const hasRows = items.length !== 0
   useLayoutEffect(() => {
     if (!active || !hasRows || !viewport.current) return
@@ -175,10 +301,28 @@ export function Timeline({ sessionId, rows, queued, active, earlier, loadingEarl
   }
 
   function jumpToEnd() {
+    setFindOpen(false)
     setNewOutput(false)
     setFollowing(true)
     jumping.current = !virtualizer.isAtEnd(1)
     virtualizer.scrollToEnd({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" })
+  }
+
+  function closeFind() {
+    setFindOpen(false)
+    setFollowing(atEnd(viewport.current))
+    requestAnimationFrame(() => (findTrigger.current ?? viewport.current)?.focus({ preventScroll: true }))
+  }
+
+  function stepMatch(step: number) {
+    if (matches.length) setSelectedMatch(matches[(matchIndex + step + matches.length) % matches.length]?.key)
+  }
+
+  function jumpToTurn(index: number) {
+    setOutlineOpen(false)
+    jumping.current = false
+    virtualizer.scrollToIndex(index, { align: "start" })
+    setFollowing(atEnd(viewport.current))
   }
 
   function toggle(key: string, open: boolean) {
@@ -198,6 +342,19 @@ export function Timeline({ sessionId, rows, queued, active, earlier, loadingEarl
 
   return (
     <>
+      {findOpen && <div className="rw-find" role="search" aria-label={translate("chat.findMessages")} onKeyDown={(event) => {
+        if (event.key === "Escape" && !event.nativeEvent.isComposing) { event.preventDefault(); event.stopPropagation(); closeFind() }
+      }}>
+        <input ref={findInput} type="search" value={query} aria-label={translate("chat.findMessages")} placeholder={translate("chat.findMessages")}
+          maxLength={200} autoComplete="off" onChange={(event) => { setQuery(event.target.value); setSelectedMatch(undefined) }}
+          onKeyDown={(event) => {
+            if (event.key === "Enter" && !event.nativeEvent.isComposing) { event.preventDefault(); stepMatch(event.shiftKey ? -1 : 1) }
+          }} />
+        <span role="status">{query.trim() ? matches.length ? `${matchIndex + 1} / ${matches.length}` : translate("chat.noMatches") : ""}</span>
+        <Button size="sm" variant="ghost" isIconOnly isDisabled={!matches.length} aria-label={translate("chat.previousMatch")} onPress={() => stepMatch(-1)}><ChevronUp size={15} /></Button>
+        <Button size="sm" variant="ghost" isIconOnly isDisabled={!matches.length} aria-label={translate("chat.nextMatch")} onPress={() => stepMatch(1)}><ChevronDown size={15} /></Button>
+        <Button size="sm" variant="ghost" isIconOnly aria-label={translate("chat.closeFind")} onPress={closeFind}><X size={15} /></Button>
+      </div>}
       <div className="rw-viewport" ref={viewport} tabIndex={0} aria-label="Conversation"
         onScroll={(event) => {
           if (!active) return
@@ -233,17 +390,24 @@ export function Timeline({ sessionId, rows, queued, active, earlier, loadingEarl
           {visibleItems.map((entry) => {
             const item = items[entry.index]!
             return (
-              <li className="rw-timeline-row" key={entry.key} data-index={entry.index} ref={virtualizer.measureElement}>
+              <li className="rw-timeline-row" key={entry.key} data-index={entry.index} data-find-match={item.key === matchKey || undefined}
+                data-citation-source={entry.index === citationIndex || undefined} ref={virtualizer.measureElement}>
                 {item.kind === "execution"
                   ? <Execution item={item} sessionId={sessionId} expanded={expanded} toggle={toggle} />
-                  : <TranscriptRow row={item} sessionId={sessionId} actions={actions} />}
+                  : <TranscriptRow row={item} sessionId={sessionId} actions={actions} sources={sources} revealCitation={revealCitation}
+                    expanded={expanded.has(item.key)} toggle={(open) => toggle(item.key, open)} />}
               </li>
             )
           })}
         </ol>
       </div>
+      {active && actions?.quote && <CitationSelection viewportRef={viewport} quote={actions.quote} />}
+      {markers.length >= 2 && <TurnMinimap markers={markers} items={items} firstVisible={firstVisible}
+        lastVisible={lastVisible} following={following} jump={jumpToTurn} viewport={viewport} />}
       <div className="rw-dock">
-        {(!following || markers.length > 0) && <nav className="rw-timeline-controls" aria-label="Conversation navigation">
+        {(!following || hasRows) && <nav className="rw-timeline-controls" data-minimap={markers.length >= 2 || undefined} aria-label="Conversation navigation">
+          {hasRows && !findOpen && <Button ref={findTrigger} className="rw-find-trigger" size="sm" variant="tertiary" isIconOnly
+            aria-label={translate("chat.findMessages")} onPress={() => setFindOpen(true)}><Search size={16} /></Button>}
           {markers.length > 0 && <Popover isOpen={outlineOpen} onOpenChange={setOutlineOpen}>
             <Button className="rw-outline-trigger" size="sm" variant="tertiary" aria-label="Conversation outline">
               <List size={16} aria-hidden="true" /><span>Outline</span>
@@ -252,14 +416,7 @@ export function Timeline({ sessionId, rows, queued, active, earlier, loadingEarl
               <Popover.Dialog aria-label="Conversation outline">
                 <ol>
                   {markers.map(({ row, index }) => <li key={row.key}>
-                    <button type="button" onClick={() => {
-                      setOutlineOpen(false)
-                      if (!atEnd(viewport.current)) {
-                        setFollowing(false)
-                        jumping.current = false
-                      }
-                      virtualizer.scrollToIndex(index, { align: "start" })
-                    }}>{row.text.trim() || "Attachment"}</button>
+                    <button type="button" onClick={() => jumpToTurn(index)}>{row.text.trim() || "Attachment"}</button>
                   </li>)}
                 </ol>
               </Popover.Dialog>
@@ -274,6 +431,93 @@ export function Timeline({ sessionId, rows, queued, active, earlier, loadingEarl
       </div>
     </>
   )
+}
+
+function TurnMinimap({ markers, items, firstVisible, lastVisible, following, jump, viewport }: {
+  markers: readonly { row: UserMessage; index: number }[]
+  items: readonly TimelineItem[]
+  firstVisible: number
+  lastVisible: number
+  following: boolean
+  jump: (index: number) => void
+  viewport: React.RefObject<HTMLDivElement | null>
+}) {
+  const [previewKey, setPreviewKey] = useState<string>()
+  const [height, setHeight] = useState(0)
+  const observeRail = useCallback((node: HTMLButtonElement | null) => {
+    if (!node) return
+    const observer = new ResizeObserver(([entry]) => setHeight(Math.round(entry?.contentRect.height ?? 0)))
+    observer.observe(node)
+    return () => observer.disconnect()
+  }, [])
+  const next = markers.findIndex(({ index }) => index > firstVisible)
+  const currentTurn = following || next === -1 ? markers.length - 1 : Math.max(0, next - 1)
+  const preview = markers.findIndex(({ row }) => row.key === previewKey)
+  const target = markers[preview]
+  let response: string | undefined
+  if (target) {
+    for (let index = (markers[preview + 1]?.index ?? items.length) - 1; index > target.index; index--) {
+      const item = items[index]!
+      if (item.kind === "assistant" && item.text.trim()) { response = item.text; break }
+    }
+  }
+  const markCount = Math.min(markers.length, Math.max(1, Math.floor(height / 5)))
+  const marks = Array.from({ length: markCount }, (_, index) => {
+    const from = Math.ceil(index * markers.length / markCount)
+    const to = Math.ceil((index + 1) * markers.length / markCount)
+    return { from, to }
+  })
+  const label = target?.row.text.trim() || translate("chat.you")
+  function select(index: number) { setPreviewKey(markers[index]?.row.key) }
+  function jumpTo(index: number) { const marker = markers[index]; if (marker) jump(marker.index) }
+  function pointerTurn(rail: HTMLElement, y: number) {
+    const { top, height } = rail.getBoundingClientRect()
+    return Math.max(0, Math.min(markers.length - 1, Math.floor((y - top) / height * markers.length)))
+  }
+
+  return <nav className="rw-minimap" aria-label={translate("chat.turnNavigation")}
+    ref={(node) => {
+      if (!node) return
+      function wheel(event: WheelEvent) {
+        if (event.ctrlKey || event.deltaY === 0 || !viewport.current) return
+        event.preventDefault()
+        const pixels = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? viewport.current.clientHeight : 1
+        viewport.current.scrollTop += event.deltaY * pixels
+      }
+      node.addEventListener("wheel", wheel, { passive: false })
+      return () => node.removeEventListener("wheel", wheel)
+    }}>
+    <Button size="sm" variant="ghost" isIconOnly aria-label={translate("chat.previousTurn")} isDisabled={currentTurn === 0}
+      onPress={() => jumpTo(currentTurn - 1)}><ChevronUp size={15} /></Button>
+    <button type="button" className="rw-minimap-rail" aria-label={target ? label.slice(0, 160) : translate("chat.turnNavigation")}
+      style={{ blockSize: Math.min(markers.length * 9, 310) }} ref={observeRail}
+      onFocus={() => select(currentTurn)} onBlur={() => select(-1)} onPointerLeave={() => select(-1)}
+      onPointerMove={(event) => { if (!event.buttons) select(pointerTurn(event.currentTarget, event.clientY)) }}
+      onClick={(event) => jumpTo(event.detail ? pointerTurn(event.currentTarget, event.clientY) : preview < 0 ? currentTurn : preview)}
+      onKeyDown={(event) => {
+        const index = preview < 0 ? currentTurn : preview
+        if (event.key === "ArrowUp") select(Math.max(0, index - 1))
+        else if (event.key === "ArrowDown") select(Math.min(markers.length - 1, index + 1))
+        else if (event.key === "Home") select(0)
+        else if (event.key === "End") select(markers.length - 1)
+        else if (event.key === "Escape" && target) select(-1)
+        else return
+        event.preventDefault()
+        event.stopPropagation()
+      }}>
+      {marks.map(({ from, to }, index) => <span key={index} className="rw-minimap-tick" aria-hidden="true"
+        data-current={from <= currentTurn && currentTurn < to || markers[from]!.index <= lastVisible && markers[to - 1]!.index >= firstVisible || undefined}
+        data-preview={from <= preview && preview < to || undefined} style={{ insetBlockStart: `${(index + .5) / markCount * 100}%` }} />)}
+      {target && <span className="rw-minimap-preview" aria-hidden="true" style={{ insetBlockStart: `${(preview + .5) / markers.length * 100}%` }}>
+        <Suspense fallback={<strong>{label}</strong>}>
+          <strong><MarkdownPreview text={label} user /></strong>
+          {response && <span><MarkdownPreview text={response} /></span>}
+        </Suspense>
+      </span>}
+    </button>
+    <Button size="sm" variant="ghost" isIconOnly aria-label={translate("chat.nextTurn")} isDisabled={currentTurn >= markers.length - 1}
+      onPress={() => jumpTo(currentTurn + 1)}><ChevronDown size={15} /></Button>
+  </nav>
 }
 
 function Reasoning({ row, open, onToggle }: {
@@ -429,7 +673,7 @@ function Execution({ item, sessionId, expanded, toggle }: {
               {step.result?.text && <pre>{step.result.text}</pre>}
             </>}
             {step.result?.diff && <Suspense fallback={<pre>{step.result.diff}</pre>}><ToolDiff patch={step.result.diff} /></Suspense>}
-            {step.result?.images?.map((image, index) => <Image key={`${image.source.fileId}:${index}`} sessionId={sessionId} fileId={image.source.fileId} />)}
+            {step.result?.images?.length ? <Attachments images={step.result.images} sessionId={sessionId} /> : null}
           </div>}
         </details>
       </li>})}
@@ -437,12 +681,73 @@ function Execution({ item, sessionId, expanded, toggle }: {
   </details>
 }
 
-function Image({ sessionId, fileId }: { sessionId: string; fileId: string }) {
-  return <ImagePreview className="rw-attachment" label="Conversation attachment" openLabel="Enlarge attachment" lazy
-    src={`/api/sessions/${encodeURIComponent(sessionId)}/files/${encodeURIComponent(fileId)}`} />
+function Attachments({ sessionId, images }: { sessionId: string; images: readonly ImageBlock[] }) {
+  const gallery = images.map(({ source }, index) => ({
+    src: `/api/sessions/${encodeURIComponent(sessionId)}/files/${encodeURIComponent(source.fileId)}`,
+    label: translate("chat.imageNumber", { number: index + 1, total: images.length }),
+  }))
+  return <div className="rw-attachments">
+    {gallery.map(({ src, label }, index) => <ImagePreview key={`${src}:${index}`} className="rw-attachment" src={src}
+      label={label} gallery={gallery} start={index} lazy />)}
+  </div>
 }
 
-function MessageControls({ text, actions, user }: { text: string; actions?: MessageActions; user?: UserMessage }) {
+function MessageTime({ at }: { at: number }) {
+  const locale = useStoreValue(() => appLocale.value)
+  const date = new Date(at)
+  const time: Intl.DateTimeFormatOptions = { hour: "numeric", minute: "2-digit" }
+  const day: Intl.DateTimeFormatOptions = date.toDateString() === new Date().toDateString() ? {} : { month: "short", day: "numeric" }
+  return <time dateTime={date.toISOString()} title={date.toLocaleString(locale, { dateStyle: "full", timeStyle: "medium" })}>
+    {date.toLocaleString(locale, { ...day, ...time })}
+  </time>
+}
+
+function UserMessageBody({ row, expanded, toggle, sources, revealCitation }: {
+  row: UserMessage; expanded: boolean; toggle: (open: boolean) => void
+  sources: ReadonlyMap<string, number>; revealCitation: TimelineHandle["revealCitation"]
+}) {
+  const { text, citations } = row
+  const cards = citations?.map(({ sourceId, sourceOffset, start, quoteEnd, end }) => {
+    const selected = citationExcerpt(text.slice(start, quoteEnd))
+    const excerpt = selected.trim().replace(/\s+/g, " ")
+    const comment = text.slice(quoteEnd + citationCommentPrefix.length, end)
+    const card = <div className="rw-sent-citation">
+      {sources.has(sourceId)
+        ? <button type="button" className="rw-sent-citation-card" title={excerpt} dir="auto"
+          aria-label={translate("composer.citationSource", { quote: excerpt })}
+          onClick={() => revealCitation({ id: sourceId, sourceOffset, excerpt: selected })}><span>{excerpt}</span></button>
+        : <div className="rw-sent-citation-card" dir="auto" title={translate("composer.citationUnavailable")}><span>{excerpt}</span></div>}
+      {comment && <div className="rw-sent-citation-comment" dir="auto">{comment}</div>}
+    </div>
+    return { start, end, content: card }
+  })
+  const content = useRef<HTMLDivElement>(null)
+  const id = useId()
+  const [foldable, setFoldable] = useState(false)
+  const collapsedHeight = 11
+  useLayoutEffect(() => {
+    if (!content.current) return
+    const inner = content.current
+    const measure = () => setFoldable(inner.offsetHeight > collapsedHeight * Number.parseFloat(getComputedStyle(document.documentElement).fontSize) + 1)
+    const observer = new ResizeObserver(measure)
+    observer.observe(inner)
+    measure()
+    return () => observer.disconnect()
+  }, [])
+  return <div className="rw-user-bubble">
+    <div id={id} className="rw-user-body" data-folded={foldable && !expanded || undefined}
+      style={expanded ? undefined : { maxHeight: `${collapsedHeight}rem` }}
+      onFocusCapture={() => { if (foldable && !expanded) toggle(true) }}>
+      <div ref={content}><Markdown text={text} user embeds={cards} /></div>
+    </div>
+    {foldable && <button className="rw-user-fold" type="button" aria-controls={id} aria-expanded={expanded}
+      onClick={() => toggle(!expanded)}>{translate(expanded ? "chat.showLess" : "chat.showFullMessage")}</button>}
+  </div>
+}
+
+function MessageControls({ text, at, turnEnd, actions, user, origin }: {
+  text: string; at?: number; turnEnd?: number; actions?: MessageActions; user?: UserMessage; origin?: CitationOrigin
+}) {
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle")
   const hasText = text.trim() !== ""
   useEffect(() => {
@@ -451,15 +756,35 @@ function MessageControls({ text, actions, user }: { text: string; actions?: Mess
     return () => clearTimeout(timer)
   }, [copyState])
   return <div className="rw-message-controls" role="group" aria-label="Message actions">
+    {user && <MessageTime at={user.at} />}
     {hasText && <Button size="sm" variant="tertiary" isIconOnly aria-label={copyState === "copied" ? "Message copied" : "Copy message"}
       onPress={() => { void copyText(text).then(() => setCopyState("copied"), () => setCopyState("failed")) }}>
       {copyState === "copied" ? <Check size={15} /> : <Copy size={15} />}
     </Button>}
-    {hasText && actions?.quote && <Button size="sm" variant="tertiary" isIconOnly aria-label="Quote message" onPress={() => actions.quote?.(text)}><Quote size={15} /></Button>}
+    {turnEnd !== undefined && actions?.forkTurn && <Button size="sm" variant="tertiary" isIconOnly
+      aria-label={translate("chat.forkTurn")} onPress={() => actions.forkTurn?.(turnEnd, text)}><GitFork size={15} /></Button>}
+    {hasText && actions?.quote && <Button size="sm" variant="tertiary" isIconOnly aria-label={translate("chat.quoteMessage")}
+      onPointerDown={(event) => event.preventDefault()} onPress={(event) => {
+        const article = event.target.closest("article")
+        const body = article?.querySelector(".rw-user-body, .rw-markdown")
+        const selection = window.getSelection()
+        const captured = article && selection?.rangeCount ? captureCitation(article, selection.getRangeAt(0)) : undefined
+        if (captured) {
+          const { excerpt, ...anchor } = captured
+          selection?.removeAllRanges()
+          actions.quote?.(excerpt, anchor)
+          return
+        }
+        const selected = body?.contains(selection?.anchorNode ?? null) && body.contains(selection?.focusNode ?? null)
+          ? selection?.toString() : undefined
+        if (selected?.trim()) selection?.removeAllRanges()
+        actions.quote?.(selected?.trim() ? selected : text, origin)
+      }}><Quote size={15} /></Button>}
     {user && actions?.branch && <Button size="sm" variant="tertiary" isIconOnly aria-label="Start a line from this message"
       isDisabled={!user.settled} onPress={() => actions.branch?.(user)}><GitBranch size={15} /></Button>}
     {user && actions?.fork && <Button size="sm" variant="tertiary" isIconOnly aria-label="Fork before this message"
       isDisabled={!user.settled} onPress={() => actions.fork?.(user)}><GitFork size={15} /></Button>}
+    {!user && at !== undefined && <MessageTime at={at} />}
     {copyState === "failed" && <small className="rw-error" role="alert">Clipboard access failed.</small>}
   </div>
 }
@@ -477,18 +802,22 @@ function RetryBar({ retry }: { retry: ModelRetryProgress }) {
   </p>
 }
 
-function TranscriptRow({ row, sessionId, actions }: { row: TranscriptItem; sessionId: string; actions?: MessageActions }) {
+function TranscriptRow({ row, sessionId, actions, expanded, toggle, sources, revealCitation }: {
+  row: TranscriptItem; sessionId: string; actions?: MessageActions; expanded: boolean; toggle: (open: boolean) => void
+  sources: ReadonlyMap<string, number>; revealCitation: TimelineHandle["revealCitation"]
+}) {
   switch (row.kind) {
     case "user":
       return <article className="rw-user" aria-label="Your message">
-        {row.text && <div className="rw-user-bubble"><Markdown text={row.text} user /></div>}
-        {row.images?.map((image, index) => <Image key={`${image.source.fileId}:${index}`} sessionId={sessionId} fileId={image.source.fileId} />)}
+        {row.images && <Attachments sessionId={sessionId} images={row.images} />}
+        {row.text && <UserMessageBody row={row} expanded={expanded} toggle={toggle} sources={sources} revealCitation={revealCitation} />}
         {row.pending === "applied" && <small className="rw-muted">{translate("chat.inputPending")}</small>}
-        <MessageControls text={row.text} actions={actions} user={row} />
+        <MessageControls text={row.text} actions={actions} user={row} origin={{ id: row.inputId }} />
       </article>
-    case "assistant": return <article className="rw-assistant" aria-label="Assistant">
+    case "assistant": return <article className="rw-assistant" aria-label="Assistant" data-quote-origin={row.streaming ? undefined : row.sourceId}>
       <Markdown text={row.text} streaming={row.streaming} />
-      {!row.streaming && <MessageControls text={row.text} actions={actions} />}
+      {!row.streaming && <MessageControls text={row.text} at={row.at} turnEnd={row.turnEnd} actions={actions}
+        origin={row.sourceId ? { id: row.sourceId } : undefined} />}
     </article>
     case "error": return <div className="rw-error" role="alert">
       <p>{row.text}</p>

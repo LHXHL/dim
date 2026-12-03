@@ -867,6 +867,7 @@ pub fn assert_ok(value: &Value) {
 pub fn user_input(text: &str, mode: dim_agent_types::InputMode) -> EventKind {
     EventKind::InputMessage(dim_agent_types::InputMessageData {
         user: Some(dim_agent_types::UserInput {
+            citations: vec![],
             content: vec![dim_agent_types::ContentBlock::Text { text: text.into() }],
         }),
         mode: Some(mode),

@@ -784,7 +784,10 @@ impl Draft {
             },
             _ = std::future::ready(()) => {}
         }
-        Ok(Some(UserInput { content }))
+        Ok(Some(UserInput {
+            content,
+            citations: vec![],
+        }))
     }
 }
 

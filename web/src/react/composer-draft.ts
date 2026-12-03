@@ -2,20 +2,22 @@ import { shallowReactive, watch } from "@vue/reactivity"
 import { useMemo, useSyncExternalStore } from "react"
 import type { RecalledImage } from "../features/chat/recall"
 import type { FileMention } from "../mentions"
+import type { DraftCitation } from "./citation"
 
-type Draft = {
+export type Draft = {
   draft: string
   files: File[]
   pastes: string[]
   restored: RecalledImage[]
   mentions: FileMention[]
+  quotes?: (DraftCitation | string)[]
   literalSlash: boolean
   busy: boolean
   failure: string
   uploadProgress?: number
 }
 
-export const emptyDraft: Draft = { draft: "", files: [], pastes: [], restored: [], mentions: [], literalSlash: false, busy: false, failure: "" }
+export const emptyDraft: Draft = { draft: "", files: [], pastes: [], restored: [], mentions: [], quotes: undefined, literalSlash: false, busy: false, failure: "" }
 const drafts = shallowReactive(new Map<string, Draft>())
 
 export function useComposerDraft(sessionId: string, branchId: string) {

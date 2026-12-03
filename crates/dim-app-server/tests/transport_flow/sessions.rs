@@ -953,6 +953,7 @@ async fn input_replies_after_publication_and_lookup_waits_for_committed_inputs()
         InputMessageData {
             submission_id: Some(submission.clone()),
             user: Some(UserInput {
+                citations: vec![],
                 content: vec![dim_agent_types::ContentBlock::Text {
                     text: "hello".into()
                 }],

@@ -6,21 +6,19 @@ import type { SessionSummary } from "../rpc/protocol"
 import { useArchiveStore } from "../stores/archive"
 import type { SessionView } from "../stores/chat"
 import { WorkspaceApp } from "./workspace"
+import { pastePrompt, promptText } from "./prompt-field.test-support"
 import { chat, connection, sessions } from "./stores"
 
 vi.hoisted(() => vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} })))
 vi.mock("#workspace-store", () => import("./define-store"))
 vi.mock("#workspace-i18n", () => import("./i18n"))
 
-const scrollIntoView = HTMLElement.prototype.scrollIntoView
 beforeAll(() => {
   vi.stubGlobal("React", React)
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true)
   vi.stubGlobal("CSS", { escape: (value: string) => value })
-  HTMLElement.prototype.scrollIntoView = () => {}
 })
 afterAll(() => {
-  HTMLElement.prototype.scrollIntoView = scrollIntoView
   vi.unstubAllGlobals()
 })
 
@@ -480,7 +478,7 @@ test("a direct member link stays read-only during directory failure and retry, i
   const session = () => host.querySelector(".rw-session")!
   const assertReadOnly = () => {
     expect(session().textContent).toContain("Read-only")
-    expect(session().querySelector("textarea")).toBeNull()
+    expect(session().querySelector(".rw-prompt-editor")).toBeNull()
   }
   try {
     await act(async () => { void sessions.refresh(); root.render(createElement(WorkspaceApp)) })
@@ -499,7 +497,7 @@ test("a direct member link stays read-only during directory failure and retry, i
     const parent = session().querySelector<HTMLAnchorElement>('a[href="/chat/leader"]')!
     expect(parent.textContent).toBe("Parent · Leader")
     await act(async () => parent.click())
-    expect(session().querySelector("textarea")).not.toBeNull()
+    expect(session().querySelector(".rw-prompt-editor")).not.toBeNull()
   } finally {
     await act(async () => root.unmount())
     host.remove()
@@ -553,7 +551,7 @@ test("a direct branch link shows initial loading and retries a failed branch dir
     await act(async () => new Promise(requestAnimationFrame))
     expect(slot().textContent).not.toContain("Loading conversation…")
     expect(slot().querySelector('[role="alert"]')).toBeNull()
-    expect(slot().querySelector("textarea")?.disabled).toBe(false)
+    expect(slot().querySelector(":scope > div:not([hidden]) .rw-prompt-editor")?.getAttribute("contenteditable")).toBe("true")
     expect(location.pathname + location.search).toBe(path)
   } finally {
     await act(async () => root.unmount())
@@ -584,12 +582,8 @@ test("only the original Fork confirmation may open the new session when its repl
     window.dispatchEvent(new PopStateEvent("popstate"))
   })
   const fork = async () => {
-    const field = host.querySelector("textarea")!
-    await act(async () => {
-      field.focus()
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(field, "/fork")
-      field.dispatchEvent(new Event("input", { bubbles: true }))
-    })
+    const field = host.querySelector<HTMLElement>(".rw-prompt-editor")!
+    await act(async () => replacePrompt(field, "/fork"))
     await act(async () => field.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key: "Enter" })))
     await act(async () => document.querySelector<HTMLFormElement>("[role=dialog] form")!.requestSubmit())
   }
@@ -613,6 +607,13 @@ test("only the original Fork confirmation may open the new session when its repl
   }
 })
 
+function replacePrompt(field: HTMLElement, text: string) {
+  field.focus()
+  const mac = /Mac|iP(hone|[ao]d)/.test(navigator.platform)
+  field.dispatchEvent(new KeyboardEvent("keydown", { key: "a", ctrlKey: !mac, metaKey: mac, bubbles: true, cancelable: true }))
+  pastePrompt(field, text)
+}
+
 test("Escape returns one level through slash commands and their panels", async () => {
   history.replaceState(null, "", "/chat/escape-menu")
   connection.phase = "connected"
@@ -630,25 +631,34 @@ test("Escape returns one level through slash commands and their panels", async (
   chat.views[view.sessionId] = view
   const host = document.body.appendChild(document.createElement("div"))
   const root = createRoot(host)
-  const type = (field: HTMLInputElement | HTMLTextAreaElement, value: string) => act(async () => {
-    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), "value")!.set!.call(field, value)
-    field.dispatchEvent(new Event("input", { bubbles: true }))
+  const type = (field: HTMLElement, value: string) => act(async () => {
+    if (field instanceof HTMLInputElement) {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field, value)
+      field.dispatchEvent(new Event("input", { bubbles: true }))
+    } else replacePrompt(field, value)
   })
   const key = async (key: string) => {
-    await act(async () => document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key, code: key })))
+    const init = { bubbles: true, cancelable: true, key, code: key }
+    await act(async () => document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", init)))
+    await act(async () => document.activeElement!.dispatchEvent(new KeyboardEvent("keyup", init)))
     await act(async () => new Promise(requestAnimationFrame))
   }
   const dialog = () => document.querySelector<HTMLElement>("[role=dialog]")
+  const waitForDialog = () => vi.waitFor(async () => {
+    await act(async () => new Promise(requestAnimationFrame))
+    expect(dialog()).not.toBeNull()
+  })
   const selected = () => host.querySelector("[role=option][aria-selected=true] code")?.textContent
   const preset = (name: string) => [...dialog()!.querySelectorAll("button")].find(button => button.textContent?.startsWith(name))!
   try {
     await act(async () => root.render(createElement(WorkspaceApp)))
-    const field = host.querySelector("textarea")!
+    const field = host.querySelector<HTMLElement>(".rw-prompt-editor")!
     await act(async () => field.focus())
     await type(field, "/")
     await key("ArrowDown")
     expect(selected()).toBe("/models")
     await key("Enter")
+    await waitForDialog()
     const search = dialog()!.querySelector("input")!
     await type(search, "model-alias")
     await key("Escape")
@@ -660,7 +670,11 @@ test("Escape returns one level through slash commands and their panels", async (
     expect(selected()).toBe("/models")
 
     await type(field, "/per")
+    expect(promptText(field)).toBe("/per")
+    expect(selected()).toBe("/permissions")
+    expect(document.activeElement).toBe(field)
     await key("Enter")
+    await waitForDialog()
     await act(async () => { preset("Full access").focus(); preset("Full access").click() })
     expect(document.activeElement?.textContent).toBe("Cancel")
     await key("Escape")
@@ -669,17 +683,17 @@ test("Escape returns one level through slash commands and their panels", async (
     await key("Escape")
     expect(dialog()).toBeNull()
     expect(document.activeElement).toBe(field)
-    expect(field.value).toBe("/per")
+    expect(promptText(field)).toBe("/per")
     expect(selected()).toBe("/permissions")
     expect(setPermission).not.toHaveBeenCalled()
     await key("Escape")
-    expect(field.value).toBe("/")
+    expect(promptText(field)).toBe("/")
     expect(selected()).toBe("/new")
     await key("Escape")
-    expect(field.value).toBe("/")
+    expect(promptText(field)).toBe("/")
     expect(selected()).toBeUndefined()
 
-    await type(field, "")
+    await type(field, "Draft")
     await type(field, "/fo")
     await key("Enter")
     expect(dialog()!.textContent).toContain("Fork session")
@@ -687,20 +701,21 @@ test("Escape returns one level through slash commands and their panels", async (
     expect(dialog()).toBeNull()
     expect(document.activeElement).toBe(field)
     expect(selected()).toBe("/fork")
-    expect(field.value).toBe("/fo")
+    expect(promptText(field)).toBe("/fo")
     expect(fork).not.toHaveBeenCalled()
     expect(submit).not.toHaveBeenCalled()
 
     await type(field, "/per")
     await key("Enter")
+    await waitForDialog()
     await act(async () => preset("Workspace write").click())
-    expect(field.value).toBe("")
+    expect(promptText(field)).toBe("")
     expect(selected()).toBeUndefined()
 
     await act(async () => field.focus())
     await type(field, "/unknown draft")
     await key("Escape")
-    expect(field.value).toBe("/unknown draft")
+    expect(promptText(field)).toBe("/unknown draft")
     await key("Enter")
     expect(submit).toHaveBeenCalledWith(view.sessionId, "main", "/unknown draft", expect.anything(), "queue")
   } finally {

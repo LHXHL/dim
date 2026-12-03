@@ -7,6 +7,7 @@ import type {
   ApprovalRequest,
   AskCall,
   AskQuestion,
+  CitationRange,
   CompactResult,
   ContextUsage,
   FileCandidate,
@@ -500,7 +501,16 @@ export function readModelPreview(value: unknown): ModelId | undefined {
 
 /** A user message's content blocks, kept as the server wrote them so a steer can resend them unchanged. */
 function readUserInput(user: Json, at: string): UserInput {
-  return { content: arr(user.content, `${at}.content`).map((item, index) => obj(item, `${at}.content[${index}]`)) }
+  const content = arr(user.content, `${at}.content`).map((item, index) => obj(item, `${at}.content[${index}]`))
+  const citations = user.citations === undefined ? [] : arr(user.citations, `${at}.citations`).map((item, index) => {
+    const here = `${at}.citations[${index}]`
+    const cite = obj(item, here)
+    const sourceOffset = optNum(cite, "sourceOffset", here)
+    return { sourceId: str(cite, "sourceId", here), ...(sourceOffset === undefined ? {} : { sourceOffset }),
+      block: num(cite, "block", here), start: num(cite, "start", here),
+      quoteEnd: num(cite, "quoteEnd", here), end: num(cite, "end", here) }
+  })
+  return citations.length ? { content, citations } : { content }
 }
 
 /** `session.input.withdraw`'s status; a steer adds a replacement input that arrives as its own event. */
@@ -551,13 +561,14 @@ function runtimeElement(index: number, text: string): (typeof RUNTIME_MARKERS)[n
  * element is not their words: a Skill shows as one line and a hook's context as
  * a count, so neither joins the content.
  */
-function operatorContent(blocks: unknown, at: string): { content: OperatorBlock[]; text: string; skills: string[]; hooks: number } {
+function operatorContent(user: UserInput, at: string) {
   const content: OperatorBlock[] = []
   const runs: string[] = []
+  const citations: CitationRange[] = []
   const skills: string[] = []
   let hooks = 0
-  arr(blocks, at).forEach((item, index) => {
-    const block = obj(item, `${at}[${index}]`)
+  let offset = 0
+  user.content.forEach((block, index) => {
     if (block.type === "image") {
       const image = fileImage(block, `${at}[${index}]`)
       if (image !== undefined) content.push(image)
@@ -584,10 +595,13 @@ function operatorContent(blocks: unknown, at: string): { content: OperatorBlock[
       hooks += 1
       return
     }
-    content.push({ type: "text", text: block.text })
+    const local = user.citations?.flatMap(({ block, ...cite }) => block === index ? [cite] : [])
+    content.push({ type: "text", text: block.text, ...(local?.length ? { citations: local } : {}) })
+    for (const cite of local ?? []) citations.push({ ...cite, start: offset + cite.start, quoteEnd: offset + cite.quoteEnd, end: offset + cite.end })
     runs.push(block.text)
+    offset += block.text.length + 1
   })
-  return { content, text: runs.join("\n"), skills, hooks }
+  return { content, text: runs.join("\n"), skills, hooks, citations }
 }
 
 function textOf(blocks: unknown, at: string): string {
@@ -676,10 +690,10 @@ function content(type: string, name: string, data: Json, at: string): EventConte
         const text = blocks.map((block) => block.text).find((value) => value.startsWith("<dim-branch-")) ?? blocks[0]!.text
         return { kind: "source-input", text, blocks, ...(mode === undefined ? {} : { mode }) }
       }
-      const user = obj(data.user, `${at}.user`)
-      const { content: operator, text, skills, hooks } = operatorContent(user.content, `${at}.user.content`)
+      const user = readUserInput(obj(data.user, `${at}.user`), `${at}.user`)
+      const { content: operator, text, skills, hooks, citations } = operatorContent(user, `${at}.user.content`)
       const mode = data.mode == null ? "queue" : inputMode(data.mode, `${at}.mode`)
-      return { kind: "input", text, user: readUserInput(user, `${at}.user`), mode, content: operator, skills: skills.length === 0 ? undefined : skills, ...(hooks === 0 ? {} : { hooks }), blocks }
+      return { kind: "input", text, user, mode, content: operator, ...(citations.length ? { citations } : {}), skills: skills.length === 0 ? undefined : skills, ...(hooks === 0 ? {} : { hooks }), blocks }
     }
     case "input/applied":
       return { kind: "input-applied", inputId: str(data, "input_id", at) }
@@ -1180,7 +1194,7 @@ export function readPendingInputs(value: unknown): InputPage {
     }
     if (inputMode(row.mode, `${rowAt}.mode`) !== "queue" || row.hasRawBlocks === true) return []
     const user = readUserInput(obj(row.user, `${rowAt}.user`), `${rowAt}.user`)
-    const { content, text, skills, hooks } = operatorContent(user.content, `${rowAt}.user.content`)
+    const { content, text, skills, hooks } = operatorContent(user, `${rowAt}.user.content`)
     return [{ id, sequence: num(row, "sequence", rowAt), text, skills, ...(hooks === 0 ? {} : { hooks }), content, user }]
   })
   return { branchId: str(source, "branchId", at), through: num(source, "through", at), inputs, applied, next: source.next }

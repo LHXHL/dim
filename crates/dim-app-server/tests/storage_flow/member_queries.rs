@@ -753,6 +753,7 @@ async fn notifications_preserve_original_close_boundaries_tails_and_task_identit
                         steer: Some(InputMessageData {
                             mode: Some(InputMode::Steer),
                             user: Some(UserInput {
+                                citations: vec![],
                                 content: vec![ContentBlock::Text {
                                     text: "checked replacement survives upgrade".into(),
                                 }],
@@ -904,6 +905,7 @@ async fn notifications_preserve_original_close_boundaries_tails_and_task_identit
             assert_eq!(
                 withdrawal.steer.as_ref().unwrap().user,
                 Some(UserInput {
+                    citations: vec![],
                     content: vec![ContentBlock::Text {
                         text: "checked replacement survives upgrade".into()
                     }]

@@ -24,8 +24,8 @@ export type TimelineRow =
    * withdrawn input leaves no row: `input/deleted` removes it, as a steer
    * withdrawal sends the message again as a new input.
    */
-  | { kind: "user"; key: string; text: string; images?: import("./rpc/protocol").ImageBlock[]; skills?: string[]; hooks?: number; at: number; sequence: number; cut: number; inputId: string; settled: boolean; pending?: "submitted" | "applied" }
-  | { kind: "assistant"; key: string; text: string; streaming: boolean }
+  | { kind: "user"; key: string; text: string; citations?: import("./rpc/protocol").CitationRange[]; images?: import("./rpc/protocol").ImageBlock[]; skills?: string[]; hooks?: number; at: number; sequence: number; cut: number; inputId: string; settled: boolean; pending?: "submitted" | "applied" }
+  | { kind: "assistant"; key: string; text: string; streaming: boolean; at?: number; turnEnd?: number; sourceId?: string }
   | { kind: "thinking"; key: string; text: string; streaming: boolean; elapsedMs?: number }
   | { kind: "tool"; key: string; callId: string; name: string; input: Record<string, unknown>; pending: boolean; result?: ToolResult; mcp?: McpToolIdentity }
   | { kind: "line"; key: string; branchId: string; purpose: string; before?: string; failed?: boolean }
@@ -73,6 +73,7 @@ export class Projection {
   /** The model the branch last adopted (`context/configured`). */
   model: ModelId | undefined
   private answers = new Map<string, Stream>()
+  private lastAnswerKey: string | undefined
   private thoughts = new Map<string, Stream>()
   /** The block start of each open thought, its first durable `thinking` event. */
   private thoughtStarts = new Map<string, number>()
@@ -184,6 +185,7 @@ export class Projection {
             kind: "user",
             key: `user-${event.sequence}`,
             text: content.text,
+            ...(content.citations === undefined ? {} : { citations: content.citations }),
             ...(images.length === 0 ? {} : { images }),
             skills: content.skills,
             ...(content.hooks === undefined ? {} : { hooks: content.hooks }),
@@ -279,7 +281,8 @@ export class Projection {
         else this.closeThinking(content.requestId, event.createAt)
         const answer = this.openAnswer(content.requestId)
         commit(answer, content.delta)
-        this.update(answer.index, { text: shown(answer, committed.text) })
+        this.update(answer.index, { text: shown(answer, committed.text), at: event.createAt, sourceId: event.id })
+        this.lastAnswerKey = this.rows[answer.index]!.key
         break
       }
       case "tool-use":
@@ -337,6 +340,9 @@ export class Projection {
         this.updateUserRows()
         for (const requestId of [...this.thoughts.keys()]) this.closeThinking(requestId, event.createAt)
         for (const requestId of [...this.answers.keys()]) this.closeAnswer(requestId)
+        const lastAnswer = this.lastAnswerKey === undefined ? -1 : this.rows.findIndex(row => row.key === this.lastAnswerKey)
+        if (lastAnswer >= 0) this.update(lastAnswer, { turnEnd: event.sequence })
+        this.lastAnswerKey = undefined
         // A request whose end this line applied never writes again, so what
         // ended stays ended; the counts only matter while it may still write.
         this.discardedThoughts.clear()

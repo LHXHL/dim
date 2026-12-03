@@ -117,8 +117,12 @@ export type ToolResult = {
 /** The Timeline facts the projection folds; every other kind is `other`. */
 export type RawBlock = { text: string; key?: string; retire: boolean }
 
-/** A user message as the server holds it: content blocks forwarded unchanged to `session.input.withdraw`. */
-export type UserInput = { content: Array<Record<string, unknown>> }
+/** Presentation only. Offsets are UTF-16, relative to the indicated text block. */
+export type InputCitation = { sourceId: string; sourceOffset?: number; block: number; start: number; quoteEnd: number; end: number }
+export type CitationRange = Omit<InputCitation, "block">
+
+/** A user message as the server holds it, forwarded unchanged to `session.input.withdraw`. */
+export type UserInput = { content: Array<Record<string, unknown>>; citations?: InputCitation[] }
 
 /** A stored image content block. */
 export type ImageBlock = { type: "image"; source: { type: "file"; mediaType: string; fileId: string } }
@@ -127,7 +131,7 @@ export type ImageBlock = { type: "image"; source: { type: "file"; mediaType: str
 export type AttachmentBlock = { type: "attachment"; text: string; fileId: string; name: string; mediaType?: string; bytes: number }
 
 /** A user message's own content in the order it was written. */
-export type OperatorBlock = { type: "text"; text: string } | ImageBlock | AttachmentBlock
+export type OperatorBlock = { type: "text"; text: string; citations?: CitationRange[] } | ImageBlock | AttachmentBlock
 
 /** A stored image a withdrawn message carried, and the offset it keeps its place at in the draft. */
 export type RestoredImage = { at: number; image: ImageBlock }
@@ -137,7 +141,7 @@ export type RestoredBlock = RestoredImage | { at: number; attachment: Attachment
  * Local files and pasted text held until the message is accepted, plus the
  * stored files a withdrawn queue message carried, which retain their identities.
  */
-export type DraftAttachments = { images: File[]; pastes: string[]; restored?: RestoredBlock[]; onProgress?: (percent: number) => void }
+export type DraftAttachments = { images: File[]; pastes: string[]; restored?: RestoredBlock[]; citations?: CitationRange[]; onProgress?: (percent: number) => void }
 
 /** `session.submit.mode`: held for the next turn, or steered into the running one. */
 export type SubmitMode = "queue" | "steer"
@@ -187,7 +191,7 @@ export type ConfiguredTool = { name: string; source: string; mcp?: McpToolIdenti
 
 export type EventContent =
   | { kind: "delegation-changed"; delivered: boolean }
-  | { kind: "input"; text?: string; user?: UserInput; mode?: SubmitMode | "append"; content: OperatorBlock[]; skills?: string[]; hooks?: number; blocks: RawBlock[] }
+  | { kind: "input"; text?: string; user?: UserInput; mode?: SubmitMode | "append"; content: OperatorBlock[]; citations?: CitationRange[]; skills?: string[]; hooks?: number; blocks: RawBlock[] }
   | { kind: "source-input"; text: string; mode?: string; blocks: RawBlock[] }
   | { kind: "input-consumed"; inputId: string }
   | { kind: "input-applied"; inputId: string }

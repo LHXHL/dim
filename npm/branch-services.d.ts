@@ -716,8 +716,22 @@ export type ContentBlock =
   | /** A user-visible attachment reference whose display text is preserved. */ { type: "attachment"; text: string; fileId: string; name: string; mediaType?: string | null; bytes: number | bigint }
   | { type: "image"; source: ImageSource }
 
+/**
+ * Presentation metadata for a Markdown quote in an operator text block.
+ * Offsets are UTF-16 code units; the model only receives the block itself.
+ */
+export type InputCitation = {
+  sourceId: string
+  sourceOffset?: number | null
+  block: number | bigint
+  start: number | bigint
+  quoteEnd: number | bigint
+  end: number | bigint
+}
+
 export type UserInput = {
   content: ContentBlock[]
+  citations?: InputCitation[]
 }
 
 /**
