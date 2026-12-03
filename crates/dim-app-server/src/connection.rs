@@ -763,7 +763,10 @@ impl Connection {
                 );
             } else {
                 first_operation = false;
-                self.dispatch(request);
+                let id = request.id.clone();
+                if let Err(error) = self.hub.with_rpc(|rpc| rpc.request(&self, request)) {
+                    let _ = self.sender.send(Outbound::result(id, Err(error)), false);
+                }
             }
         }
         self.finish().await;
@@ -884,110 +887,6 @@ impl Connection {
             .lock()
             .expect("connection index")
             .remove(&self.id);
-    }
-    /// Admits a request for the registered RPC service; none is registered
-    /// while that service reloads, which the client may retry. The command is
-    /// tracked before the handler lock is released, so an unloading service
-    /// drains every command it admitted.
-    pub fn dispatch(self: &Arc<Self>, request: Request) {
-        let id = request.id.clone();
-        let admitted = self.hub.with_rpc(|rpc| {
-            if self.closed.is_cancelled()
-                || self.instance.get().map(String::as_str) != Some(rpc.index.server_instance_id())
-            {
-                return Err(RpcError::reloading());
-            }
-            let guard = self.admit(&request)?;
-            self.admit_entry(rpc, &request.call)?;
-            let activity = if matches!(request.call, Call::Shutdown(_)) {
-                None
-            } else {
-                Some(
-                    crate::control::Admission::take(&rpc.control)
-                        .ok_or_else(RpcError::reloading)?,
-                )
-            };
-            let this = self.clone();
-            let Request { id, call } = request;
-            if let Call::Contributed { method, params } = call {
-                if self.protocol_version() >= 3 && session_candidate(rpc, &method, &params) {
-                    if rpc.stopping.is_cancelled() {
-                        return Err(RpcError::reloading());
-                    }
-                    let rpc = rpc.clone();
-                    let progress = this.progress(&id, &method);
-                    let sink = CallSink::new(&this, &rpc.unloading);
-                    let site = CallSite {
-                        connection: sink.clone(),
-                        direct: sink.direct(),
-                        callers: rpc.callers.clone(),
-                        closed: this.closed.clone(),
-                    };
-                    rpc.commands.clone().spawn(async move {
-                        let _activity = activity;
-                        match this
-                            .session_method(&rpc, method, params, site, progress)
-                            .await
-                        {
-                            Ok((accepted, usage)) => {
-                                this.answer(id, guard, accepted, sink).await;
-                                drop(usage);
-                            }
-                            Err(error) => {
-                                let _ = this.sender.send(Outbound::result(id, Err(error)), false);
-                            }
-                        }
-                    });
-                    return Ok(());
-                }
-                if self.protocol_version() < 3 || self.entry == Entry::Bare {
-                    return Err(RpcError::app(
-                        -32601,
-                        "unknown_method",
-                        "Management method is unavailable",
-                    ));
-                }
-                if rpc.stopping.is_cancelled() {
-                    return Err(RpcError::reloading());
-                }
-                let progress = this.progress(&id, &method);
-                let sink = CallSink::new(&this, &rpc.unloading);
-                let site = CallSite {
-                    connection: sink.clone(),
-                    direct: sink.direct(),
-                    callers: rpc.callers.clone(),
-                    closed: this.closed.clone(),
-                };
-                let accepted = rpc.management.call(
-                    method,
-                    params,
-                    Some(site),
-                    rpc.unloading.clone(),
-                    progress,
-                )?;
-                rpc.commands.spawn(async move {
-                    let _activity = activity;
-                    this.answer(id, guard, accepted, sink).await;
-                });
-                return Ok(());
-            }
-            let rpc = rpc.clone();
-            let shutdown =
-                matches!(call, Call::Shutdown(_)).then(|| self.hub.shutdown_requests.token());
-            rpc.commands.clone().spawn(async move {
-                let _activity = activity;
-                let _guard = guard;
-                let _shutdown = shutdown;
-                let result = this.handle(&rpc, id.clone(), call).await;
-                if let Some(result) = result {
-                    let _ = this.sender.send(Outbound::result(id, result), false);
-                }
-            });
-            Ok(())
-        });
-        if let Err(error) = admitted.and_then(|admitted| admitted) {
-            let _ = self.sender.send(Outbound::result(id, Err(error)), false);
-        }
     }
     /// Sends an admitted contributed call's reply on this connection, then
     /// releases the call's held notifications behind it. The id is the
@@ -1527,597 +1426,6 @@ impl Connection {
         } else {
             Ok(Reply::empty())
         }
-    }
-    async fn handle(
-        self: &Arc<Self>,
-        rpc: &Arc<RpcService>,
-        id: RequestId,
-        call: Call,
-    ) -> Option<Result<Reply, RpcError>> {
-        if let Err(error) = self.validate_call(rpc, &call) {
-            return Some(Err(error));
-        }
-        if call.is_web_entry() {
-            return Some(self.web(call).await);
-        }
-        if call.is_ui_host() {
-            return Some(self.ui(call).await);
-        }
-        let session_id = match &call {
-            Call::Submit(p) => Some(&p.session_id),
-            Call::InputLookup(p) => Some(&p.session_id),
-            Call::History(p) | Call::HistoryDisplay(p, ..) => Some(&p.session_id),
-            Call::HistoryDetail(p) => Some(&p.session_id),
-            Call::Branches(p) => Some(&p.session_id),
-            Call::BranchGet(p) => Some(&p.session_id),
-            Call::ModelGet(p) => Some(&p.session_id),
-            Call::Keys(p) => Some(&p.session_id),
-            Call::Stop(p) => Some(&p.session_id),
-            Call::Idle(p) => Some(&p.session_id),
-            Call::ApprovalRespond(p) => Some(&p.session_id),
-            Call::PermissionGet(p) | Call::SessionSkills(p) => Some(&p.session_id),
-            Call::PromptRefresh(p) => Some(&p.session_id),
-            Call::PermissionUpdate(p) => Some(&p.session_id),
-            Call::ExecStop(p) => Some(&p.session_id),
-            Call::ModelUpdate(p) => Some(&p.session_id),
-            Call::SessionMcp(p) | Call::McpRefresh(p) => Some(&p.session_id),
-            Call::McpAppWidget(p) => Some(&p.session_id),
-            Call::McpAppCall(p) => Some(&p.session_id),
-            Call::Attach(p) => Some(&p.session_id),
-            Call::BranchCreate(p) => Some(&p.session_id),
-            Call::BranchEnd(p) => Some(&p.session_id),
-            Call::BranchSetDefault(p) => Some(&p.session_id),
-            Call::SessionMethods(p) => Some(&p.session_id),
-            Call::Close(p) if rpc.index.session_available(&p.session_id) => Some(&p.session_id),
-            _ => None,
-        };
-        let expected_cwd = match &call {
-            Call::Attach(p) => match p.expected_cwd.as_deref() {
-                Some(cwd) => match crate::protocol::canonical_cwd(cwd).await {
-                    Ok(cwd) => Some(cwd),
-                    Err(error) => return Some(Err(error)),
-                },
-                None => None,
-            },
-            _ => None,
-        };
-        let usage = if let Some(session_id) = session_id {
-            match rpc
-                .index
-                .acquire_checked(session_id, expected_cwd.as_deref())
-                .await
-            {
-                Ok(usage) => Some(usage),
-                Err(error) => return Some(Err(RpcError::from(error))),
-            }
-        } else {
-            None
-        };
-        if call.is_execution_session() {
-            return Some(tokio::select! {
-                biased;
-                _ = rpc.unloading.cancelled() => Err(RpcError::interrupted()),
-                result = self.execution_session(rpc, usage.as_ref().expect("execution operation pins its Session"), call) => result,
-            });
-        }
-        let delivery = match &call {
-            Call::Stop(p) => Some(&p.session_id),
-            Call::Idle(p) => Some(&p.session_id),
-            _ => None,
-        }
-        .and_then(|id| {
-            self.attachments
-                .lock()
-                .expect("attachments")
-                .get(id)
-                .map(|a| a.delivery.clone())
-        });
-        Some(match call {
-            Call::Hello(_) => Err(RpcError::invalid("hello has already completed")),
-            Call::Ping => Ok(Reply::Ping(PingResult {
-                sessions: rpc.index.session_count(),
-                connections: self.hub.count(),
-                server_version: SERVER_VERSION,
-            })),
-            Call::Shutdown(params) => {
-                if params.if_idle && !params.force {
-                    // Process work and the Session count are read before the
-                    // admission lock; only the connections, the attachments and
-                    // the refusal are decided and committed inside it, so no
-                    // hello or attach joins a daemon this call is closing.
-                    let running = rpc.index.running_sessions();
-                    let holds = rpc.control.holds();
-                    match self.hub.close_for_idle(&self.id, running, holds) {
-                        Ok(()) => {}
-                        Err(IdleRefusal::Busy(busy)) => {
-                            return Some(Err(RpcError::daemon_busy(
-                                busy.connections,
-                                busy.attached_sessions,
-                                busy.running,
-                            )));
-                        }
-                        Err(IdleRefusal::ProcessWork) => {
-                            return Some(Err(RpcError::service(
-                                "daemon_busy",
-                                "The daemon has accepted process work; retry after it settles",
-                            )));
-                        }
-                    }
-                    // The decision is committed: a Session that is not
-                    // quiescent no longer changes it.
-                    rpc.index.quiesce();
-                }
-                if !params.force {
-                    let mut reply = self.shutdown_reply.lock().expect("shutdown reply");
-                    if reply.is_some() {
-                        return Some(Err(RpcError::invalid("Shutdown already requested")));
-                    }
-                    *reply = Some(id);
-                    crate::control::request_shutdown(&rpc.control, false);
-                    return None;
-                }
-                let ack = self
-                    .sender
-                    .send(Outbound::result(id, Ok(Reply::empty())), true);
-                if let Ok(Some(ack)) = ack {
-                    let _ = tokio::time::timeout(rpc.config.write_timeout, ack).await;
-                }
-                crate::control::request_shutdown(&rpc.control, true);
-                return None;
-            }
-            Call::Create(params) => self.create(rpc, *params).await,
-            Call::ModelPreview(params) => rpc.preview_model(params).await,
-            Call::AccountExpiration(params) => {
-                use std::time::{Duration, SystemTime, UNIX_EPOCH};
-                let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-                let remaining = Duration::from_millis(params.deadline_unix_ms)
-                    .saturating_sub(now)
-                    .min(Duration::from_secs(5));
-                let provider = rpc.ctx.get::<crate::provider::ProviderService>();
-                let expiration = if let Some(provider) = provider
-                    && !remaining.is_zero()
-                {
-                    let deadline = tokio::time::Instant::now() + remaining;
-                    let lookup =
-                        provider.expired_subscription(params.provider_id, deadline, &rpc.unloading);
-                    tokio::select! {
-                        biased;
-                        _ = self.closed.cancelled() => None,
-                        _ = tokio::time::sleep_until(deadline) => None,
-                        result = lookup => result,
-                    }
-                } else {
-                    None
-                };
-                Ok(Reply::AccountExpiration(AccountExpiration { expiration }))
-            }
-            Call::CatalogCancel(params) => {
-                if let Some(Some(cancel)) = self
-                    .ids
-                    .lock()
-                    .expect("request identities")
-                    .get(&params.request_id)
-                {
-                    cancel.cancel();
-                }
-                Ok(Reply::empty())
-            }
-            Call::Catalog(mut params) => {
-                let limit = params.limit.unwrap_or(50);
-                if !(1..=200).contains(&limit) {
-                    return Some(Err(RpcError::invalid(
-                        "catalog limit must be between 1 and 200",
-                    )));
-                }
-                params.limit = Some(limit);
-                if let Some(session_ids) = &params.session_ids
-                    && session_ids.submitted() > CATALOG_SESSION_IDS_MAX
-                {
-                    return Some(Err(RpcError::invalid(format!(
-                        "catalog sessionIds must hold at most {CATALOG_SESSION_IDS_MAX} entries"
-                    ))));
-                }
-                let cancel = self.ids.lock().expect("request identities")[&id]
-                    .clone()
-                    .expect("catalog reads have cancellation");
-                match rpc
-                    .index
-                    .session_catalog(params, None, self.protocol_version(), cancel)
-                    .await
-                {
-                    Ok(mut page) => {
-                        for summary in &mut page.sessions {
-                            summary.session.attached_clients =
-                                self.hub.attached_clients(&summary.session.session_id);
-                        }
-                        Ok(Reply::Catalog(page))
-                    }
-                    Err(AgentError::InvalidInput(reason)) => Err(RpcError::invalid(reason)),
-                    Err(AgentError::Cancelled(_)) => Err(RpcError::app(
-                        -32000,
-                        "cancelled",
-                        "Session catalog read cancelled",
-                    )),
-                    Err(error) => Err(RpcError::from(error)),
-                }
-            }
-            Call::AttentionList(params) => rpc
-                .index
-                .attention_page(params, self.protocol_version())
-                .map(Reply::Attention),
-            Call::AttentionWatch => {
-                self.watch_attention(rpc);
-                Ok(Reply::empty())
-            }
-            Call::ActiveSessions => self.active_sessions(rpc).await,
-            Call::WorkspaceSummaries(mut params) => {
-                let limit = params.limit.unwrap_or(50);
-                if !(1..=200).contains(&limit) {
-                    return Some(Err(RpcError::invalid(
-                        "workspace limit must be between 1 and 200",
-                    )));
-                }
-                params.limit = Some(limit);
-                let cancel = self.ids.lock().expect("request identities")[&id]
-                    .clone()
-                    .expect("workspace reads have cancellation");
-                match rpc
-                    .index
-                    .session_workspace_summaries(params, self.protocol_version(), cancel)
-                    .await
-                {
-                    Ok(page) => Ok(Reply::WorkspaceSummaries(page)),
-                    Err(AgentError::InvalidInput(reason)) => Err(RpcError::invalid(reason)),
-                    Err(AgentError::Cancelled(_)) => Err(RpcError::app(
-                        -32000,
-                        "cancelled",
-                        "Workspace summary read cancelled",
-                    )),
-                    Err(error) => Err(RpcError::from(error)),
-                }
-            }
-            Call::Summaries(Summaries {
-                agent_id,
-                include_closed,
-            }) => {
-                if let Some(agent_id) = agent_id.as_deref()
-                    && let Some(reason) = rpc.index.unavailable_agent(agent_id)
-                {
-                    return Some(Err(RpcError::from(AgentError::Storage(reason))));
-                }
-                if rpc.config.database_path.is_some() {
-                    let cancel = self.ids.lock().expect("request identities")[&id]
-                        .clone()
-                        .expect("summary reads have cancellation");
-                    return Some(
-                        match rpc
-                            .index
-                            .session_catalog(
-                                Catalog {
-                                    with_internal: true,
-                                    with_acp_sessions: true,
-                                    with_automation_sessions: true,
-                                    include_closed,
-                                    ..Catalog::default()
-                                },
-                                agent_id,
-                                self.protocol_version(),
-                                cancel,
-                            )
-                            .await
-                        {
-                            Ok(mut page) => {
-                                for summary in &mut page.sessions {
-                                    summary.session.attached_clients =
-                                        self.hub.attached_clients(&summary.session.session_id);
-                                }
-                                Ok(Reply::Summaries(page.sessions))
-                            }
-                            Err(AgentError::Cancelled(_)) => Err(RpcError::app(
-                                -32000,
-                                "cancelled",
-                                "Session catalog read cancelled",
-                            )),
-                            Err(error) => Err(RpcError::from(error)),
-                        },
-                    );
-                }
-                let sessions = rpc
-                    .index
-                    .hosts()
-                    .into_iter()
-                    .filter(|host| {
-                        agent_id
-                            .as_ref()
-                            .is_none_or(|agent| agent == &host.agent_id)
-                    })
-                    .flat_map(|host| {
-                        let sessions = host.agent.sessions();
-                        sessions.into_iter().map(move |s| (host.clone(), s))
-                    })
-                    .filter(|(_, session)| {
-                        rpc.index
-                            .version_of(session.id())
-                            .is_some_and(|recorded| recorded <= self.protocol_version())
-                    })
-                    .collect::<Vec<_>>();
-                let mut summaries = Vec::with_capacity(sessions.len());
-                'sessions: for (host, session) in sessions {
-                    let mut attempt = 0;
-                    let (mut record, preview, updated_at) = loop {
-                        attempt += 1;
-                        let read = match summary_record(&host, &session) {
-                            Ok((record, cutoff)) => rpc
-                                .index
-                                .session_summary(session.id(), cutoff, session.created_at())
-                                .await
-                                .map(|(preview, updated_at)| (record, preview, updated_at)),
-                            Err(error) => Err(error),
-                        };
-                        match read {
-                            Ok(row) => break row,
-                            Err(AgentError::Closed(_)) => continue 'sessions,
-                            Err(AgentError::BranchEnded(_)) if attempt < SUMMARY_READ_ATTEMPTS => {}
-                            Err(error) => return Some(Err(RpcError::from(error))),
-                        }
-                    };
-                    record.attached_clients = self.hub.attached_clients(&record.session_id);
-                    summaries.push(SessionSummary {
-                        attention: Some(crate::protocol::SessionAttention::read(&session)),
-                        closed: rpc.index.closed(&record.session_id),
-                        session: record,
-                        preview,
-                        updated_at,
-                        // A daemon without a store has no association to read.
-                        source_cwd: None,
-                    });
-                }
-                Ok(Reply::Summaries(summaries))
-            }
-            Call::Attach(params) => {
-                return self
-                    .attach(
-                        rpc,
-                        id.clone(),
-                        params,
-                        usage.expect("attach pins its Session"),
-                    )
-                    .await
-                    .err()
-                    .map(Err);
-            }
-            Call::Detach(params) => {
-                // The attachment settles before the reply: its listener,
-                // tasks and usage are gone when the client learns the detach
-                // happened, so a count read now is the count after the work.
-                let _transition = self.transitions.lock().await;
-                let retired = self
-                    .attachments
-                    .lock()
-                    .expect("attachments")
-                    .remove(&params.session_id);
-                self.hub.ui.detach(&self.id, &params.session_id);
-                self.hub.notify_clients(&params.session_id);
-                if let Some(retired) = retired {
-                    retired.retire().await;
-                }
-                Ok(Reply::empty())
-            }
-            Call::Submit(params) => self.submit(rpc, params).await,
-            Call::InputLookup(params) => self.input_lookup(rpc, params).await,
-            Call::History(params) => self.history(rpc, params, false, false, false).await,
-            Call::HistoryDisplay(params, tail, transcript) => {
-                self.history(rpc, params, true, tail, transcript).await
-            }
-            Call::HistoryDetail(params) => tokio::select! {
-                biased;
-                _ = self.closed.cancelled() => return None,
-                _ = rpc.unloading.cancelled() => Err(RpcError::reloading()),
-                result = self.history_detail(rpc, params) => result,
-            },
-            Call::Branches(params) => self.branches(rpc, params).await,
-            Call::BranchGet(params) => self.branch_get(rpc, params).await,
-            Call::ModelGet(params) => self.model_get(rpc, params).await,
-            Call::Keys(params) => self.keys(rpc, params).await,
-            Call::Stop(params) => match self.session(rpc, &params.session_id) {
-                Ok(session) => {
-                    let branch = match params.branch_id {
-                        Some(branch) => branch,
-                        None => match self.unnamed_branch(&session) {
-                            Ok(branch) => branch,
-                            Err(error) => return Some(Err(error.into())),
-                        },
-                    };
-                    let stopped = match self.line_ended_aware(&session, &branch) {
-                        Ok(line) => line.context(),
-                        Err(error) => return Some(Err(error)),
-                    };
-                    let result = stopped
-                        .stop(
-                            params
-                                .reason
-                                .unwrap_or_else(|| "User requested stop".into()),
-                        )
-                        .await
-                        .map_err(|error| {
-                            tracing::error!(%error, session_id=%params.session_id, "Session stop failed");
-                            RpcError::from(error)
-                        });
-                    match result {
-                        Ok(sequence) => self.barrier(sequence, delivery, &rpc.unloading).await,
-                        Err(error) => Err(error),
-                    }
-                }
-                Err(e) => Err(e),
-            },
-            Call::Idle(params) => match self.session(rpc, &params.session_id) {
-                Ok(session) => {
-                    let branch = match params.branch_id {
-                        Some(branch) => branch,
-                        None => match self.unnamed_branch(&session) {
-                            Ok(branch) => branch,
-                            Err(error) => return Some(Err(error.into())),
-                        },
-                    };
-                    let result = tokio::select! {
-                        biased;
-                        _ = self.closed.cancelled() => return None,
-                        _ = rpc.unloading.cancelled() => Err(RpcError::reloading()),
-                        result = async {
-                            // A line the user ended has no idle to wait for:
-                            // the answer is the end itself ([#2227]).
-                            if ended_head(&session, &branch).unwrap_or(None).is_some() {
-                                return Err(RpcError::from(
-                                    dim_agent_runtime::AgentError::BranchEnded(branch.clone()),
-                                ));
-                            }
-                            let line = rpc_line(rpc.index.as_ref(), session.id(), &branch)?;
-                            line.context().idle().await.map_err(RpcError::from)
-                        } => result,
-                    };
-                    match result {
-                        Ok(sequence) => self.barrier(sequence, delivery, &rpc.unloading).await,
-                        Err(error) => Err(error),
-                    }
-                }
-                Err(e) => Err(e),
-            },
-            Call::Close(params) => rpc
-                .index
-                .close_session(&params.session_id)
-                .await
-                .map_err(|error| {
-                    tracing::error!(%error, session_id=%params.session_id, "Session cleanup failed");
-                    RpcError::wire(-32000, "Session cleanup failed")
-                })
-                .map(|_| Reply::empty()),
-            Call::Delete(params) if params.require_inactive => {
-                match rpc.index.delete_if_inactive(&params.session_id).await {
-                    Ok(DeleteOutcome::Removed(deleted)) => {
-                        Ok(Reply::Deleted(DeleteResult { deleted }))
-                    }
-                    Ok(DeleteOutcome::InUse(reason)) => {
-                        Err(RpcError::app(-32000, "session_active", reason))
-                    }
-                    Err(error) => {
-                        tracing::error!(%error, session_id=%params.session_id, "Session delete failed");
-                        Err(RpcError::from(error))
-                    }
-                }
-            }
-            Call::Delete(params) => rpc
-                .index
-                .delete(&params.session_id)
-                .await
-                .map(|deleted| Reply::Deleted(DeleteResult { deleted }))
-                .map_err(|error| {
-                    tracing::error!(%error, session_id=%params.session_id, "Session delete failed");
-                    RpcError::from(error)
-                }),
-            Call::Fork(params) => match rpc
-                .index
-                .fork(
-                    &params.session_id,
-                    params.at,
-                    params.expected_config.as_ref(),
-                    rpc.ctx
-                        .get::<crate::provider::ProviderService>()
-                        .as_deref()
-                        .map(|provider| (provider, self.id.as_str())),
-                )
-                .await
-            {
-                Ok(fork) => rpc_line(rpc.index.as_ref(), fork.id(), ROOT_BRANCH_ID)
-                    .map(|line| line.sequence())
-                    .map(|sequence| {
-                        Reply::Fork(ForkResult {
-                            session_id: fork.id().to_owned(),
-                            sequence,
-                        })
-                    }),
-                Err(error) => Err(error),
-            },
-            Call::ApprovalRespond(params) => {
-                let branch = params
-                    .branch_id
-                    .clone()
-                    .unwrap_or_else(|| DEFAULT_BRANCH_ID.into());
-                let result = match rpc.index.session(&params.session_id) {
-                    Some((_, session)) => crate::approval::respond(
-                        &session,
-                        &branch,
-                        &params.request_id,
-                        params.decision,
-                    )
-                    .await
-                    .map(|_| Reply::empty()),
-                    None => Err(RpcError::closed()),
-                };
-                result.map_err(|error| {
-                    let live = rpc
-                        .index
-                        .line(&params.session_id, &branch)
-                        .ok()
-                        .and_then(|line| line.context().state().ok())
-                        .is_some_and(|state| !state.closed);
-                    if error.is_closed() && live {
-                        RpcError::reloading()
-                    } else {
-                        error
-                    }
-                })
-            }
-            Call::BranchCreate(params) => self.create_branch(rpc, params).await,
-            Call::BranchEnd(params) => self.end_branch(rpc, params).await,
-            Call::BranchSetDefault(params) => self.set_default_branch(rpc, params).await,
-            Call::SessionMethods(_) => crate::methods::session_listed(
-                &rpc.management,
-                &usage.expect("session.methods pins its Session").session,
-            )
-            .map(|methods| Reply::SessionMethods(SessionMethodsResult { methods })),
-            Call::AgentCreate(params) => rpc
-                .index
-                .create(uuid::Uuid::new_v4(), params.profile, None)
-                .await
-                .map(|host| {
-                    Reply::AgentCreated(AgentCreated {
-                        agent_id: host.agent_id.clone(),
-                    })
-                })
-                .map_err(RpcError::from),
-            Call::AgentList => Ok(Reply::Agents(rpc.index.list())),
-            Call::AgentClose(params) => {
-                if let Some(reason) = rpc.index.unavailable_agent(&params.agent_id) {
-                    return Some(Err(RpcError::from(AgentError::Storage(reason))));
-                }
-                if params.agent_id == rpc.index.default_agent_id() {
-                    return Some(Err(RpcError::app(
-                        -32000,
-                        "agent_default",
-                        "The default Agent cannot be closed",
-                    )));
-                }
-                if rpc
-                    .index
-                    .owner(&params.agent_id)
-                    .is_some_and(|owner| owner.is_some())
-                {
-                    return Some(Err(crate::protocol::agent_unknown()));
-                }
-                match rpc.index.close(&params.agent_id).await {
-                    Ok(()) => Ok(Reply::empty()),
-                    Err(
-                        error @ (crate::agents::AgentOpError::Unload(_)
-                        | crate::agents::AgentOpError::Settle(_)),
-                    ) => {
-                        tracing::error!(%error, agent_id=%params.agent_id, "Agent close failed");
-                        Err(RpcError::from(error))
-                    }
-                    Err(error) => Err(RpcError::from(error)),
-                }
-            }
-            _ => unreachable!("contributed methods are dispatched before session operations"),
-        })
     }
     async fn active_sessions(&self, rpc: &RpcService) -> Result<Reply, RpcError> {
         let mut active = Vec::new();
@@ -3385,6 +2693,705 @@ pub(crate) struct RpcService {
 }
 
 impl RpcService {
+    /// Admits a request for the registered RPC service; none is registered
+    /// while that service reloads, which the client may retry. The command is
+    /// tracked before the handler lock is released, so an unloading service
+    /// drains every command it admitted.
+    pub(crate) fn request(self: &Arc<Self>, connection: &Arc<Connection>, request: Request) {
+        let id = request.id.clone();
+        let admitted = (|| -> Result<(), RpcError> {
+            if connection.closed.is_cancelled()
+                || connection.instance.get().map(String::as_str)
+                    != Some(self.index.server_instance_id())
+            {
+                return Err(RpcError::reloading());
+            }
+            let guard = connection.admit(&request)?;
+            connection.admit_entry(self, &request.call)?;
+            let activity = if matches!(request.call, Call::Shutdown(_)) {
+                None
+            } else {
+                Some(
+                    crate::control::Admission::take(&self.control)
+                        .ok_or_else(RpcError::reloading)?,
+                )
+            };
+            let this = connection.clone();
+            let Request { id, call } = request;
+            if let Call::Contributed { method, params } = call {
+                if connection.protocol_version() >= 3 && session_candidate(self, &method, &params) {
+                    if self.stopping.is_cancelled() {
+                        return Err(RpcError::reloading());
+                    }
+                    let service = self.clone();
+                    let progress = this.progress(&id, &method);
+                    let sink = CallSink::new(&this, &service.unloading);
+                    let site = CallSite {
+                        connection: sink.clone(),
+                        direct: sink.direct(),
+                        callers: service.callers.clone(),
+                        closed: this.closed.clone(),
+                    };
+                    service.commands.clone().spawn(async move {
+                        let _activity = activity;
+                        match this
+                            .session_method(&service, method, params, site, progress)
+                            .await
+                        {
+                            Ok((accepted, usage)) => {
+                                this.answer(id, guard, accepted, sink).await;
+                                drop(usage);
+                            }
+                            Err(error) => {
+                                let _ = this.sender.send(Outbound::result(id, Err(error)), false);
+                            }
+                        }
+                    });
+                    return Ok(());
+                }
+                if connection.protocol_version() < 3 || connection.entry == Entry::Bare {
+                    return Err(RpcError::app(
+                        -32601,
+                        "unknown_method",
+                        "Management method is unavailable",
+                    ));
+                }
+                if self.stopping.is_cancelled() {
+                    return Err(RpcError::reloading());
+                }
+                let progress = this.progress(&id, &method);
+                let sink = CallSink::new(&this, &self.unloading);
+                let site = CallSite {
+                    connection: sink.clone(),
+                    direct: sink.direct(),
+                    callers: self.callers.clone(),
+                    closed: this.closed.clone(),
+                };
+                let accepted = self.management.call(
+                    method,
+                    params,
+                    Some(site),
+                    self.unloading.clone(),
+                    progress,
+                )?;
+                self.commands.spawn(async move {
+                    let _activity = activity;
+                    this.answer(id, guard, accepted, sink).await;
+                });
+                return Ok(());
+            }
+            let service = self.clone();
+            let shutdown =
+                matches!(call, Call::Shutdown(_)).then(|| connection.hub.shutdown_requests.token());
+            service.commands.clone().spawn(async move {
+                let _activity = activity;
+                let _guard = guard;
+                let _shutdown = shutdown;
+                let result = service.handle(&this, id.clone(), call).await;
+                if let Some(result) = result {
+                    let _ = this.sender.send(Outbound::result(id, result), false);
+                }
+            });
+            Ok(())
+        })();
+        if let Err(error) = admitted {
+            let _ = connection
+                .sender
+                .send(Outbound::result(id, Err(error)), false);
+        }
+    }
+    async fn handle(
+        self: &Arc<Self>,
+        connection: &Arc<Connection>,
+        id: RequestId,
+        call: Call,
+    ) -> Option<Result<Reply, RpcError>> {
+        if let Err(error) = connection.validate_call(self, &call) {
+            return Some(Err(error));
+        }
+        if call.is_web_entry() {
+            return Some(connection.web(call).await);
+        }
+        if call.is_ui_host() {
+            return Some(connection.ui(call).await);
+        }
+        let session_id = match &call {
+            Call::Submit(p) => Some(&p.session_id),
+            Call::InputLookup(p) => Some(&p.session_id),
+            Call::History(p) | Call::HistoryDisplay(p, ..) => Some(&p.session_id),
+            Call::HistoryDetail(p) => Some(&p.session_id),
+            Call::Branches(p) => Some(&p.session_id),
+            Call::BranchGet(p) => Some(&p.session_id),
+            Call::ModelGet(p) => Some(&p.session_id),
+            Call::Keys(p) => Some(&p.session_id),
+            Call::Stop(p) => Some(&p.session_id),
+            Call::Idle(p) => Some(&p.session_id),
+            Call::ApprovalRespond(p) => Some(&p.session_id),
+            Call::PermissionGet(p) | Call::SessionSkills(p) => Some(&p.session_id),
+            Call::PromptRefresh(p) => Some(&p.session_id),
+            Call::PermissionUpdate(p) => Some(&p.session_id),
+            Call::ExecStop(p) => Some(&p.session_id),
+            Call::ModelUpdate(p) => Some(&p.session_id),
+            Call::SessionMcp(p) | Call::McpRefresh(p) => Some(&p.session_id),
+            Call::McpAppWidget(p) => Some(&p.session_id),
+            Call::McpAppCall(p) => Some(&p.session_id),
+            Call::Attach(p) => Some(&p.session_id),
+            Call::BranchCreate(p) => Some(&p.session_id),
+            Call::BranchEnd(p) => Some(&p.session_id),
+            Call::BranchSetDefault(p) => Some(&p.session_id),
+            Call::SessionMethods(p) => Some(&p.session_id),
+            Call::Close(p) if self.index.session_available(&p.session_id) => Some(&p.session_id),
+            _ => None,
+        };
+        let expected_cwd = match &call {
+            Call::Attach(p) => match p.expected_cwd.as_deref() {
+                Some(cwd) => match crate::protocol::canonical_cwd(cwd).await {
+                    Ok(cwd) => Some(cwd),
+                    Err(error) => return Some(Err(error)),
+                },
+                None => None,
+            },
+            _ => None,
+        };
+        let usage = if let Some(session_id) = session_id {
+            match self
+                .index
+                .acquire_checked(session_id, expected_cwd.as_deref())
+                .await
+            {
+                Ok(usage) => Some(usage),
+                Err(error) => return Some(Err(RpcError::from(error))),
+            }
+        } else {
+            None
+        };
+        if call.is_execution_session() {
+            return Some(tokio::select! {
+                biased;
+                _ = self.unloading.cancelled() => Err(RpcError::interrupted()),
+                result = connection.execution_session(self, usage.as_ref().expect("execution operation pins its Session"), call) => result,
+            });
+        }
+        let delivery = match &call {
+            Call::Stop(p) => Some(&p.session_id),
+            Call::Idle(p) => Some(&p.session_id),
+            _ => None,
+        }
+        .and_then(|id| {
+            connection
+                .attachments
+                .lock()
+                .expect("attachments")
+                .get(id)
+                .map(|a| a.delivery.clone())
+        });
+        Some(match call {
+            Call::Hello(_) => Err(RpcError::invalid("hello has already completed")),
+            Call::Ping => Ok(Reply::Ping(PingResult {
+                sessions: self.index.session_count(),
+                connections: connection.hub.count(),
+                server_version: SERVER_VERSION,
+            })),
+            Call::Shutdown(params) => {
+                if params.if_idle && !params.force {
+                    // Process work and the Session count are read before the
+                    // admission lock; only the connections, the attachments and
+                    // the refusal are decided and committed inside it, so no
+                    // hello or attach joins a daemon this call is closing.
+                    let running = self.index.running_sessions();
+                    let holds = self.control.holds();
+                    match connection.hub.close_for_idle(&connection.id, running, holds) {
+                        Ok(()) => {}
+                        Err(IdleRefusal::Busy(busy)) => {
+                            return Some(Err(RpcError::daemon_busy(
+                                busy.connections,
+                                busy.attached_sessions,
+                                busy.running,
+                            )));
+                        }
+                        Err(IdleRefusal::ProcessWork) => {
+                            return Some(Err(RpcError::service(
+                                "daemon_busy",
+                                "The daemon has accepted process work; retry after it settles",
+                            )));
+                        }
+                    }
+                    // The decision is committed: a Session that is not
+                    // quiescent no longer changes it.
+                    self.index.quiesce();
+                }
+                if !params.force {
+                    let mut reply = connection.shutdown_reply.lock().expect("shutdown reply");
+                    if reply.is_some() {
+                        return Some(Err(RpcError::invalid("Shutdown already requested")));
+                    }
+                    *reply = Some(id);
+                    crate::control::request_shutdown(&self.control, false);
+                    return None;
+                }
+                let ack = connection
+                    .sender
+                    .send(Outbound::result(id, Ok(Reply::empty())), true);
+                if let Ok(Some(ack)) = ack {
+                    let _ = tokio::time::timeout(self.config.write_timeout, ack).await;
+                }
+                crate::control::request_shutdown(&self.control, true);
+                return None;
+            }
+            Call::Create(params) => connection.create(self, *params).await,
+            Call::ModelPreview(params) => self.preview_model(params).await,
+            Call::AccountExpiration(params) => {
+                use std::time::{Duration, SystemTime, UNIX_EPOCH};
+                let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+                let remaining = Duration::from_millis(params.deadline_unix_ms)
+                    .saturating_sub(now)
+                    .min(Duration::from_secs(5));
+                let provider = self.ctx.get::<crate::provider::ProviderService>();
+                let expiration = if let Some(provider) = provider
+                    && !remaining.is_zero()
+                {
+                    let deadline = tokio::time::Instant::now() + remaining;
+                    let lookup =
+                        provider.expired_subscription(params.provider_id, deadline, &self.unloading);
+                    tokio::select! {
+                        biased;
+                        _ = connection.closed.cancelled() => None,
+                        _ = tokio::time::sleep_until(deadline) => None,
+                        result = lookup => result,
+                    }
+                } else {
+                    None
+                };
+                Ok(Reply::AccountExpiration(AccountExpiration { expiration }))
+            }
+            Call::CatalogCancel(params) => {
+                if let Some(Some(cancel)) = connection
+                    .ids
+                    .lock()
+                    .expect("request identities")
+                    .get(&params.request_id)
+                {
+                    cancel.cancel();
+                }
+                Ok(Reply::empty())
+            }
+            Call::Catalog(mut params) => {
+                let limit = params.limit.unwrap_or(50);
+                if !(1..=200).contains(&limit) {
+                    return Some(Err(RpcError::invalid(
+                        "catalog limit must be between 1 and 200",
+                    )));
+                }
+                params.limit = Some(limit);
+                if let Some(session_ids) = &params.session_ids
+                    && session_ids.submitted() > CATALOG_SESSION_IDS_MAX
+                {
+                    return Some(Err(RpcError::invalid(format!(
+                        "catalog sessionIds must hold at most {CATALOG_SESSION_IDS_MAX} entries"
+                    ))));
+                }
+                let cancel = connection.ids.lock().expect("request identities")[&id]
+                    .clone()
+                    .expect("catalog reads have cancellation");
+                match self
+                    .index
+                    .session_catalog(params, None, connection.protocol_version(), cancel)
+                    .await
+                {
+                    Ok(mut page) => {
+                        for summary in &mut page.sessions {
+                            summary.session.attached_clients =
+                                connection.hub.attached_clients(&summary.session.session_id);
+                        }
+                        Ok(Reply::Catalog(page))
+                    }
+                    Err(AgentError::InvalidInput(reason)) => Err(RpcError::invalid(reason)),
+                    Err(AgentError::Cancelled(_)) => Err(RpcError::app(
+                        -32000,
+                        "cancelled",
+                        "Session catalog read cancelled",
+                    )),
+                    Err(error) => Err(RpcError::from(error)),
+                }
+            }
+            Call::AttentionList(params) => self
+                .index
+                .attention_page(params, connection.protocol_version())
+                .map(Reply::Attention),
+            Call::AttentionWatch => {
+                connection.watch_attention(self);
+                Ok(Reply::empty())
+            }
+            Call::ActiveSessions => connection.active_sessions(self).await,
+            Call::WorkspaceSummaries(mut params) => {
+                let limit = params.limit.unwrap_or(50);
+                if !(1..=200).contains(&limit) {
+                    return Some(Err(RpcError::invalid(
+                        "workspace limit must be between 1 and 200",
+                    )));
+                }
+                params.limit = Some(limit);
+                let cancel = connection.ids.lock().expect("request identities")[&id]
+                    .clone()
+                    .expect("workspace reads have cancellation");
+                match self
+                    .index
+                    .session_workspace_summaries(params, connection.protocol_version(), cancel)
+                    .await
+                {
+                    Ok(page) => Ok(Reply::WorkspaceSummaries(page)),
+                    Err(AgentError::InvalidInput(reason)) => Err(RpcError::invalid(reason)),
+                    Err(AgentError::Cancelled(_)) => Err(RpcError::app(
+                        -32000,
+                        "cancelled",
+                        "Workspace summary read cancelled",
+                    )),
+                    Err(error) => Err(RpcError::from(error)),
+                }
+            }
+            Call::Summaries(Summaries {
+                agent_id,
+                include_closed,
+            }) => {
+                if let Some(agent_id) = agent_id.as_deref()
+                    && let Some(reason) = self.index.unavailable_agent(agent_id)
+                {
+                    return Some(Err(RpcError::from(AgentError::Storage(reason))));
+                }
+                if self.config.database_path.is_some() {
+                    let cancel = connection.ids.lock().expect("request identities")[&id]
+                        .clone()
+                        .expect("summary reads have cancellation");
+                    return Some(
+                        match self
+                            .index
+                            .session_catalog(
+                                Catalog {
+                                    with_internal: true,
+                                    with_acp_sessions: true,
+                                    with_automation_sessions: true,
+                                    include_closed,
+                                    ..Catalog::default()
+                                },
+                                agent_id,
+                                connection.protocol_version(),
+                                cancel,
+                            )
+                            .await
+                        {
+                            Ok(mut page) => {
+                                for summary in &mut page.sessions {
+                                    summary.session.attached_clients =
+                                        connection.hub.attached_clients(&summary.session.session_id);
+                                }
+                                Ok(Reply::Summaries(page.sessions))
+                            }
+                            Err(AgentError::Cancelled(_)) => Err(RpcError::app(
+                                -32000,
+                                "cancelled",
+                                "Session catalog read cancelled",
+                            )),
+                            Err(error) => Err(RpcError::from(error)),
+                        },
+                    );
+                }
+                let sessions = self
+                    .index
+                    .hosts()
+                    .into_iter()
+                    .filter(|host| {
+                        agent_id
+                            .as_ref()
+                            .is_none_or(|agent| agent == &host.agent_id)
+                    })
+                    .flat_map(|host| {
+                        let sessions = host.agent.sessions();
+                        sessions.into_iter().map(move |s| (host.clone(), s))
+                    })
+                    .filter(|(_, session)| {
+                        self.index
+                            .version_of(session.id())
+                            .is_some_and(|recorded| recorded <= connection.protocol_version())
+                    })
+                    .collect::<Vec<_>>();
+                let mut summaries = Vec::with_capacity(sessions.len());
+                'sessions: for (host, session) in sessions {
+                    let mut attempt = 0;
+                    let (mut record, preview, updated_at) = loop {
+                        attempt += 1;
+                        let read = match summary_record(&host, &session) {
+                            Ok((record, cutoff)) => self
+                                .index
+                                .session_summary(session.id(), cutoff, session.created_at())
+                                .await
+                                .map(|(preview, updated_at)| (record, preview, updated_at)),
+                            Err(error) => Err(error),
+                        };
+                        match read {
+                            Ok(row) => break row,
+                            Err(AgentError::Closed(_)) => continue 'sessions,
+                            Err(AgentError::BranchEnded(_)) if attempt < SUMMARY_READ_ATTEMPTS => {}
+                            Err(error) => return Some(Err(RpcError::from(error))),
+                        }
+                    };
+                    record.attached_clients = connection.hub.attached_clients(&record.session_id);
+                    summaries.push(SessionSummary {
+                        attention: Some(crate::protocol::SessionAttention::read(&session)),
+                        closed: self.index.closed(&record.session_id),
+                        session: record,
+                        preview,
+                        updated_at,
+                        // A daemon without a store has no association to read.
+                        source_cwd: None,
+                    });
+                }
+                Ok(Reply::Summaries(summaries))
+            }
+            Call::Attach(params) => {
+                return connection
+                    .attach(
+                        self,
+                        id.clone(),
+                        params,
+                        usage.expect("attach pins its Session"),
+                    )
+                    .await
+                    .err()
+                    .map(Err);
+            }
+            Call::Detach(params) => {
+                // The attachment settles before the reply: its listener,
+                // tasks and usage are gone when the client learns the detach
+                // happened, so a count read now is the count after the work.
+                let _transition = connection.transitions.lock().await;
+                let retired = connection
+                    .attachments
+                    .lock()
+                    .expect("attachments")
+                    .remove(&params.session_id);
+                connection.hub.ui.detach(&connection.id, &params.session_id);
+                connection.hub.notify_clients(&params.session_id);
+                if let Some(retired) = retired {
+                    retired.retire().await;
+                }
+                Ok(Reply::empty())
+            }
+            Call::Submit(params) => connection.submit(self, params).await,
+            Call::InputLookup(params) => connection.input_lookup(self, params).await,
+            Call::History(params) => connection.history(self, params, false, false, false).await,
+            Call::HistoryDisplay(params, tail, transcript) => {
+                connection.history(self, params, true, tail, transcript).await
+            }
+            Call::HistoryDetail(params) => tokio::select! {
+                biased;
+                _ = connection.closed.cancelled() => return None,
+                _ = self.unloading.cancelled() => Err(RpcError::reloading()),
+                result = connection.history_detail(self, params) => result,
+            },
+            Call::Branches(params) => connection.branches(self, params).await,
+            Call::BranchGet(params) => connection.branch_get(self, params).await,
+            Call::ModelGet(params) => connection.model_get(self, params).await,
+            Call::Keys(params) => connection.keys(self, params).await,
+            Call::Stop(params) => match connection.session(self, &params.session_id) {
+                Ok(session) => {
+                    let branch = match params.branch_id {
+                        Some(branch) => branch,
+                        None => match connection.unnamed_branch(&session) {
+                            Ok(branch) => branch,
+                            Err(error) => return Some(Err(error.into())),
+                        },
+                    };
+                    let stopped = match connection.line_ended_aware(&session, &branch) {
+                        Ok(line) => line.context(),
+                        Err(error) => return Some(Err(error)),
+                    };
+                    let result = stopped
+                        .stop(
+                            params
+                                .reason
+                                .unwrap_or_else(|| "User requested stop".into()),
+                        )
+                        .await
+                        .map_err(|error| {
+                            tracing::error!(%error, session_id=%params.session_id, "Session stop failed");
+                            RpcError::from(error)
+                        });
+                    match result {
+                        Ok(sequence) => connection.barrier(sequence, delivery, &self.unloading).await,
+                        Err(error) => Err(error),
+                    }
+                }
+                Err(e) => Err(e),
+            },
+            Call::Idle(params) => match connection.session(self, &params.session_id) {
+                Ok(session) => {
+                    let branch = match params.branch_id {
+                        Some(branch) => branch,
+                        None => match connection.unnamed_branch(&session) {
+                            Ok(branch) => branch,
+                            Err(error) => return Some(Err(error.into())),
+                        },
+                    };
+                    let result = tokio::select! {
+                        biased;
+                        _ = connection.closed.cancelled() => return None,
+                        _ = self.unloading.cancelled() => Err(RpcError::reloading()),
+                        result = async {
+                            // A line the user ended has no idle to wait for:
+                            // the answer is the end itself ([#2227]).
+                            if ended_head(&session, &branch).unwrap_or(None).is_some() {
+                                return Err(RpcError::from(
+                                    dim_agent_runtime::AgentError::BranchEnded(branch.clone()),
+                                ));
+                            }
+                            let line = rpc_line(self.index.as_ref(), session.id(), &branch)?;
+                            line.context().idle().await.map_err(RpcError::from)
+                        } => result,
+                    };
+                    match result {
+                        Ok(sequence) => connection.barrier(sequence, delivery, &self.unloading).await,
+                        Err(error) => Err(error),
+                    }
+                }
+                Err(e) => Err(e),
+            },
+            Call::Close(params) => self
+                .index
+                .close_session(&params.session_id)
+                .await
+                .map_err(|error| {
+                    tracing::error!(%error, session_id=%params.session_id, "Session cleanup failed");
+                    RpcError::wire(-32000, "Session cleanup failed")
+                })
+                .map(|_| Reply::empty()),
+            Call::Delete(params) if params.require_inactive => {
+                match self.index.delete_if_inactive(&params.session_id).await {
+                    Ok(DeleteOutcome::Removed(deleted)) => {
+                        Ok(Reply::Deleted(DeleteResult { deleted }))
+                    }
+                    Ok(DeleteOutcome::InUse(reason)) => {
+                        Err(RpcError::app(-32000, "session_active", reason))
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, session_id=%params.session_id, "Session delete failed");
+                        Err(RpcError::from(error))
+                    }
+                }
+            }
+            Call::Delete(params) => self
+                .index
+                .delete(&params.session_id)
+                .await
+                .map(|deleted| Reply::Deleted(DeleteResult { deleted }))
+                .map_err(|error| {
+                    tracing::error!(%error, session_id=%params.session_id, "Session delete failed");
+                    RpcError::from(error)
+                }),
+            Call::Fork(params) => match self
+                .index
+                .fork(
+                    &params.session_id,
+                    params.at,
+                    params.expected_config.as_ref(),
+                    self.ctx
+                        .get::<crate::provider::ProviderService>()
+                        .as_deref()
+                        .map(|provider| (provider, connection.id.as_str())),
+                )
+                .await
+            {
+                Ok(fork) => rpc_line(self.index.as_ref(), fork.id(), ROOT_BRANCH_ID)
+                    .map(|line| line.sequence())
+                    .map(|sequence| {
+                        Reply::Fork(ForkResult {
+                            session_id: fork.id().to_owned(),
+                            sequence,
+                        })
+                    }),
+                Err(error) => Err(error),
+            },
+            Call::ApprovalRespond(params) => {
+                let branch = params
+                    .branch_id
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_BRANCH_ID.into());
+                let result = match self.index.session(&params.session_id) {
+                    Some((_, session)) => crate::approval::respond(
+                        &session,
+                        &branch,
+                        &params.request_id,
+                        params.decision,
+                    )
+                    .await
+                    .map(|_| Reply::empty()),
+                    None => Err(RpcError::closed()),
+                };
+                result.map_err(|error| {
+                    let live = self
+                        .index
+                        .line(&params.session_id, &branch)
+                        .ok()
+                        .and_then(|line| line.context().state().ok())
+                        .is_some_and(|state| !state.closed);
+                    if error.is_closed() && live {
+                        RpcError::reloading()
+                    } else {
+                        error
+                    }
+                })
+            }
+            Call::BranchCreate(params) => connection.create_branch(self, params).await,
+            Call::BranchEnd(params) => connection.end_branch(self, params).await,
+            Call::BranchSetDefault(params) => connection.set_default_branch(self, params).await,
+            Call::SessionMethods(_) => crate::methods::session_listed(
+                &self.management,
+                &usage.expect("session.methods pins its Session").session,
+            )
+            .map(|methods| Reply::SessionMethods(SessionMethodsResult { methods })),
+            Call::AgentCreate(params) => self
+                .index
+                .create(uuid::Uuid::new_v4(), params.profile, None)
+                .await
+                .map(|host| {
+                    Reply::AgentCreated(AgentCreated {
+                        agent_id: host.agent_id.clone(),
+                    })
+                })
+                .map_err(RpcError::from),
+            Call::AgentList => Ok(Reply::Agents(self.index.list())),
+            Call::AgentClose(params) => {
+                if let Some(reason) = self.index.unavailable_agent(&params.agent_id) {
+                    return Some(Err(RpcError::from(AgentError::Storage(reason))));
+                }
+                if params.agent_id == self.index.default_agent_id() {
+                    return Some(Err(RpcError::app(
+                        -32000,
+                        "agent_default",
+                        "The default Agent cannot be closed",
+                    )));
+                }
+                if self
+                    .index
+                    .owner(&params.agent_id)
+                    .is_some_and(|owner| owner.is_some())
+                {
+                    return Some(Err(crate::protocol::agent_unknown()));
+                }
+                match self.index.close(&params.agent_id).await {
+                    Ok(()) => Ok(Reply::empty()),
+                    Err(
+                        error @ (crate::agents::AgentOpError::Unload(_)
+                        | crate::agents::AgentOpError::Settle(_)),
+                    ) => {
+                        tracing::error!(%error, agent_id=%params.agent_id, "Agent close failed");
+                        Err(RpcError::from(error))
+                    }
+                    Err(error) => Err(RpcError::from(error)),
+                }
+            }
+            _ => unreachable!("contributed methods are dispatched before session operations"),
+        })
+    }
     async fn preview_model(&self, params: ModelPreview) -> Result<Reply, RpcError> {
         let cwd = session_cwd(&params.cwd).await?;
         let host = self
