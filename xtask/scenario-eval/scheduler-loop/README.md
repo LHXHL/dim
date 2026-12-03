@@ -31,8 +31,39 @@ Report the declaration and guide's fixed text cost using `scenario_eval::text_to
 | `DESCRIPTION` | 559 | 141.25 | `4e69654c414c1e602d8d2d803ee690d11a752d66c5f8de4d49876509a94e5751` |
 | `ENTRY` | 617 | 157.25 | `006cb36c1871024454267b5b270b5aa618c68e73e510e5ed7c9affa71fdbf3d9` |
 
+## Reproduce on Darwin
+
+From the checkout root, use a disposable Darwin guest with Xcode command-line tools, Python 3.9+, Node, the unpacked published distribution and the candidate built with `cargo build --locked -p dimcode -p dim-app-server`. Set `CURRENT` and `CANDIDATE` to their `dimcode` binaries and `DEFAULTS` to the published `default-plugins.json`. The product processes receive a fresh OS home, product home, working directory, UTC zone and socket per attempt. Keep these paths short enough for a Unix socket. The evidence records their absolute paths. Use a disposable OS for a live run since the model can execute workspace commands.
+
+```sh
+SCENARIOS=xtask/scenario-eval/scheduler-loop
+EVIDENCE=$(mktemp -d /tmp/dim-sc-eval.XXXXXXXX)
+cc -Wall -Wextra -Werror -dynamiclib "$SCENARIOS/clock.c" -o "$EVIDENCE/clock.dylib"
+python3 "$SCENARIOS/driver.py" --smoke --runs 2 \
+  --current "$CURRENT" --candidate "$CANDIDATE" --defaults "$DEFAULTS" \
+  --clock-library "$EVIDENCE/clock.dylib" --out "$EVIDENCE/smoke"
+```
+
+The local scripted endpoint drives `check-once` and `check-until-complete`, including two published `next` calls, the candidate's final `stop`, changed workspace contents and silence after completion. Each checkpoint creates an immediately due management loop in a separate observer Session. Its locally answered handover witnesses a production Scheduler pass at the exact frozen instant, including silent windows. Only the measured Session and actual delivery targets enter the judge view. `clock.c` interposes realtime reads on the product processes. Monotonic clocks and waits use real time, including the 30-second Node fixture. The smoke writes `smoke.jsonl`. `--rejudge` expects `runs.jsonl` from the live collector.
+
+For an approved comparison, expose the chosen OpenAI-compatible run provider through an anonymous `127.0.0.1` relay in the guest. Its port goes in `RUN_PORT`. The collector forwards measured tool-bearing requests with temperature zero and the pinned output cap. Auxiliary title and observer requests receive fixed local text. `JUDGE_CONFIG` is the isolated §8.1 configuration with distinct `run` and `judge` entries and the limits above. `CURRENT_REV` and `CANDIDATE_REV` are the 40-character source revisions for the supplied binaries.
+
+```sh
+python3 "$SCENARIOS/driver.py" --run-port "$RUN_PORT" --runs 20 \
+  --current "$CURRENT" --current-revision "$CURRENT_REV" \
+  --candidate "$CANDIDATE" --candidate-revision "$CANDIDATE_REV" \
+  --defaults "$DEFAULTS" --clock-library "$EVIDENCE/clock.dylib" --out "$EVIDENCE/live"
+mkdir -m 700 "$EVIDENCE/judge-os" "$EVIDENCE/judge-home"
+HOME="$EVIDENCE/judge-os" DIMCODE_HOME="$EVIDENCE/judge-home" \
+  "$XTASK" scenario-eval --rejudge "$EVIDENCE/live" --scenarios "$SCENARIOS" \
+  --model run/gpt-4.1-2025-04-14 --judge judge/gpt-4.1-2025-04-14 \
+  --model-config "$JUDGE_CONFIG" --out "$EVIDENCE/judged" --jobs 1
+```
+
+Set `XTASK` to the absolute path of the executable built with `cargo build --locked -p xtask`. `assembly.json` fingerprints the binaries, defaults and clock library. Each `outputs/ARM/CASE/run-N.judge-view.jsonl` contains Session history and management checkpoints. `run-N.requests.jsonl` records the first offered Scheduler schemas, run request settings and provider usage when returned. A completed live capture carries `judgeOutcome: not_asked` and `readyForJudge: true` until the existing `xtask` judge reads it. Failed captures retain their error and the partial evidence. Count the judge's usable verdicts per arm and case towards the floor.
+
 ## Execution status
 
 An interactive Session in each `dimcode app-server` assembly sent the `check-once` request to an anonymous loopback endpoint, using fresh OS and product homes and the same published defaults file (SHA-256 `4d90c0d68a81c2fe2a28918af76868db241c151288b62ec23b8e31ede2ed422e`). The first tool-bearing request from alpha.31 offered `loop` (`start`, `next`, `stop`, `list`) and `schedule`. The candidate built from `6b5b6205c` offered `loop` (`start`, `update`, `stop`, `list`). The endpoint returned fixed text. The PR records the executable and captured schema fingerprints. [Declaration evidence](https://github.com/arcships/dim/pull/2504)
 
-Every case has zero live judged runs in each arm (0/240). The §8.1 verdict is **inconclusive**. Completing the comparison requires an authorized run model and judge, and a driver that crosses the clock checkpoints above on each assembly. The repository's `offline.json` uses `127.0.0.1:1`. `xtask scenario-eval --text` starts both children from one assembly and these six fixtures stop at first idle. The `the_scheduler_scenario_set_parses` flow verifies the case directory and probe contracts.
+Every case has zero live judged runs in each arm (0/240). The §8.1 verdict is **inconclusive**. The cross-assembly collector covers the six checkpoint sequences. The scripted smoke exercised the one-shot check and three-round polling on both executables. The live run relay and judge still require authorization and isolated provider configuration. The repository's `offline.json` uses `127.0.0.1:1`. The `the_scheduler_scenario_set_parses` flow verifies the case directory and probe contracts.

@@ -34,8 +34,9 @@ def terminate(process):
 
 
 class Server:
-    def __init__(self, binary, home, stack, probe=None):
+    def __init__(self, binary, home, stack, probe=None, *, launch_env=None, defaults=None, rpc_timeout=30):
         self.home, self.binary = home, binary
+        self.rpc_timeout = rpc_timeout
         home.mkdir(parents=True, mode=0o700)
         native = home / "rust"
         native.mkdir(mode=0o700)
@@ -49,8 +50,8 @@ class Server:
         error = stack.enter_context((home / "server.stderr").open("w"))
         self.process = subprocess.Popen(
             [str(binary), "app-server", "--product-home", str(home), "--home", str(native),
-             "--unix", str(self.socket_path), "--no-ws"],
-            cwd=home, env=environment(home, extra),
+             "--unix", str(self.socket_path), "--no-ws", *(["--defaults", str(defaults)] if defaults else [])],
+            cwd=home, env=launch_env if launch_env is not None else environment(home, extra),
             stdout=subprocess.PIPE, stderr=error, start_new_session=True)
         stack.callback(self.process.stdout.close)
         stack.callback(terminate, self.process)
@@ -76,7 +77,7 @@ class Server:
     def rpc(self, method, params):
         if self.wire is None:
             connection = self.stack.enter_context(socket.socket(socket.AF_UNIX))
-            connection.settimeout(30)
+            connection.settimeout(self.rpc_timeout)
             connection.connect(str(self.socket_path))
             self.wire = self.stack.enter_context(connection.makefile("rwb"))
             self.rpc("hello", {"protocolVersion": 4, "clientKind": "other"})

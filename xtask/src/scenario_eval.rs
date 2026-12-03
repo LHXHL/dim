@@ -1010,7 +1010,7 @@ async fn rejudge(
 fn scan_ambiguous_reads(source: &Path, plan: &[(&SavedRun, usize)]) -> Result<Vec<AmbiguousRead>> {
     let mut ambiguous = Vec::new();
     for (saved, _) in plan {
-        if saved.incomplete.is_some() || saved.judge_outcome == JudgeOutcome::NotAsked {
+        if saved.incomplete.is_some() || saved.keep_unasked() {
             continue;
         }
         let path = source
@@ -2291,7 +2291,7 @@ async fn rejudge_one(
 ) -> Result<RunRecord> {
     let judging = if saved.incomplete.is_some() {
         Judging::unobserved(scenario)
-    } else if saved.judge_outcome == JudgeOutcome::NotAsked {
+    } else if saved.keep_unasked() {
         Judging::not_asked(scenario, saved.judge_error.clone())
     } else {
         let path = source
@@ -2367,6 +2367,9 @@ struct SavedRun {
     #[serde(default)]
     incomplete: Option<String>,
     judge_outcome: JudgeOutcome,
+    /// A collector completed the run and saved its view for a separate first judge call.
+    #[serde(default)]
+    ready_for_judge: bool,
     #[serde(default)]
     error: Option<String>,
     #[serde(default)]
@@ -2409,6 +2412,12 @@ struct SavedRun {
     reply_calls: Vec<ReplyCall>,
     #[serde(default)]
     probes: Vec<SavedProbe>,
+}
+
+impl SavedRun {
+    fn keep_unasked(&self) -> bool {
+        self.judge_outcome == JudgeOutcome::NotAsked && (!self.ready_for_judge || self.failed)
+    }
 }
 
 /// One probe's record in a saved run: the kind the run was judged against,
@@ -21203,6 +21212,17 @@ mod tests {
         assert_eq!(asked.len(), 2, "one call per selected run with a view");
         assert!(asked[0].contains("SAVED VIEW unjudged"), "{}", asked[0]);
         assert!(asked[1].contains("SAVED VIEW judged"), "{}", asked[1]);
+        let mut collected = saved[0].clone();
+        collected["readyForJudge"] = json!(true);
+        collected["judgeOutcome"] = json!("not_asked");
+        collected["judgeError"] = Value::Null;
+        std::fs::write(source.join("runs.jsonl"), collected.to_string()).unwrap();
+        let mut first_judge = fixture.options(fixture.directory.join("first-judge"));
+        first_judge.rejudge = Some(source);
+        fixture.rejudge(&first_judge).await.unwrap();
+        let records = fixture.records(&first_judge.out);
+        assert_eq!(records[0]["judgeOutcome"], "judged", "{}", records[0]);
+        assert_eq!(records[0]["probes"][0]["verdict"], "present");
         assert!(
             asked
                 .iter()
