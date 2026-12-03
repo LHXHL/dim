@@ -10,11 +10,20 @@ use serde::{Deserialize, Serialize};
 pub const RUNS_FILE: &str = "scheduler/runs.json";
 const FORMAT_VERSION: u32 = 1;
 
-#[derive(Debug, Clone, PartialEq, serde::Serialize, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
 #[error("{message}")]
 pub struct SchedulerError {
     pub code: &'static str,
     pub message: String,
+}
+
+/// The code a binding reports: its faces serialize the error as a one-variant
+/// value named by the code, so another language reads the owner's code rather
+/// than the error type's name (service faces §1).
+impl serde::Serialize for SchedulerError {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_newtype_variant("SchedulerError", 0, self.code, &self.message)
+    }
 }
 
 impl SchedulerError {

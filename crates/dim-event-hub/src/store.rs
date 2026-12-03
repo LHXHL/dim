@@ -267,8 +267,10 @@ impl Store {
                                 value: serde_json::to_value(document)
                                     .map_err(|error| PluginFileError::Io(error.to_string()))?,
                             })),
+                            // A corrupt file is stored data, not a refusal of
+                            // the change: `stored_code` answers `storage`.
                             Err(error) => Err(PluginFileError::Rejected {
-                                reason: "eventhub".into(),
+                                reason: String::new(),
                                 message: error,
                             }),
                         }
@@ -326,7 +328,7 @@ impl Store {
                             Ok(document) => document,
                             Err(error) => {
                                 return Err(PluginFileError::Rejected {
-                                    reason: "eventhub".into(),
+                                    reason: String::new(),
                                     message: error,
                                 });
                             }
@@ -339,8 +341,8 @@ impl Store {
                             Ok((false, value)) => (None, value),
                             Err(error) => {
                                 return Err(PluginFileError::Rejected {
-                                    reason: "eventhub".into(),
-                                    message: error.to_string(),
+                                    reason: error.code.into(),
+                                    message: error.message,
                                 });
                             }
                         };
@@ -361,8 +363,14 @@ impl Store {
     }
 }
 
-/// A failed file transaction is the design's `storage`: the change did not
-/// happen and the in-memory copy is unchanged (design A.5, Appendix C).
+/// A failed file transaction: the change did not happen and the in-memory
+/// copy is unchanged (design A.5, Appendix C). A refusal the change itself
+/// answered keeps its own code; anything else is `storage`.
 fn storage_error(error: PluginFileError) -> EventHubError {
-    EventHubError::storage(error.to_string())
+    match error {
+        PluginFileError::Rejected { reason, message } => {
+            EventHubError::new(crate::error::stored_code(&reason), message)
+        }
+        error => EventHubError::storage(error.to_string()),
+    }
 }

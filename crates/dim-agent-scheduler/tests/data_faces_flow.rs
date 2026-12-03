@@ -134,6 +134,27 @@ impl Rig {
         .unwrap()
     }
 
+    /// One owner refusal's code, as the binding reports it.
+    async fn failure(&self, face: &str, method: &str, request: serde_json::Value) -> String {
+        let error = tokio::time::timeout(
+            Duration::from_secs(30),
+            self.client
+                .invoke_settled(face, method, Value::List(vec![request.into()]))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .expect_err("the operation is refused");
+        error
+            .code()
+            .expect("the owner's code crosses the bridge")
+            .to_owned()
+    }
+
+    fn require_jobs(&self) -> Arc<ScheduleJobs> {
+        self.ctx.require::<ScheduleJobs>().unwrap()
+    }
+
     async fn close(self) {
         self.client.close(rutis_bridge::session::Error::Transport(
             "test complete".into(),
@@ -181,7 +202,7 @@ async fn the_schedule_jobs_face_answers_the_native_operations_over_a_bridge() {
         .await
         .unwrap();
     assert_eq!(wire, native);
-    assert_eq!(wire["job"]["target"]["sessionId"], "saved-session");
+    assert_eq!(wire["job"]["target"]["session_id"], "saved-session");
 
     let listed = rig.call("scheduleJobs", "list", json!({})).await;
     assert_eq!(listed["jobs"].as_array().unwrap().len(), 1, "{listed}");
@@ -198,7 +219,7 @@ async fn the_schedule_jobs_face_answers_the_native_operations_over_a_bridge() {
     let run = rig
         .call("scheduleJobs", "runNow", json!({"jobId":id}))
         .await;
-    assert!(run["runId"].is_string(), "{run}");
+    assert!(run["run_id"].is_string(), "{run}");
 
     let history = rig
         .call("scheduleJobs", "history", json!({"jobId":id}))
@@ -208,19 +229,17 @@ async fn the_schedule_jobs_face_answers_the_native_operations_over_a_bridge() {
     let removed = rig
         .call("scheduleJobs", "delete", json!({"jobId":id}))
         .await;
-    assert_eq!(removed["jobId"], json!(id), "{removed}");
+    assert_eq!(removed["job_id"], json!(id), "{removed}");
 
-    let updated = rig
-        .call(
+    let refused = rig
+        .failure(
             "scheduleJobs",
             "update",
             json!({"jobId":"missing", "name":"gone"}),
         )
         .await;
     let native = rig
-        .ctx
-        .require::<ScheduleJobs>()
-        .unwrap()
+        .require_jobs()
         .update(JobWriteRequest {
             caller: None,
             job_id: Some("missing".into()),
@@ -236,8 +255,7 @@ async fn the_schedule_jobs_face_answers_the_native_operations_over_a_bridge() {
         .err()
         .unwrap();
     assert_eq!(
-        updated,
-        json!({"code":native.code,"message":native.message}),
+        refused, native.code,
         "a failed call answers the owner's code"
     );
     rig.close().await;
@@ -255,7 +273,7 @@ async fn the_loops_have_no_face_of_their_own() {
         "no loops dispatcher is provided"
     );
     assert!(
-        rig.ctx.require::<Loops>().is_ok(),
+        rig.server.service::<Loops>().is_some(),
         "the owner's Rust operations stay reachable in process"
     );
     rig.close().await;
