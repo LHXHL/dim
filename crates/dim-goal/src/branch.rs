@@ -281,6 +281,9 @@ enum Retry {
     /// A settle request: take a deferred conclusion or the turn-end decision
     /// again (Pursuit §5).
     Settle,
+    /// A change answer a settlement refused: state the newest change once the
+    /// settlement releases admission.
+    Change,
 }
 
 /// What a settlement's task admission did with the work a caller asked for
@@ -349,6 +352,9 @@ struct State {
     /// The `after` values of the state records Goal has written: a second pass
     /// that runs before the fold consumes a write must not state it again.
     written: std::collections::BTreeSet<u64>,
+    /// The submission id of the newest command input the fold stepped, so the
+    /// record that answers it names the trigger rather than a sequence.
+    pending_trigger: Option<String>,
     /// The highest `after` a state record was composed with. Records are
     /// ordered by `after`, not by their commit order (R4): a record naming an
     /// older state is not composed once a newer one exists.
@@ -531,6 +537,28 @@ impl Owner {
         Ok(())
     }
 
+    /// Waits until the newest command input has its state record, so a
+    /// decision the command's turn produces is taken from a fold that holds
+    /// it (R5).
+    async fn await_change(&self) -> Result<(), AgentError> {
+        let mut stepped = self.stepped.subscribe();
+        loop {
+            if self.state.lock().unwrap().fold.pending_change().is_none() {
+                return Ok(());
+            }
+            tokio::select! {
+                result = stepped.changed() => {
+                    if result.is_err() {
+                        return Err(AgentError::Reloading("Goal".into()));
+                    }
+                }
+                _ = self.stop.cancelled() => {
+                    return Err(AgentError::Closed(self.branch_id.clone()));
+                }
+            }
+        }
+    }
+
     /// Waits until the fold has stepped this generation's newest Goal write,
     /// so the record composed next is composed from a fold that holds it (R5).
     /// The fold is stepped by live delivery, never by this wait.
@@ -618,6 +646,7 @@ impl Owner {
             match retry {
                 Some(Retry::TurnEnd) => owner.decide_end(),
                 Some(Retry::Settle) => owner.settle_deferred(),
+                Some(Retry::Change) => owner.answer_change(),
                 None => {}
             }
         });
@@ -1074,6 +1103,9 @@ impl Owner {
                 self.interrupted(sequence)
             }
             EventKind::InputMessage(data) => {
+                if fold::change_of(&data.blocks).is_some() {
+                    self.state.lock().unwrap().pending_trigger = data.submission_id.clone();
+                }
                 if let Some(conclusion) = data.blocks.first().and_then(|block| match block {
                     InputBlock::Raw { text, .. } => fold::conclusion_of(text),
                 }) {
@@ -1279,7 +1311,7 @@ impl Owner {
                 return Ok(false);
             }
         }
-        let result = self.write_record(after, status, answers).await;
+        let result = self.write_record(after, status, answers, true).await;
         match &result {
             // The settlement this record held is released here, under the
             // write guard that covered it, so no change can take a settlement
@@ -1316,8 +1348,11 @@ impl Owner {
         after: u64,
         status: Option<text::State>,
         answers: Answers,
+        settle: bool,
     ) -> Result<bool, AgentError> {
-        self.settle_decisions().await?;
+        if settle {
+            self.settle_decisions().await?;
+        }
         self.write_status.borrow().clone()?;
         #[cfg(feature = "testing")]
         crate::testing::stage_held(
@@ -1329,7 +1364,7 @@ impl Owner {
         .await;
         loop {
             let through = self.await_dispatched().await?;
-            let (objective, status, judge, live) = {
+            let (objective, status, judge, live, trigger) = {
                 let state = self.state.lock().unwrap();
                 if self.timeline.committed() != through {
                     continue;
@@ -1344,11 +1379,23 @@ impl Owner {
                         None => state.fold.state.clone(),
                     },
                 };
+                let trigger = match answers {
+                    Answers::Change => state.pending_trigger.clone(),
+                    _ => None,
+                };
+                // A command on a branch without a goal states no goal: the
+                // record says `none` even when the command is a pause.
+                let (status, judge) = if state.fold.objective.is_none() {
+                    (text::State::None, text::Judge::Model)
+                } else {
+                    (status, state.fold.judge)
+                };
                 (
                     state.fold.objective.clone(),
                     status,
-                    state.fold.judge,
+                    judge,
                     state.fold.live,
+                    trigger,
                 )
             };
             let operation = match &status {
@@ -1358,12 +1405,16 @@ impl Owner {
                 text::State::Blocked(_) => "blocked",
                 text::State::None => "clear",
             };
+            let answered = match trigger.as_deref() {
+                Some(trigger) => text::Answered::Trigger(trigger),
+                None => text::Answered::Sequence(after),
+            };
             let input = text::state(
                 &self.branch_id,
                 objective.as_deref(),
                 status.clone(),
                 judge,
-                text::Answered::Sequence(after),
+                answered,
                 live,
                 &self.texts,
             );
@@ -1429,48 +1480,13 @@ impl Owner {
         self.await_fold().await
     }
 
-    /// States the decisions a settlement refused to admit while it held task
-    /// admission, before the record of a change that supersedes their facts:
-    /// each names a fact older than that record, so the fold takes it only if
-    /// its own record lands first (#2158). Answers the committed cutoff the
-    /// last drain found the queue empty at, which the record that follows is
-    /// conditioned on.
-    async fn write_deferred(self: &Arc<Self>) -> Result<u64, AgentError> {
-        loop {
-            let through = self.await_dispatched().await?;
-            let mut deferred = std::mem::take(&mut self.state.lock().unwrap().deferred);
-            if deferred.is_empty() {
-                return Ok(through);
-            }
-            while let Some(record) = deferred.pop_front() {
-                let status = record.status.clone();
-                if let Err(error) = self
-                    .write_record(record.after, Some(status), record.answers)
-                    .await
-                {
-                    // A record whose append failed writes nothing, so it and
-                    // the ones not attempted after it stay for a later change,
-                    // which states them or refuses them as superseded (#2158).
-                    // The records admitted meanwhile name later facts.
-                    let mut state = self.state.lock().unwrap();
-                    deferred.push_front(record);
-                    deferred.append(&mut state.deferred);
-                    state.deferred = deferred;
-                    return Err(error);
-                }
-            }
-        }
-    }
-
     /// States the newest change trigger, once (D3): the record names the
-    /// trigger in `after`, so the fold and every client read the same state.
-    /// A settlement's deferred records are stated first, because each names a
-    /// fact older than this trigger (#2158).
+    /// trigger it answers, so the fold and every client read the same state.
     fn answer_change(self: &Arc<Self>) {
         let Some(last) = self.state.lock().unwrap().fold.pending_change() else {
             return;
         };
-        self.task(format!("state:{last}"), None, move |owner| {
+        self.task(format!("state:{last}"), Some(Retry::Change), move |owner| {
             Box::pin(async move {
                 #[cfg(feature = "testing")]
                 crate::testing::stage_held(
@@ -1480,8 +1496,11 @@ impl Owner {
                     last,
                 )
                 .await;
-                owner.write_deferred().await?;
-                owner.record(last, None, Answers::Change).await.map(|_| ())
+                let _write = owner.write_guard().await?;
+                owner
+                    .write_record(last, None, Answers::Change, false)
+                    .await
+                    .map(|_| ())
             })
         });
     }
@@ -1690,6 +1709,10 @@ impl Owner {
 
     async fn do_turn_end_inner(self: &Arc<Self>, after: u64) -> Result<(), AgentError> {
         loop {
+            // A command input's state record is written before any decision
+            // its own turn produces: the turn end is decided from a fold that
+            // holds the record (R5).
+            self.await_change().await?;
             #[cfg(feature = "testing")]
             crate::testing::stage_held(
                 &self.session_id,
@@ -1796,7 +1819,8 @@ impl Owner {
                     };
                     let input =
                         text::continuation(&self.branch_id, count, limit, idle, after, &self.texts);
-                    if self.write_if_head(input, through).await?.is_some() {
+                    let wrote = self.write_if_head(input, through).await?;
+                    if wrote.is_some() {
                         return Ok(());
                     }
                 },
@@ -2121,11 +2145,32 @@ impl Owner {
         self.state.lock().unwrap().deferred.push_back(record);
     }
 
+    /// States the records a settlement left deferred, once decisions resume
+    /// (#2158): each names a fact older than the record that follows it.
+    async fn drain_deferred(self: &Arc<Self>) -> Result<(), AgentError> {
+        let _write = self.write_guard().await?;
+        loop {
+            let record = { self.state.lock().unwrap().deferred.pop_front() };
+            let Some(record) = record else {
+                return Ok(());
+            };
+            let status = record.status.clone();
+            if let Err(error) = self
+                .write_record(record.after, Some(status), record.answers, false)
+                .await
+            {
+                self.state.lock().unwrap().deferred.push_front(record);
+                return Err(error);
+            }
+        }
+    }
+
     async fn run_conclusion(
         self: &Arc<Self>,
         sequence: u64,
         conclusion: Conclusion,
     ) -> Result<(), AgentError> {
+        self.await_change().await?;
         let evaluation = conclusion.evaluation;
         let action = {
             let state = self.state.lock().unwrap();

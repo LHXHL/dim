@@ -334,25 +334,38 @@ async fn goal_continues_to_the_limit_and_stops_on_completion() {
     fixture.idle_on(&id, "main").await;
     let writes = goal_writes(&session, "main").await;
     assert_eq!(writes.len(), 5, "{writes:#?}");
-    assert_eq!(writes[1].sequence, sequence, "the set trigger");
-    assert_eq!(writes[1].text, texts::set("main", "ship <it>"));
+    let trigger = writes
+        .iter()
+        .position(|write| write.sequence == sequence)
+        .expect("the set trigger: {writes:#?}");
+    assert_eq!(writes[trigger].text, texts::set("main", "ship <it>"));
+    let record = writes
+        .iter()
+        .position(|write| write.sequence > sequence && write.text.contains(r#"kind="state""#))
+        .expect("the record follows the command: {writes:#?}");
+    assert!(record > trigger, "the record follows the command");
     assert_eq!(
-        writes[0].mode,
+        writes[record].mode,
         dim_agent_types::InputMode::Append,
-        "the record commits first"
+        "the record is an Append input"
     );
     wait_goal(
         &session,
         "main",
         &format!(
             r#"kind="state" status="active" trigger="{}""#,
-            writes[1].submission_id.as_deref().unwrap()
+            writes[trigger].submission_id.as_deref().unwrap()
         ),
     )
     .await;
     assert_eq!(
         goal_block(&session, "main", r#"kind="state" status="active""#).await,
-        texts::set_state("main", "ship <it>", &texts::trigger(&writes[1]), false),
+        texts::set_state(
+            "main",
+            "ship <it>",
+            &texts::trigger(&writes[trigger]),
+            false
+        ),
         "the record that answers the set"
     );
     assert!(
@@ -1564,120 +1577,6 @@ async fn goal_registers_the_entry_for_the_marker_it_writes() {
     assert!(system.contains(texts::ENTRY), "{system:?}");
 
     fixture.close().await;
-}
-
-/// Records every request and echoes, so a change's first request can be read
-/// once the branch settles.
-struct RecordingModel {
-    requests: Mutex<Vec<Arc<ModelRequest>>>,
-}
-
-impl Default for RecordingModel {
-    fn default() -> Self {
-        Self {
-            requests: Mutex::new(Vec::new()),
-        }
-    }
-}
-
-impl ModelDriver for RecordingModel {
-    fn invoke(
-        &self,
-        request: Arc<ModelRequest>,
-        connection: ModelConnection,
-        cancel: CancellationToken,
-    ) -> HostFuture<'_, ModelStream> {
-        self.requests.lock().unwrap().push(request.clone());
-        EchoModel.invoke(request, connection, cancel)
-    }
-}
-
-/// R5: a change and the record that answers it commit as one atomic batch,
-/// the record first, so the change's first turn starts with the record
-/// already ahead of its trigger. `set` on a goal-free branch and `resume`
-/// from paused; twenty runs each, because the guarantee is the order of the
-/// batch's two inputs, not one timing.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn goal_a_changes_first_request_holds_its_record_before_the_trigger() {
-    let mut runs = 0;
-    for case in ["set", "resume"] {
-        for run in 0..20 {
-            let model = Arc::new(RecordingModel::default());
-            let mut fixture = Fixture::start_with(model.clone()).await;
-            fixture.set_limit(1).await;
-            let id = fixture.id.clone();
-            if case == "resume" {
-                fixture
-                    .goal("set", json!({"objective": "ship it"}))
-                    .await
-                    .unwrap();
-                fixture.idle_on(&id, "main").await;
-                fixture.goal("pause", json!({})).await.unwrap();
-                fixture.idle_on(&id, "main").await;
-            }
-            let before = model.requests.lock().unwrap().len();
-            let params = if case == "set" {
-                json!({"objective": "ship it"})
-            } else {
-                json!({})
-            };
-            let sequence = fixture
-                .goal(case, params)
-                .await
-                .unwrap_or_else(|error| panic!("{case} run {run}: {error}"));
-            fixture.idle_on(&id, "main").await;
-
-            // The trigger event names itself by submission id; the record the
-            // change wrote names that id in its `trigger` attribute.
-            let events = fixture.events("main", sequence - 1).await;
-            let trigger = events
-                .iter()
-                .find(|event| event.sequence == sequence)
-                .unwrap_or_else(|| panic!("{case} run {run}: the trigger event"));
-            let EventKind::InputMessage(data) = &trigger.kind else {
-                panic!("{case} run {run}: the trigger is not an input");
-            };
-            let submission = data
-                .submission_id
-                .clone()
-                .unwrap_or_else(|| panic!("{case} run {run}: the trigger's submission id"));
-            let record = texts::set_state(
-                "main",
-                "ship it",
-                &texts::Answer::Trigger(submission.clone()),
-                false,
-            );
-            let trigger_text = if case == "set" {
-                texts::set("main", "ship it")
-            } else {
-                texts::resume("main")
-            };
-
-            let text = {
-                let requests = model.requests.lock().unwrap();
-                let first = requests.get(before).unwrap_or_else(|| {
-                    panic!(
-                        "{case} run {run}: the change drove no request ({} recorded)",
-                        requests.len()
-                    )
-                });
-                request_text(first)
-            };
-            let record_at = text.find(&record).unwrap_or_else(|| {
-                panic!("{case} run {run}: the first request holds no record: {text}")
-            });
-            let trigger_at = text.find(&trigger_text).unwrap_or_else(|| {
-                panic!("{case} run {run}: the first request holds no trigger: {text}")
-            });
-            assert!(
-                record_at < trigger_at,
-                "{case} run {run}: the record follows its trigger: {text}"
-            );
-            runs += 1;
-            fixture.close().await;
-        }
-    }
-    assert_eq!(runs, 40, "every case ran twenty times");
 }
 
 /// The text of a request's messages, as one string: the inputs the model read.

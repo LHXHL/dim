@@ -22,6 +22,7 @@ async fn native_goal_saves_business_changes_and_serves_live_get_without_sql() {
         "an operator input changes only execution memory"
     );
     env.goal("pause", serde_json::json!({})).await.unwrap();
+    env.wait_for("main", r#"status="paused""#).await;
     env.goal("get", serde_json::json!({})).await.unwrap();
     assert_eq!(
         business_count(env.all_events("main").await),

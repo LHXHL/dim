@@ -305,6 +305,9 @@ pub struct Fold {
     pub active: u64,
     pub last_operator: u64,
     pub turn_start: u64,
+    /// The submission id of the newest command input, so the record that
+    /// follows the command states it by naming that trigger.
+    last_change_trigger: Option<String>,
 
     pub turn_end: Option<TurnEnd>,
     /// How many local goal blocks the branch has: any means it has its own
@@ -579,7 +582,7 @@ impl Fold {
         blocks: &[InputBlock],
     ) {
         let held = self.held_record.take();
-        self.step_input(sequence, id, blocks);
+        self.step_input(sequence, id, submission, blocks);
         if let Some(held) = held {
             self.pair(held, sequence, submission);
         }
@@ -599,7 +602,13 @@ impl Fold {
         }
     }
 
-    fn step_input(&mut self, sequence: u64, id: &str, blocks: &[InputBlock]) {
+    fn step_input(
+        &mut self,
+        sequence: u64,
+        id: &str,
+        submission: Option<&str>,
+        blocks: &[InputBlock],
+    ) {
         let first_text = blocks.first().map(block_text);
         let first = first_text.and_then(text::marker);
         // A restatement names the rebuild's cutoff in `after` without
@@ -688,6 +697,7 @@ impl Fold {
             self.local_blocks += 1;
             self.last_block = sequence;
             self.last_change = sequence;
+            self.last_change_trigger = submission.map(str::to_owned);
             self.step_change(op, &attrs, sequence);
         }
     }
@@ -707,8 +717,13 @@ impl Fold {
         paired: Option<u64>,
         sequence: u64,
     ) {
-        let Some(after) =
-            paired.or_else(|| attrs.get("after").and_then(|after| sequence_of(after)))
+        let Some(after) = paired
+            .or_else(|| attrs.get("after").and_then(|after| sequence_of(after)))
+            .or_else(|| {
+                let trigger = attrs.get("trigger")?;
+                (self.last_change_trigger.as_deref() == Some(trigger.as_str()))
+                    .then_some(self.last_change)
+            })
         else {
             match attrs.get("trigger") {
                 Some(trigger) => {
@@ -793,6 +808,12 @@ impl Fold {
         // Every other change supersedes an unevaluated request (§4.1).
         self.pending_request = None;
         self.started_request = None;
+        // A command on a branch without a goal states no goal: a pause cannot
+        // pause what is not there.
+        if self.objective.is_none() {
+            self.state = text::State::None;
+            self.judge = Judge::Model;
+        }
         if matches!(op, "set" | "resume") {
             self.active = sequence;
             self.continuation_count = 0;

@@ -4,7 +4,7 @@
 //! product profile's agent loop drives the turns these inputs queue.
 use crate::support;
 
-use dim_agent_types::{EventKind, InputMode};
+use dim_agent_types::InputMode;
 use serde_json::json;
 use support::*;
 
@@ -61,50 +61,41 @@ async fn a_set_asks_for_the_objective_and_goal_states_it_in_a_record() {
         .goal("set", json!({"objective": OBJECTIVE}))
         .await
         .unwrap();
-    let writes: Vec<_> = fixture
-        .settled_writes("main")
-        .await
-        .into_iter()
-        .filter(|write| write.sequence <= sequence)
-        .collect();
-    assert_eq!(
-        writes.len(),
-        2,
-        "the set commits exactly its record and trigger: {writes:#?}"
-    );
-    assert_eq!(
-        writes[0].sequence + 1,
-        writes[1].sequence,
-        "the change inputs are adjacent"
-    );
-    assert_eq!(
-        writes[1].sequence, sequence,
-        "the method replies with the trigger's sequence"
-    );
-    assert_eq!(writes[0].mode, InputMode::Append);
-    assert_eq!(writes[0].blocks, 1, "{}", writes[0].text);
-    assert_eq!(
-        writes[0].text,
-        texts::set_state("main", OBJECTIVE, &texts::trigger(&writes[1]), false)
-    );
-    assert_eq!(writes[1].mode, InputMode::Queue);
-    assert_eq!(writes[1].blocks, 1, "{}", writes[1].text);
-    assert_eq!(writes[1].text, texts::set("main", OBJECTIVE));
-    let all = fixture.events("main", 0).await;
-    let state = all
+    let writes = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            let writes = fixture.settled_writes("main").await;
+            let recorded = writes
+                .iter()
+                .any(|write| write.text.contains(r#"kind="state""#) && write.sequence > sequence);
+            if recorded {
+                return writes;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the state record follows the command");
+    let trigger = writes
         .iter()
-        .find(|event| event.sequence == writes[0].sequence)
-        .expect("the state record");
-    let EventKind::InputMessage(data) = &state.kind else {
-        panic!("the state record is an input message")
-    };
-    let dim_agent_types::InputBlock::Raw { text, key, retire } = &data.blocks[0];
+        .position(|write| write.text == texts::set("main", OBJECTIVE))
+        .expect("the set trigger: {writes:#?}");
     assert_eq!(
-        text,
-        &texts::set_state("main", OBJECTIVE, &texts::trigger(&writes[1]), false)
+        writes[trigger].sequence, sequence,
+        "the method replies with the command input's sequence"
     );
-    assert_eq!(key.as_deref(), Some("goal:state"));
-    assert!(!retire);
+    let record = writes
+        .iter()
+        .position(|write| write.text.contains(r#"kind="state""#) && write.sequence > sequence)
+        .expect("the state record follows the command: {writes:#?}");
+    assert!(record > trigger, "the record follows the command");
+    assert_eq!(writes[record].mode, InputMode::Append);
+    assert_eq!(writes[record].blocks, 1, "{}", writes[record].text);
+    assert_eq!(
+        writes[record].text,
+        texts::set_state("main", OBJECTIVE, &texts::trigger(&writes[trigger]), false)
+    );
+    assert_eq!(writes[trigger].mode, InputMode::Queue);
+    assert_eq!(writes[trigger].blocks, 1, "{}", writes[trigger].text);
     fixture.close().await;
 }
 

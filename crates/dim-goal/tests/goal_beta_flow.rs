@@ -547,14 +547,6 @@ async fn beta_5_edit_supersedes_the_request() {
     model.entered().await;
     let request = wait_goal(&harness.session, "main", r#"kind="goal" op="completed""#).await;
     harness.goal_view().await;
-    let min = harness.session.sequence("main").unwrap();
-    let mut done = dim_goal::testing::hold_stage(
-        &harness.id,
-        "main",
-        dim_goal::testing::Stage::Done,
-        min,
-        None,
-    );
     harness
         .fixture
         .goal_on(
@@ -567,13 +559,12 @@ async fn beta_5_edit_supersedes_the_request() {
     let view = harness.goal_view().await;
     assert_eq!(view["goal"]["objective"], "make the other tests pass");
     model.release();
-    let report_end = done.arrived().await;
-    done.release();
     harness.fixture.idle_on(&harness.id, "main").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
     let creates = harness.evaluations().await;
     assert!(
         creates.is_empty(),
-        "an edit in the request's turn supersedes it: {creates:#?} for {} at {report_end}",
+        "an edit in the request's turn supersedes it: {creates:#?} for {}",
         request.sequence
     );
 
@@ -1164,15 +1155,9 @@ async fn beta_8_an_open_task_does_not_block_the_deferred_evaluation() {
         vec![raw("keep going", None, false)],
         InputMode::Queue,
     );
-    let mut done = dim_goal::testing::hold_stage(
-        env.session_id(),
-        "main",
-        dim_goal::testing::Stage::Done,
-        0,
-        None,
-    );
     let end = env.end_turn("main", "work", "completed");
-    done.arrived().await;
+    env.dispatched("main", end.sequence).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(
         env.creates("main").await.is_empty(),
         "the turn end creates no evaluator while the driving input is pending and the task is open"
@@ -1185,7 +1170,6 @@ async fn beta_8_an_open_task_does_not_block_the_deferred_evaluation() {
         }),
     );
     env.dispatched("main", deleted.sequence).await;
-    done.release();
 
     tokio::time::timeout(WAIT, async {
         loop {

@@ -206,17 +206,19 @@ fn result_sentence(branch: &str, state: &State, judge: Judge) -> String {
     }
 }
 
-/// The fact a state record answers (D3, R5): the sequence of the fact it
-/// answers.
+/// The fact a state record answers (D3, R5): the command input it answers,
+/// named by submission id, or the sequence of the fact it answers.
 #[derive(Clone, Copy)]
-pub enum Answered {
+pub enum Answered<'a> {
+    Trigger(&'a str),
     Sequence(u64),
 }
 
-impl Answered {
+impl Answered<'_> {
     /// The record's attributes identifying the answered fact.
     fn attributes(&self) -> Vec<(&'static str, String)> {
         match self {
+            Self::Trigger(trigger) => vec![("trigger", (*trigger).to_owned())],
             Self::Sequence(after) => vec![("after", after.to_string())],
         }
     }

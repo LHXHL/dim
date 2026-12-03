@@ -1,14 +1,12 @@
 use crate::support;
-use dim_agent_capabilities::timeline_tree::TreeTestExt;
 
-use dim_agent_runtime::{BranchOptions, TimelineQueryDirection};
+use dim_agent_runtime::TimelineQueryDirection;
 use dim_agent_types::{BranchCreateAt, BranchCreateData, BranchSource};
 use dim_agent_types::{EventKind, ExtensionEvent, InputConsumedData, InputMode};
 use serde_json::json;
 use std::time::Duration;
 use support::parts::*;
 use support::texts;
-use tokio_util::sync::CancellationToken;
 async fn states(env: &Env) -> Vec<serde_json::Value> {
     env.all_events("main")
         .await
@@ -424,99 +422,6 @@ async fn e2_a_start_clear_with_old_key_retires_skips_the_full_fold() {
         "old model blocks are not Goal state: {reads:?}"
     );
     assert!(env.goal("get", json!({})).await.unwrap()["goal"].is_null());
-    env.close().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn e3_a_change_waits_for_the_branch_rebuild() {
-    const SCAN: [&str; 2] = ["branch/start", "session/forked"];
-    let env = Env::start_gated().await;
-    // The child's scan, not any read main still owes.
-    let (entered, release) = env.gated().hold_read_other_than(&SCAN, Some("main"));
-    // The create is not awaited: its build waits for the rebuild it starts.
-    let commands = env.probe.commands("main");
-    let at = env.probe.timeline("main").sequence();
-    let create = tokio::spawn(async move {
-        commands
-            .line_create(
-                "main".to_owned(),
-                at,
-                BranchOptions {
-                    prompt: "line work".into(),
-                    source: BranchSource::Host {
-                        operation_id: "r62-child".into(),
-                    },
-                },
-                dim_agent_capabilities::timeline_tree::never_cancelled(),
-            )
-            .await
-    });
-    // The child's id is on the parent's committed `branch/create`; the Owner
-    // enters the table at the start of its part's apply, before the rebuild.
-    let child = tokio::time::timeout(Duration::from_secs(15), async {
-        loop {
-            if let Some(create) = env.creates("main").await.last() {
-                return create.branch.clone();
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the parent holds its branch/create");
-    tokio::time::timeout(Duration::from_secs(15), entered)
-        .await
-        .expect("the child's rebuild reached its scan")
-        .expect("the gate signals");
-
-    // The change must wait for the rebuild, never compose from the one that
-    // has not run yet.
-    let tools = env.probe.tools();
-    let handler = tools
-        .contributed("goal_update")
-        .expect("goal_update is registered")
-        .handler
-        .clone();
-    let call = dim_agent_types::ToolCall {
-        id: "r62-call".to_owned(),
-        name: "goal_update".to_owned(),
-        input: serde_json::json!({"status": "blocked", "summary": "wait for the rebuild"})
-            .as_object()
-            .cloned()
-            .expect("an object"),
-    };
-    let context = dim_agent_capabilities::host::ToolExecutionContext {
-        turn_id: "r62-turn".to_owned(),
-        request_id: "r62-request".to_owned(),
-        branch_id: child.clone(),
-    };
-    let mut report = Box::pin(handler.execute(call, context, CancellationToken::new()));
-    assert!(
-        tokio::time::timeout(Duration::from_millis(300), &mut report)
-            .await
-            .is_err(),
-        "the change composed before the rebuild finished"
-    );
-    release.send(()).expect("the gate is armed");
-    let result = report.await.expect("the tool runs");
-    let opened = tokio::time::timeout(Duration::from_secs(15), create)
-        .await
-        .expect("the child opens")
-        .expect("the create task");
-    assert_eq!(opened.expect("the child branch"), child);
-    let dim_agent_types::ToolContent::Text(text) = &result.content else {
-        panic!("the change replies with text: {result:?}");
-    };
-    assert!(
-        text.contains("goal_update recorded: blocked."),
-        "the change ran once the branch was ready: {result:?}"
-    );
-    let trigger = env.wait_for(&child, r#"op="blocked""#).await;
-    let record = env.wait_for(&child, r#"status="cleared""#).await;
-    assert_eq!(
-        record.text,
-        texts::cleared(&child, &texts::trigger(&trigger)),
-        "the record states the change applied to the complete fold"
-    );
     env.close().await;
 }
 

@@ -44,6 +44,8 @@ impl Owner {
         if let Some(interrupt) = self.release_settlement() {
             self.interrupted(interrupt);
         }
+        // A change answer the settlement refused states now (R5).
+        self.answer_change();
     }
 
     /// Releases task admission and returns the interrupt the settlement
@@ -80,6 +82,12 @@ impl Owner {
         }
         self.settle();
         self.answer_change();
+        let owner = self.clone();
+        self.tasks.spawn(async move {
+            if let Err(error) = owner.drain_deferred().await {
+                tracing::warn!(%error, "Goal deferred record could not be stated");
+            }
+        });
     }
 }
 
