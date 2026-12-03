@@ -412,11 +412,32 @@ button.rw-sent-citation-card:focus-visible { outline: 2px solid var(--primary); 
 .rw-notice, .rw-muted { color: var(--rw-muted); }
 .rw-error { color: var(--rw-danger); overflow-wrap: anywhere; }
 .rw-line-load-error { display: grid; justify-items: start; gap: .4rem; padding-block-end: .75rem; }
-.rw-toasts { position: fixed; z-index: 40; inset-block-end: 1rem; inset-inline-end: 1rem; display: grid; gap: .4rem; width: min(22rem, calc(100vw - 2rem)); }
-.rw-toast { display: grid; gap: .25rem; justify-items: start; padding: .65rem .75rem; border: 1px solid var(--rw-line); border-radius: .7rem; background: var(--rw-panel); box-shadow: 0 6px 20px color-mix(in srgb, var(--rw-ink) 12%, transparent); }
-.rw-toast p { color: var(--rw-muted); overflow-wrap: anywhere; }
-.rw-toast-danger { border-color: var(--rw-danger); }
-.rw-toast-close { justify-self: end; }
+.rw-toasts {
+  position: fixed; z-index: 40; inset-block-end: max(1rem, env(safe-area-inset-bottom)); inset-inline-end: 1rem;
+  display: grid; gap: .4rem; width: min(24rem, calc(100vw - 2rem)); pointer-events: none;
+}
+@supports not (anchor-name: --rw-chat-dock) {
+  #app:has(.rw-conversation-slot .rw-composer:not([hidden])) .rw-toasts { inset-block-end: calc(9rem + env(safe-area-inset-bottom)); }
+}
+@supports (anchor-name: --rw-chat-dock) {
+  .rw-toasts { inset-block-end: max(1rem, env(safe-area-inset-bottom), calc(anchor(--rw-chat-dock top, 0px) + .65rem)); }
+}
+.rw-toast {
+  --toast-ink: var(--rw-muted);
+  display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: start; gap: .25rem .55rem;
+  padding: .4rem .45rem .4rem .75rem; border: 1px solid var(--rw-line); border-radius: .7rem;
+  background: var(--rw-paper); box-shadow: 0 6px 20px color-mix(in srgb, var(--rw-ink) 12%, transparent); pointer-events: auto;
+}
+.rw-toast-icon { color: var(--toast-ink); margin-block-start: .55rem; }
+.rw-toast-success { --toast-ink: var(--primary-ink); }
+.rw-toast-danger { --toast-ink: var(--rw-danger); }
+.rw-toast-message { padding-block: .45rem; white-space: pre-wrap; overflow-wrap: anywhere; max-block-size: min(10rem, 15dvh); overflow: auto; }
+.rw-toast-message p { color: var(--rw-muted); }
+.rw-toast-action { grid-column: 2; justify-self: start; }
+@media (prefers-reduced-motion: no-preference) {
+  .rw-toast { animation: rw-toast-in 150ms ease-out; }
+  @keyframes rw-toast-in { from { opacity: 0; transform: translateY(.4rem); } }
+}
 .rw-prompt-stop { display: flex; justify-content: flex-end; margin-block-start: .55rem; }
 .rw-connection { display: flex; align-items: center; gap: .4rem; margin-inline-start: auto; color: var(--rw-muted); font-size: .85rem; }
 .rw-visually-hidden { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
@@ -425,6 +446,7 @@ button.rw-sent-citation-card:focus-visible { outline: 2px solid var(--primary); 
 .rw-failure-details ul { margin-block-start: .25rem; padding-inline-start: 1.1rem; }
 
 .rw-dock {
+  anchor-name: --rw-chat-dock;
   position: relative;
   grid-row: 2;
   width: min(100%, calc(var(--rw-column) + 2 * var(--rw-chat-gutter)));
@@ -568,7 +590,6 @@ button.rw-citation-source:hover { text-decoration: underline; }
 .rw-command-palette li[aria-selected="true"] { background: var(--primary-soft); color: var(--primary-ink); }
 .rw-command-palette li > span { min-width: 0; overflow-wrap: anywhere; color: var(--rw-muted); }
 .rw-command-palette small { display: block; padding: .25rem .45rem 0; color: var(--rw-muted); }
-.rw-command-result { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 8rem; overflow: auto; padding-block: .35rem; }
 .rw-composer-bar, .rw-send-actions { display: flex; align-items: center; flex-wrap: wrap; gap: .35rem; }
 .rw-send-actions { margin-inline-start: auto; justify-content: flex-end; }
 .rw-compose-hint { color: var(--rw-muted); font-size: .82rem; padding-inline: .4rem; }
@@ -621,11 +642,9 @@ button.rw-citation-source:hover { text-decoration: underline; }
 .rw-draft-file small { display: block; color: var(--rw-muted); }
 .rw-files li > :is(svg, button) { flex: none; }
 .rw-upload-progress { width: 100%; accent-color: var(--primary); }
-.rw-queue-label, .rw-send-destination { display: flex; align-items: center; gap: .4rem; color: var(--rw-muted); font-size: .85rem; padding-inline: .45rem; }
-.rw-queue-label { margin-block-end: .35rem; font-weight: 550; }
+.rw-queue-label { display: flex; align-items: center; gap: .4rem; color: var(--rw-muted); font-size: .85rem; padding-inline: .45rem; margin-block-end: .35rem; font-weight: 550; }
 .rw-queue-label span { font-variant-numeric: tabular-nums; }
-.rw-send-destination { margin-block-end: .65rem; }
-.rw-send-destination svg, .rw-queue .rw-queue-steer { color: var(--primary-ink); }
+.rw-queue .rw-queue-steer { color: var(--primary-ink); }
 .rw-queue {
   --queue-row-height: 2.65rem;
   --queue-row-gap: .25rem;

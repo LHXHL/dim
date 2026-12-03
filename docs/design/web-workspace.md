@@ -455,6 +455,12 @@ open and shows that model's levels. Applying a level closes the picker, as
 does selecting a model that offers no levels. Dismissing the picker leaves
 the applied model in effect.
 
+Composer feedback uses the Web workspace's bottom-right toast stack, outside
+the transcript and above the composer controls. Every toast can be dismissed.
+A reasoning-level confirmation expires after four seconds, with the timer
+paused during hover or keyboard focus. Command output and operation errors
+have no countdown. Approvals, questions and upload progress remain inline.
+
 ```text
   [sent prompts on this Line]  ←  ↑ at the first line  [empty editor / recalled prompt]
                               →  ↓ at the last line   [newer prompt / empty editor]
@@ -1231,7 +1237,7 @@ switches it, so a missing or unknown stored value means `steer`.
 | Failed withdrawal | The gesture stops where it is: no later message is withdrawn and the run is not stopped, and the messages recalled so far stay in the composer with the reason |
 | Moved centre | The gesture belongs to the line it started on, and it finishes there: the recalled draft is that line's, so a centre that moved mid-gesture neither abandons the submit nor loses the stop. Nothing is written to the line the centre moved to |
 | Guards | An empty draft with nothing held is a no-op. A run that already took every held message, with no draft behind them, stops nothing: the composer says the message was adopted, as Remove does. While that stop is out, no other action sends anything and the ordinary Stop is unavailable, because the gesture owns that stop; a second trigger sends no second stop: one reply decides one submit. A command or `@` menu open takes `Ctrl+Enter` as Enter itself, and text composition (IME) never reaches the gesture |
-| Destination | In React, a Steer appears in the transcript on `input/applied`, with a pending label on that row until `input/consumed`. There is no separate Steer notice. A queued submit can still acknowledge `Held for the next turn`; the notice clears when the message leaves the queue or the run ends |
+| Destination | In React, a Steer appears in the transcript on `input/applied`, with a pending label on that row until `input/consumed`. There is no separate Steer notice. A queued submit shows `Held for the next turn` in a toast once the message appears in the queue. The toast clears when the message leaves the queue, the run ends, the line is no longer shown, or the user dismisses it |
 | Preference | `Appearance` → `Send during a run`, saved in this browser beside the theme and font size, applying immediately. Browser storage that refuses the write keeps the choice for this page and says it will not survive a reload |
 
 An idle line always submits as `queue`, whatever the default: the mode decides
@@ -1252,8 +1258,8 @@ offers no composer.
 │ queued messages (default branch strip)                   │
 │   1  run the linter                     [Steer] [Remove] │
 │   2  then fix the warnings              [Remove]         │
+│                             [Held for the next turn] [×] │
 ├──────────────────────────────────────────────────────────┤
-│ Held for the next turn                                   │
 │ and then commit                                          │
 │ [Attach] [Permission] [Model]         [Stop] [Steer] [▾] │
 └──────────────────────────────────────────────────────────┘

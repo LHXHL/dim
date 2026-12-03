@@ -1,14 +1,21 @@
 import React, { act, createElement } from "react"
 import { createRoot } from "react-dom/client"
-import { expect, test, vi } from "vitest"
+import { afterEach, expect, test, vi } from "vitest"
 import type { BranchView, SessionView } from "../stores/chat"
+import { useToastStore } from "../stores/toast"
 import { Composer } from "./composer"
 import { pastePrompt, promptText } from "./prompt-field.test-support"
 import { chat } from "./stores"
+import { ToastRegion } from "./toast-region"
 
 vi.hoisted(() => vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} })))
 vi.mock("#workspace-store", () => import("./define-store"))
 vi.mock("#workspace-i18n", () => import("./i18n"))
+
+afterEach(() => {
+  const toasts = useToastStore()
+  for (const { id } of toasts.toasts) toasts.dismiss(id)
+})
 
 function view(overrides: Partial<BranchView> = {}): BranchView {
   return { status: "ready", rows: [], queued: [], running: true, stopping: false, retry: undefined,
@@ -28,10 +35,10 @@ async function show(session: SessionView) {
   vi.stubGlobal("CSS", { escape: (value: string) => value })
   const host = document.body.appendChild(document.createElement("div"))
   const root = createRoot(host)
-  const render = async (next: SessionView) => act(async () => root.render(createElement(Composer, {
+  const render = async (next: SessionView) => act(async () => root.render(createElement(React.Fragment, null, createElement(Composer, {
     key: JSON.stringify([next.sessionId, "main"]), connected: true, session: next, branchId: "main",
     actions: { newSession: vi.fn(), scheduled: vi.fn() },
-  })))
+  }), createElement(ToastRegion))))
   await render(session)
   const field = host.querySelector<HTMLElement>('.rw-prompt-editor')!
   const sendMenu = () => host.querySelector<HTMLButtonElement>('button[aria-label="More send actions"]')!
@@ -172,9 +179,9 @@ test("the send menu dismisses without sending and queues a draft without changin
     await page.render(sessionOf(view({ running: true, queued: [
       { id: "held", text: "follow up", user: { content: [] }, content: [{ type: "text", text: "follow up" }] },
     ] }), [], "notices"))
-    expect(page.host.querySelector('[role="status"]')?.textContent).toBe("Held for the next turn")
+    expect(page.host.querySelector('.rw-toasts [role="status"]')?.textContent).toBe("Held for the next turn")
     await page.render(sessionOf(view({ running: true }), [], "notices"))
-    expect(page.host.querySelector('[role="status"]')).toBeNull()
+    expect(page.host.querySelector('.rw-toasts [role="status"]')).toBeNull()
   } finally {
     await act(async () => page.root.unmount())
     page.host.remove()

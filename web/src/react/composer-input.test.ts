@@ -1,16 +1,24 @@
 import React, { act, createElement, createRef } from "react"
 import { createRoot } from "react-dom/client"
 import { IDBFactory } from "fake-indexeddb"
-import { expect, test, vi } from "vitest"
+import { afterEach, expect, test, vi } from "vitest"
 import type { BranchView, SessionView } from "../stores/chat"
+import { useToastStore } from "../stores/toast"
 import type { CitationOrigin } from "./citation"
 import { Composer, type ComposerHandle } from "./composer"
 import { pastePrompt, promptText } from "./prompt-field.test-support"
 import { chat, connection } from "./stores"
+import { ToastRegion } from "./toast-region"
 
 vi.hoisted(() => vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} })))
 vi.mock("#workspace-store", () => import("./define-store"))
 vi.mock("#workspace-i18n", () => import("./i18n"))
+
+afterEach(() => {
+  const toasts = useToastStore()
+  for (const { id } of toasts.toasts) toasts.dismiss(id)
+  vi.useRealTimers()
+})
 
 function sessionOf(id: string, methods: string[] = []): SessionView {
   const line: BranchView = { status: "ready", rows: [], queued: [], running: false, stopping: false, retry: undefined,
@@ -27,10 +35,10 @@ async function show(session: SessionView, revealCitation?: (origin: CitationOrig
   const host = document.body.appendChild(document.createElement("div"))
   const root = createRoot(host)
   const ref = createRef<ComposerHandle>()
-  const render = (view: SessionView) => root.render(createElement(Composer, {
+  const render = (view: SessionView) => root.render(createElement(React.Fragment, null, createElement(Composer, {
     ref, key: view.sessionId, connected: true, session: view, branchId: "main", revealCitation,
     actions: { newSession: vi.fn(), scheduled: vi.fn() },
-  }))
+  }), createElement(ToastRegion)))
   await act(async () => render(session))
   const field = host.querySelector<HTMLElement>('.rw-prompt-editor')!
   return {
@@ -240,9 +248,17 @@ test("choosing a model with reasoning options keeps the picker open for its new 
     expect(menu()).not.toBeNull()
     expect(menu()?.querySelector("legend")?.textContent).toContain("Next model")
     expect(button(menu()!, "low")).toBeUndefined()
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
     await choose("max")
     expect(effort).toHaveBeenCalledExactlyOnceWith("picker-effort", "max", "main")
     expect(menu()).toBeNull()
+    const confirmation = () => page.host.querySelector('.rw-toasts [role="status"]')
+    expect(confirmation()?.textContent).toBe("Reasoning effort configuration applied: max")
+    await act(async () => { vi.advanceTimersByTime(3999) })
+    expect(confirmation()).not.toBeNull()
+    await act(async () => { vi.advanceTimersByTime(1) })
+    expect(confirmation()).toBeNull()
+    vi.useRealTimers()
 
     await open()
     await wait(() => expect(button(menu()!, "Plain model")).toBeDefined())

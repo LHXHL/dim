@@ -1,14 +1,22 @@
 import React, { act, createElement } from "react"
 import { createRoot } from "react-dom/client"
-import { expect, test, vi } from "vitest"
+import { afterEach, expect, test, vi } from "vitest"
 import type { BranchView, SessionView } from "../stores/chat"
+import { useToastStore } from "../stores/toast"
 import { Composer } from "./composer"
 import { pastePrompt, promptText } from "./prompt-field.test-support"
 import { chat } from "./stores"
+import { ToastRegion } from "./toast-region"
 
 vi.hoisted(() => vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} })))
 vi.mock("#workspace-store", () => import("./define-store"))
 vi.mock("#workspace-i18n", () => import("./i18n"))
+
+afterEach(() => {
+  const toasts = useToastStore()
+  for (const { id } of toasts.toasts) toasts.dismiss(id)
+  vi.useRealTimers()
+})
 
 test("leaving and reopening a conversation keeps its complete draft until its own send succeeds", async () => {
   vi.stubGlobal("React", React)
@@ -28,9 +36,9 @@ test("leaving and reopening a conversation keeps its complete draft until its ow
   const send = vi.spyOn(chat, "submit").mockImplementation(() => new Promise<string>((yes, no) => { accept = () => yes("sent"); reject = no }))
   const host = document.body.appendChild(document.createElement("div"))
   const root = createRoot(host)
-  const show = (id: string, branchId = "main") => act(async () => root.render(createElement(Composer, {
+  const show = (id: string, branchId = "main") => act(async () => root.render(createElement(React.Fragment, null, createElement(Composer, {
     key: JSON.stringify([id, branchId]), connected: true, session: { ...session, sessionId: id }, branchId, actions,
-  })))
+  }), createElement(ToastRegion))))
   const field = () => host.querySelector<HTMLElement>('.rw-prompt-editor')!
   const type = (text: string) => act(async () => pastePrompt(field(), text))
   const submit = () => act(async () => { host.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })) })
@@ -49,7 +57,6 @@ test("leaving and reopening a conversation keeps its complete draft until its ow
     expect(actions.newSession).not.toHaveBeenCalled()
     expect(send).toHaveBeenCalledExactlyOnceWith("queue", "main", "/", expect.anything(), "queue")
     await act(async () => accept())
-    expect(host.querySelector('[role="status"]')?.textContent).toBe("Held for the next turn")
     send.mockClear()
     session.running = false
     await show("first")
@@ -76,7 +83,8 @@ test("leaving and reopening a conversation keeps its complete draft until its ow
     await show("first")
     await act(async () => { field().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true })) })
     expect(send).not.toHaveBeenCalled()
-    expect(host.querySelector('[role="alert"]')?.textContent).toBe("Send now failed: stop failed. The draft was kept")
+    expect(host.querySelector('.rw-toasts [role="alert"]')?.textContent).toBe("Send now failed: stop failed. The draft was kept")
+    await act(async () => host.querySelector<HTMLButtonElement>('.rw-toasts button[aria-label="Dismiss"]')!.click())
     session.running = false
     session.queued = []
     await show("first", "side")
@@ -120,7 +128,7 @@ test("leaving and reopening a conversation keeps its complete draft until its ow
   }
 })
 
-test("a failure with an empty draft survives leaving the conversation until the draft changes", async () => {
+test("an operation failure stays in the toast stack until dismissed without changing the draft", async () => {
   vi.stubGlobal("React", React)
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true)
   const line: BranchView = { status: "ready", rows: [], queued: [], running: false, stopping: false, retry: undefined,
@@ -132,21 +140,27 @@ test("a failure with an empty draft survives leaving the conversation until the 
   vi.spyOn(chat, "withdrawInput").mockRejectedValue(new Error("withdraw failed"))
   const host = document.body.appendChild(document.createElement("div"))
   const root = createRoot(host)
-  const show = (id: string) => act(async () => root.render(createElement(Composer, {
+  const show = (id: string) => act(async () => root.render(createElement(React.Fragment, null, createElement(Composer, {
     key: JSON.stringify([id, "main"]), connected: true, branchId: "main",
     session: { ...session, sessionId: id, queued: id === "failing" ? [held] : [] }, actions: { newSession: vi.fn(), scheduled: vi.fn() },
-  })))
+  }), createElement(ToastRegion))))
   try {
     await show("failing")
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
     const remove = [...host.querySelectorAll("button")].find((button) => button.textContent === "Remove")!
     await act(async () => remove.click())
-    expect(host.querySelector('[role="alert"]')?.textContent).toBe("withdraw failed")
+    const alert = () => host.querySelector('.rw-toasts [role="alert"]')
+    expect(alert()?.textContent).toBe("withdraw failed")
+    await act(async () => { vi.advanceTimersByTime(10_000) })
     await show("other")
     await show("failing")
-    expect(host.querySelector('[role="alert"]')?.textContent).toBe("withdraw failed")
+    expect(alert()?.textContent).toBe("withdraw failed")
     const field = host.querySelector<HTMLElement>('.rw-prompt-editor')!
     await act(async () => pastePrompt(field, "a"))
-    expect(host.querySelector('[role="alert"]')).toBeNull()
+    expect(alert()?.textContent).toBe("withdraw failed")
+    await act(async () => host.querySelector<HTMLButtonElement>('.rw-toasts button[aria-label="Dismiss"]')!.click())
+    expect(alert()).toBeNull()
+    expect(promptText(field)).toBe("a")
   } finally {
     await act(async () => root.unmount())
     host.remove()

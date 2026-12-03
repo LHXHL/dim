@@ -1,5 +1,5 @@
 import { Button, Dropdown } from "@heroui/react"
-import { ArrowUp, Check, ChevronDown, FileText, Image as ImageIcon, ListOrdered, Paperclip, Square, X } from "lucide-react"
+import { ArrowUp, ChevronDown, FileText, Image as ImageIcon, ListOrdered, Paperclip, Square, X } from "lucide-react"
 import { useCallback, useEffect, useEffectEvent, useId, useImperativeHandle, useLayoutEffect, useRef, useState, type FormEvent, type Ref } from "react"
 import { alwaysCommand, fileGrant } from "../approvals"
 import { RpcError } from "../rpc/client"
@@ -16,6 +16,7 @@ import { SKILL_TOKEN_PREFIX } from "../skill-token"
 import type { SessionView } from "../stores/chat"
 import { useComposerStore } from "../stores/composer"
 import { useModels } from "../stores/models"
+import { useToastStore } from "../stores/toast"
 import { FileMentions, useFileMentions } from "./file-mentions"
 import { CommandPalette, commandChoices, commandOrder, contextCommand, goalCommand, loopCommand, takesWords, type CommandChoice, type CommandName, type SkillChoice } from "./composer-commands"
 import { ModelPicker, PermissionPicker, type PickerHandle } from "./composer-controls"
@@ -27,6 +28,10 @@ const readSendMode = () => composerSettings.sendMode
 const inlinePasteBytes = 16 * 1024
 const maximumPasteBytes = 10 * 1024 * 1024
 const maximumImages = 20
+
+function reportComposerError(cause: unknown) {
+  useToastStore().push({ tone: "danger", title: cause instanceof Error ? cause.message : String(cause), persistent: true })
+}
 
 export type ComposerHandle = { quote: (text: string, origin?: CitationOrigin) => void }
 
@@ -62,12 +67,9 @@ export function Composer({ session, connected, branchId, active = true, readOnly
   }
   ref?: Ref<ComposerHandle>
 }) {
-  const [{ draft, files, pastes, restored, mentions: fileMentions, quotes, literalSlash, uploadProgress, busy, failure }, store] = useComposerDraft(session.sessionId, branchId)
-  const [error, setError] = useState("")
-  const [notice, setNotice] = useState("")
+  const [{ draft, files, pastes, restored, mentions: fileMentions, quotes, literalSlash, uploadProgress, busy }, store] = useComposerDraft(session.sessionId, branchId)
   const [stopping, setStopping] = useState(false)
   const [destination, setDestination] = useState<string>()
-  const heldDestination = useRef("")
   const run = useRef(0)
   const [focused, setFocused] = useState(false)
   const [composing, setComposing] = useState(false)
@@ -98,11 +100,17 @@ export function Composer({ session, connected, branchId, active = true, readOnly
   const hasAttachment = session.methods.includes("attachment.put")
   const prompt = approval !== undefined || questions.length > 0
   const queued = branch?.queued ?? []
+  const held = queued.some(({ id }) => id === destination)
   useEffect(() => {
-    if (destination === undefined) return
-    if (queued.some(({ id }) => id === destination)) heldDestination.current = destination
-    else if (heldDestination.current === destination) setDestination(undefined)
-  }, [destination, queued])
+    if (!active) {
+      setDestination(undefined)
+      return
+    }
+    if (!branch?.running || !held) return
+    const toasts = useToastStore()
+    const id = toasts.push({ tone: "info", title: translate("composer.heldForNextTurn"), persistent: true })
+    return () => toasts.dismiss(id)
+  }, [active, branch?.running, destination, held])
   const canWithdraw = enabled && !readOnly && session.methods.includes("session.input.withdraw")
   const hasDraft = draft.trim() !== "" || files.length > 0 || pastes.length > 0 || restored.length > 0
   const canStash = active && !readOnly && !prompt && !composing && !busy
@@ -245,16 +253,11 @@ export function Composer({ session, connected, branchId, active = true, readOnly
 
   async function operate(action: () => Promise<void>) {
     if (store.read().busy) return
-    store.write({ busy: true, failure: "" })
-    setError("")
-    setNotice("")
-    setDestination(undefined)
+    store.write({ busy: true })
     try {
       await action()
     } catch (cause) {
-      const message = cause instanceof Error ? cause.message : String(cause)
-      store.write({ failure: message })
-      setError(message)
+      reportComposerError(cause)
     } finally {
       store.write({ busy: false, uploadProgress: undefined })
     }
@@ -264,7 +267,6 @@ export function Composer({ session, connected, branchId, active = true, readOnly
     const current = store.read()
     if (!canStash || current.busy || (action === "save" && !hasDraft)) return
     store.write({ busy: true })
-    setError("")
     try {
       const { entries, result: draft } = await editStash<Partial<Draft> | undefined>(session.sessionId, branchId, (saved) => {
         if (action === "save") {
@@ -282,7 +284,7 @@ export function Composer({ session, connected, branchId, active = true, readOnly
       setStash(entries)
       const focusInDrawer = document.activeElement?.closest(".rw-stash")
       if (draft !== undefined) {
-        store.write({ ...draft, failure: "" })
+        store.write(draft)
         setStashOpen(false)
         mentions.blur()
         if (action === "restore" || focusInDrawer) {
@@ -293,7 +295,7 @@ export function Composer({ session, connected, branchId, active = true, readOnly
         if (focusInDrawer) requestAnimationFrame(focusComposer)
       }
     } catch (cause) {
-      setError(translate(cause === "full" ? "composer.stashFull" : cause === "images" ? "composer.imageLimit" : "composer.stashFailed"))
+      reportComposerError(translate(cause === "full" ? "composer.stashFull" : cause === "images" ? "composer.imageLimit" : "composer.stashFailed"))
     } finally {
       store.write({ busy: false })
     }
@@ -301,14 +303,14 @@ export function Composer({ session, connected, branchId, active = true, readOnly
 
   async function setEffort(value: string) {
     const outcome = await chat.setEffort(session.sessionId, value, branchId)
-    setNotice(translate("command.effortSet", { outcome, value }))
+    useToastStore().push({ tone: "success", title: translate("command.effortSet", { outcome, value }) })
   }
 
   function addImages(added: readonly File[]) {
     const images = added.filter((file) => file.type.startsWith("image/"))
-    if (images.length !== added.length) setError(translate("composer.onlyImages"))
     const room = Math.max(0, maximumImages - files.length)
-    if (images.length > room) setError(translate("composer.imageLimit"))
+    if (images.length > room) reportComposerError(translate("composer.imageLimit"))
+    else if (images.length !== added.length) reportComposerError(translate("composer.onlyImages"))
     const kept = images.slice(0, room)
     if (kept.length > 0) store.write({ files: [...files, ...kept] })
   }
@@ -330,11 +332,17 @@ export function Composer({ session, connected, branchId, active = true, readOnly
       case "permissions": permissionPicker.current?.open(commandApplied, focusComposer); return
       case "branch": await actions.branch?.(words); break
       case "compact":
-      case "usage": setNotice(await contextCommand(name, session.sessionId, branchId)); break
-      case "goal": setNotice(await goalCommand(session.sessionId, branchId, words)); break
-      case "loop": setNotice(await loopCommand(session.sessionId, branchId, words)); break
+      case "usage":
+      case "goal":
+      case "loop": {
+        const title = name === "goal" ? await goalCommand(session.sessionId, branchId, words)
+          : name === "loop" ? await loopCommand(session.sessionId, branchId, words)
+          : await contextCommand(name, session.sessionId, branchId)
+        useToastStore().push({ tone: "info", title, persistent: true })
+        break
+      }
       case "effort": {
-        if (!words) setNotice(translate("command.effortChoices", { choices: efforts?.join(", ") ?? "" }))
+        if (!words) useToastStore().push({ tone: "info", title: translate("command.effortChoices", { choices: efforts?.join(", ") ?? "" }), persistent: true })
         else if (efforts?.includes(words)) await setEffort(words)
         else throw new Error(translate(/\s/.test(words) ? "command.effortUsage" : "command.effortUnknown"))
         break
@@ -344,9 +352,6 @@ export function Composer({ session, connected, branchId, active = true, readOnly
   }
 
   function selectCommand(choice: CommandChoice, complete: boolean) {
-    setError("")
-    setNotice("")
-    store.write({ failure: "" })
     if (choice.skill || complete || takesWords(choice.name)) {
       const prefix = choice.skill ? SKILL_TOKEN_PREFIX : "/"
       const space = choice.skill || takesWords(choice.name) ? " " : ""
@@ -369,7 +374,7 @@ export function Composer({ session, connected, branchId, active = true, readOnly
       return true
     }
     if (words !== "" && !takesWords(name)) {
-      setError(translate("command.failed"))
+      reportComposerError(translate("command.failed"))
       return true
     }
     void operate(() => runCommand(name, words))
@@ -425,7 +430,7 @@ export function Composer({ session, connected, branchId, active = true, readOnly
     if (!canWithdraw) return
     void operate(async () => {
       const result = await chat.withdrawInput(session.sessionId, branchId, input.id, steer ? input.user : undefined)
-      if (result.status === "notHeld") setError(translate("queue.notHeld"))
+      if (result.status === "notHeld") reportComposerError(translate("queue.notHeld"))
     })
   }
 
@@ -451,7 +456,7 @@ export function Composer({ session, connected, branchId, active = true, readOnly
         store.write({ draft: next.draft, restored: next.images, quotes: nextQuotes })
       }
       if (next.draft.trim() === "" && next.images.length === 0 && files.length === 0 && pastes.length === 0) {
-        setError(translate("queue.notHeld"))
+        reportComposerError(translate("queue.notHeld"))
         return
       }
       try { await chat.stop(session.sessionId, branchId) }
@@ -465,9 +470,8 @@ export function Composer({ session, connected, branchId, active = true, readOnly
   async function stopRun() {
     if (!enabled || stopping) return
     setStopping(true)
-    setError("")
     try { await chat.stop(session.sessionId, branchId) }
-    catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
+    catch (cause) { reportComposerError(cause) }
     finally { setStopping(false) }
   }
 
@@ -487,11 +491,6 @@ export function Composer({ session, connected, branchId, active = true, readOnly
           aria-label={translate("queue.removeNumber", { number: index + 1 })} onPress={() => withdraw(input, false)}>{translate("queue.remove")}</Button>
       </li>)}
     </ul>}
-    {(error || failure) && <p className="rw-error" role="alert">{error || failure}</p>}
-    {notice && <p className="rw-command-result" role="status">{notice}</p>}
-    {branch?.running && destination && <p className="rw-send-destination" role="status">
-      <Check size={14} aria-hidden="true" />{translate("composer.heldForNextTurn")}
-    </p>}
     {approval && <Approval key={approval.requestId} request={approval} sessionId={session.sessionId} enabled={enabled && !readOnly} methods={session.methods} />}
     {!approval && questions.map((question) => <Question key={`${question.requestId}:${question.callId}`} question={question} sessionId={session.sessionId} enabled={enabled && !readOnly} />)}
     {prompt && branch?.running && <div className="rw-prompt-stop">
@@ -555,7 +554,7 @@ export function Composer({ session, connected, branchId, active = true, readOnly
           const text = event.clipboardData.getData("text/plain")
           const bytes = new TextEncoder().encode(text).length
           if (bytes <= inlinePasteBytes) return false
-          if (bytes > maximumPasteBytes) setError(translate("composer.pasteTooLarge"))
+          if (bytes > maximumPasteBytes) reportComposerError(translate("composer.pasteTooLarge"))
           else store.write({ pastes: [...pastes, text] })
           return true
         }}
