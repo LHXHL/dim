@@ -45,10 +45,15 @@ export class HistoryWindow {
       throw new ProtocolError("Invalid history window cursor")
     }
     this.through = page.through
-    this.before = page.nextBefore !== undefined && page.nextBefore > 1 ? page.nextBefore : undefined
+    this.before = this.previous(page)
     this.pages.unshift(page)
     const count = identities(this.pages.flatMap(page => page.events)).size
     return this.before === undefined || this.pages.length >= 4 || count >= 100 || (this.transcript && this.initial && count > 0)
+  }
+
+  private previous(page?: HistoryPage): number | undefined {
+    if (this.transcript && page?.done) return undefined
+    return page?.nextBefore !== undefined && page.nextBefore > 1 ? page.nextBefore : undefined
   }
 
   take(): SessionEvent[] {
@@ -61,8 +66,7 @@ export class HistoryWindow {
       keep++
     }
     this.pages.splice(0, this.pages.length - keep)
-    const before = this.pages[0]?.nextBefore
-    this.before = before !== undefined && before > 1 ? before : undefined
+    this.before = this.previous(this.pages[0])
     const events = this.pages.flatMap(page => page.events)
     this.pages = []
     return events

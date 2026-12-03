@@ -916,6 +916,19 @@ test("empty visible windows still pin the raw head before held live events", { t
 })
 
 
+test("a complete first transcript page does not advertise earlier messages", async t => {
+  const requests = []
+  const chat = session(t, params => {
+    requests.push(params)
+    return { ...page([input(12, "first message")], 14), nextBefore: 12 }
+  }, {}, true, true)
+  await until(() => chat.views.session.status === "ready")
+  assert.deepEqual(chat.views.session.rows.map(row => row.text), ["first message"])
+  assert.equal(chat.views.session.earlier, false)
+  assert.equal(await chat.loadEarlier("session", "main"), false)
+  assert.equal(requests.length, 1)
+})
+
 test("indexed transcript pages use one fixed head for initial and earlier reads", async t => {
   const requests = []
   const chat = session(t, params => {
@@ -925,23 +938,25 @@ test("indexed transcript pages use one fixed head for initial and earlier reads"
     assert.equal(params.latestTurn, undefined)
     if (params.before === undefined) {
       assert.equal(params.limit, 32)
-      return { ...page([], 100), nextBefore: 99 }
+      return { ...page([], 100, 100, false), nextBefore: 99 }
     }
     if (params.before === 99) {
       assert.equal(params.limit, 64)
       assert.equal(params.through, 100)
-      return { ...page([input(90, "newest")], 100), nextBefore: 90 }
+      return { ...page([input(90, "newest")], 100, 100, false), nextBefore: 90 }
     }
     assert.equal(params.limit, 256)
     assert.equal(params.before, 90)
     assert.equal(params.through, 100)
-    return { ...page([input(1, "oldest")], 100), nextBefore: 1 }
+    return { ...page([input(14, "oldest")], 100), nextBefore: 14 }
   }, {}, true, true)
   await flush()
   assert.equal(requests.length, 2)
+  assert.equal(chat.views.session.earlier, true)
   await chat.loadEarlier("session", "main")
   assert.equal(requests.length, 3)
   assert.deepEqual(chat.views.session.rows.map(row => row.text), ["oldest", "newest"])
+  assert.equal(chat.views.session.earlier, false)
 })
 
 test("a moved centre keeps the model its own timeline adopted", async t => {

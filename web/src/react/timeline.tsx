@@ -750,13 +750,13 @@ function MessageControls({ text, at, turnEnd, actions, user, origin }: {
 }) {
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle")
   const hasText = text.trim() !== ""
-  const timestamp = user?.at ?? at
   useEffect(() => {
     if (copyState === "idle") return
     const timer = setTimeout(() => setCopyState("idle"), 2000)
     return () => clearTimeout(timer)
   }, [copyState])
   return <div className="rw-message-controls" role="group" aria-label="Message actions">
+    {!user && at !== undefined && <MessageTime at={at} />}
     {hasText && <Button size="sm" variant="tertiary" isIconOnly aria-label={copyState === "copied" ? "Message copied" : "Copy message"}
       onPress={() => { void copyText(text).then(() => setCopyState("copied"), () => setCopyState("failed")) }}>
       {copyState === "copied" ? <Check size={15} /> : <Copy size={15} />}
@@ -785,7 +785,7 @@ function MessageControls({ text, at, turnEnd, actions, user, origin }: {
     {user && actions?.fork && <Button size="sm" variant="tertiary" isIconOnly aria-label="Fork before this message"
       isDisabled={!user.settled} onPress={() => actions.fork?.(user)}><GitFork size={15} /></Button>}
     {copyState === "failed" && <small className="rw-error" role="alert">Clipboard access failed.</small>}
-    {timestamp !== undefined && <MessageTime at={timestamp} />}
+    {user && <MessageTime at={user.at} />}
   </div>
 }
 

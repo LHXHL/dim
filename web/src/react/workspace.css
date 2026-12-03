@@ -645,9 +645,12 @@ button.rw-citation-source:hover { text-decoration: underline; }
   .rw-queue { max-block-size: calc(2 * var(--queue-row-height) + var(--queue-row-gap)); }
 }
 .rw-prompt { max-height: 32dvh; overflow: auto; }
+.rw-approval { grid-template-rows: minmax(0, 1fr); overflow: clip; }
+.rw-approval-body { display: grid; align-content: start; gap: .5rem; overflow: auto; overflow-wrap: anywhere; overscroll-behavior: contain; }
+.rw-approval-body pre { max-height: none; overflow: visible; }
 .rw-member-approval { max-height: 50dvh; overflow-wrap: anywhere; }
 .rw-prompt + .rw-prompt { margin-top: .35rem; }
-.rw-prompt > div { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: .35rem; }
+.rw-prompt > div:not(.rw-approval-body) { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: .35rem; }
 .rw-prompt fieldset { display: grid; gap: .25rem; }
 .rw-prompt fieldset label { display: flex; gap: .45rem; align-items: baseline; }
 .rw-prompt fieldset small { display: block; color: var(--rw-muted); }

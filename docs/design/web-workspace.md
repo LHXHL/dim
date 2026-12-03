@@ -1406,7 +1406,8 @@ Ran 1 search, ran 1 command, read 1 file v
 The queue sits above the composer with a gap between them. Three complete
 rows fit in the queue viewport, or two on short displays. Additional rows
 scroll within the queue. Pending approvals and questions remain actionable
-beside the composer.
+beside the composer. An approval's details scroll independently of its
+decision buttons, which stay visible below them.
 Wide output such as images and diffs can use the wider content area.
 
 The composer stays outside the scroll viewport. An outline next to it lists
