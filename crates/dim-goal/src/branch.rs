@@ -1472,6 +1472,14 @@ impl Owner {
         };
         self.task(format!("state:{last}"), None, move |owner| {
             Box::pin(async move {
+                #[cfg(feature = "testing")]
+                crate::testing::stage_held(
+                    &owner.session_id,
+                    &owner.branch_id,
+                    crate::testing::Stage::Change,
+                    last,
+                )
+                .await;
                 owner.write_deferred().await?;
                 owner.record(last, None, Answers::Change).await.map(|_| ())
             })

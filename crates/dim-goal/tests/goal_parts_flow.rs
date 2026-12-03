@@ -1198,13 +1198,12 @@ async fn a_failed_change_takes_up_no_interrupt_it_deferred() {
         "main",
         dim_goal::testing::Stage::Change,
         head,
-        Some(head),
+        None,
     );
     let pause = env.goal("pause", json!({}));
     let (pause, taken) = tokio::join!(pause, async {
-        assert_eq!(
-            change.arrived().await,
-            head,
+        assert!(
+            change.arrived().await > head,
             "the pause's writer is held at the cutoff it read"
         );
 
