@@ -2,7 +2,7 @@ use crate::session_tree::{default_line, ended_head, lines};
 use crate::{
     ServerConfig,
     agents::{AgentIndex, DeleteOutcome, SessionUse},
-    control::ServerControl,
+    control::ProcessActivity,
     outbound::{Admission, Frame, Sender},
     protocol::*,
     skills_management::skills_error,
@@ -440,9 +440,7 @@ impl Connection {
                 None
             } else {
                 Some(
-                    rpc.control
-                        .activity
-                        .take_hold()
+                    crate::control::Admission::take(&rpc.control)
                         .ok_or_else(RpcError::reloading)?,
                 )
             };
@@ -497,9 +495,7 @@ impl Connection {
                     callers: rpc.callers.clone(),
                     closed: this.closed.clone(),
                 };
-                let accepted = crate::methods::dispatch(
-                    &rpc.management,
-                    &rpc.loader,
+                let accepted = rpc.management.call(
                     method,
                     params,
                     Some(site),
@@ -604,12 +600,18 @@ impl Connection {
         }
         self.authorize(rpc, &session_id)?;
         let usage = rpc.index.acquire(&session_id).await?;
-        let provider = crate::methods::session_provider(&rpc.loader, &usage.session, &method)?;
         if rpc.stopping.is_cancelled() {
             return Err(RpcError::reloading());
         }
-        let accepted =
-            provider.accept(method, params, Some(site), rpc.unloading.clone(), progress)?;
+        let accepted = crate::methods::session_call(
+            &rpc.loader,
+            &usage.session,
+            method,
+            params,
+            Some(site),
+            rpc.unloading.clone(),
+            progress,
+        )?;
         Ok((accepted, usage))
     }
     /// The connection's entry decides what it may call before any method is
@@ -1156,45 +1158,31 @@ impl Connection {
             })),
             Call::Shutdown(params) => {
                 if params.if_idle && !params.force {
-                    // The decision is atomic with hello and attach admission:
-                    // an admission either ran before it and is counted or is
-                    // refused as shutting down, so no client joins a daemon
-                    // this call is closing.
-                    let busy = {
-                        let mut admission = self.hub.idle_decision();
-                        if admission.closing_for_idle {
-                            return Some(Err(RpcError::invalid("Shutdown already requested")));
+                    // Process work and the Session count are read before the
+                    // admission lock; only the connections, the attachments and
+                    // the refusal are decided and committed inside it, so no
+                    // hello or attach joins a daemon this call is closing.
+                    let running = rpc.index.running_sessions();
+                    let holds = rpc.control.holds();
+                    match self.hub.close_for_idle(&self.id, running, holds) {
+                        Ok(()) => {}
+                        Err(IdleRefusal::Busy(busy)) => {
+                            return Some(Err(RpcError::daemon_busy(
+                                busy.connections,
+                                busy.attached_sessions,
+                                busy.running,
+                            )));
                         }
-                        let connections = self.hub.count_except(&self.id);
-                        let attached_sessions = self.hub.attached_sessions();
-                        let running = rpc.index.running_sessions();
-                        if connections > 0 || attached_sessions > 0 || running > 0 {
-                            Some((connections, attached_sessions, running))
-                        } else {
-                            let Some(pause) = rpc.control.activity.pause() else {
-                                return Some(Err(RpcError::service(
-                                    "daemon_busy",
-                                    "The daemon has accepted process work; retry after it settles",
-                                )));
-                            };
-                            let Some(sessions) = rpc.index.pause_sessions() else {
-                                return Some(Err(RpcError::service(
-                                    "daemon_busy",
-                                    "A Session is not quiescent; retry after its work settles",
-                                )));
-                            };
-                            admission.closing_for_idle = true;
-                            rpc.control.keep_paused(pause, sessions);
-                            None
+                        Err(IdleRefusal::ProcessWork) => {
+                            return Some(Err(RpcError::service(
+                                "daemon_busy",
+                                "The daemon has accepted process work; retry after it settles",
+                            )));
                         }
-                    };
-                    if let Some((connections, attached_sessions, running)) = busy {
-                        return Some(Err(RpcError::daemon_busy(
-                            connections,
-                            attached_sessions,
-                            running,
-                        )));
                     }
+                    // The decision is committed: a Session that is not
+                    // quiescent no longer changes it.
+                    rpc.index.quiesce();
                 }
                 if !params.force {
                     let mut reply = self.shutdown_reply.lock().expect("shutdown reply");
@@ -1202,18 +1190,16 @@ impl Connection {
                         return Some(Err(RpcError::invalid("Shutdown already requested")));
                     }
                     *reply = Some(id);
-                    self.closed.cancel();
-                    rpc.control.shutdown().cancel();
+                    crate::control::request_shutdown(&rpc.control, false);
                     return None;
                 }
-                rpc.control.force();
                 let ack = self
                     .sender
                     .send(Outbound::result(id, Ok(Reply::empty())), true);
                 if let Ok(Some(ack)) = ack {
                     let _ = tokio::time::timeout(rpc.config.write_timeout, ack).await;
                 }
-                rpc.control.shutdown().cancel();
+                crate::control::request_shutdown(&rpc.control, true);
                 return None;
             }
             Call::Create(params) => self.create(rpc, *params).await,
@@ -2426,7 +2412,7 @@ pub(crate) fn port_error(error: ModelPortError) -> RpcError {
 /// Connection index, admission permits and connection tasks of the process.
 pub(crate) struct ConnectionHub {
     config: Arc<ServerConfig>,
-    pub control: Arc<ServerControl>,
+    pub control: Arc<ProcessActivity>,
     connections: Mutex<HashMap<String, Weak<Connection>>>,
     /// Serializes an idle-shutdown decision with hello and attach admission:
     /// an admission runs before the decision and is counted, or sees it and
@@ -2436,6 +2422,9 @@ pub(crate) struct ConnectionHub {
     client_emitter: Mutex<Option<rutis::Ctx>>,
     pub tasks: TaskTracker,
     pub shutdown_requests: TaskTracker,
+    /// Reply writers that wait for the host's shutdown settlement; joined
+    /// after it, not before the teardown they report.
+    pub replies: TaskTracker,
     closing: CancellationToken,
     rpc: RwLock<Option<Arc<RpcService>>>,
     pub web: crate::web_entry::WebEntry,
@@ -2464,10 +2453,27 @@ pub(crate) struct ConnectionHub {
 pub(crate) struct IdleAdmission {
     closing_for_idle: bool,
 }
+
+/// What an idle shutdown found in use. A committed decision or a count keeps
+/// the daemon open and answers `daemon_busy` with these counts.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct IdleBusy {
+    pub connections: usize,
+    pub attached_sessions: usize,
+    pub running: usize,
+}
+
+/// Why an idle shutdown was refused: connections or Sessions in use, with
+/// their counts, or process work whose owner explains it without counts.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum IdleRefusal {
+    Busy(IdleBusy),
+    ProcessWork,
+}
 impl ConnectionHub {
     fn new(
         config: Arc<ServerConfig>,
-        control: Arc<ServerControl>,
+        control: Arc<ProcessActivity>,
         ui: Arc<crate::ui_host::UiHost>,
     ) -> Self {
         Self {
@@ -2480,6 +2486,7 @@ impl ConnectionHub {
             client_emitter: Mutex::new(None),
             tasks: TaskTracker::new(),
             shutdown_requests: TaskTracker::new(),
+            replies: TaskTracker::new(),
             closing: CancellationToken::new(),
             rpc: RwLock::new(None),
             control,
@@ -2566,35 +2573,54 @@ impl ConnectionHub {
     fn count(&self) -> usize {
         self.connections.lock().expect("connection index").len()
     }
-    /// Live connections other than `requester`.
-    pub(crate) fn count_except(&self, requester: &str) -> usize {
-        self.connections
+    /// Commits an idle shutdown while hello and attach admission is held out:
+    /// the counts are re-read and the refusal or the decision is committed in
+    /// one lock. `running` is the Session count read before the lock; a
+    /// refusal keeps it in the reply.
+    pub(crate) fn close_for_idle(
+        &self,
+        requester: &str,
+        running: usize,
+        process_holds: usize,
+    ) -> std::result::Result<(), IdleRefusal> {
+        let mut admission = self.admission.lock().expect("admission");
+        let connections = self
+            .connections
             .lock()
             .expect("connection index")
             .keys()
             .filter(|id| id.as_str() != requester)
-            .count()
-    }
-    /// Sessions with a client attached, on any connection: the requester's
-    /// own attachment keeps the daemon too, because a concurrent attach is
-    /// either counted here or refused as shutting down.
-    pub(crate) fn attached_sessions(&self) -> usize {
-        let connections = self.connections.lock().expect("connection index");
-        let mut sessions = std::collections::HashSet::new();
-        for connection in connections.values() {
-            let Some(connection) = connection.upgrade() else {
-                continue;
-            };
-            sessions.extend(
-                connection
-                    .attachments
-                    .lock()
-                    .expect("attachments")
-                    .keys()
-                    .cloned(),
-            );
+            .count();
+        let attached_sessions = {
+            let connections = self.connections.lock().expect("connection index");
+            let mut sessions = std::collections::HashSet::new();
+            for connection in connections.values() {
+                let Some(connection) = connection.upgrade() else {
+                    continue;
+                };
+                sessions.extend(
+                    connection
+                        .attachments
+                        .lock()
+                        .expect("attachments")
+                        .keys()
+                        .cloned(),
+                );
+            }
+            sessions.len()
+        };
+        if admission.closing_for_idle || connections > 0 || attached_sessions > 0 || running > 0 {
+            return Err(IdleRefusal::Busy(IdleBusy {
+                connections,
+                attached_sessions,
+                running,
+            }));
         }
-        sessions.len()
+        if process_holds > 0 {
+            return Err(IdleRefusal::ProcessWork);
+        }
+        admission.closing_for_idle = true;
+        Ok(())
     }
     /// Admits a hello or attach: refused once an idle shutdown has decided to
     /// close the daemon. Holding the guard makes the admission and that
@@ -2605,11 +2631,6 @@ impl ConnectionHub {
             return Err(RpcError::wire(-32603, "Server is shutting down"));
         }
         Ok(admission)
-    }
-    /// The idle-shutdown decision, with hello and attach admission held out
-    /// while it counts and commits.
-    pub(crate) fn idle_decision(&self) -> std::sync::MutexGuard<'_, IdleAdmission> {
-        self.admission.lock().expect("admission")
     }
     fn attached_clients(&self, session: &str) -> usize {
         self.connections
@@ -2729,7 +2750,7 @@ impl ConnectionHub {
 
 pub(crate) struct ConnectionPlugin {
     config: Arc<ServerConfig>,
-    control: Key<ServerControl>,
+    control: Key<ProcessActivity>,
     ui: Key<crate::ui_host::UiHost>,
     clients: Key<dim_agent_capabilities::environment_clients::SessionClientsHost>,
     parts: Key<dim_agent_runtime::PartRegistry>,
@@ -2806,7 +2827,7 @@ pub(crate) struct RpcService {
     /// Cancelled when this load starts unloading, before its handler is
     /// removed; it then admits no management call or `hello`.
     pub stopping: CancellationToken,
-    pub control: Arc<ServerControl>,
+    pub control: Arc<ProcessActivity>,
     pub config: Arc<ServerConfig>,
     /// The callers the providers of this process recorded, by row instance
     /// and connection id: what `callChannel` serves to other languages.
@@ -3006,7 +3027,7 @@ pub(crate) struct RpcPlugin {
     index: Key<AgentIndex>,
     collaboration: Key<crate::collaboration::Collaboration>,
     hub: Key<ConnectionHub>,
-    control: Key<ServerControl>,
+    control: Key<ProcessActivity>,
     loader: Key<rutis_loader::Loader>,
     management: Key<crate::methods::ManagementMethods>,
     callers: Key<Callers>,

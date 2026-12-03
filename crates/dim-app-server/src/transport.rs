@@ -1,9 +1,9 @@
 mod upload;
 
 use crate::{
-    ServerConfig, ServerError,
+    ServerConfig,
     connection::{ClientIdentity, Connection, ConnectionHub, Entry},
-    control::ServerControl,
+    control::{ProcessActivity, ProcessFault},
     outbound::MAX_FRAME_BYTES,
     protocol::*,
     storage::SqliteStorage,
@@ -225,7 +225,7 @@ impl ListenAddresses {
 pub(crate) struct TransportPlugin {
     config: Arc<ServerConfig>,
     hub: Key<ConnectionHub>,
-    control: Key<ServerControl>,
+    control: Key<ProcessActivity>,
     /// With native storage, endpoints bind only once the database lock is held.
     storage: Option<Key<SqliteStorage>>,
 }
@@ -301,13 +301,13 @@ impl DynPlugin for TransportPlugin {
                     let closing = || async {
                         tokio::select! {
                             _ = stop.cancelled() => {},
-                            _ = hub.control.shutdown().cancelled() => {},
+                            _ = hub.control.closing() => {},
                         }
                     };
                     tokio::select! {
                         biased;
                         _ = closing() => return Ok::<_, io::Error>(()),
-                        opened = hub.control.opened() => if !opened { return Ok(()) },
+                        opened = hub.control.activated() => if !opened { return Ok(()) },
                     }
                     loop {
                         let accepted = tokio::select! {
@@ -345,13 +345,13 @@ impl DynPlugin for TransportPlugin {
                     let closing = || async {
                         tokio::select! {
                             _ = stop.cancelled() => {},
-                            _ = hub.control.shutdown().cancelled() => {},
+                            _ = hub.control.closing() => {},
                         }
                     };
                     tokio::select! {
                         biased;
                         _ = closing() => return Ok::<_, io::Error>(()),
-                        opened = hub.control.opened() => if !opened { return Ok(()) },
+                        opened = hub.control.activated() => if !opened { return Ok(()) },
                     }
                     loop {
                         let accepted = tokio::select! {
@@ -382,11 +382,11 @@ impl DynPlugin for TransportPlugin {
                 let hub = hub.clone();
                 let stop = stop.clone();
                 listeners.spawn(async move {
-                    let shutdown = hub.control.shutdown().clone();
+                    let shutdown = crate::control::closing_token(&hub.control);
                     tokio::select! {
                         biased;
                         _ = stop.cancelled() => return Ok(()),
-                        opened = hub.control.opened() => if !opened { return Ok(()) },
+                        opened = hub.control.activated() => if !opened { return Ok(()) },
                     }
                     let router = Router::new()
                         .route("/ws", get(upgrade))
@@ -407,9 +407,11 @@ impl DynPlugin for TransportPlugin {
                 let first = listeners.join_next().await;
                 if !watch_stop.is_cancelled() {
                     match first {
-                        Some(Ok(Err(error))) => control.fail(ServerError::Io(error)),
-                        Some(Err(error)) => control.fail(ServerError::Join(error)),
-                        _ => control.shutdown().cancel(),
+                        Some(Ok(Err(error))) => control.fault(ProcessFault::io(error)),
+                        Some(Err(error)) => control.fault(ProcessFault::join(error)),
+                        _ => {
+                            crate::control::request_shutdown(&control, false);
+                        }
                     }
                 }
                 watch_stop.cancel();
@@ -425,7 +427,7 @@ impl DynPlugin for TransportPlugin {
     }
 }
 async fn health(AxumState(hub): AxumState<Arc<ConnectionHub>>) -> impl IntoResponse {
-    if hub.control.is_ready() {
+    if crate::control::is_ready(&hub.control) {
         (axum::http::StatusCode::OK, "ready")
     } else {
         (axum::http::StatusCode::SERVICE_UNAVAILABLE, "closing")
@@ -435,7 +437,7 @@ async fn upgrade(
     AxumState(hub): AxumState<Arc<ConnectionHub>>,
     ws: WebSocketUpgrade,
 ) -> axum::response::Response {
-    if hub.control.shutdown().is_cancelled() {
+    if !crate::control::is_ready(&hub.control) {
         return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     ws.max_message_size(MAX_FRAME_BYTES)
@@ -873,7 +875,12 @@ async fn run_connection(
                 let _ = tokio::time::timeout(timeout, written).await;
             }
             break;
-        } else if hub.control.shutdown().is_cancelled() {
+        } else if !crate::control::is_ready(&hub.control) {
+            eprintln!(
+                "[loop] refusing frame {:?} id={:?}",
+                std::mem::discriminant(&request.call),
+                request.id
+            );
             let _ = connection.sender.send(
                 Outbound::result(
                     request.id,
@@ -887,28 +894,31 @@ async fn run_connection(
         }
     }
     connection.finish().await;
-    if let Ok(Some(mut writer)) = writer_task.await
-        && let Some(id) = connection
-            .shutdown_reply
-            .lock()
-            .expect("shutdown reply")
-            .take()
+    let mut writer = writer_task.await.unwrap_or_default();
+    if let Some(id) = connection
+        .shutdown_reply
+        .lock()
+        .expect("shutdown reply")
+        .take()
     {
-        hub.control.defer_shutdown_reply(Box::new(move |success| {
-            Box::pin(async move {
-                let result = if success {
-                    Ok(Reply::empty())
-                } else {
-                    Err(RpcError::app(
-                        -32000,
-                        "shutdown_failed",
-                        "Daemon cleanup failed",
-                    ))
-                };
-                if let Ok(bytes) = serde_json::to_vec(&Outbound::result(id, result)) {
-                    let _ = tokio::time::timeout(timeout, writer.write(bytes)).await;
-                }
-            })
-        }));
+        let control = hub.control.clone();
+        hub.replies.spawn(async move {
+            let success = crate::control::settled(&control).await;
+            let result = if success {
+                Ok(Reply::empty())
+            } else {
+                Err(RpcError::app(
+                    -32000,
+                    "shutdown_failed",
+                    "Daemon cleanup failed",
+                ))
+            };
+            if let (Some(writer), Ok(bytes)) = (
+                writer.as_mut(),
+                serde_json::to_vec(&Outbound::result(id, result)),
+            ) {
+                let _ = tokio::time::timeout(timeout, writer.write(bytes)).await;
+            }
+        });
     }
 }

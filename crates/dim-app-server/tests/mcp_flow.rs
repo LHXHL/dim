@@ -2858,9 +2858,7 @@ async fn management(fixture: &Fixture, method: &str, params: Value) -> Value {
         .root
         .get::<dim_app_server::methods::ManagementMethods>()
         .expect("management methods are installed")
-        .provider(method)
-        .expect("the method is registered")
-        .accept(
+        .call(
             method.into(),
             params,
             None,

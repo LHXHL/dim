@@ -2,12 +2,12 @@
 //! operations by id for process plugins in any language. The typed methods
 //! live on [`AgentIndex`]; Agents' directory part, which never reloads, serves
 //! them by name and looks up the index on each call.
-use super::AgentIndex;
+use super::{AgentHost, AgentIndex};
 use crate::protocol::{Empty, PROTOCOL_VERSION, SessionOrigin, session_cwd};
 use dim_agent_capabilities::{
     permission::PermissionState, provider_service::ResolveRequest, timeline_tree::TimelineTree,
 };
-use dim_agent_runtime::AgentError;
+use dim_agent_runtime::{AgentError, Session, SessionConfig};
 use dim_agent_types::{AgentEvent, ModelId, ModelSelection, PermissionPolicy};
 use rutis::Ctx;
 use rutis_bridge::session::caller_row;
@@ -486,7 +486,7 @@ impl AgentIndex {
         };
         let activity = self
             .activity
-            .take_hold()
+            .hold()
             .ok_or_else(|| SessionsError::reloading("process admission"))?;
         let (host, config, policy) = self
             .until_unloaded(async {
@@ -591,47 +591,20 @@ impl AgentIndex {
                     reserved_at_ms: reserved_at.unwrap_or_default(),
                 });
         let index = self.clone();
+        let activity_owner = self.activity.clone();
         let created = tokio::spawn(async move {
             let _flight = flight;
-            let _activity = activity;
-            let created = match index
-                .create_with_worktree(
-                    &host,
+            index
+                .create_launch(
+                    activity_owner,
+                    activity,
+                    host,
                     config,
-                    PROTOCOL_VERSION,
-                    origin.unwrap_or(SessionOrigin::Internal),
+                    origin,
                     request.worktree,
-                    &index.stopping,
                     launch_key.clone(),
                 )
                 .await
-            {
-                Ok(created) => created,
-                Err(error) => {
-                    if let Some(launch_key) = &launch_key
-                        && !matches!(
-                            error,
-                            super::CreateSessionError::Agent(AgentError::Reloading(_))
-                        )
-                    {
-                        let _ = index
-                            .release_launch_key(
-                                launch_key.launch_id.clone(),
-                                launch_key.reserved_at_ms,
-                            )
-                            .await;
-                    }
-                    return Err(error);
-                }
-            };
-            index.retain_versions();
-            if let Some(launch_key) = &launch_key {
-                index
-                    .set_launch_published(launch_key.launch_id.clone(), created.0.id().to_owned())
-                    .await
-                    .map_err(super::CreateSessionError::Agent)?;
-            }
-            Ok::<_, super::CreateSessionError>(created)
         })
         .await;
         let created = match created {
@@ -651,6 +624,62 @@ impl AgentIndex {
             policy,
             worktree: worktree.as_ref().map(|created| created.reply()),
         })
+    }
+
+    /// One launch's creation, holding process admission until it settles.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the launch's inputs are the request's fields"
+    )]
+    async fn create_launch(
+        self: &Arc<Self>,
+        activity_owner: Arc<super::ProcessActivity>,
+        activity: u64,
+        host: Arc<AgentHost>,
+        config: SessionConfig,
+        origin: Option<SessionOrigin>,
+        worktree: Option<super::CreateWorktree>,
+        launch_key: Option<crate::storage::LaunchKeyInput>,
+    ) -> Result<(Session, Option<super::CreatedWorktree>), super::CreateSessionError> {
+        let created = self
+            .create_with_worktree(
+                &host,
+                config,
+                PROTOCOL_VERSION,
+                origin.unwrap_or(SessionOrigin::Internal),
+                worktree,
+                &self.stopping,
+                launch_key.clone(),
+            )
+            .await;
+        let created = match created {
+            Ok(created) => created,
+            Err(error) => {
+                if let Some(launch_key) = &launch_key
+                    && !matches!(
+                        error,
+                        super::CreateSessionError::Agent(AgentError::Reloading(_))
+                    )
+                {
+                    let _ = self
+                        .release_launch_key(launch_key.launch_id.clone(), launch_key.reserved_at_ms)
+                        .await;
+                }
+                activity_owner.release(activity);
+                return Err(error);
+            }
+        };
+        self.retain_versions();
+        let published = match &launch_key {
+            Some(launch_key) => {
+                self.set_launch_published(launch_key.launch_id.clone(), created.0.id().to_owned())
+                    .await
+            }
+            None => Ok(()),
+        };
+        activity_owner.release(activity);
+        published.map_err(super::CreateSessionError::Agent)?;
+        Ok(created)
     }
 
     async fn launch_from_key(

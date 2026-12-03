@@ -57,8 +57,8 @@ use collaboration::CollaborationPlugin;
 use connection::{ConnectionHub, ConnectionPlugin, RpcPlugin};
 #[cfg(feature = "testing")]
 pub use control::PublicationHold;
-pub use control::{ProcessActivity, ProcessHold};
-use control::{ServerControl, ServerControlPlugin};
+use control::ServerControlPlugin;
+pub use control::{ProcessActivity, ProcessFault, ShutdownError, ShutdownReply, ShutdownRequest};
 use dim_agent_runtime::{
     Agent, AgentBuilder, AgentError, Modules, SessionConfig, StartupProgress, register_part,
     wait_active,
@@ -308,16 +308,16 @@ pub struct RunningServer {
     root: Ctx,
     config: Arc<ServerConfig>,
     processes: Processes,
-    control: Arc<ServerControl>,
+    control: Arc<ProcessActivity>,
     task: Option<JoinHandle<Result<ShutdownReason>>>,
 }
 impl RunningServer {
     /// Starts owned cleanup; dropping the returned future does not stop it.
     pub fn shutdown(&self) {
-        self.control.shutdown().cancel();
+        crate::control::request_shutdown(&self.control, false);
     }
     pub fn shutdown_signal(&self) -> CancellationToken {
-        self.control.shutdown().clone()
+        crate::control::closing_token(&self.control)
     }
     /// Explicitly reloads one process plugin; plugins that inject its services
     /// reload with it, and this returns once every process plugin is Active.
@@ -506,7 +506,7 @@ impl RunningServer {
 }
 impl Drop for RunningServer {
     fn drop(&mut self) {
-        self.control.shutdown().cancel();
+        crate::control::request_shutdown(&self.control, false);
     }
 }
 
@@ -644,13 +644,13 @@ fn timed_out_message(root: &Ctx) -> String {
 /// `RunningServer`, including when the `serve` future is dropped.
 struct Startup {
     root: Ctx,
-    control: Arc<ServerControl>,
+    control: Arc<ProcessActivity>,
     armed: bool,
 }
 impl Drop for Startup {
     fn drop(&mut self) {
         if self.armed {
-            self.control.shutdown().cancel();
+            crate::control::request_shutdown(&self.control, false);
             let shutdown = self.root.shutdown();
             self.root.handle().spawn(async move {
                 if let Err(error) = shutdown.await {
@@ -663,19 +663,6 @@ impl Drop for Startup {
 
 /// Builds the process tree, opens admission once required host rows are Active
 /// and the runtimes have released their rows, and returns the listener addresses.
-/// The `localId` data face: the daemon's peer id, readable by a leaf.
-struct LocalIdDispatch(rutis_bridge::PeerId);
-
-impl rutis_bridge::session::HostDispatch for LocalIdDispatch {
-    fn invoke(&self, _: &str, _: rutis_bridge::session::Value) -> rutis_bridge::session::Reply {
-        Ok(serde_json::json!({ "id": self.0.to_string() }).into())
-    }
-
-    fn methods(&self) -> Option<serde_json::Value> {
-        Some(serde_json::json!({ "get": "sync" }))
-    }
-}
-
 pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Result<RunningServer> {
     if config.managed_provider.is_some() && config.product_home.is_none() {
         return Err(ServerError::Configuration(
@@ -899,13 +886,8 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         armed: true,
     };
     let peer = rutis_bridge::PeerId::new("dim-daemon").expect("a peer id");
-    root.provide(rutis_bridge::LocalId(peer.clone()))
+    root.provide(rutis_bridge::LocalId(peer))
         .map_err(|error| ServerError::Runtime(error.into()))?;
-    root.provide_at(
-        rutis_bridge::session::host_key("localId"),
-        std::sync::Arc::new(LocalIdDispatch(peer)),
-    )
-    .map_err(|error| ServerError::Runtime(error.into()))?;
     // One reservation check for the process: every Session table consults it
     // (methods contract A.1). A process-wide value stays the one the served
     // rows resolve, as a per-Agent value did, and keeps its name's one
@@ -1436,7 +1418,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         }
         Err(error) => {
             startup.armed = false;
-            handle.shutdown().cancel();
+            crate::control::request_shutdown(&handle, false);
             return Err(match root.shutdown().await {
                 Ok(()) => error,
                 Err(cleanup) => error.with_cleanup(cleanup.into()),
@@ -1453,7 +1435,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         Ok(row) => row,
         Err(error) => {
             startup.armed = false;
-            handle.shutdown().cancel();
+            crate::control::request_shutdown(&handle, false);
             return Err(match root.shutdown().await {
                 Ok(()) => error,
                 Err(cleanup) => error.with_cleanup(cleanup.into()),
@@ -1618,7 +1600,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             }
         }
         startup.armed = false;
-        handle.shutdown().cancel();
+        crate::control::request_shutdown(&handle, false);
         let cleanup = root.shutdown().await;
         return Err(match cleanup {
             Ok(()) => error,
@@ -1639,7 +1621,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     if let Some(assembly_progress) = &assembly_progress {
         assembly_progress.finish();
     }
-    handle.open();
+    crate::control::open(&handle);
     let task = tokio::spawn(coordinate(root.clone(), handle.clone()));
     startup.armed = false;
     Ok(RunningServer {
@@ -1659,7 +1641,6 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
 /// does nothing, so each installer applies them.
 pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     use dim_agent_runtime::{SESSION_GROUP, names::register};
-    register::<ServerControl>(catalog, None);
     register::<ProcessActivity>(catalog, None);
     register::<storage::SqliteStorage>(catalog, None);
     catalog.register_shared("sqliteStorage");
@@ -1741,7 +1722,6 @@ pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
         ("prepareContextHost", "hot-path"),
         ("prepareModelHost", "hot-path"),
         ("providerConnectionResolver", "host-resource"),
-        ("serverControl", "control"),
         ("sessionStore", "owner-api"),
         ("timelineFactory", "control"),
         ("toolBinding", "hot-path"),
@@ -1776,19 +1756,27 @@ fn create_private_directory(path: &Path) -> std::io::Result<()> {
 
 /// Graceful shutdown: stop admission, settle Agent work, drain commands,
 /// close connections, then release the process tree.
-async fn coordinate(root: Ctx, control: Arc<ServerControl>) -> Result<ShutdownReason> {
-    control.shutdown().cancelled().await;
+async fn coordinate(root: Ctx, control: Arc<ProcessActivity>) -> Result<ShutdownReason> {
+    crate::control::shutdown_requested(&control).await;
     let hub = root.get::<ConnectionHub>();
     let rpc = hub.as_ref().and_then(|hub| hub.take_rpc());
+    // Shutdown commands are joined before the graceful/forced decision, so an
+    // admitted force request is never lost to the race. The reply writers they
+    // left behind wait for the settlement below and are joined after it.
+    let replies = hub.as_ref().map(|hub| hub.replies.clone());
     if let Some(hub) = &hub {
         hub.shutdown_requests.close();
         hub.shutdown_requests.wait().await;
     }
-    if control.forced() {
+    if crate::control::forced(&control) {
         if let Some(hub) = hub {
             hub.close().await;
         }
-        control.complete_shutdown(false).await;
+        crate::control::settle_shutdown(&control, false);
+        if let Some(replies) = replies {
+            replies.close();
+            replies.wait().await;
+        }
         return Ok(ShutdownReason::Forced);
     }
     let mut errors = vec![];
@@ -1812,7 +1800,11 @@ async fn coordinate(root: Ctx, control: Arc<ServerControl>) -> Result<ShutdownRe
         errors.push(error.into());
     }
     let cleanup = AgentError::aggregate(errors);
-    let result = if let Some(fault) = control.take_fault() {
+    let result = if let Some(fault) = crate::control::take_fault(&control) {
+        let fault = match fault.code.as_str() {
+            "io" => ServerError::Io(std::io::Error::other(fault.message)),
+            _ => ServerError::Runtime(AgentError::Build(fault.message)),
+        };
         Err(match cleanup {
             Ok(()) => fault,
             Err(cleanup) => ServerError::Cleanup {
@@ -1825,6 +1817,10 @@ async fn coordinate(root: Ctx, control: Arc<ServerControl>) -> Result<ShutdownRe
             .map(|()| ShutdownReason::Graceful)
             .map_err(ServerError::from)
     };
-    control.complete_shutdown(result.is_ok()).await;
+    crate::control::settle_shutdown(&control, result.is_ok());
+    if let Some(replies) = replies {
+        replies.close();
+        replies.wait().await;
+    }
     result
 }

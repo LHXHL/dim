@@ -1,6 +1,6 @@
 use dim_agent_capabilities::{
     file_storage::{FileStorage, FileStoragePlugin},
-    methods::{Owner as MethodOwner, RpcError},
+    methods::RpcError,
 };
 use dim_agent_runtime::Names;
 use dim_agent_runtime::wait_active;
@@ -1057,19 +1057,15 @@ async fn client_call(
     params: Json,
 ) -> std::result::Result<Json, RpcError> {
     let table = root.get::<ManagementMethods>().unwrap();
-    let provider = match table.owner(method) {
-        MethodOwner::Active(provider) => provider,
-        _ => panic!("{method} has no active provider"),
-    };
-    provider
-        .accept(
+    table
+        .call(
             method.to_owned(),
             params,
             None,
             CancellationToken::new(),
             |_| {},
         )
-        .unwrap()
+        .unwrap_or_else(|error| panic!("{method}: {error:?}"))
         .reply
         .await
         .unwrap()

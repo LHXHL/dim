@@ -1181,9 +1181,8 @@ impl Env {
             .session
             .session_service::<SessionMethods>()
             .expect("SessionMethods");
-        let provider = methods.provider(&name).expect("the Goal method");
-        let accepted = provider
-            .accept(name, params, None, CancellationToken::new(), |_| {})
+        let accepted = methods
+            .call(name, params, None, CancellationToken::new(), |_| {})
             .expect("the method accepts");
         accepted.reply.await.expect("the method replies")
     }
@@ -1354,7 +1353,7 @@ impl Env {
                 let methods = self.session.session_service::<SessionMethods>();
                 if methods
                     .as_ref()
-                    .is_ok_and(|methods| methods.provider("session.goal.set").is_some())
+                    .is_ok_and(|methods| methods.holds("session.goal.set"))
                 {
                     break;
                 }

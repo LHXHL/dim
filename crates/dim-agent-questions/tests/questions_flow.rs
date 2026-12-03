@@ -366,12 +366,7 @@ fn today() -> Value {
 
 /// Calls `session.question.respond` as Rpc does, through the Session.
 async fn respond(session: &Session, params: Value) -> Result<Value, RpcError> {
-    let methods = session
-        .session_service::<SessionMethods>()
-        .unwrap()
-        .provider("session.question.respond")
-        .unwrap();
-    let accepted = methods.accept(
+    let accepted = session.session_service::<SessionMethods>().unwrap().call(
         "session.question.respond".into(),
         params,
         None,
@@ -404,14 +399,10 @@ async fn pending_questions_are_selected_at_a_fixed_cut_without_unrelated_tool_ar
             .await
             .unwrap();
     }
-    let provider = session
-        .session_service::<SessionMethods>()
-        .unwrap()
-        .provider("session.question.pending")
-        .unwrap();
+    let methods = session.session_service::<SessionMethods>().unwrap();
     let read = |through: Option<u64>| {
-        provider
-            .accept(
+        methods
+            .call(
                 "session.question.pending".into(),
                 json!({"sessionId":session.id(),"branchId":"main","through":through}),
                 None,

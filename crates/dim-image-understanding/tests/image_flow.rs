@@ -521,9 +521,7 @@ impl Fixture {
         self.server
             .service::<ManagementMethods>()
             .unwrap()
-            .provider(name)
-            .unwrap()
-            .accept(name.into(), params, None, CancellationToken::new(), |_| {})
+            .call(name.into(), params, None, CancellationToken::new(), |_| {})
             .unwrap()
             .reply
             .await

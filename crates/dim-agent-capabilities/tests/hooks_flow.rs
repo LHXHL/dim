@@ -2828,13 +2828,10 @@ async fn withdraw_in(
     params: serde_json::Value,
     entry: CancellationToken,
 ) -> std::result::Result<serde_json::Value, RpcError> {
-    let methods = session
+    let accepted = session
         .session_service::<SessionMethods>()
         .unwrap()
-        .provider("session.input.withdraw")
-        .unwrap();
-    let accepted = methods
-        .accept("session.input.withdraw".into(), params, None, entry, |_| {})
+        .call("session.input.withdraw".into(), params, None, entry, |_| {})
         .unwrap();
     accepted.reply.await.unwrap()
 }

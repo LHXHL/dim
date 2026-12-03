@@ -1,6 +1,6 @@
 use super::*;
 use axum::extract::{Multipart, Path, Query};
-use dim_agent_capabilities::{host::SessionFilesHost, methods::SessionMethods};
+use dim_agent_capabilities::host::SessionFilesHost;
 use serde_json::json;
 use tokio::io::AsyncWriteExt;
 
@@ -109,16 +109,12 @@ async fn receive(
     {
         return Err(RpcError::invalid("Only one file is accepted"));
     }
-    let methods = usage
-        .session
-        .session_service::<SessionMethods>()
-        .map_err(RpcError::from)?;
-    let provider = methods
-        .provider("attachment.import")
-        .ok_or_else(RpcError::unknown_method)?;
+    let loader = site.hub.with_rpc(|rpc| rpc.loader.clone())?;
     let cancel = site.stopping.child_token();
     let _cancel_on_drop = cancel.clone().drop_guard();
-    let accepted = provider.accept(
+    let accepted = crate::methods::session_call(
+        &loader,
+        &usage.session,
         "attachment.import".into(),
         json!({"sessionId": session, "path": path, "image": image}),
         None,
@@ -214,10 +210,7 @@ async fn management(
     cancel: CancellationToken,
 ) -> Result<serde_json::Value, RpcError> {
     let table = site.hub.with_rpc(|rpc| rpc.management.clone())?;
-    let provider = table
-        .provider(method)
-        .ok_or_else(RpcError::unknown_method)?;
-    let accepted = provider.accept(method.into(), params, None, cancel, |_| {})?;
+    let accepted = table.call(method.into(), params, None, cancel, |_| {})?;
     let result = accepted.reply.await.map_err(|_| RpcError::interrupted())?;
     let _ = accepted.settled.await;
     result
@@ -391,14 +384,10 @@ pub(super) async fn attach_result(
             serde_json::from_value(source).map_err(|error| RpcError::invalid(error.to_string()))?;
         let index = site.hub.with_rpc(|rpc| rpc.index.clone())?;
         let usage = index.acquire(&session).await?;
-        let methods = usage
-            .session
-            .session_service::<SessionMethods>()
-            .map_err(RpcError::from)?;
-        let provider = methods
-            .provider("attachment.import")
-            .ok_or_else(RpcError::unknown_method)?;
-        let accepted = provider.accept(
+        let loader = site.hub.with_rpc(|rpc| rpc.loader.clone())?;
+        let accepted = crate::methods::session_call(
+            &loader,
+            &usage.session,
             "attachment.import".into(),
             json!({"sessionId":session,"path":source.path,"image":source.image}),
             None,

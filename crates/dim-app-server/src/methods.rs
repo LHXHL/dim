@@ -4,18 +4,18 @@
 //! depends on no provider, so a provider that is reloading, Pending or Failed
 //! affects only its own namespace. Accepted calls belong to their provider.
 use dim_agent_capabilities::methods::{
-    Accepted, CallSite, Check, ForeignMethods, MethodDecl, MethodProvider, MethodTable, Owner,
-    ReservedMethods, RpcError, SessionMethods, valid_name, within,
+    Accepted, CallSite, Check, MethodDecl, MethodTable, ReservedMethods, RpcError, SessionMethods,
+    valid_name, within,
 };
 use dim_agent_runtime::Session;
-use rutis::host::{CtxHost, ErrorKind, FiberState, Key, Snapshot};
-use rutis::{Ctx, Error, Plugin};
-use rutis_bridge::session::{HostDispatch, host_key};
+use rutis::Ctx;
+use rutis::host::{CtxHost, ErrorKind, Key};
+use rutis::host::{FiberState, Snapshot};
 use rutis_loader::Loader;
 use rutis_loader::report::EntryStatus;
 use serde::Deserialize;
 use serde_json::Value;
-use std::{ops::Deref, sync::Arc};
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Default, Deserialize)]
@@ -27,19 +27,18 @@ pub struct SelectionScope {
 
 /// The process's management methods: the namespaces process plugins
 /// register, which Rpc serves to protected local connections.
-pub struct ManagementMethods(pub Arc<MethodTable>);
-impl Deref for ManagementMethods {
-    type Target = MethodTable;
-    fn deref(&self) -> &MethodTable {
-        &self.0
-    }
+pub struct ManagementMethods {
+    table: Arc<MethodTable>,
+    /// The loader whose rows answer for a withdrawn namespace. A fixture that
+    /// mounts the table alone has none and answers `unknown_method`.
+    loader: Option<Loader>,
 }
 
 impl ManagementMethods {
     /// Management methods are about the host, never a Session. The `session`
     /// root belongs to built-ins and Session-scoped methods, so contributed
     /// methods cannot impersonate Session traffic.
-    pub(crate) fn check_namespace(namespace: &str) -> Result<(), Error> {
+    pub(crate) fn check_namespace(namespace: &str) -> Result<(), rutis::Error> {
         if !valid_name(namespace)
             || ["hello", "daemon", "agent", "approval", "session"]
                 .iter()
@@ -79,6 +78,59 @@ impl ManagementMethods {
             Ok(())
         })
     }
+
+    /// Registers `namespace` on behalf of the part that owns `ctx`, until
+    /// that part unloads.
+    pub fn register(
+        &self,
+        ctx: &Ctx,
+        namespace: &str,
+        declarations: Vec<MethodDecl>,
+        handler: dim_agent_capabilities::methods::Handler,
+    ) -> Result<(), rutis::Error> {
+        self.table.register(ctx, namespace, declarations, handler)
+    }
+
+    /// Dispatches one client call to the namespace that registered it. The
+    /// lookup, the admission and the answer for a namespace that was
+    /// withdrawn are this table's: a name no namespace holds is
+    /// `unknown_method`, a withdrawn one answers from the status of the row
+    /// that registered it.
+    pub fn call(
+        &self,
+        method: String,
+        params: Value,
+        site: Option<CallSite>,
+        entry_stopping: CancellationToken,
+        progress: impl Fn(Value) + Send + Sync + 'static,
+    ) -> Result<Accepted, RpcError> {
+        let loader = &self.loader;
+        self.table.call_with_withdrawn(
+            method,
+            params,
+            site,
+            entry_stopping,
+            progress,
+            |row| match (row, loader) {
+                (Some(row), Some(loader)) => match loader.get(row) {
+                    Some(row) => not_active(row.status),
+                    None => Err(RpcError::unknown_method()),
+                },
+                (None, _) => Err(RpcError::unknown_method()),
+                (Some(_), None) => Err(RpcError::reloading()),
+            },
+        )
+    }
+
+    /// Whether a registered or withdrawn management namespace holds `name`.
+    pub(crate) fn holds(&self, name: &str) -> bool {
+        self.table.holds(name)
+    }
+
+    /// The methods every registered management namespace declares.
+    pub(crate) fn listed(&self) -> Vec<MethodDecl> {
+        self.table.listed()
+    }
 }
 
 /// Process part: the management method table, at its native key and, for
@@ -87,31 +139,41 @@ pub struct ManagementMethodsPlugin {
     table: Key<ManagementMethods>,
 }
 impl ManagementMethodsPlugin {
-    pub fn new(names: &dim_agent_runtime::Names<'_>) -> Result<Self, Error> {
+    pub fn new(names: &dim_agent_runtime::Names<'_>) -> Result<Self, rutis::Error> {
         Ok(Self {
             table: names.key()?,
         })
     }
     /// This part keyed from `catalog`, to mount it directly.
-    pub fn typed(catalog: &dim_agent_runtime::names::ServiceCatalog) -> Result<Self, Error> {
+    pub fn typed(catalog: &dim_agent_runtime::names::ServiceCatalog) -> Result<Self, rutis::Error> {
         let build = Default::default();
         let plugin = Self::new(&dim_agent_runtime::Names::copy(catalog, &build))?;
         Ok(plugin)
     }
 }
-impl Plugin for ManagementMethodsPlugin {
+impl rutis::Plugin for ManagementMethodsPlugin {
     type Deps = ();
     fn name(&self) -> &str {
         "ManagementMethods"
     }
     async fn apply(&self, ctx: &Ctx, (): ()) -> rutis::Result {
-        let table = Arc::new(MethodTable::new(ManagementMethods::check()));
-        ctx.provide_at::<dyn HostDispatch>(
-            host_key(&dim_agent_runtime::names::name_of::<ManagementMethods>()),
-            Arc::new(ForeignMethods(table.clone())),
-        )?;
-        ctx.provide_at(self.table.clone(), Arc::new(ManagementMethods(table)))?;
-        Ok(())
+        {
+            let table = Arc::new(MethodTable::new(ManagementMethods::check()));
+            let methods = Arc::new(ManagementMethods {
+                table: table.clone(),
+                loader: ctx.get::<Loader>().map(|loader| (*loader).clone()),
+            });
+            ctx.provide_at(
+                rutis_bridge::session::host_key(&dim_agent_runtime::names::name_of::<
+                    ManagementMethods,
+                >()),
+                Arc::new(dim_agent_capabilities::methods::MethodRegistration(
+                    table.clone(),
+                )),
+            )?;
+            ctx.provide_at(self.table.clone(), methods)?;
+            Ok(())
+        }
     }
 }
 
@@ -171,62 +233,24 @@ fn not_active(status: EntryStatus) -> Result<(), RpcError> {
     }
 }
 
-/// The provider that serves management method `method`, read on each call.
-/// A namespace that was registered and is withdrawn now answers from the
-/// status of the row that registered it: `service_reloading` while it
-/// starts or reloads, `service_unavailable` once it cannot run. A name no
-/// namespace ever held, or a disabled or absent row, is `unknown_method`.
-pub(crate) fn management_provider(
-    table: &ManagementMethods,
+/// Admits a Session method call through the Session's own table. A namespace
+/// withdrawn in this Session answers from the row that registered it: its
+/// copy in this Session, if it is a row of the `session` group, or a part
+/// between generations, which is `service_reloading`.
+pub(crate) fn session_call(
     loader: &Loader,
-    method: &str,
-) -> Result<Arc<MethodProvider>, RpcError> {
-    match table.owner(method) {
-        Owner::Active(provider) => Ok(provider),
-        Owner::Left { row } => {
-            let row = row
-                .and_then(|row| loader.get(&row))
-                .ok_or_else(RpcError::unknown_method)?;
-            not_active(row.status)?;
-            match table.owner(method) {
-                Owner::Active(provider) => Ok(provider),
-                _ => Err(RpcError::unknown_method()),
-            }
-        }
-        Owner::None => Err(RpcError::unknown_method()),
-    }
-}
-
-/// Admits a management call through its provider (§3.2). `site` is the
-/// calling connection, when a client connection made the call.
-pub(crate) fn dispatch(
-    table: &ManagementMethods,
-    loader: &Loader,
+    session: &Session,
     method: String,
     params: Value,
     site: Option<CallSite>,
     entry_stopping: CancellationToken,
     progress: impl Fn(Value) + Send + Sync + 'static,
 ) -> Result<Accepted, RpcError> {
-    let provider = management_provider(table, loader, &method)?;
-    provider.accept(method, params, site, entry_stopping, progress)
-}
-
-/// The provider that serves Session method `method` in `session`. A
-/// namespace withdrawn in this Session answers from the row that registered
-/// it: its copy in this Session, if it is a row of the `session` group, or a
-/// part between generations, which is `service_reloading`. A name no
-/// namespace of this Session ever held is `unknown_method`.
-pub(crate) fn session_provider(
-    loader: &Loader,
-    session: &Session,
-    method: &str,
-) -> Result<Arc<MethodProvider>, RpcError> {
     let table = session.session_service::<SessionMethods>()?;
-    match table.owner(method) {
-        Owner::Active(provider) => Ok(provider),
-        Owner::Left { row } => {
-            let instance = session.instance()?;
+    let instance = session.instance()?;
+    table
+        .0
+        .call_with_withdrawn(method, params, site, entry_stopping, progress, |row| {
             let copy = row.and_then(|row| {
                 loader.entries().into_iter().find(|entry| {
                     entry.id == row
@@ -237,16 +261,11 @@ pub(crate) fn session_provider(
                             .is_some_and(|(_, id)| *id == instance)
                 })
             });
-            if let Some(copy) = copy {
-                not_active(copy.status)?;
+            match copy {
+                Some(copy) => not_active(copy.status),
+                None => Err(RpcError::reloading()),
             }
-            match table.owner(method) {
-                Owner::Active(provider) => Ok(provider),
-                _ => Err(RpcError::reloading()),
-            }
-        }
-        Owner::None => Err(RpcError::unknown_method()),
-    }
+        })
 }
 
 /// The methods `session.methods` lists: those of the namespaces registered

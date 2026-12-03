@@ -3552,9 +3552,34 @@ export interface CollaborationSession {
 }
 
 /**
- * Admission for process-owned work, including work accepted before a Session
- * exists. A hold starts before acceptance and ends after the last owned effect.
- * It also observes the host's initial publication.
+ * A shutdown request: `force` skips the graceful settlement and does not
+ * roll back accepted work.
+ */
+export type ShutdownRequest = {
+  force?: boolean
+}
+
+/** What a shutdown request settles with: whether cleanup succeeded. */
+export type ShutdownReply = {
+  success: boolean
+}
+
+/**
+ * Why a shutdown request was refused: `conflict` when one is already under
+ * way.
+ */
+export type ShutdownError = { code: "conflict"; message: string }
+
+/** The first listener fault of one process, settled with shutdown. */
+export type ProcessFault = {
+  code: string
+  message: string
+}
+
+/**
+ * The process's admission and lifecycle: the publication gate, shutdown
+ * intent and its completion, listener faults, and the holds accepted work
+ * keeps until it settles.
  */
 export interface ProcessActivity {
   /**
@@ -3565,13 +3590,33 @@ export interface ProcessActivity {
    */
   activated(): Promise<boolean>
   /**
-   * Admits work unless admission is paused. Release the returned id after
-   * settlement. A lost owner leaves admission busy until process shutdown;
-   * an unload or crash is not evidence that its accepted work settled.
+   * Resolves when closing begins; a call made after it begins resolves at
+   * once.
+   */
+  closing(): Promise<void>
+  /**
+   * Admits process-owned work unless closing has begun. Release the id
+   * after settlement. A lost owner leaves admission busy until process
+   * shutdown; an unload or crash is not evidence that its accepted work
+   * settled.
    */
   hold(): Promise<number | bigint | null>
   /** Releases a settled operation's hold. Already released holds return false. */
   release(id: number | bigint): Promise<boolean>
+  /** The accepted work this process still holds. */
+  holds(): Promise<number | bigint>
+  /**
+   * Requests shutdown and resolves once the host has settled it. A second
+   * request is `conflict`; the first reply reports whether cleanup
+   * succeeded.
+   * @throws {ShutdownErrorThrown}
+   */
+  shutdown(request: ShutdownRequest): Promise<ShutdownReply>
+  /**
+   * A listener exit is a process failure; the first one is kept and
+   * settles with shutdown.
+   */
+  fault(fault: ProcessFault): Promise<void>
 }
 
 /**
@@ -4288,6 +4333,9 @@ export type SettingsFaceErrorThrown = RustError<"SettingsFaceError", "unregister
 
 /** What a method returning `Err(ShellCommandError)` throws. */
 export type ShellCommandErrorThrown = RustError<"ShellCommandError", string, ShellCommandError>
+
+/** What a method returning `Err(ShutdownError)` throws. */
+export type ShutdownErrorThrown = RustError<"ShutdownError", "conflict", ShutdownError>
 
 /** What a method returning `Err(StoreFault)` throws. */
 export type StoreFaultThrown = RustError<"StoreFault", "invalid" | "closed" | "cancelled" | "storage", StoreFault>

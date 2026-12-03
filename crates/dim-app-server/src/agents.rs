@@ -1,6 +1,6 @@
 use crate::session_tree::{default_line, ended_head};
 use crate::{
-    ProcessActivity, ProcessHold, ServerConfig,
+    ProcessActivity, ServerConfig,
     protocol::{AgentInfo, CreateWorktree, SessionAttention, SessionOrigin},
     settings::Settings,
     storage::{LaunchKeyInput, LaunchKeyRecord, PreparedWorktree, SessionStore, SqliteStorage},
@@ -203,7 +203,7 @@ pub(crate) struct SessionUse {
     pub host: Arc<AgentHost>,
     pub session: Session,
     slot: Arc<SessionSlot>,
-    activity: Arc<ProcessHold>,
+    activity: Arc<crate::control::Admission>,
 }
 impl SessionUse {
     pub(crate) async fn admission(&self) -> tokio::sync::OwnedMutexGuard<()> {
@@ -397,6 +397,9 @@ pub(crate) struct AgentDirectory {
     /// The first generation that loads a store removes unfinished delegations;
     /// later generations may run while a creation is in flight.
     finished: AtomicBool,
+    /// The Session guards an idle shutdown froze; they end with this
+    /// directory, which owns them.
+    pub(crate) paused: Mutex<Vec<dim_agent_runtime::SessionPause>>,
     default_agent_id: OnceLock<String>,
     /// The protocol instance: it stays while the Agents and their Sessions
     /// do, so clients of an `Agents` reload keep their Sessions.
@@ -556,6 +559,7 @@ impl Plugin for AgentDirectoryPlugin {
             inner: Mutex::new(Inner::default()),
             settings: Mutex::new(Weak::new()),
             finished: AtomicBool::new(false),
+            paused: Mutex::new(Vec::new()),
             default_agent_id: OnceLock::new(),
             server_instance_id: uuid::Uuid::new_v4().to_string(),
         }))?;
@@ -1040,12 +1044,21 @@ impl AgentIndex {
             .count()
     }
 
-    pub(crate) fn pause_sessions(&self) -> Option<Vec<dim_agent_runtime::SessionPause>> {
-        self.hosts()
+    /// Pauses every loaded Session that is idle for an idle shutdown, keeping
+    /// their guards with this owner. A Session that is not quiescent is not
+    /// paused and no longer changes the committed decision.
+    pub(crate) fn quiesce(&self) {
+        let paused: Vec<_> = self
+            .hosts()
             .iter()
             .flat_map(|host| host.agent.sessions())
-            .map(|session| session.pause_if_idle())
-            .collect()
+            .filter_map(|session| session.pause_if_idle())
+            .collect();
+        self.directory
+            .paused
+            .lock()
+            .expect("paused sessions")
+            .extend(paused);
     }
 
     /// The public directory: the default Agent and the Agents
@@ -1250,10 +1263,18 @@ impl AgentIndex {
         id: &str,
         expected_cwd: Option<&std::path::Path>,
     ) -> dim_agent_runtime::Result<SessionUse> {
-        let activity = self
-            .activity
-            .take_hold()
+        let activity = crate::control::Admission::take(&self.activity)
             .ok_or_else(|| AgentError::Reloading("process admission".into()))?;
+        self.acquire_held(id, expected_cwd, Arc::new(activity))
+            .await
+    }
+
+    async fn acquire_held(
+        &self,
+        id: &str,
+        expected_cwd: Option<&std::path::Path>,
+        activity: Arc<crate::control::Admission>,
+    ) -> dim_agent_runtime::Result<SessionUse> {
         if let Some(reason) = self.unavailable_session(id) {
             return Err(AgentError::Storage(reason));
         }
@@ -1395,7 +1416,7 @@ impl AgentIndex {
             host,
             session,
             slot: slot.clone(),
-            activity: Arc::new(activity),
+            activity,
         })
     }
     /// One pass of idle unload ([§6.1](../../../docs/design/appserver/idle-unload.md#61-the-pass)).
@@ -1405,9 +1426,14 @@ impl AgentIndex {
     /// gate, which the pass never waits for. The pass then drops the slots
     /// that nothing holds any more.
     async fn unload_idle(&self, marks: &mut HashMap<String, (Arc<SessionSlot>, u64)>) {
-        let Some(_activity) = self.activity.take_hold() else {
+        let Some(hold) = self.activity.hold() else {
             return;
         };
+        self.unload_idle_pass(marks).await;
+        self.activity.release(hold);
+    }
+
+    async fn unload_idle_pass(&self, marks: &mut HashMap<String, (Arc<SessionSlot>, u64)>) {
         let mut next = HashMap::new();
         for host in self.hosts() {
             for session in host.agent.sessions() {
@@ -2140,10 +2166,31 @@ impl AgentIndex {
         worktree: Option<PreparedWorktree>,
         launch: Option<LaunchKeyInput>,
     ) -> dim_agent_runtime::Result<Session> {
-        let _activity = self
+        let hold = self
             .activity
-            .take_hold()
+            .hold()
             .ok_or_else(|| AgentError::Reloading("process admission".into()))?;
+        let result = self
+            .create_held(host, config, version, leader, origin, worktree, launch)
+            .await;
+        self.activity.release(hold);
+        result
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the owner signature mirrors the fields the Session is created with"
+    )]
+    async fn create_held(
+        &self,
+        host: &AgentHost,
+        config: SessionConfig,
+        version: u32,
+        leader: Option<&str>,
+        origin: SessionOrigin,
+        worktree: Option<PreparedWorktree>,
+        launch: Option<LaunchKeyInput>,
+    ) -> dim_agent_runtime::Result<Session> {
         let mut config = config;
         config.exclude_codemode_below(version);
         match self
@@ -2181,10 +2228,25 @@ impl AgentIndex {
         creation: impl Future<Output = dim_agent_runtime::Result<Session>>,
         ownership: Option<ProjectOwnership>,
     ) -> dim_agent_runtime::Result<Session> {
-        let _activity = self
+        let hold = self
             .activity
-            .take_hold()
+            .hold()
             .ok_or_else(|| AgentError::Reloading("process admission".into()))?;
+        let result = self
+            .admit_held(id, agent_id, version, creation, ownership)
+            .await;
+        self.activity.release(hold);
+        result
+    }
+
+    async fn admit_held(
+        &self,
+        id: &str,
+        agent_id: &str,
+        version: u32,
+        creation: impl Future<Output = dim_agent_runtime::Result<Session>>,
+        ownership: Option<ProjectOwnership>,
+    ) -> dim_agent_runtime::Result<Session> {
         let slot = self.slot(id);
         let gate = slot.gate.lock().await;
         let created = creation.await;
@@ -2292,10 +2354,16 @@ impl AgentIndex {
     /// Session in use is closed and removed as before;
     /// [`Self::delete_if_inactive`] is the delete that refuses it.
     pub(crate) async fn delete(&self, id: &str) -> dim_agent_runtime::Result<bool> {
-        let _activity = self
+        let hold = self
             .activity
-            .take_hold()
+            .hold()
             .ok_or_else(|| AgentError::Reloading("process admission".into()))?;
+        let result = self.delete_held(id).await;
+        self.activity.release(hold);
+        result
+    }
+
+    async fn delete_held(&self, id: &str) -> dim_agent_runtime::Result<bool> {
         dim_agent_runtime::check_session_id(id)?;
         let slot = self.slot(id);
         let gate = slot.gate.lock().await;
@@ -2786,11 +2854,22 @@ impl AgentIndex {
         profile: AgentProfile,
         owner: Option<String>,
     ) -> Result<Arc<AgentHost>, AgentOpError> {
-        let activity = Arc::new(
-            self.activity
-                .take_hold()
-                .ok_or_else(|| AgentError::Reloading("process admission".into()))?,
-        );
+        let hold = self
+            .activity
+            .hold()
+            .ok_or_else(|| AgentError::Reloading("process admission".into()))?;
+        let result = self.load_held(agent_id, default, profile, owner).await;
+        self.activity.release(hold);
+        result
+    }
+
+    async fn load_held(
+        &self,
+        agent_id: String,
+        default: bool,
+        profile: AgentProfile,
+        owner: Option<String>,
+    ) -> Result<Arc<AgentHost>, AgentOpError> {
         let (loader, root) = self
             .loader
             .get()
@@ -2803,12 +2882,10 @@ impl AgentIndex {
             profile,
             owner,
         };
-        let creating = activity.clone();
         let deadline = tokio::time::Instant::now() + self.startup_timeout;
         let timed_out = || AgentError::Build(format!("agent {agent_id} initialization timed out"));
         let creating_loader = loader.clone();
         let mut creation = tokio::spawn(async move {
-            let _activity = creating;
             #[cfg(test)]
             tests::creation_held(&spec.agent_id, &root).await;
             creating_loader
@@ -2831,10 +2908,14 @@ impl AgentIndex {
             }
             Err(_) => {
                 self.forget(&agent_id);
+                let activity = self.activity.clone();
+                let orphan = activity.hold();
                 tokio::spawn(async move {
-                    let _activity = activity;
                     if let Ok(Ok(instance)) = creation.await {
                         let _ = instance.view.shutdown().await;
+                    }
+                    if let Some(orphan) = orphan {
+                        activity.release(orphan);
                     }
                 });
                 return Err(timed_out().into());
