@@ -382,7 +382,7 @@ impl DynPlugin for TransportPlugin {
                 let hub = hub.clone();
                 let stop = stop.clone();
                 listeners.spawn(async move {
-                    let shutdown = hub.control.closing_token();
+                    let shutdown = crate::control::closing_token(&hub.control);
                     tokio::select! {
                         biased;
                         _ = stop.cancelled() => return Ok(()),
@@ -410,7 +410,7 @@ impl DynPlugin for TransportPlugin {
                         Some(Ok(Err(error))) => control.fault(ProcessFault::io(error)),
                         Some(Err(error)) => control.fault(ProcessFault::join(error)),
                         _ => {
-                            control.request_shutdown(false);
+                            crate::control::request_shutdown(&control, false);
                         }
                     }
                 }
@@ -427,7 +427,7 @@ impl DynPlugin for TransportPlugin {
     }
 }
 async fn health(AxumState(hub): AxumState<Arc<ConnectionHub>>) -> impl IntoResponse {
-    if hub.control.is_ready() {
+    if crate::control::is_ready(&hub.control) {
         (axum::http::StatusCode::OK, "ready")
     } else {
         (axum::http::StatusCode::SERVICE_UNAVAILABLE, "closing")
@@ -437,7 +437,7 @@ async fn upgrade(
     AxumState(hub): AxumState<Arc<ConnectionHub>>,
     ws: WebSocketUpgrade,
 ) -> axum::response::Response {
-    if !hub.control.is_ready() {
+    if !crate::control::is_ready(&hub.control) {
         return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     ws.max_message_size(MAX_FRAME_BYTES)
@@ -875,7 +875,7 @@ async fn run_connection(
                 let _ = tokio::time::timeout(timeout, written).await;
             }
             break;
-        } else if !hub.control.is_ready() {
+        } else if !crate::control::is_ready(&hub.control) {
             let _ = connection.sender.send(
                 Outbound::result(
                     request.id,

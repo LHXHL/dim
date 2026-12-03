@@ -314,10 +314,10 @@ pub struct RunningServer {
 impl RunningServer {
     /// Starts owned cleanup; dropping the returned future does not stop it.
     pub fn shutdown(&self) {
-        self.control.request_shutdown(false);
+        crate::control::request_shutdown(&self.control, false);
     }
     pub fn shutdown_signal(&self) -> CancellationToken {
-        self.control.closing_token()
+        crate::control::closing_token(&self.control)
     }
     /// Explicitly reloads one process plugin; plugins that inject its services
     /// reload with it, and this returns once every process plugin is Active.
@@ -506,7 +506,7 @@ impl RunningServer {
 }
 impl Drop for RunningServer {
     fn drop(&mut self) {
-        self.control.request_shutdown(false);
+        crate::control::request_shutdown(&self.control, false);
     }
 }
 
@@ -650,7 +650,7 @@ struct Startup {
 impl Drop for Startup {
     fn drop(&mut self) {
         if self.armed {
-            self.control.request_shutdown(false);
+            crate::control::request_shutdown(&self.control, false);
             let shutdown = self.root.shutdown();
             self.root.handle().spawn(async move {
                 if let Err(error) = shutdown.await {
@@ -1418,7 +1418,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         }
         Err(error) => {
             startup.armed = false;
-            handle.request_shutdown(false);
+            crate::control::request_shutdown(&handle, false);
             return Err(match root.shutdown().await {
                 Ok(()) => error,
                 Err(cleanup) => error.with_cleanup(cleanup.into()),
@@ -1435,7 +1435,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         Ok(row) => row,
         Err(error) => {
             startup.armed = false;
-            handle.request_shutdown(false);
+            crate::control::request_shutdown(&handle, false);
             return Err(match root.shutdown().await {
                 Ok(()) => error,
                 Err(cleanup) => error.with_cleanup(cleanup.into()),
@@ -1600,7 +1600,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             }
         }
         startup.armed = false;
-        handle.request_shutdown(false);
+        crate::control::request_shutdown(&handle, false);
         let cleanup = root.shutdown().await;
         return Err(match cleanup {
             Ok(()) => error,
@@ -1621,7 +1621,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     if let Some(assembly_progress) = &assembly_progress {
         assembly_progress.finish();
     }
-    handle.open();
+    crate::control::open(&handle);
     let task = tokio::spawn(coordinate(root.clone(), handle.clone()));
     startup.armed = false;
     Ok(RunningServer {
@@ -1722,7 +1722,6 @@ pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
         ("prepareContextHost", "hot-path"),
         ("prepareModelHost", "hot-path"),
         ("providerConnectionResolver", "host-resource"),
-        ("providerService", "secret"),
         ("sessionStore", "owner-api"),
         ("timelineFactory", "control"),
         ("toolBinding", "hot-path"),
@@ -1758,18 +1757,18 @@ fn create_private_directory(path: &Path) -> std::io::Result<()> {
 /// Graceful shutdown: stop admission, settle Agent work, drain commands,
 /// close connections, then release the process tree.
 async fn coordinate(root: Ctx, control: Arc<ProcessActivity>) -> Result<ShutdownReason> {
-    control.shutdown_requested().await;
+    crate::control::shutdown_requested(&control).await;
     let hub = root.get::<ConnectionHub>();
     let rpc = hub.as_ref().and_then(|hub| hub.take_rpc());
     if let Some(hub) = &hub {
         hub.shutdown_requests.close();
         hub.shutdown_requests.wait().await;
     }
-    if control.forced() {
+    if crate::control::forced(&control) {
         if let Some(hub) = hub {
             hub.close().await;
         }
-        control.settle_shutdown(false);
+        crate::control::settle_shutdown(&control, false);
         return Ok(ShutdownReason::Forced);
     }
     let mut errors = vec![];
@@ -1793,7 +1792,7 @@ async fn coordinate(root: Ctx, control: Arc<ProcessActivity>) -> Result<Shutdown
         errors.push(error.into());
     }
     let cleanup = AgentError::aggregate(errors);
-    let result = if let Some(fault) = control.take_fault() {
+    let result = if let Some(fault) = crate::control::take_fault(&control) {
         let fault = match fault.code.as_str() {
             "io" => ServerError::Io(std::io::Error::other(fault.message)),
             _ => ServerError::Runtime(AgentError::Build(fault.message)),
@@ -1810,6 +1809,6 @@ async fn coordinate(root: Ctx, control: Arc<ProcessActivity>) -> Result<Shutdown
             .map(|()| ShutdownReason::Graceful)
             .map_err(ServerError::from)
     };
-    control.settle_shutdown(result.is_ok());
+    crate::control::settle_shutdown(&control, result.is_ok());
     result
 }

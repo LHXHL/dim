@@ -1187,7 +1187,7 @@ impl Connection {
                     }
                     *reply = Some(id);
                     self.closed.cancel();
-                    rpc.control.request_shutdown(false);
+                    crate::control::request_shutdown(&rpc.control, false);
                     return None;
                 }
                 self.closed.cancel();
@@ -1197,7 +1197,7 @@ impl Connection {
                 if let Ok(Some(ack)) = ack {
                     let _ = tokio::time::timeout(rpc.config.write_timeout, ack).await;
                 }
-                rpc.control.request_shutdown(true);
+                crate::control::request_shutdown(&rpc.control, true);
                 return None;
             }
             Call::Create(params) => self.create(rpc, *params).await,

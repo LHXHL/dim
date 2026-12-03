@@ -11,7 +11,6 @@ use dim_agent_runtime::Session;
 use rutis::Ctx;
 use rutis::host::{CtxHost, ErrorKind, Key};
 use rutis::host::{FiberState, Snapshot};
-use rutis_bridge::session::{Error as BridgeError, HostDispatch, Reply, Value as BridgeValue};
 use rutis_loader::Loader;
 use rutis_loader::report::EntryStatus;
 use serde::Deserialize;
@@ -129,18 +128,6 @@ impl ManagementMethods {
     }
 }
 
-impl HostDispatch for ManagementMethods {
-    fn methods(&self) -> Option<Value> {
-        Some(serde_json::json!({ "register": "async" }))
-    }
-    fn invoke(&self, method: &str, args: BridgeValue) -> Reply {
-        if method != "register" {
-            return Err(BridgeError::value(format!("no method {method}")));
-        }
-        dim_agent_capabilities::methods::register_foreign(&self.table, args)
-    }
-}
-
 /// Process part: the management method table, at its native key and, for
 /// other languages, at its dispatcher key.
 pub struct ManagementMethodsPlugin {
@@ -161,25 +148,34 @@ impl ManagementMethodsPlugin {
         Ok(plugin)
     }
 }
-impl rutis::Plugin for ManagementMethodsPlugin {
-    type Deps = ();
+impl rutis::host::DynPlugin for ManagementMethodsPlugin {
     fn name(&self) -> &str {
         "ManagementMethods"
     }
-    async fn apply(&self, ctx: &Ctx, (): ()) -> rutis::Result {
-        let table = Arc::new(MethodTable::new(ManagementMethods::check()));
-        let methods = Arc::new(ManagementMethods {
-            table: table.clone(),
-            loader: (*ctx.require_at(&self.loader)?).clone(),
-        });
-        ctx.provide_at(
-            rutis_bridge::session::host_key(
-                &dim_agent_runtime::names::name_of::<ManagementMethods>(),
-            ),
-            methods.clone(),
-        )?;
-        ctx.provide_at(self.table.clone(), methods)?;
-        Ok(())
+    fn injects(&self) -> Vec<rutis::host::TypeKey> {
+        vec![self.loader.erase()]
+    }
+    fn apply<'a>(
+        &'a self,
+        ctx: &'a Ctx,
+    ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
+        Box::pin(async move {
+            let table = Arc::new(MethodTable::new(ManagementMethods::check()));
+            let methods = Arc::new(ManagementMethods {
+                table: table.clone(),
+                loader: (*ctx.require_at(&self.loader)?).clone(),
+            });
+            ctx.provide_at(
+                rutis_bridge::session::host_key(&dim_agent_runtime::names::name_of::<
+                    ManagementMethods,
+                >()),
+                Arc::new(dim_agent_capabilities::methods::MethodRegistration(
+                    table.clone(),
+                )),
+            )?;
+            ctx.provide_at(self.table.clone(), methods)?;
+            Ok(rutis::host::Effect::Done)
+        })
     }
 }
 

@@ -1251,7 +1251,13 @@ impl std::ops::Deref for SessionMethods {
     }
 }
 
-impl HostDispatch for SessionMethods {
+/// The `register` operation both method tables expose to other languages:
+/// the registration belongs to the calling row, and its `call` function
+/// crosses by reference. The generated face cannot carry that reference with
+/// the cancellation and progress callbacks the call channel passes it, so the
+/// table's owner binds the operation by hand ([session boundary A.1](../../../docs/design/contracts/session-boundary.md#a1-method-contributions)).
+pub struct MethodRegistration(pub Arc<MethodTable>);
+impl HostDispatch for MethodRegistration {
     fn methods(&self) -> Option<serde_json::Value> {
         Some(json!({ "register": "async" }))
     }
@@ -1320,13 +1326,13 @@ impl DynPlugin for SessionMethodsPlugin {
                 None => Arc::new(|_, _| Ok(())),
             };
             let table = Arc::new(MethodTable::new(check));
-            let methods = Arc::new(SessionMethods(table));
+            let methods = Arc::new(SessionMethods(table.clone()));
             ctx.provide_at::<dyn HostDispatch>(
                 host_key_in(
                     &dim_agent_runtime::names::name_of::<SessionMethods>(),
                     self.session,
                 ),
-                methods.clone(),
+                Arc::new(MethodRegistration(table)),
             )?;
             ctx.provide_at(self.table.clone(), methods)?;
             Ok(Effect::Done)

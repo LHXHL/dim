@@ -50,54 +50,54 @@ impl ProcessActivity {
             settled,
         }
     }
+}
 
-    /// Opens the publication gate once every required process row is Active.
-    pub(crate) fn open(&self) {
-        self.ready.send_replace(true);
-    }
+/// Opens the publication gate once every required process row is Active.
+pub(crate) fn open(activity: &ProcessActivity) {
+    activity.ready.send_replace(true);
+}
 
-    /// Whether the host opened and has not begun closing.
-    pub(crate) fn is_ready(&self) -> bool {
-        *self.ready.borrow() && !self.shutdown.is_cancelled()
-    }
+/// Whether the host opened and has not begun closing.
+pub(crate) fn is_ready(activity: &ProcessActivity) -> bool {
+    *activity.ready.borrow() && !activity.shutdown.is_cancelled()
+}
 
-    /// Begins shutdown; only the first request is accepted. The caller that
-    /// does not win reads [`Self::shutdown_requested`] or the face's
-    /// `shutdown`, which answers `conflict`.
-    pub(crate) fn request_shutdown(&self, force: bool) -> bool {
-        if self.requested.swap(true, Ordering::AcqRel) {
-            return false;
-        }
-        if force {
-            self.force.store(true, Ordering::Release);
-        }
-        self.shutdown.cancel();
-        true
+/// Begins shutdown; only the first request is accepted. The caller that does
+/// not win reads [`shutdown_requested`] or the face's `shutdown`, which
+/// answers `conflict`.
+pub(crate) fn request_shutdown(activity: &ProcessActivity, force: bool) -> bool {
+    if activity.requested.swap(true, Ordering::AcqRel) {
+        return false;
     }
+    if force {
+        activity.force.store(true, Ordering::Release);
+    }
+    activity.shutdown.cancel();
+    true
+}
 
-    /// Resolves when shutdown has been requested.
-    pub(crate) async fn shutdown_requested(&self) {
-        self.shutdown.cancelled().await;
-    }
+/// Resolves when shutdown has been requested.
+pub(crate) async fn shutdown_requested(activity: &ProcessActivity) {
+    activity.shutdown.cancelled().await;
+}
 
-    /// The host's closing signal, for callers that end their own tasks.
-    pub(crate) fn closing_token(&self) -> CancellationToken {
-        self.shutdown.clone()
-    }
+/// The host's closing signal, for callers that end their own tasks.
+pub(crate) fn closing_token(activity: &ProcessActivity) -> CancellationToken {
+    activity.shutdown.clone()
+}
 
-    pub(crate) fn forced(&self) -> bool {
-        self.force.load(Ordering::Acquire)
-    }
+pub(crate) fn forced(activity: &ProcessActivity) -> bool {
+    activity.force.load(Ordering::Acquire)
+}
 
-    /// Settles every caller waiting on `shutdown` and ends the closing state.
-    pub(crate) fn settle_shutdown(&self, success: bool) {
-        let _ = self.settled.send(Some(success));
-    }
+/// Settles every caller waiting on `shutdown` and ends the closing state.
+pub(crate) fn settle_shutdown(activity: &ProcessActivity, success: bool) {
+    let _ = activity.settled.send(Some(success));
+}
 
-    /// The listener fault that stopped the process, once.
-    pub(crate) fn take_fault(&self) -> Option<ProcessFault> {
-        self.fault.lock().expect("process fault").take()
-    }
+/// The listener fault that stopped the process, once.
+pub(crate) fn take_fault(activity: &ProcessActivity) -> Option<ProcessFault> {
+    activity.fault.lock().expect("process fault").take()
 }
 
 #[rutis::service]
@@ -153,7 +153,7 @@ impl ProcessActivity {
         &self,
         request: ShutdownRequest,
     ) -> std::result::Result<ShutdownReply, ShutdownError> {
-        if !self.request_shutdown(request.force) {
+        if !request_shutdown(self, request.force) {
             return Err(ShutdownError::Conflict {
                 message: "Shutdown already requested".into(),
             });

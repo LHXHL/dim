@@ -617,7 +617,7 @@ async fn upgrade(
         return error(StatusCode::UNAUTHORIZED, "unauthorized", "Sign in again");
     }
     let hub = site.hub.clone();
-    if !hub.control.is_ready() {
+    if !crate::control::is_ready(&hub.control) {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     let closing = site.stopping.clone();
