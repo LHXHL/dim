@@ -1,6 +1,6 @@
 import { Button, Popover } from "@heroui/react"
 import { useVirtualizer } from "@tanstack/react-virtual"
-import { ArrowDown, Brain, Check, ChevronDown, ChevronRight, ChevronUp, Copy, Eye, GitBranch, GitFork, Globe, Hammer, List, Quote, RefreshCw, Search, SquarePen, Terminal, Wrench, X } from "lucide-react"
+import { ArrowDown, Bot, Brain, Check, ChevronDown, ChevronRight, ChevronUp, Copy, Eye, GitBranch, GitFork, Globe, Hammer, List, Quote, RefreshCw, Search, SquarePen, Terminal, Wrench, X } from "lucide-react"
 import { lazy, Suspense, type ReactNode, type Ref, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { copyText } from "../clipboard"
 import { resolveToolDisplay } from "../features/chat/tool-display"
@@ -11,6 +11,7 @@ import type { ImageBlock, ModelRetryProgress, QueuedInput } from "../rpc/protoco
 import { citationCommentPrefix, citationExcerpt, type CitationOrigin, type CitationTarget } from "./citation"
 import { captureCitation, CitationSelection, citationRange } from "./citation-selection"
 import { Markdown, MarkdownPreview } from "./chat-markdown"
+import type { TaskReference } from "./delegations"
 import { ImagePreview } from "./image-preview"
 import { appLocale, translate } from "./i18n"
 import { useStoreValue } from "./stores"
@@ -24,6 +25,7 @@ export type UserMessage = Extract<TimelineRow, { kind: "user" }>
 type WorkStep = ToolRow | ReasoningRow
 type TimelineItem = TranscriptItem | { kind: "execution"; key: string; steps: WorkStep[] }
 type MessageActions = {
+  taskReference?: TaskReference
   quote?: (text: string, origin?: CitationOrigin) => void
   branch?: (row: UserMessage) => void
   fork?: (row: UserMessage) => void
@@ -564,9 +566,10 @@ function describeTool(step: ToolRow) {
   const read = labelKey === "tool.read"
   const category = read ? "read" : renderer === "web" ? labelKey === "tool.webSearch" ? "search" : "generic" : renderer
   const command = renderer === "command" && typeof step.input.command === "string" ? step.input.command : undefined
-  const title = command && typeof step.input.title === "string" ? step.input.title.trim() : ""
+  const delegation = step.name === "agent" && step.input.action === "request"
+  const title = (command || delegation) && typeof step.input.title === "string" ? step.input.title.trim() : ""
   const { path, pattern } = step.input
-  const field = renderer === "command" ? title || command
+  const field = delegation ? title : renderer === "command" ? title || command
     : renderer === "search" ? labelKey === "tool.listFiles" ? path : [pattern, path].filter((part) => typeof part === "string" && part !== "").join(" · ")
       : renderer === "file" ? step.input.path
         : renderer === "web" ? step.input.query || step.input.url : undefined
@@ -579,7 +582,7 @@ function describeTool(step: ToolRow) {
       : offset !== undefined ? `L${offset}+` : null
     : null
   const verb = labelKey === "tool.run" && !step.pending ? "Ran" : activityVerbs[labelKey] ?? step.name
-  return { category, icon: read ? Eye : toolIcons[renderer], verb, target, range, command, title }
+  return { category, icon: delegation ? Bot : read ? Eye : toolIcons[renderer], verb, target, range, command, title }
 }
 
 function CommandText({ label, copyLabel, text, preview, children }: {
@@ -648,7 +651,9 @@ function Execution({ item, sessionId, expanded, toggle }: {
   }
   const firstToolIcon = descriptions[0]?.icon
   const GroupIcon = !firstToolIcon ? Brain : thoughts === 0 && descriptions.every(({ icon }) => icon === firstToolIcon) ? firstToolIcon : Hammer
-  return <details className="rw-execution" open={open} onToggle={(event) => toggle(item.key, event.currentTarget.open)}>
+  return <details className="rw-execution" open={open} onToggle={(event) => {
+    if (event.target === event.currentTarget) toggle(item.key, event.currentTarget.open)
+  }}>
     <summary>
       <GroupIcon size={16} aria-hidden="true" />
       <span className="rw-activity-label">{[thoughts > 0 && "Reasoning", summary].filter(Boolean).join(" · ")}</span>
@@ -819,7 +824,7 @@ function TranscriptRow({ row, sessionId, actions, expanded, toggle, sources, rev
         <MessageControls text={row.text} actions={actions} user={row} origin={{ id: row.inputId }} />
       </article>
     case "assistant": return <article className="rw-assistant" aria-label="Assistant" data-quote-origin={row.streaming ? undefined : row.sourceId}>
-      <Markdown text={row.text} streaming={row.streaming} />
+      <Markdown text={row.text} streaming={row.streaming} taskReference={row.streaming ? undefined : actions?.taskReference} />
       {row.turnEnd !== undefined && <MessageControls text={row.text} at={row.at} turnEnd={row.turnEnd} actions={actions}
         origin={row.sourceId ? { id: row.sourceId } : undefined} />}
     </article>

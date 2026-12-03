@@ -1,26 +1,29 @@
 import { Button, Modal, Popover } from "@heroui/react"
-import { ArrowLeft, ChevronRight, GitFork } from "lucide-react"
-import { useEffect, useState } from "react"
+import { ArrowLeft, Bot, CalendarClock, ChevronDown, ChevronRight, History, Terminal } from "lucide-react"
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react"
 import { ROOT_BRANCH_ID, type Delegation } from "../rpc/protocol"
 import { readBranches, readFinishedBackgroundTasks, readFinishedDelegations, readPendingBackgroundTasks, readPendingDelegations, type BackgroundTask } from "../rpc/read"
 import { readScheduledJobs, type ScheduledJob } from "../rpc/scheduler"
+import type { SessionView } from "../stores/chat"
+import { useToastStore } from "../stores/toast"
 import { appLocale } from "./i18n"
-import { connection, useStoreValue } from "./stores"
+import { connection, sessions, useStoreValue } from "./stores"
 
 const readLocale = () => appLocale.value
+const readSummaries = () => sessions.summaries
 const labels = {
   en: {
-    menu: "Delegations", active: "Active", recent: "Recently settled", empty: "No delegations yet.",
+    history: "Delegation history", empty: "No recent delegations.",
     loading: "Loading delegations…", retry: "Retry", back: "Back", close: "Close",
     task: "Delegated task", member: "Open member conversation", subagents: "Subagents", background: "Background tasks",
-    reminders: "Scheduled reminders", enabled: "Enabled", paused: "Paused", invalid: "Invalid schedule",
+    reminders: "Scheduled reminders", enabled: "Enabled", invalid: "Invalid schedule",
     starting: "Starting", running: "Running", completed: "Completed", failed: "Failed", cancelled: "Cancelled",
   },
   zh: {
-    menu: "委派", active: "进行中", recent: "近期结束", empty: "暂无委派任务。",
+    history: "委派历史", empty: "暂无近期结束的委派。",
     loading: "正在加载委派任务…", retry: "重试", back: "返回", close: "关闭",
     task: "委派任务", member: "打开成员会话", subagents: "子代理", background: "后台任务",
-    reminders: "定时提醒", enabled: "已启用", paused: "已暂停", invalid: "计划无效",
+    reminders: "定时提醒", enabled: "已启用", invalid: "计划无效",
     starting: "正在启动", running: "进行中", completed: "已完成", failed: "失败", cancelled: "已取消",
   },
 }
@@ -65,140 +68,196 @@ export function readDelegationInventory(sessionId: string, cancelled: () => bool
     cancelled, "session.collaboration", readPendingDelegations, readFinishedDelegations)
 }
 
-type MenuProps = {
+type Area = "history" | "subagents" | "background" | "reminders"
+const icons = { history: History, subagents: Bot, background: Terminal, reminders: CalendarClock }
+const isLive = ({ state }: Task) => state === "running" || state === "starting"
+const taskArea = (task: Task): Area => !isLive(task) ? "history" : "prompt" in task ? "subagents" : "background"
+
+export type TaskReference = (id: string) => { title: string; open: () => void } | undefined
+
+type DelegationProps = {
   sessionId: string
-  revision: number
-  subagents: boolean
-  background: boolean
-  reminders: boolean
+  session?: SessionView
+  active: boolean
+  connected: boolean
   openMember: (id: string, title: string) => void
   openSettings: (path: string) => void
 }
 
-export function DelegationsMenu({ openMember, openSettings, ...props }: MenuProps) {
-  const locale = useStoreValue(readLocale)
-  const text = locale === "zh-CN" ? labels.zh : labels.en
-  const [open, setOpen] = useState(false)
-  const body = open && <DelegationList {...props} text={text} locale={locale}
-    openMember={(id, title) => { setOpen(false); openMember(id, title) }}
-    openSettings={(path) => { setOpen(false); openSettings(path) }} />
-  const narrow = matchMedia("(max-width: 719px)").matches
-  const trigger = <Button size="sm" variant="tertiary"><GitFork size={15} aria-hidden="true" /> {text.menu}</Button>
-  if (narrow) return <Modal isOpen={open} onOpenChange={setOpen}>
+function DelegationPanel({ label, closeLabel, open, change, trigger, placement, children }: {
+  label: string; closeLabel: string; open: boolean; change: (open: boolean) => void
+  trigger: ReactNode; placement: "top start" | "bottom end"; children: ReactNode
+}) {
+  if (matchMedia("(max-width: 719px)").matches) return <Modal isOpen={open} onOpenChange={change}>
     {trigger}
     <Modal.Backdrop>
       <Modal.Container placement="bottom">
-        <Modal.Dialog className="rw-delegation-dialog" aria-label={text.menu}>
-          <Modal.CloseTrigger aria-label={text.close} />
-          {body}
+        <Modal.Dialog className="rw-delegation-dialog" aria-label={label}>
+          <Modal.CloseTrigger aria-label={closeLabel} />
+          {children}
         </Modal.Dialog>
       </Modal.Container>
     </Modal.Backdrop>
   </Modal>
 
-  return <Popover isOpen={open} onOpenChange={setOpen}>
+  return <Popover isOpen={open} onOpenChange={change}>
     {trigger}
-    <Popover.Content placement="bottom end" className="rw-delegation-dialog">
-      <Popover.Dialog aria-label={text.menu}>
-        {body}
-      </Popover.Dialog>
+    <Popover.Content placement={placement} className="rw-delegation-dialog">
+      <Popover.Dialog aria-label={label}>{children}</Popover.Dialog>
     </Popover.Content>
   </Popover>
 }
 
-function DelegationList({ sessionId, revision, subagents, background, reminders, text, locale, openMember, openSettings }:
-  MenuProps & { text: typeof labels.en; locale: string }) {
-  const [agents, setAgents] = useState<Inventory<Delegation>>()
-  const [commands, setCommands] = useState<Inventory<BackgroundTask>>()
-  const [jobs, setJobs] = useState<{ reminders: ScheduledJob[]; errors: string[] }>()
+export function useDelegations({ sessionId, session, active, connected, openMember, openSettings }: DelegationProps) {
+  const locale = useStoreValue(readLocale)
+  const text = locale === "zh-CN" ? labels.zh : labels.en
+  const subagents = session?.methods.includes("session.collaboration.pending") && session.methods.includes("session.collaboration.finished")
+  const background = session?.methods.includes("session.exec.pending") && session.methods.includes("session.exec.finished")
+  const reminders = useStoreValue(() => connection.supports("schedule.list"))
+  const [agents, setAgents] = useState<Task[]>()
+  const [commands, setCommands] = useState<Task[]>()
+  const [jobs, setJobs] = useState<ScheduledJob[]>([])
   const [retry, setRetry] = useState(0)
-  const [selected, setSelected] = useState<Task>()
+  const [panel, setPanel] = useState<{ area: Area; task?: Task }>()
+  const scheduleResults = [session, ...Object.values(session?.branches ?? {})].map((branch) => {
+    const rows = branch?.rows ?? []
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const row = rows[i]
+      if (row?.kind === "tool" && row.name === "schedule" && row.result !== undefined) return row.key
+    }
+    return ""
+  }).join("|")
+
+  useEffect(() => { if (!active) setPanel(undefined) }, [active])
   useEffect(() => {
-    if (!subagents && !background) return
+    if (!active || !connected || (!subagents && !background)) return
     let cancelled = false
     const timer = window.setTimeout(() => {
       const directory = connection.client.call("session.branches", { sessionId }, readBranches)
       const isCancelled = () => cancelled
-      const load = <T,>(inventory: Promise<Inventory<T>>, set: (value: Inventory<T>) => void) => {
-        void inventory.then((value) => {
-          if (!cancelled) set(value)
+      const load = (inventory: Promise<Inventory<Delegation | BackgroundTask>>, set: (value: Task[]) => void) => {
+        void inventory.then(({ tasks, errors }) => {
+          if (cancelled) return
+          set(tasks)
+          if (errors.length) report(errors.join("\n"))
         }, (cause: unknown) => {
-          if (!cancelled) set({ tasks: [], errors: [cause instanceof Error ? cause.message : String(cause)] })
+          if (!cancelled) {
+            set([])
+            report(cause)
+          }
         })
       }
       if (subagents) load(readBranchInventory(sessionId, directory, isCancelled, "session.collaboration", readPendingDelegations, readFinishedDelegations), setAgents)
       if (background) load(readBranchInventory(sessionId, directory, isCancelled, "session.exec", readPendingBackgroundTasks, readFinishedBackgroundTasks), setCommands)
     }, 100)
     return () => { cancelled = true; window.clearTimeout(timer) }
-  }, [sessionId, revision, retry, subagents, background])
+  }, [sessionId, active, connected, session?.delegationRevision, retry, subagents, background])
   useEffect(() => {
-    if (!reminders) return
-    let cancelled = false
-    void connection.client.call("schedule.list", {}, readScheduledJobs).then((value) => {
-      if (!cancelled) setJobs({ reminders: value.filter(({ target }) => target.kind === "session" && target.session_id === sessionId), errors: [] })
-    }, (cause: unknown) => {
-      if (!cancelled) setJobs({ reminders: [], errors: [cause instanceof Error ? cause.message : String(cause)] })
-    })
-    return () => { cancelled = true }
-  }, [sessionId, reminders, retry])
+    if (!active || !connected || !reminders || session?.status !== "ready") return
+    let version = 0
+    const refresh = () => {
+      const read = ++version
+      void connection.client.call("schedule.list", {}, readScheduledJobs).then((jobs) => {
+        if (read === version) setJobs(jobs.filter(({ enabled, target }) => enabled && target.kind === "session" && target.session_id === sessionId))
+      }, (cause: unknown) => { if (read === version) report(cause) })
+    }
+    refresh()
+    window.addEventListener("focus", refresh)
+    return () => { version++; window.removeEventListener("focus", refresh) }
+  }, [sessionId, active, connected, reminders, session?.status, scheduleResults, retry])
 
-  const current = selected && (("prompt" in selected ? agents : commands)?.tasks.find(({ id, branchId }) => id === selected.id && branchId === selected.branchId) ?? selected)
-  const agent = current && "prompt" in current ? current : undefined
-  const memberId = agent?.memberId
-  if (current) return <section className="rw-delegation-list">
-    <Button autoFocus size="sm" variant="tertiary" onPress={() => setSelected(undefined)}><ArrowLeft size={14} aria-hidden="true" /> {text.back}</Button>
-    <h2>{current.title || text.task}</h2>
-    <p className="rw-muted">{[current.line, agent?.agentId, text[current.state]].filter(Boolean).join(" · ")}</p>
-    {agent?.prompt && <p className="rw-delegation-text">{agent.prompt}</p>}
-    {agent?.reason && <p className="rw-error">{agent.reason}</p>}
-    {"description" in current && current.description !== current.title && <p className="rw-delegation-text">{current.description}</p>}
-    {current.result && <p className="rw-delegation-text">{current.result}</p>}
-    {memberId && <Button size="sm" variant="secondary" onPress={() => openMember(memberId, current.title || text.task)}>
-      {text.member}
-    </Button>}
-  </section>
-
-  function inventoryStatus(inventory: { errors: string[] } | undefined, count: number) {
-    if (inventory === undefined) return <p role="status">{text.loading}</p>
-    if (inventory.errors.length) return <>
-      {inventory.errors.map((error, index) => <p key={index} className="rw-error" role="alert">{error}</p>)}
-      <Button size="sm" variant="tertiary" onPress={() => setRetry((value) => value + 1)}>{text.retry}</Button>
-    </>
-    if (count === 0) return <p className="rw-muted">{text.empty}</p>
+  function report(cause: unknown) {
+    useToastStore().push({ tone: "danger", title: cause instanceof Error ? cause.message : String(cause), persistent: true,
+      action: { label: text.retry, run: () => setRetry((value) => value + 1) } })
   }
 
-  function taskGroup(heading: string, inventory: Inventory<Delegation | BackgroundTask> | undefined) {
-    const tasks = inventory?.tasks ?? []
-    const active = tasks.filter(({ state }) => state === "running" || state === "starting").sort((a, b) => a.at - b.at)
-    const recent = tasks.filter(({ state }) => state !== "running" && state !== "starting").sort((a, b) => b.at - a.at)
-    return <section className="rw-delegation-group">
-      <h3>{heading}</h3>
-      {inventoryStatus(inventory, tasks.length)}
-      {[{ title: text.active, group: active }, { title: text.recent, group: recent }].map(({ title, group }) => group.length > 0 && <section key={title}>
-        <h4>{title}</h4>
-        <ul>{group.map((task) => <li key={`${task.branchId}:${task.id}`}>
-          <button className="rw-delegation-row" type="button" onClick={() => setSelected(task)}>
-            <span>{task.title || text.task}{task.line && <small>{task.line}</small>}</span>
-            <small>{text[task.state]}</small><ChevronRight size={14} aria-hidden="true" />
-          </button>
-        </li>)}</ul>
-      </section>)}
-    </section>
-  }
+  const tasks = useMemo(() => [...(subagents ? agents ?? [] : []), ...(background ? commands ?? [] : [])], [subagents, agents, background, commands])
+  const summaries = useStoreValue(readSummaries)
+  const members = useMemo(() => new Map(summaries.filter(({ origin, parentSessionId }) => origin === "internal" && parentSessionId === sessionId)
+    .map((member) => [member.sessionId, member])), [summaries, sessionId])
+  const references = useMemo(() => {
+    const ids = new Map<string, Task | null>()
+    for (const task of tasks) ids.set(task.id, ids.has(task.id) ? null : task)
+    return ids
+  }, [tasks])
+  const reference: TaskReference = useCallback((id) => {
+    const task = references.get(id)
+    if (task === null) return
+    const member = members.get(id)
+    if (task && !member) return { title: task.title || text.task, open: () => setPanel({ area: taskArea(task), task }) }
+    if (member && !task) {
+      const title = member.title || member.preview || tasks.find((task) => "memberId" in task && task.memberId === id)?.title || text.task
+      return { title, open: () => openMember(id, title) }
+    }
+  }, [references, members, tasks, openMember, text.task])
 
-  return <section className="rw-delegation-list">
-    <h2>{text.menu}</h2>
-    {subagents && taskGroup(text.subagents, agents)}
-    {background && taskGroup(text.background, commands)}
-    {reminders && <section className="rw-delegation-group">
-      <h3>{text.reminders}</h3>
-      {inventoryStatus(jobs, jobs?.reminders.length ?? 0)}
-      <ul>{jobs?.reminders.map((job) => <li key={job.id}>
-        <button className="rw-delegation-row" type="button" onClick={() => openSettings(`/settings/scheduled/${encodeURIComponent(job.id)}`)}>
-          <span>{job.name}{job.next_window && <small><time dateTime={job.next_window}>{new Date(job.next_window).toLocaleString(locale)}</time></small>}</span>
-          <small>{job.schedule_error ? text.invalid : job.enabled ? text.enabled : text.paused}</small><ChevronRight size={14} aria-hidden="true" />
+  const selected = panel?.task
+  const current = selected && tasks.find((task) => task.id === selected.id && task.branchId === selected.branchId &&
+    ("prompt" in task) === ("prompt" in selected))
+  const activeArea = current ? taskArea(current) : panel?.area
+  const liveAgents = subagents ? (agents ?? []).filter(isLive).sort((a, b) => a.at - b.at) : []
+  const liveCommands = background ? (commands ?? []).filter(isLive).sort((a, b) => a.at - b.at) : []
+  const recent = tasks.filter((task) => !isLive(task)).sort((a, b) => b.at - a.at)
+  const loading = (subagents && agents === undefined || background && commands === undefined) && connected
+
+  function taskList(group: Task[], area: Area) {
+    return <ul>{group.map((task) => {
+      const Icon = "prompt" in task ? Bot : Terminal
+      return <li key={`${"prompt" in task}:${task.branchId}:${task.id}`}>
+        <button className="rw-delegation-row" type="button" onClick={() => setPanel({ area, task })}>
+          <Icon size={15} aria-hidden="true" /><span>{task.title || text.task}{task.line && <small>{task.line}</small>}</span>
+          <small data-live={isLive(task) || undefined}>{text[task.state]}</small><ChevronRight size={14} aria-hidden="true" />
         </button>
-      </li>)}</ul>
-    </section>}
-  </section>
+      </li>
+    })}</ul>
+  }
+
+  function render(area: Area, body: ReactNode, count?: number) {
+    const Icon = icons[area]
+    const open = activeArea === area
+    return <DelegationPanel key={area} label={text[area]} closeLabel={text.close} open={open}
+      change={(next) => setPanel((previous) => next ? { area } : (open ? undefined : previous))}
+      placement={area === "history" ? "bottom end" : "top start"}
+      trigger={<Button className={count === undefined ? undefined : "rw-dock-chip"} size="sm" variant="tertiary">
+        <Icon size={15} aria-hidden="true" />{text[area]}{count !== undefined && <>
+          <span className="rw-queue-count">{count}</span><span className="rw-dock-chip-caret" aria-hidden="true"><ChevronDown size={13} /></span>
+        </>}
+      </Button>}>
+      {open && <section className="rw-delegation-list">
+        {current ? <>
+          <Button autoFocus size="sm" variant="tertiary" onPress={() => setPanel({ area })}><ArrowLeft size={14} aria-hidden="true" /> {text.back}</Button>
+          <h2>{current.title || text.task}</h2>
+          <p className="rw-muted">{[current.line, "agentId" in current ? current.agentId : undefined, text[current.state]].filter(Boolean).join(" · ")}</p>
+          {"prompt" in current && current.prompt && <p className="rw-delegation-text">{current.prompt}</p>}
+          {"reason" in current && current.reason && <p className="rw-error">{current.reason}</p>}
+          {"description" in current && current.description !== current.title && <p className="rw-delegation-text">{current.description}</p>}
+          {current.result && <p className="rw-delegation-text">{current.result}</p>}
+          {"memberId" in current && current.memberId && <Button size="sm" variant="secondary" onPress={() => {
+            if (current.memberId) { setPanel(undefined); openMember(current.memberId, current.title || text.task) }
+          }}>{text.member}</Button>}
+        </> : <><h2>{text[area]}</h2>{body}</>}
+      </section>}
+    </DelegationPanel>
+  }
+
+  return {
+    history: active && (subagents || background) ? render("history", recent.length ? taskList(recent, "history")
+      : loading ? <p role="status">{text.loading}</p> : <p className="rw-muted">{text.empty}</p>) : undefined,
+    chips: active && (liveAgents.length > 0 || liveCommands.length > 0 || reminders && jobs.length > 0) ? <>
+      {liveAgents.length > 0 && render("subagents", taskList(liveAgents, "subagents"), liveAgents.length)}
+      {liveCommands.length > 0 && render("background", taskList(liveCommands, "background"), liveCommands.length)}
+      {reminders && jobs.length > 0 && render("reminders", <ul>{jobs.map((job) => {
+        const branchId = job.target.kind === "session" ? job.target.branch_id : undefined
+        const line = branchId && branchId !== ROOT_BRANCH_ID ? session?.lines.find(({ id }) => id === branchId)?.purpose || branchId : undefined
+        return <li key={job.id}><button className="rw-delegation-row" type="button" onClick={() => {
+          setPanel(undefined); openSettings(`/settings/scheduled/${encodeURIComponent(job.id)}`)
+        }}>
+          <CalendarClock size={15} aria-hidden="true" /><span>{job.name}{line && <small>{line}</small>}
+            {job.next_window && <small><time dateTime={job.next_window}>{new Date(job.next_window).toLocaleString(locale)}</time></small>}</span>
+          <small>{job.schedule_error ? text.invalid : text.enabled}</small><ChevronRight size={14} aria-hidden="true" />
+        </button></li>
+      })}</ul>, jobs.length)}
+    </> : undefined,
+    reference: active && (references.size > 0 || members.size > 0) ? reference : undefined,
+  }
 }

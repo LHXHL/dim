@@ -51,12 +51,13 @@ function DraftImage({ source, label }: { source: File | string; label: string })
   </span>
 }
 
-export function Composer({ session, connected, branchId, active = true, readOnly = false, actions, revealCitation, ref }: {
+export function Composer({ session, connected, branchId, active = true, readOnly = false, actions, revealCitation, taskChips, ref }: {
   session: SessionView
   connected: boolean
   branchId: string
   active?: boolean
   readOnly?: boolean
+  taskChips?: React.ReactNode
   revealCitation?: (origin: CitationTarget) => boolean
   actions: {
     newSession: () => void
@@ -452,24 +453,27 @@ export function Composer({ session, connected, branchId, active = true, readOnly
   }
 
   return <>
-    {queued.length > 0 && <details className="rw-queue-drawer">
-      <summary className="rw-dock-chip">
-        <ListOrdered size={14} aria-hidden="true" />{translate("queue.title")} <span className="rw-queue-count">{queued.length}</span>
-        <span className="rw-dock-chip-caret" aria-hidden="true"><ChevronDown size={13} /></span>
-      </summary>
-      <ul className="rw-queue" aria-label={translate("queue.title")}>
-        {queued.map((input, index) => <li key={input.id}>
-          <span onMouseEnter={(event) => {
-            const preview = event.currentTarget
-            preview.title = preview.scrollWidth > preview.clientWidth ? input.text : ""
-          }}>{input.text || "Attachment"}</span>
-          {index === 0 && branch?.running && <Button size="sm" variant="ghost" className="rw-queue-steer" isDisabled={!canWithdraw || busy}
-            onPress={() => withdraw(input, true)}>{translate("queue.steer")}</Button>}
-          <Button size="sm" variant="ghost" isDisabled={!canWithdraw || busy}
-            aria-label={translate("queue.removeNumber", { number: index + 1 })} onPress={() => withdraw(input, false)}>{translate("queue.remove")}</Button>
-        </li>)}
-      </ul>
-    </details>}
+    {(taskChips || queued.length > 0) && <div className="rw-composer-chips">
+      {queued.length > 0 && <details className="rw-queue-drawer">
+        <summary className="rw-dock-chip">
+          <ListOrdered size={14} aria-hidden="true" />{translate("queue.title")} <span className="rw-queue-count">{queued.length}</span>
+          <span className="rw-dock-chip-caret" aria-hidden="true"><ChevronDown size={13} /></span>
+        </summary>
+        <ul className="rw-queue" aria-label={translate("queue.title")}>
+          {queued.map((input, index) => <li key={input.id}>
+            <span onMouseEnter={(event) => {
+              const preview = event.currentTarget
+              preview.title = preview.scrollWidth > preview.clientWidth ? input.text : ""
+            }}>{input.text || "Attachment"}</span>
+            {index === 0 && branch?.running && <Button size="sm" variant="ghost" className="rw-queue-steer" isDisabled={!canWithdraw || busy}
+              onPress={() => withdraw(input, true)}>{translate("queue.steer")}</Button>}
+            <Button size="sm" variant="ghost" isDisabled={!canWithdraw || busy}
+              aria-label={translate("queue.removeNumber", { number: index + 1 })} onPress={() => withdraw(input, false)}>{translate("queue.remove")}</Button>
+          </li>)}
+        </ul>
+      </details>}
+      {taskChips}
+    </div>}
     {approval && <Approval key={approval.requestId} request={approval} sessionId={session.sessionId} enabled={enabled && !readOnly} methods={session.methods} />}
     {!approval && questions.map((question) => <Question key={`${question.requestId}:${question.callId}`} question={question} sessionId={session.sessionId} enabled={enabled && !readOnly} />)}
     {prompt && branch?.running && <div className="rw-prompt-stop">

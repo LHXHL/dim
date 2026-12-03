@@ -557,10 +557,10 @@ test("a direct untitled member link uses its latest active task title until a se
   }
 })
 
-test("Delegations shows background results and only reminders delivered to the current session", async () => {
+test("live work has its own chips, then settles into history while reminders stay separate", async () => {
   const id = "task-overview"
   const session = readySession(id)
-  session.methods = ["session.exec.pending", "session.exec.finished"]
+  session.methods = ["session.exec.pending", "session.exec.finished", "session.collaboration.pending", "session.collaboration.finished"]
   chat.views[id] = session
   sessions.summaries = [{ ...summary(id), title: "Task overview" }]
   vi.spyOn(sessions, "refresh").mockResolvedValue()
@@ -569,16 +569,24 @@ test("Delegations shows background results and only reminders delivered to the c
   vi.spyOn(connection, "supports").mockImplementation(method => method === "schedule.list")
   const reminder = { id: "report", name: "Send report", enabled: true, prompt: "Send status", schedule: { every_minutes: 30 },
     target: { kind: "session", session_id: id, branch_id: "worker", input_mode: "queue" }, revision: 1, created_by: "user" }
-  vi.spyOn(connection.client, "call").mockImplementation(async (method, params, read) => {
+  const command = { taskId: "command-456", startedAt: 12, description: "npm test", title: "Check imports" }
+  let settled = false
+  const call = vi.spyOn(connection.client, "call").mockImplementation(async (method, params, read) => {
     switch (method) {
       case "session.branches": return read({ branches: [{ branchId: "main", head: 11, state: "open" },
         { branchId: "worker", branchPoint: 2, parentBranchId: "main", head: 23, state: "open", purpose: "Review branch" }] })
-      case "session.exec.pending": return read({ through: params.branchId === "main" ? 11 : 23, next: null, tasks: [] })
-      case "session.exec.finished": return read({ tasks: params.branchId === "main" ? [] : [{
-        start: { taskId: "command", startedAt: 12, description: "Check imports" }, endedAt: 20,
+      case "session.collaboration.pending": return read({ through: 11, next: null, requests: params.branchId === "main" ? [{
+        eventId: "request-123", startedAt: 3, delivery: null, request: { prompt: "Inspect the cache", title: "Review cache" },
+      }] : [] })
+      case "session.collaboration.finished": return read({ requests: [] })
+      case "session.exec.pending": return read({ through: params.branchId === "main" ? 11 : 23, next: null,
+        tasks: settled || params.branchId === "main" ? [] : [command] })
+      case "session.exec.finished": return read({ tasks: !settled || params.branchId === "main" ? [] : [{
+        start: command, endedAt: 20,
         end: { status: "failed", result: { content: "Import check failed" } },
       }] })
       case "schedule.list": return read({ jobs: [reminder,
+        { ...reminder, id: "paused", name: "Paused report", enabled: false },
         { ...reminder, id: "unrelated", name: "Reminder elsewhere", target: { ...reminder.target, session_id: "other" } },
         { ...reminder, id: "launch", name: "Launch work", target: { kind: "launch", cwd: "/work", max_run_minutes: 5 } },
       ] })
@@ -587,16 +595,34 @@ test("Delegations shows background results and only reminders delivered to the c
   })
   try {
     await withSettings(`/chat/${id}`, async host => {
-      await press(host, "Delegations")
-      await vi.waitFor(() => expect(document.querySelector('[aria-label="Delegations"]')?.textContent).toContain("Check imports"))
-      const menu = document.querySelector<HTMLElement>('[aria-label="Delegations"]')!
-      expect(menu.textContent).toContain("Check importsReview branchFailed")
-      expect(menu.textContent).toContain("Send report")
-      expect(menu.textContent).not.toMatch(/Subagents|Reminder elsewhere|Launch work/)
-      await act(async () => [...menu.querySelectorAll("button")].find(button => button.textContent?.includes("Check imports"))!.click())
-      expect(menu.textContent).toContain("Import check failed")
-      await press(menu, "Back")
-      await act(async () => [...menu.querySelectorAll("button")].find(button => button.textContent?.includes("Send report"))!.click())
+      const panel = (label: string) => document.querySelector<HTMLElement>(`[role="dialog"][aria-label="${label}"]`)
+      const waitForInventory = (reads: number) => act(async () => {
+        await vi.waitFor(() => expect(call.mock.calls.filter(([method]) => method === "session.exec.finished")).toHaveLength(reads))
+      })
+      await waitForInventory(2)
+      const dock = host.querySelector<HTMLElement>(".rw-composer-chips")!
+      expect(dock.textContent).toBe("Subagents1Background tasks1Scheduled reminders1")
+      await press(host, "Delegation history")
+      expect(panel("Delegation history")?.textContent).toContain("No recent delegations.")
+      await press(host, "Delegation history")
+      await press(dock, "Background tasks1")
+      const task = [...panel("Background tasks")!.querySelectorAll("button")].find(button => button.textContent === "Check importsReview branchRunning")
+      expect(task).toBeDefined()
+      await act(async () => task!.click())
+      expect(panel("Background tasks")?.textContent).toContain("npm test")
+      settled = true
+      await act(async () => { chat.views[id] = { ...session, delegationRevision: 1 } })
+      await waitForInventory(4)
+      expect(dock.textContent).toBe("Subagents1Scheduled reminders1")
+      expect(panel("Delegation history")?.textContent).toContain("Import check failed")
+      await press(panel("Delegation history")!, "Back")
+      expect(panel("Delegation history")?.textContent).not.toMatch(/Review cache|Send report/)
+      await press(host, "Delegation history")
+      await press(dock, "Scheduled reminders1")
+      const reminders = panel("Scheduled reminders")!
+      expect(reminders.textContent).toContain("Send report")
+      expect(reminders.textContent).not.toMatch(/Paused report|Reminder elsewhere|Launch work/)
+      await act(async () => [...reminders.querySelectorAll("button")].find(button => button.textContent?.includes("Send report"))!.click())
       expect(location.pathname).toBe("/settings/scheduled/report")
     })
   } finally {

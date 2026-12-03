@@ -230,11 +230,44 @@ links to that parent.
 
 #### Delegation menu and sidebar relationships
 
-The conversation toolbar has a **Delegations** entry whenever at least one
-of its three groups is supported, even when the supported groups are empty.
+Keep the sidebar tree for branches only. Split live work from history in the
+conversation:
+
+```text
+Conversation header                                  [Delegation history]
+Transcript: Started [Review cache] and [Run checks]
+                   click either → its task details
+
+[Subagents 2 ▾] [Background tasks 1 ▾] [Scheduled reminders 1 ▾]
+[ Composer                                                               ]
+```
+
+- Place one count chip per nonempty category above the composer, beside the
+  queue. Count starting/running requests and background commands, and enabled
+  reminders scoped to the current Session across its lines. Identify a non-root
+  line in the list. Do not show empty chips or duplicate live items in history.
+- Clicking a chip opens its list and details (popover on desktop, sheet on narrow
+  screens). Show the task title, state and available result, with the existing
+  read-only member action for native subagents. Reminders show the next delivery
+  when known and open the existing Scheduled settings page. Paused reminders
+  remain available in Settings. The header history keeps recently settled requests
+  and commands after they leave the chips.
+- In the transcript, agent and background-command tool rows show the supplied
+  task title when present, with an independent disclosure for arguments and output.
+  An exact task or request ID in inline code in an assistant reply can open details only if it
+  matches an item in the current Session's loaded inventory. A native member
+  Session ID can open that member's read-only conversation when the directory
+  confirms the relationship. Unmatched or ambiguous references stay plain text;
+  file-path links keep their existing behavior.
+- Reuse the owner reads and actions below; do not add a second task registry or
+  a protocol operation. Refresh active tasks from the existing Timeline changes.
+  Operational errors retain their toast behavior, not a chip.
+
+The conversation toolbar has a **Delegation history** entry when at least one
+task inventory is supported, with an empty state when neither has recent results.
 
 The workspace sidebar tree contains only branches of each Session. Native
-member Sessions are not branches: they are opened from Delegations and do not
+member Sessions are not branches: they are opened from task details and do not
 appear in the sidebar tree or its search results.
 
 If a native member has neither a Session title nor a preview, its conversation
@@ -244,25 +277,8 @@ active request for the member, then the latest recently settled request. If
 there is no matching request, keep the ordinary untitled label. This is a
 display fallback, not a Session rename.
 
-```text
-Workspace sidebar                  Conversation toolbar
-  Update cache               [v]    [Delegations]
-    L Compare cache strategies            |
-                                           +-- Subagents
-                                           |   Inspect stale entries   Running
-                                           +-- Background tasks
-                                           |   Run checks              Complete
-                                           L-- Scheduled reminders
-                                               Daily status            Enabled
-```
-
-The desktop menu opens next to its trigger. On narrow screens it opens as a
-sheet. Show the task title and state, and
-include the line name for requests from a non-root line. Group running and
-starting requests before recent terminal requests. Use one row per request,
-even when Collaboration reuses a member. While loading, show a loading state.
-Show an empty state after a successful inventory with zero requests, and a
-retry action for failed reads. Changes to another Session dismiss the menu.
+Use one row per request, even when Collaboration reuses a member. While loading,
+show a loading state in history. Changes to another Session dismiss the panels.
 
 Selecting a task opens its details. An available native member conversation
 replaces the current conversation when selected from the task details.
@@ -274,22 +290,19 @@ Before delivery and for provider members, show the available task
 details from the leader. In the task details, Back returns to the task list.
 User-created forks remain independent sidebar Sessions.
 
-The list reads the leader's existing branch directory and the per-branch
+The lists read the leader's existing branch directory and the per-branch
 [Collaboration inventory](collaboration-timeline.md#unfinished-delegation-read)
-on open. Use request identity and delivery/result facts for live updates, and
-use the owner's bounded recent results. Direct member navigation uses recorded
+and [WorkspaceTools command inventory](background-task-list.md) when the conversation
+opens. Use request identity and delivery/result facts for live updates, and
+use the owners' bounded recent results. Reminder chips read Scheduler jobs whose
+[delivery target](plugins/Scheduler.md) is a branch of this Session. Direct member navigation uses recorded
 native member relationships from the directory, following the
 [Session classification contract](appserver/session-classification.md#31-the-origin).
 Member detail uses the existing [read-only member interfaces](member-conversation.md#1-existing-mechanisms).
 To verify, open a leader with a branch and two requests to the same member. The
-sidebar tree shows the branch, and Delegations shows both requests. Open the
-member from a task, then return and check that the leader draft is intact.
-
-Delegations groups work scoped to this Session across its branches:
-
-- **Subagents:** Collaboration requests and their read-only member conversations, as above.
-- **Background tasks:** Commands on this Session's branches, using WorkspaceTools' [pending and recent command reads](background-task-list.md). Show running commands first and retain recent results in the command details.
-- **Scheduled reminders:** Scheduler jobs whose [delivery target](plugins/Scheduler.md) is a branch of this Session. Show the job name, state and next delivery when known, and link to its existing Scheduled settings page. Jobs that launch new Sessions or target another Session are not part of this overview.
+sidebar tree shows the branch, and the chips and history show both requests in
+their respective states. Open the member from a task, then return and check
+that the leader draft is intact.
 
 Discover each group's supported reads independently. An unavailable group
 does not hide groups the current server supports. Keep each owner's state and

@@ -1,6 +1,6 @@
 import { Button, Drawer, ListBox, Modal, Popover } from "@heroui/react"
 import { ArrowLeft, ArrowUp, Check, ChevronDown, ChevronRight, Folder, GitBranch, Menu, PanelLeftClose, Search, SquarePen, X } from "lucide-react"
-import { useCallback, useEffect, useRef, useState, type CSSProperties, type FormEvent } from "react"
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from "react"
 import { appLocale, translate } from "./i18n"
 import { dimMarkPath } from "../components/brand-mark"
 import { useNewSessionModel } from "../features/chat/new-session-model"
@@ -17,7 +17,7 @@ import { ArchiveSettings } from "./archive-settings"
 import { Composer, type ComposerHandle } from "./composer"
 import { ModelPicker } from "./composer-controls"
 import { DiagnosticsSettings } from "./diagnostics-settings"
-import { DelegationsMenu, readDelegationInventory } from "./delegations"
+import { readDelegationInventory, useDelegations, type TaskReference } from "./delegations"
 import { ExtensionMenu, ExtensionPanel, useExtensionDirectory } from "./extensions"
 import { McpSettings } from "./mcp-settings"
 import { ModalitySettings } from "./modality-settings"
@@ -605,10 +605,7 @@ function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDire
   }, [id, active, center, centerExists, view?.defaultBranchId])
 
   const hasExtensions = !readOnly && (directory?.extensions.some(({ panels }) => panels.length > 0) || directory?.errors.length || directoryError || showExtension)
-  const subagents = view?.methods.includes("session.collaboration.pending") === true && view.methods.includes("session.collaboration.finished")
-  const background = view?.methods.includes("session.exec.pending") === true && view.methods.includes("session.exec.finished")
-  const reminders = useStoreValue(() => connection.supports("schedule.list"))
-  const hasDelegations = subagents || background || reminders
+  const delegations = useDelegations({ sessionId: id, session: view, active: active && view?.status !== "closed", connected, openMember, openSettings })
   return <div className="rw-session" data-active={active} data-extension={showExtension} inert={!active}
     style={showExtension ? { "--rw-extension-width": `${width}px` } as CSSProperties : undefined}>
     {view !== undefined && view.status !== "closed"
@@ -616,7 +613,7 @@ function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDire
           <div className="rw-conversation">
             <header className="rw-session-heading">
               {centerName && <p className="rw-centered-line" title={centerName}><GitBranch size={15} aria-hidden="true" /> <span>{centerName}</span></p>}
-              {(parent || readOnly || hasExtensions || hasDelegations) && <div className="rw-conversation-header rw-conversation-tools">
+              {(parent || readOnly || hasExtensions || delegations.history) && <div className="rw-conversation-header rw-conversation-tools">
                 {parent && <ParentSessionLink {...parent} open={openSession} />}
                 {readOnly && <span className="rw-muted rw-member-readonly">{text("Read-only", "只读")}</span>}
                 {sessionDirectoryError && <span className="rw-extension-error">
@@ -631,8 +628,7 @@ function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDire
                     ui.detailOpen = true
                     ui.detailFocused = true
                   }} />}
-                {active && hasDelegations && <DelegationsMenu sessionId={id} revision={view.delegationRevision}
-                  subagents={subagents} background={background} reminders={reminders} openMember={openMember} openSettings={openSettings} />}
+                {delegations.history}
               </div>}
             </header>
             <div className="rw-conversation-slot">
@@ -650,7 +646,8 @@ function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDire
               {[...conversations].map((branchId) => <div key={branchId} hidden={branchId !== center}>
                 <BranchConversation session={view} branchId={branchId} sessionReadOnly={readOnly} active={active && branchId === center}
                   connected={connected} openLine={openBranch} openSession={openSession} newSession={newSession} scheduled={scheduled}
-                  openSettings={openSettings} />
+                  openSettings={openSettings} taskChips={branchId === center ? delegations.chips : undefined}
+                  taskReference={branchId === center ? delegations.reference : undefined} />
               </div>)}
             </div>
           </div>
@@ -668,7 +665,7 @@ function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDire
 
 type ConversationAction = { kind: "fork" | "branch"; cut: number; text: string; afterTurn?: true; onApply?: () => void }
 
-function BranchConversation({ session, branchId, active, sessionReadOnly, connected, openLine, openSession, newSession, scheduled, openSettings }: {
+function BranchConversation({ session, branchId, active, sessionReadOnly, connected, openLine, openSession, newSession, scheduled, openSettings, taskChips, taskReference }: {
   session: SessionView
   branchId: string
   active: boolean
@@ -679,6 +676,8 @@ function BranchConversation({ session, branchId, active, sessionReadOnly, connec
   newSession: () => void
   scheduled: () => void
   openSettings: (path: string) => void
+  taskChips?: ReactNode
+  taskReference?: TaskReference
 }) {
   const composer = useRef<ComposerHandle>(null)
   const timeline = useRef<TimelineHandle>(null)
@@ -713,6 +712,7 @@ function BranchConversation({ session, branchId, active, sessionReadOnly, connec
   return <><Timeline ref={timeline} sessionId={session.sessionId} active={active} rows={branch?.rows ?? []} queued={branch?.queued ?? []} earlier={branch?.earlier ?? false}
     loadingEarlier={branch?.loadingEarlier ?? false} historyError={branch?.historyError ?? ""} connected={connected} retry={branch?.retry}
     actions={{
+      taskReference,
       quote: canCompose ? (text, origin) => composer.current?.quote(text, origin) : undefined,
       branch: canBranch
         ? (row) => setAction({ kind: "branch", cut: row.cut, text: row.text }) : undefined,
@@ -727,7 +727,8 @@ function BranchConversation({ session, branchId, active, sessionReadOnly, connec
         {translate(retrying ? "lines.retrying" : "lines.retryLoading")}
       </Button>
     </div>}
-    {!sessionReadOnly && <Composer ref={composer} session={session} branchId={branchId} connected={connected} active={active} readOnly={readOnly}
+    {sessionReadOnly ? taskChips && <div className="rw-composer-chips">{taskChips}</div> : <Composer ref={composer} session={session} branchId={branchId} connected={connected} active={active} readOnly={readOnly}
+      taskChips={taskChips}
       revealCitation={(origin) => timeline.current?.revealCitation(origin) === true} actions={{
       newSession, scheduled,
       branch: canBranch ? async (words) => {

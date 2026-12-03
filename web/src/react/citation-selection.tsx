@@ -5,7 +5,7 @@ import type { CitationOrigin, CitationTarget } from "./citation"
 import { translate } from "./i18n"
 
 const sourceSelector = "[data-quote-origin] > .rw-markdown"
-const ignored = "button, svg, [aria-hidden=true], [hidden], [role=status], .rw-code-header, [data-citation-ignore]"
+const ignored = "button:not(.rw-task-reference), svg, [aria-hidden=true], [hidden], [role=status], .rw-code-header, [data-citation-ignore]"
 const blocks = "blockquote, br, dd, div, dl, dt, h1, h2, h3, h4, h5, h6, hr, li, ol, p, pre, section, table, td, th, tr, ul"
 const maxLength = 8_000
 

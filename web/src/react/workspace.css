@@ -687,7 +687,9 @@ button.rw-citation-source:hover { text-decoration: underline; }
 .rw-draft-file small { display: block; color: var(--rw-muted); }
 .rw-files li > :is(svg, button) { flex: none; }
 .rw-upload-progress { width: 100%; accent-color: var(--primary); }
-.rw-queue-drawer { margin-block-end: .45rem; }
+.rw-composer-chips { display: flex; flex-wrap: wrap; align-items: start; gap: .4rem; margin-block-end: .45rem; }
+.rw-composer-chips:empty { display: none; }
+.rw-queue-drawer[open] { flex: 1 0 100%; }
 .rw-queue-drawer > summary::-webkit-details-marker { display: none; }
 .rw-queue-drawer[open] > summary .rw-dock-chip-caret > svg { transform: rotate(180deg); }
 .rw-queue-count { color: var(--primary-ink); font-variant-numeric: tabular-nums; }
@@ -990,14 +992,10 @@ button.rw-citation-source:hover { text-decoration: underline; }
 }
 .rw-delegation-list { display: grid; min-width: 0; gap: .5rem; padding: .7rem; }
 .rw-delegation-list h2 { font-weight: 650; padding-inline-end: 1.65rem; overflow-wrap: anywhere; }
-.rw-delegation-group { border-block-start: 1px solid var(--rw-line); padding-block-start: .5rem; }
-.rw-delegation-group h3 { margin-inline: .45rem; font-weight: 600; font-size: .9rem; }
-.rw-delegation-group :is(h4, p) { margin: .35rem .45rem .15rem; font-size: .8rem; }
-.rw-delegation-group h4 { color: var(--rw-muted); }
 .rw-delegation-list > button { justify-self: start; }
 .rw-delegation-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
   align-items: center;
   gap: .45rem;
   width: 100%;
@@ -1007,6 +1005,11 @@ button.rw-citation-source:hover { text-decoration: underline; }
   overflow-wrap: anywhere;
 }
 .rw-delegation-row:hover { background: var(--rw-wash); }
-.rw-delegation-row small { display: block; color: var(--rw-muted); }
+.rw-delegation-row :is(svg, small) { color: var(--rw-muted); }
+.rw-delegation-row small { display: block; }
+.rw-delegation-row small[data-live] { color: var(--primary-ink); }
+.rw-dock-chip[aria-expanded="true"] .rw-dock-chip-caret > svg { transform: rotate(180deg); }
+.rw-task-reference { display: inline; color: var(--primary-ink); text-align: start; text-decoration: underline; text-underline-offset: .2em; overflow-wrap: anywhere; }
+.rw-task-reference > svg { display: inline; vertical-align: -.16em; margin-inline-start: .15em; }
 .rw-delegation-text { overflow-wrap: anywhere; white-space: pre-wrap; }
 .rw-member-readonly { flex: none; font-size: .85rem; }

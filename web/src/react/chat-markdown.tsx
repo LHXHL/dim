@@ -2,12 +2,13 @@ import { fromHtml } from "hast-util-from-html"
 import { defaultSchema, sanitize } from "hast-util-sanitize"
 import { toJsxRuntime, type Components, type ExtraProps } from "hast-util-to-jsx-runtime"
 import type { Element, ElementContent, Nodes } from "hast"
-import { Copy, WrapText } from "lucide-react"
+import { ChevronRight, Copy, WrapText } from "lucide-react"
 import { createContext, Fragment, lazy, memo, Suspense, use, useEffect, useId, useMemo, useState, type ReactNode } from "react"
 import { jsx, jsxs } from "react/jsx-runtime"
 import { copyText } from "../clipboard"
 import { markdownLinkPath } from "../features/chat/markdown-links"
 import { skillSegments } from "../skill-token"
+import type { TaskReference } from "./delegations"
 import { translate } from "./i18n"
 import { appearance, useStoreValue } from "./stores"
 
@@ -17,6 +18,7 @@ const Mermaid = lazy(() => import("./mermaid-diagram"))
 const streamingBlock = createContext(false)
 const closedFences = new WeakSet<Element>()
 const citationCards = new WeakMap<Element, ReactNode>()
+const taskLinks = new WeakMap<Element, NonNullable<ReturnType<TaskReference>>>()
 const decoder = new TextDecoder()
 const encoder = new TextEncoder()
 const cache = new Map<string, string>()
@@ -95,6 +97,14 @@ const components = {
   "dim-citation": function MarkdownCitation({ node }: ExtraProps) {
     return node && citationCards.get(node)
   },
+  "dim-task": function MarkdownTask({ node }: ExtraProps) {
+    const task = node && taskLinks.get(node)
+    if (!node || !task) return null
+    const id = plainText(node)
+    return <button type="button" className="rw-task-reference" title={id} aria-label={task.title} onClick={task.open}>
+      <span className="rw-visually-hidden">{id}</span><span aria-hidden="true">{task.title}</span><ChevronRight size={13} aria-hidden="true" />
+    </button>
+  },
   a: function MarkdownLink({ node: _node, children, href, ...props }) {
     const [feedback, setFeedback] = useState("")
     const external = href !== undefined && /^(?:https?:)?\/\//i.test(href)
@@ -143,10 +153,10 @@ const components = {
       <Mermaid code={text} source={source} title={title} wrap={wrapButton} copy={copy} />
     </Suspense> : fence
   },
-} satisfies Partial<Components> & { "dim-citation": (props: ExtraProps) => ReactNode }
+} satisfies Partial<Components> & Record<"dim-citation" | "dim-task", (props: ExtraProps) => ReactNode>
 
 function renderMarkdown(original: string, streaming: boolean, id: string, user: boolean, engine: Words,
-  session: ReturnType<Words["createHtmlSession"]>, embeds?: readonly MarkdownEmbed[]) {
+  session: ReturnType<Words["createHtmlSession"]>, embeds?: readonly MarkdownEmbed[], taskReference?: TaskReference) {
   let text = original
   let slots: Map<string, ReactNode> | undefined
   if (embeds?.length) {
@@ -194,7 +204,7 @@ function renderMarkdown(original: string, streaming: boolean, id: string, user: 
       child.children = []
     }
   }
-  if (slots?.size) return renderMarkdown(original, streaming, id, user, engine, session)
+  if (slots?.size) return renderMarkdown(original, streaming, id, user, engine, session, undefined, taskReference)
   const fragments = new Set<string>()
   const links: Element[] = []
   const headings: Element[] = []
@@ -208,6 +218,14 @@ function renderMarkdown(original: string, streaming: boolean, id: string, user: 
   }
   function prepare(node: Nodes, inCode = false) {
     if (node.type === "element") {
+      if (!inCode && node.tagName === "code") {
+        const task = taskReference?.(plainText(node))
+        if (task) {
+          taskLinks.set(node, task)
+          node.tagName = "dim-task"
+          return
+        }
+      }
       if (typeof node.properties.id === "string") fragments.add(node.properties.id)
       if (node.tagName === "a") links.push(node)
       if (/^h[1-6]$/.test(node.tagName)) headings.push(node)
@@ -232,7 +250,7 @@ function renderMarkdown(original: string, streaming: boolean, id: string, user: 
         }
       }
       delete node.properties.dataSourcepos
-      inCode ||= node.tagName === "code" || node.tagName === "a"
+      inCode ||= node.tagName === "code" || node.tagName === "a" || node.tagName === "pre"
     }
     if (node.type !== "root" && node.type !== "element") return
     for (let i = 0; i < node.children.length; i++) {
@@ -266,25 +284,25 @@ function renderMarkdown(original: string, streaming: boolean, id: string, user: 
   return toJsxRuntime(tree, { Fragment, jsx, jsxs, components, passNode: true, passKeys: true })
 }
 
-type Props = { text: string; streaming?: boolean; user?: boolean; embeds?: readonly MarkdownEmbed[] }
+type Props = { text: string; streaming?: boolean; user?: boolean; embeds?: readonly MarkdownEmbed[]; taskReference?: TaskReference }
 
-function MarkdownContent({ text, streaming = false, user = false, embeds }: Props) {
+function MarkdownContent({ text, streaming = false, user = false, embeds, taskReference }: Props) {
   const engine = use(words)
   const [session] = useState(() => engine?.createHtmlSession())
   const id = useId()
   const content = useMemo(() => {
     if (engine && session) {
-      try { return renderMarkdown(text, streaming, `message-${id}-`, user, engine, session, embeds) } catch {}
+      try { return renderMarkdown(text, streaming, `message-${id}-`, user, engine, session, embeds, taskReference) } catch {}
     }
     return <div className="rw-markdown-source">{text}</div>
-  }, [text, streaming, user, id, engine, session, embeds])
+  }, [text, streaming, user, id, engine, session, embeds, taskReference])
   return <streamingBlock.Provider value={streaming}>{content}</streamingBlock.Provider>
 }
 
-export const Markdown = memo(function Markdown({ text, streaming, user, embeds }: Props) {
+export const Markdown = memo(function Markdown({ text, streaming, user, embeds, taskReference }: Props) {
   return <div className="rw-markdown" data-streaming={streaming || undefined} dir="auto">
     <Suspense fallback={<div className="rw-markdown-source">{text}</div>}>
-      <MarkdownContent text={text} streaming={streaming} user={user} embeds={embeds} />
+      <MarkdownContent text={text} streaming={streaming} user={user} embeds={embeds} taskReference={taskReference} />
     </Suspense>
   </div>
 })

@@ -34,6 +34,22 @@ test("a turn preview shows readable text without adding links or loading embeds"
   expect(element.childElementCount).toBe(0)
 })
 
+test("known task references open from inline code without altering links or fenced examples", async () => {
+  const open = vi.fn()
+  const host = await render({
+    text: "Started `task-425`. Unknown: `task-687`. [`task-425`](https://example.com/task)\n\n```\ntask-425\n```",
+    taskReference: (id) => id === "task-425" ? { title: "Check imports", open } : undefined,
+  })
+  const button = host.querySelector<HTMLButtonElement>('button[title="task-425"]')!
+  expect(button.getAttribute("aria-label")).toBe("Check imports")
+  expect(host.querySelectorAll(".rw-task-reference")).toHaveLength(1)
+  expect(host.querySelector("p > code")?.textContent).toBe("task-687")
+  expect(host.querySelector("a > code")?.textContent).toBe("task-425")
+  expect(host.querySelector("pre code")?.textContent).toBe("task-425")
+  await act(async () => button.click())
+  expect(open).toHaveBeenCalledOnce()
+})
+
 test("references resolve across fences in live and settled messages with independent footnotes", async () => {
   const prefix = "**中文。**接上 [Setup][guide] and a footnote[^note].\n\n```\nresult\n```"
   const text = `${prefix}\n\n[guide]: https://example.com/setup\n[^note]: After the code block.`
