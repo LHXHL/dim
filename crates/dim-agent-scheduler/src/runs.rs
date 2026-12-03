@@ -17,6 +17,15 @@ pub struct SchedulerError {
     pub message: String,
 }
 
+/// The code a binding reports: its faces serialize the error as a one-variant
+/// value named by the code, so another language reads the owner's code rather
+/// than the error type's name (service faces §1).
+impl serde::Serialize for SchedulerError {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_newtype_variant("SchedulerError", 0, self.code, &self.message)
+    }
+}
+
 impl SchedulerError {
     pub fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
@@ -66,24 +75,6 @@ pub enum DeliveryState {
 }
 
 impl DeliveryState {
-    /// The wire name, as the file and `schedule.history` spell it.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Delivering => "delivering",
-            Self::Delivered => "delivered",
-            Self::Failed => "failed",
-            Self::Lost => "lost",
-            Self::Missed => "missed",
-            Self::Skipped => "skipped",
-            Self::Launching => "launching",
-            Self::Submitted => "submitted",
-            Self::Running => "running",
-            Self::Completed => "completed",
-            Self::Cancelled => "cancelled",
-            Self::TimedOut => "timed_out",
-        }
-    }
-
     /// Terminal states carry `ended_at` (A.1).
     pub fn is_terminal(self) -> bool {
         !matches!(

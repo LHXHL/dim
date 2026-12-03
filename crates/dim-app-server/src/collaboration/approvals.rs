@@ -127,42 +127,35 @@ pub struct ApprovalDestination {
     pub approval_tools: bool,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct DestinationRequest {
-    member_session_id: String,
+#[rutis::service]
+impl CollaborationSession {
+    /// The active delegation destination and its immutable approval capability
+    /// flags: the branch an approval for `memberSessionId` is written to. No
+    /// destination while no delegation is requested or while it closes.
+    pub fn approval_destination(&self, request: DestinationRequest) -> Option<ApprovalDestination> {
+        let state = self.state.lock().unwrap();
+        let request = state
+            .requests
+            .get(&request.member_session_id)
+            .filter(|request| request.approvals_open)?;
+        state
+            .branches
+            .get(&request.branch)
+            .filter(|branch| !branch.closing)?;
+        Some(ApprovalDestination {
+            branch_id: request.branch.clone(),
+            delegation_id: request.op.clone(),
+            agent_id: request.agent_id.clone(),
+            interactive: self.interactive,
+            approval_tools: self.approval_tools,
+        })
+    }
 }
 
-impl rutis_bridge::session::HostDispatch for CollaborationSession {
-    fn methods(&self) -> Option<Value> {
-        Some(json!({"approvalDestination": "sync"}))
-    }
-
-    fn invoke(
-        &self,
-        method: &str,
-        args: rutis_bridge::session::Value,
-    ) -> rutis_bridge::session::Reply {
-        if method != "approvalDestination" {
-            return Err(rutis_bridge::session::Error::value(format!(
-                "collaborationSession has no method {method}"
-            )));
-        }
-        let invalid = |message: String| {
-            rutis_bridge::exports::failure("collaborationSession", "invalid_request", message, None)
-        };
-        let Value::Array(args) = args.json().map_err(|error| invalid(error.to_string()))? else {
-            return Err(invalid("expected one request object".into()));
-        };
-        let [request] = <[Value; 1]>::try_from(args)
-            .map_err(|_| invalid("expected one request object".into()))?;
-        if !request.is_object() {
-            return Err(invalid("expected one request object".into()));
-        }
-        let request: DestinationRequest =
-            serde_json::from_value(request).map_err(|error| invalid(error.to_string()))?;
-        rutis_bridge::session::arg(&self.approval_destination(&request.member_session_id))
-    }
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DestinationRequest {
+    pub member_session_id: String,
 }
 
 #[derive(Deserialize)]
@@ -196,26 +189,6 @@ impl CollaborationSession {
                 .respond(&descriptor.request_id, ApprovalDecision::Deny)
                 .await;
         }
-    }
-
-    /// Returns the current live delegation destination, or `None` when it is absent or closing.
-    pub fn approval_destination(&self, member: &str) -> Option<ApprovalDestination> {
-        let state = self.state.lock().unwrap();
-        let request = state
-            .requests
-            .get(member)
-            .filter(|request| request.approvals_open)?;
-        state
-            .branches
-            .get(&request.branch)
-            .filter(|branch| !branch.closing)?;
-        Some(ApprovalDestination {
-            branch_id: request.branch.clone(),
-            delegation_id: request.op.clone(),
-            agent_id: request.agent_id.clone(),
-            interactive: self.interactive,
-            approval_tools: self.approval_tools,
-        })
     }
 
     /// Forwards each of the member branch's own approval asks to the leader
@@ -264,7 +237,9 @@ impl CollaborationSession {
             self.deny(branch_id, &request.approval_id);
             return;
         };
-        let Some(destination) = leader_service.approval_destination(&self.session_id) else {
+        let Some(destination) = leader_service.approval_destination(DestinationRequest {
+            member_session_id: self.session_id.clone(),
+        }) else {
             self.deny(branch_id, &request.approval_id);
             return;
         };
@@ -415,7 +390,9 @@ impl CollaborationSession {
         };
         let source = Source::parse(input, false)?;
         let descriptor = &source.descriptor;
-        let destination = self.approval_destination(&descriptor.member.session_id)?;
+        let destination = self.approval_destination(DestinationRequest {
+            member_session_id: descriptor.member.session_id.clone(),
+        })?;
         if destination.branch_id != branch_id
             || destination.delegation_id != descriptor.delegation_id
             || destination.agent_id != descriptor.member.agent_id

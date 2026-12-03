@@ -88,15 +88,13 @@ Preserve the owner's cancellation, ordering and lifecycle semantics when moving 
 
 | 名字 | 目标 | 备注 |
 | --- | --- | --- |
-| `scheduleJobs` | `scheduleJobs.call(JobRequest)` | 按 [Scheduler](plugins/Scheduler.md#a2-tool-schedule) 的 flat `JobRequest`/`JobReply`（[#1396](https://github.com/arcships/dim/pull/1396)）。 |
-| `loops` | `loops.start/next/list/stop` | 形状按 [Scheduler](plugins/Scheduler.md#126-interfaces) §12.6；`start`、`next`、`stop` 是迁改，`list` 是读取。投递 pass、恢复与 `settle_delivering` 不在此面。 |
+| `scheduleJobs` | `scheduleJobs.create/update/list/get/delete/setEnabled/runNow/history` | 每次调用一个作业操作，按 [Scheduler](plugins/Scheduler.md#a3-management-methods) A.3；不再是 `call` 的 action 菜单。 |
 | `sessionFiles` | `sessionFiles.put/import/read/size/register/owns/owned_paths` | 形状按 [Session files](appserver/session-files.md) §9.1，`SessionFiles` 是进程内绑定。 |
 | `commandRules` | `commandRules.read` | Session 命令规则读取，按 [命令规则](appserver/permission-command-rules.md#41-language-neutral-adr-002-d5) §4.1。 |
 | `dimAccount` | `dimAccount.search` | 凭据由实现持有，见 §4.6。 |
 | `sessionScope` | `sessionScope.describe()` | 形状见 §4.8。 |
 | `sessionLanguage` | `sessionLanguage.get()` | 形状见 §4.8。 |
 | `skillsConfig` | `skillsConfig.get()` | 形状见 §4.8。 |
-| `collaborationConfig` | `collaborationConfig.get()` | 形状见 §4.8。 |
 | `worktreeAssociations` | `store.associateWorktree` | 形状见 §4.8。 |
 | `toolSourcesView` | `toolSourcesView.get/observe` | 同一 ToolRegistry owner 的独立只读观察面；贡献注册仍由 `toolRegistry` 负责，见 [工具贡献 §7.5](../architecture/rust-agent/tool-contributions.md#75-服务接口)。 |
 
@@ -223,16 +221,21 @@ PromptSettings 的三个只读端口按 [prompt overrides §3.1](appserver/promp
 
 ### 4.3 `scheduleJobs`
 
-按 [Scheduler](plugins/Scheduler.md) 已接受的形状，不在这里重定义：
+按 [Scheduler](plugins/Scheduler.md#a3-management-methods) A.3 的形状，不在这里重定义：
 
 ```text
-scheduleJobs.call(JobRequest)
-  JobRequest = {action, job_id?, job?, enabled?, limit?, caller: {sessionId, branchId, cwd}}
-  -> JobReply = {content, records}
-  -> error {code, message}
+scheduleJobs.list {} -> {jobs: [作业…]}
+scheduleJobs.get {jobId} -> {job}
+scheduleJobs.create {caller?, name?, schedule?, prompt?, inputMode?, target?, enabled?} -> {job}
+scheduleJobs.update {caller?, jobId, revision?, name?, schedule?, prompt?, inputMode?, target?, enabled?} -> {job}
+scheduleJobs.delete {jobId} -> {jobId}
+scheduleJobs.setEnabled {jobId, enabled} -> {job}
+scheduleJobs.runNow {jobId} -> 运行记录
+scheduleJobs.history {jobId, limit?} -> {runs: [运行记录…]}
+  -> error {code: schedule_invalid | schedule_not_found | schedule_conflict | ..., message}
 ```
 
-本地绑定与 wire 共用 flat `JobRequest` 的操作语义，保留调用者身份及取消。用 Scheduler 的 Session 工具流程验证。
+`create`/`update` 的 `caller` 是工具的身份：给出时目标由调用 Session 与分支构成，请求不带 `target`，也不允许 launch；省略时是管理端调用，显式给出目标与 `revision`。`schedule` 工具与 `schedule.*` 管理命名空间调用同一组操作；工具只把回复渲染成模型读的 `content`。
 
 ### 4.4 `workflowRuns`：已经是数据面
 
@@ -275,17 +278,7 @@ dimAccount.search {query, count}
 
 ### 4.7b `loops`
 
-注册为 shared，在 `host_key("loops")` 提供 dispatcher，原生 `Loops` 在类型键继续提供。按 Scheduler §12.6：
-
-```text
-loops.start {sessionId, branchId?, prompt, everySeconds?} -> {loopId, branchId, state, round, prompt, nextAt?, lastRoundAt?, expiresAt, stoppedReason?, settledAt?}
-loops.next {sessionId, loopId, delaySeconds?} -> 同一记录形状
-loops.list {sessionId, branchId?} -> {loops: [记录…]}
-loops.stop {sessionId, loopId} -> 记录形状，未结算时另带 {settled: false}
-  -> error {code: invalid_params | loop_not_found | loop_limit | loop_invalid | ..., message}
-```
-
-`branchId` 默认 `main`；`delaySeconds` 缺省取工具的默认值。校验与 `session.loop.*` 共用同一个解析函数，所以两端对同一请求给出同一个错误码。投递 pass、恢复与 `settle_delivering` 是内部实现，不在此面。
+`loops` 名字已退役：loop 记录没有跨语言调用方，只有本功能的 Session 部件读取。Scheduler 的 Session 部件直接调用 owner 的 Rust 操作，客户端入口是 `session.loop.*`（[Scheduler](plugins/Scheduler.md#126-interfaces) §12.6）。投递 pass、恢复与 `settle_delivering` 是内部实现。
 
 ### 4.8 旧主机端口：`sessionScope` 等五个
 
@@ -298,22 +291,22 @@ sessionLanguage.get() -> {language?}
   -- 只读：更新还要写 Session 记录并让 Prompt 采用来源，仍走 session.language.update
 skillsConfig.get() -> {instructions?}
   -- Skills 的 factory 文本；null 表示内置
-collaborationConfig.get() -> {leaderDescription?, memberDescription?}
-  -- Collaboration 的 factory 文本；null 表示内置
+collaborationSession.agentDescriptions() -> {leader?, member?}
+  -- Collaboration 的 factory 文本；缺省表示内置（[#2020](https://github.com/arcships/dim/issues/2020)）
 store.associateWorktree {sessionId, repository, root, subtree} -> {}
   -> error {code: failed, message}
   -- 路径按 §1 是 UTF-8 字符串；一次写入仍由 SessionStore 的原子事务保证
 ```
 
 - `sessionScope` 在 runtime 的 catalog 注册 shared instance；`SessionScope` 已经提供值，`describe()` 返回 `{sessionId, restored, config, agent}` 快照。 配置快照直接使用所有者的数据定义，接收端允许未知字段；公开类型名称的迁移见[插件配置类型兼容性说明](../release/README.md#plugin-configuration-type-compatibility)。
-- `skillsConfig`、`collaborationConfig` 的注册从 typed 改成 shared instance；值仍由 `install_with_config` 的 `session_value` 提供。
+- `skillsConfig` 的注册从 typed 改成 shared instance；值仍由 `install_with_config` 的 `session_value` 提供。`collaborationConfig` 不再是数据面：它仍是 `install_with_config` 提供的 Session 值，`collaborationSession.agentDescriptions()` 读同一份值。
 - `sessionLanguage` 只把读做成面；值由 PromptSources 的 Session part 提供，branch 通过 `PromptSourcesBranch::language()` 读同一个 cell。写入不暴露，避免绕过 Session 记录和 Prompt 的采用。
 - FileAccess 通过 `store.associateWorktree` 调用 SessionStore；Rust 与跨语言调用共享同一写入操作。迁移调用方时移除 `worktreeAssociations`。路径校验和原子关联由 SessionStore 负责。
-- 测试：`crates/dim-agent-capabilities/tests/legacy_session_faces.rs` 与 `crates/dim-app-server/tests/legacy_session_faces.rs` 比较 typed binding 与 wire 的同一操作。
+- 测试：`crates/dim-agent-capabilities/tests/legacy_session_faces.rs` 比较 typed binding 与 wire 的同一操作。
 
 ### 4.9 旧主机端口：`credentialVariablesHost` 等六个
 
-六个进程端口的内容本来就是数据，所有者各自把读绑定成端口类型上的 operation，`#[rutis::service]` 生成 dispatcher，名字 shared；Rust 调用方直接调同一个方法，不另写适配层。`eventSubscriptions` 手写 `HostDispatch`，因为 owner 的错误是带动态 `code` 的 struct，生成面会把 `code` 写成类型名。
+六个进程端口的内容本来就是数据，所有者各自把读绑定成端口类型上的 operation，`#[rutis::service]` 生成 dispatcher，名字 shared；Rust 调用方直接调同一个方法，不另写适配层。
 
 ```text
 credentialVariablesHost.variables() -> {variables: [string]}
@@ -326,17 +319,9 @@ listenAddresses.read() -> {unixPath?, pipeName?, websocketAddress?}
 reservedMethods.check {namespace, declarations: [{name, mutating, notifications}]}
   -> {} | error {code: reserved, message}
   -- interruption/progress 只属于真实注册，不属于这个问题
-collaborationDirectory.relations() -> {relations: [{memberSessionId, leaderSessionId, memberAgentId}]}
-  -- 只读：Team 关系的写入仍由 Collaboration 的准入决定，数据面不提供第二个写入者
-eventSubscriptions.sources() -> sources
-eventSubscriptions.subscribe {sessionId, branchId?, types, match?, mode?} -> reply
-eventSubscriptions.unsubscribe {sessionId, subscriptionId} -> reply
-eventSubscriptions.list {sessionId} -> reply
-  -> error {code, message}
-  -- subscribe 将 EventHub A.3 的 target.sessionId/branchId 展开到请求顶层；sessionId 是值，不是授权
 ```
 
-`eventSubscriptions` 的 `sources`、`list` 在 dispatcher 里是 sync，其余是 async。测试：`crates/dim-agent-capabilities/tests/legacy_port_faces.rs`、`crates/dim-app-server/tests/legacy_port_faces.rs` 和 EventHub 的 `fixture_flow.rs` 证明 typed binding 与 wire 返回同一结果。
+订阅操作属于 EventHub 的 `eventHub` 面（[EventHub](plugins/EventHub.md#appendix-f-跨语言)），不在这里另列：`sources`、`subscribe`、`unsubscribe`、`list` 与 `declare`、`publish` 是同一个所有者的操作。测试：EventHub 的 `fixture_flow.rs` 证明 typed binding 与 wire 返回同一结果。
 
 `reservedMethods` 的 owner 是 App Server 的根值：它从 `process_value`（每个 Agent 一份）改为进程根上的一份，因为 shared 名字的 isolate 只覆盖 dispatcher key，而 `process_value` 的按 Agent 隔离覆盖的是类型 key；一份进程值对所有 Session 表等价，且只有一个 dispatcher。
 

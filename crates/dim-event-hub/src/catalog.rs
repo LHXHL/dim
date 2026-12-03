@@ -13,7 +13,7 @@ use std::{
     },
 };
 
-/// One declared type as `eventhub.sources` reports it (design A.3).
+/// One declared type as `eventHub.sources` reports it (design A.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeclaredType {
     pub description: String,
@@ -155,7 +155,7 @@ impl Catalog {
         self.state.lock().expect("the catalog").contains_key(source)
     }
 
-    /// The `eventhub.sources` reply (design A.3), in source name order.
+    /// The `eventHub.sources` reply (design A.3), in source name order.
     pub(crate) fn report(&self) -> Vec<SourceReport> {
         self.state
             .lock()
@@ -188,7 +188,7 @@ impl Catalog {
     }
 }
 
-/// A source as `eventhub.sources` reports it (design A.3).
+/// A source as `eventHub.sources` reports it (design A.3).
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SourceReport {
@@ -197,7 +197,7 @@ pub struct SourceReport {
     pub types: Vec<TypeReport>,
 }
 
-/// One type as `eventhub.sources` reports it (design A.3).
+/// One type as `eventHub.sources` reports it (design A.3).
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TypeReport {
