@@ -12,6 +12,8 @@ the opt-in [block-presence read](../../../design/input-state-read.md#block-prese
 branch's InputQueue. It also provides the Session registration point `submitChecks`, which serves both registration and the check that places its contexts
 ([`SubmitChecks`](../../../../crates/dim-agent-capabilities/src/input_queue.rs)):
 Session parts call `submitChecks.register(name, check)` from their own `apply`.
+A registered check takes the request only; cancelling the entry drops the
+running check's future (#2554).
 Native and cross-language callers use `submitChecks.check({entry, branchId, user?, mode})`
 to run the same registered checks; the owner places each context after the
 operator's own content and answers the input to write, so no caller writes

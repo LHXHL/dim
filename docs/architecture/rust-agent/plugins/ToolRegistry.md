@@ -157,6 +157,9 @@ registry does not interpret them
 ([session boundary A.6](../../../design/contracts/session-boundary.md#a6-tool-effects)).
 Each call's cancellation Promise uses a child of the
 batch token, so finishing its lease cannot cancel another call in that batch.
+The execute and claim callbacks take data only: a call's cancellation drops
+the callback's future, because a bridge callback argument carries data, not a
+function (#2554).
 TypeScript effects still own settlement of the JavaScript work. The host decides
 how Sessions unload and restore; App Server recovery is described in
 [the process binding](../../../design/process-typescript.md#51-p6p7-access-through-declared-feature-dependencies).
