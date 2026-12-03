@@ -66,11 +66,16 @@ pub(crate) fn is_ready(activity: &ProcessActivity) -> bool {
 /// not win reads [`shutdown_requested`] or the face's `shutdown`, which
 /// answers `conflict`.
 pub(crate) fn request_shutdown(activity: &ProcessActivity, force: bool) -> bool {
+    if force {
+        if activity.force.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        activity.requested.store(true, Ordering::Release);
+        activity.shutdown.cancel();
+        return true;
+    }
     if activity.requested.swap(true, Ordering::AcqRel) {
         return false;
-    }
-    if force {
-        activity.force.store(true, Ordering::Release);
     }
     activity.shutdown.cancel();
     true
@@ -92,7 +97,7 @@ pub(crate) fn forced(activity: &ProcessActivity) -> bool {
 
 /// Settles every caller waiting on `shutdown` and ends the closing state.
 pub(crate) fn settle_shutdown(activity: &ProcessActivity, success: bool) {
-    let _ = activity.settled.send(Some(success));
+    activity.settled.send_replace(Some(success));
 }
 
 /// The listener fault that stopped the process, once.

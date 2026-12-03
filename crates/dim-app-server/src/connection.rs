@@ -1162,19 +1162,23 @@ impl Connection {
                     // admission lock; only the connections, the attachments and
                     // the refusal are decided and committed inside it, so no
                     // hello or attach joins a daemon this call is closing.
-                    if rpc.control.holds() > 0 {
-                        return Some(Err(RpcError::service(
-                            "daemon_busy",
-                            "The daemon has accepted process work; retry after it settles",
-                        )));
-                    }
                     let running = rpc.index.running_sessions();
-                    if let Err(busy) = self.hub.close_for_idle(&self.id, running) {
-                        return Some(Err(RpcError::daemon_busy(
-                            busy.connections,
-                            busy.attached_sessions,
-                            busy.running,
-                        )));
+                    let holds = rpc.control.holds();
+                    match self.hub.close_for_idle(&self.id, running, holds) {
+                        Ok(()) => {}
+                        Err(IdleRefusal::Busy(busy)) => {
+                            return Some(Err(RpcError::daemon_busy(
+                                busy.connections,
+                                busy.attached_sessions,
+                                busy.running,
+                            )));
+                        }
+                        Err(IdleRefusal::ProcessWork) => {
+                            return Some(Err(RpcError::service(
+                                "daemon_busy",
+                                "The daemon has accepted process work; retry after it settles",
+                            )));
+                        }
                     }
                     // The decision is committed: a Session that is not
                     // quiescent no longer changes it.
@@ -1186,11 +1190,9 @@ impl Connection {
                         return Some(Err(RpcError::invalid("Shutdown already requested")));
                     }
                     *reply = Some(id);
-                    self.closed.cancel();
                     crate::control::request_shutdown(&rpc.control, false);
                     return None;
                 }
-                self.closed.cancel();
                 let ack = self
                     .sender
                     .send(Outbound::result(id, Ok(Reply::empty())), true);
@@ -2420,6 +2422,9 @@ pub(crate) struct ConnectionHub {
     client_emitter: Mutex<Option<rutis::Ctx>>,
     pub tasks: TaskTracker,
     pub shutdown_requests: TaskTracker,
+    /// Reply writers that wait for the host's shutdown settlement; joined
+    /// after it, not before the teardown they report.
+    pub replies: TaskTracker,
     closing: CancellationToken,
     rpc: RwLock<Option<Arc<RpcService>>>,
     pub web: crate::web_entry::WebEntry,
@@ -2457,6 +2462,14 @@ pub(crate) struct IdleBusy {
     pub attached_sessions: usize,
     pub running: usize,
 }
+
+/// Why an idle shutdown was refused: connections or Sessions in use, with
+/// their counts, or process work whose owner explains it without counts.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum IdleRefusal {
+    Busy(IdleBusy),
+    ProcessWork,
+}
 impl ConnectionHub {
     fn new(
         config: Arc<ServerConfig>,
@@ -2473,6 +2486,7 @@ impl ConnectionHub {
             client_emitter: Mutex::new(None),
             tasks: TaskTracker::new(),
             shutdown_requests: TaskTracker::new(),
+            replies: TaskTracker::new(),
             closing: CancellationToken::new(),
             rpc: RwLock::new(None),
             control,
@@ -2567,7 +2581,8 @@ impl ConnectionHub {
         &self,
         requester: &str,
         running: usize,
-    ) -> std::result::Result<(), IdleBusy> {
+        process_holds: usize,
+    ) -> std::result::Result<(), IdleRefusal> {
         let mut admission = self.admission.lock().expect("admission");
         let connections = self
             .connections
@@ -2595,11 +2610,14 @@ impl ConnectionHub {
             sessions.len()
         };
         if admission.closing_for_idle || connections > 0 || attached_sessions > 0 || running > 0 {
-            return Err(IdleBusy {
+            return Err(IdleRefusal::Busy(IdleBusy {
                 connections,
                 attached_sessions,
                 running,
-            });
+            }));
+        }
+        if process_holds > 0 {
+            return Err(IdleRefusal::ProcessWork);
         }
         admission.closing_for_idle = true;
         Ok(())

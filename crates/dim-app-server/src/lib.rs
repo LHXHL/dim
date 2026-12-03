@@ -1760,17 +1760,22 @@ async fn coordinate(root: Ctx, control: Arc<ProcessActivity>) -> Result<Shutdown
     crate::control::shutdown_requested(&control).await;
     let hub = root.get::<ConnectionHub>();
     let rpc = hub.as_ref().and_then(|hub| hub.take_rpc());
-    // Shutdown handlers that write a client reply wait for the settlement
-    // below, so they are joined after it, not before the teardown they report.
-    let shutdown_requests = hub.as_ref().map(|hub| hub.shutdown_requests.clone());
+    // Shutdown commands are joined before the graceful/forced decision, so an
+    // admitted force request is never lost to the race. The reply writers they
+    // left behind wait for the settlement below and are joined after it.
+    let replies = hub.as_ref().map(|hub| hub.replies.clone());
+    if let Some(hub) = &hub {
+        hub.shutdown_requests.close();
+        hub.shutdown_requests.wait().await;
+    }
     if crate::control::forced(&control) {
         if let Some(hub) = hub {
             hub.close().await;
         }
         crate::control::settle_shutdown(&control, false);
-        if let Some(requests) = shutdown_requests {
-            requests.close();
-            requests.wait().await;
+        if let Some(replies) = replies {
+            replies.close();
+            replies.wait().await;
         }
         return Ok(ShutdownReason::Forced);
     }
@@ -1813,9 +1818,9 @@ async fn coordinate(root: Ctx, control: Arc<ProcessActivity>) -> Result<Shutdown
             .map_err(ServerError::from)
     };
     crate::control::settle_shutdown(&control, result.is_ok());
-    if let Some(requests) = shutdown_requests {
-        requests.close();
-        requests.wait().await;
+    if let Some(replies) = replies {
+        replies.close();
+        replies.wait().await;
     }
     result
 }

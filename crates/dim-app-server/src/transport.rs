@@ -876,6 +876,11 @@ async fn run_connection(
             }
             break;
         } else if !crate::control::is_ready(&hub.control) {
+            eprintln!(
+                "[loop] refusing frame {:?} id={:?}",
+                std::mem::discriminant(&request.call),
+                request.id
+            );
             let _ = connection.sender.send(
                 Outbound::result(
                     request.id,
@@ -897,7 +902,7 @@ async fn run_connection(
         .take()
     {
         let control = hub.control.clone();
-        hub.shutdown_requests.spawn(async move {
+        hub.replies.spawn(async move {
             let success = crate::control::settled(&control).await;
             let result = if success {
                 Ok(Reply::empty())
