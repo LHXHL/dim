@@ -149,7 +149,6 @@ button:disabled { cursor: default; }
   border-end-start-radius: .5rem;
   pointer-events: none;
 }
-.rw-member-list > li:first-child::before { inset-block-start: -.75rem; block-size: 1.7rem; }
 .rw-member-list > li:not(:last-child)::after {
   content: "";
   position: absolute;
@@ -236,7 +235,7 @@ button:disabled { cursor: default; }
   .rw-timeline-controls[data-minimap] .rw-outline-trigger { display: none; }
 }
 .rw-minimap .rw-minimap-rail { position: relative; width: 2rem; min-height: 1.25rem; cursor: pointer; border-radius: .25rem; }
-.rw-minimap-tick { position: absolute; inset-inline-start: .3rem; width: 1.4rem; height: 2px; border-radius: 1rem; transform: translateY(-50%) scaleX(.38); transform-origin: left; background: var(--rw-muted); opacity: .38; pointer-events: none; }
+.rw-minimap-tick { position: absolute; inset-inline: 0; margin-inline: auto; width: 1.4rem; height: 2px; border-radius: 1rem; transform: translateY(-50%) scaleX(.38); background: var(--rw-muted); opacity: .38; pointer-events: none; }
 .rw-minimap-tick[data-current] { opacity: .85; background: var(--rw-ink); }
 .rw-minimap-tick[data-preview] { transform: translateY(-50%); opacity: 1; }
 .rw-minimap-preview { position: absolute; inset-inline-start: 100%; transform: translateY(-50%); display: grid; gap: .25rem; width: 20rem; pointer-events: none; padding: .75rem; text-align: start; font-size: .875rem; line-height: 1.4; background: var(--rw-panel); color: var(--rw-ink); border: 1px solid var(--rw-line); border-radius: .75rem; box-shadow: 0 8px 22px #0003; }
