@@ -1,6 +1,6 @@
 //! The loop file `scheduler/loops.json`: one inner v1 JSON document inside the
 //! host's `{version, text}` envelope, kept by the same
-//! [`FileScope`](dim_app_server::plugin_files::FileScope) withLock and replace transactions as the run
+//! [`pluginFiles`](dim_app_server::plugin_files::PluginFiles) withLock transactions as the run
 //! history (design §12). A loop is a session-scoped record
 //! whose rounds are ordinary `input/message` inputs of one branch.
 //!
@@ -10,17 +10,13 @@
 use crate::{
     document::{MAX_PROMPT_BYTES, canonical_instant, format_instant},
     engine::sessions,
-    methods::{Shared, face_arguments, face_call, face_failure},
+    methods::Shared,
     runs::SchedulerError,
-    session::{
-        LoopListParams, LoopNextParams, LoopStartParams, LoopStopParams, loop_list_scope,
-        loop_next_target, loop_start_request, loop_stop_target,
-    },
 };
-use dim_agent_capabilities::session_broadcast::{SessionNotice, notify};
 use dim_agent_types::markup::escaped;
+use dim_app_server::plugin_files::{PluginFileError, PluginFiles, WithLock, WithLockChange};
 use jiff::{SignedDuration, Timestamp};
-use rutis_bridge::session::{Error as BridgeError, HostDispatch, Reply, Value as BridgeValue};
+use rutis_bridge::session::HostDispatch;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::Arc;
@@ -296,33 +292,96 @@ fn encode(loops: Vec<Loop>) -> String {
 
 /// Reads the records. A file that is not valid v1 is an error, not an empty
 /// list.
-pub async fn read(
-    files: &dim_app_server::plugin_files::FileScope,
-) -> Result<Vec<Loop>, SchedulerError> {
-    files
-        .with_lock(LOOPS_FILE, |current| (None, decode(current)))
-        .await?
+pub async fn read(files: &PluginFiles) -> Result<Vec<Loop>, SchedulerError> {
+    let value = files
+        .with_lock(
+            WithLock {
+                name: LOOPS_FILE.into(),
+            },
+            move |current| {
+                Box::pin(async move {
+                    match decode(current.as_deref()) {
+                        Ok(loops) => Ok(Some(WithLockChange {
+                            text: None,
+                            value: serde_json::to_value(loops)
+                                .map_err(|error| PluginFileError::Io(error.to_string()))?,
+                        })),
+                        Err(error) => Err(PluginFileError::Rejected {
+                            reason: "scheduler".into(),
+                            message: error.to_string(),
+                        }),
+                    }
+                })
+            },
+        )
+        .await
+        .map_err(scheduler_error)?;
+    serde_json::from_value(value).map_err(|error| SchedulerError::invalid_data(error.to_string()))
+}
+
+fn scheduler_error(error: PluginFileError) -> SchedulerError {
+    match error {
+        PluginFileError::Rejected { message, .. } => SchedulerError::invalid_data(message),
+        PluginFileError::InvalidData => {
+            SchedulerError::invalid_data("the loop records are not a version 1 record")
+        }
+        other => SchedulerError::invalid_data(other.to_string()),
+    }
 }
 
 /// Applies `change` to the records under the file lock. `change` returns
 /// whether it modified them; an unmodified list is not written back.
 async fn update<R: Send + 'static>(
-    files: &dim_app_server::plugin_files::FileScope,
+    files: &PluginFiles,
     change: impl FnOnce(&mut Vec<Loop>) -> Result<(bool, R), SchedulerError> + Send + 'static,
 ) -> Result<R, SchedulerError> {
+    let result: std::sync::Arc<std::sync::Mutex<Option<R>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let slot = result.clone();
+    let change = std::sync::Arc::new(std::sync::Mutex::new(Some(change)));
     files
-        .with_lock(LOOPS_FILE, move |current| {
-            let mut loops = match decode(current) {
-                Ok(loops) => loops,
-                Err(error) => return (None, Err(error)),
-            };
-            match change(&mut loops) {
-                Ok((true, value)) => (Some(encode(loops)), Ok(value)),
-                Ok((false, value)) => (None, Ok(value)),
-                Err(error) => (None, Err(error)),
-            }
-        })
-        .await?
+        .with_lock(
+            WithLock {
+                name: LOOPS_FILE.into(),
+            },
+            move |current| {
+                let slot = slot.clone();
+                let change = change.lock().unwrap().take().expect("one loop change");
+                Box::pin(async move {
+                    let mut loops = match decode(current.as_deref()) {
+                        Ok(loops) => loops,
+                        Err(error) => {
+                            return Err(PluginFileError::Rejected {
+                                reason: "scheduler".into(),
+                                message: error.to_string(),
+                            });
+                        }
+                    };
+                    let (text, value) = match change(&mut loops) {
+                        Ok((true, value)) => (Some(encode(loops)), value),
+                        Ok((false, value)) => (None, value),
+                        Err(error) => {
+                            return Err(PluginFileError::Rejected {
+                                reason: "scheduler".into(),
+                                message: error.to_string(),
+                            });
+                        }
+                    };
+                    *slot.lock().unwrap() = Some(value);
+                    Ok(Some(WithLockChange {
+                        text,
+                        value: serde_json::Value::Null,
+                    }))
+                })
+            },
+        )
+        .await
+        .map_err(scheduler_error)?;
+    Ok(result
+        .lock()
+        .unwrap()
+        .take()
+        .expect("one loop change value"))
 }
 
 fn stamp(instant: Timestamp) -> String {
@@ -367,27 +426,6 @@ pub struct Loops {
 }
 
 impl Loops {
-    /// Announces one committed record change on the target Session's channel
-    /// (design §11). The notice reports that the record changed; `list` is its
-    /// truth, and a Session that is not loaded or not observed drops it.
-    fn notice(&self, record: &Loop) {
-        notify(
-            &self.shared.ctx,
-            &record.session_id,
-            SessionNotice {
-                source: "Scheduler".into(),
-                kind: "loop".into(),
-                data: json!({
-                    "branchId": record.branch_id,
-                    "loopId": record.loop_id,
-                    "state": record.state.name(),
-                    "round": record.round,
-                    "nextAt": record.next_at,
-                }),
-            },
-        );
-    }
-
     /// Records a loop. The first round is due now for the user's entries and
     /// after the delay a tool start carries, so `/loop` starts through the
     /// delivery path rather than a plain user message while the model's start
@@ -397,7 +435,7 @@ impl Loops {
     /// refresh, as `change` and the pass do, so the refresh can never store a
     /// snapshot read before another holder's write.
     pub async fn start(&self, request: StartRequest) -> Result<Loop, SchedulerError> {
-        let _activity = self.shared.activity.take_hold().ok_or_else(|| {
+        let _admission = self.shared.admit().ok_or_else(|| {
             SchedulerError::new("service_reloading", "Process admission is paused")
         })?;
         #[cfg(feature = "testing")]
@@ -453,7 +491,6 @@ impl Loops {
         })
         .await?;
         self.note_live(&read(&self.shared.files).await?);
-        self.notice(&stored);
         Ok(stored)
     }
 
@@ -465,7 +502,7 @@ impl Loops {
         loop_id: &str,
         delay_seconds: i64,
     ) -> Result<Loop, SchedulerError> {
-        let _activity = self.shared.activity.take_hold().ok_or_else(|| {
+        let _admission = self.shared.admit().ok_or_else(|| {
             SchedulerError::new("service_reloading", "Process admission is paused")
         })?;
         let at = self.shared.now() + SignedDuration::from_secs(clamp_next(delay_seconds));
@@ -491,7 +528,7 @@ impl Loops {
         session_id: &str,
         loop_id: &str,
     ) -> Result<(Loop, bool), SchedulerError> {
-        let _activity = self.shared.activity.take_hold().ok_or_else(|| {
+        let _admission = self.shared.admit().ok_or_else(|| {
             SchedulerError::new("service_reloading", "Process admission is paused")
         })?;
         let clock = self.shared.clock.clone();
@@ -577,7 +614,6 @@ impl Loops {
         .await?;
         if changed {
             self.note_live(&read(&self.shared.files).await?);
-            self.notice(&record);
         }
         Ok((record, answer))
     }
@@ -781,11 +817,11 @@ impl Loops {
     /// snapshot read, the input writes and the settle batch, so a `next`, a
     /// `stop` and a pass are one serial order at the record level; nothing it
     /// awaits takes that lock again.
-    pub async fn evaluate(&self) -> Result<(), SchedulerError> {
+    pub(crate) async fn evaluate(&self) -> Result<(), SchedulerError> {
         if !self.any_live() {
             return Ok(());
         }
-        let Some(_activity) = self.shared.activity.take_hold() else {
+        let Some(_admission) = self.shared.admit() else {
             return Ok(());
         };
         let _hold = self.shared.loops.lock().await;
@@ -953,7 +989,7 @@ impl Loops {
         if !self.any_live() {
             return Ok(Lookup::Settled);
         }
-        let Some(_activity) = self.shared.activity.take_hold() else {
+        let Some(_admission) = self.shared.admit() else {
             // Paused admission is transient: the pass never ran, so this is not
             // an answer about any round.
             return Ok(Lookup::NextTick);
@@ -1088,13 +1124,13 @@ impl Loops {
         Ok(cadence)
     }
 
-    /// Applies the pass's changes in one write and announces each record.
+    /// Applies the pass's changes in one write.
     async fn settle(&self, changes: Vec<Change>, prune: Vec<String>) -> Result<(), SchedulerError> {
         if changes.is_empty() && prune.is_empty() {
             return Ok(());
         }
         let clock = self.shared.clock.clone();
-        let announced = update(&self.shared.files, move |loops| {
+        update(&self.shared.files, move |loops| {
             let mut touched: Vec<Loop> = Vec::new();
             for change in changes {
                 let Some(record) = loops
@@ -1113,9 +1149,6 @@ impl Loops {
         .await?;
         let live = read(&self.shared.files).await?;
         self.note_live(&live);
-        for record in announced {
-            self.notice(&record);
-        }
         Ok(())
     }
 }
@@ -1135,90 +1168,4 @@ pub(crate) fn wire_loop(record: &Loop) -> serde_json::Value {
         "stoppedReason": record.stopped_reason,
         "settledAt": record.settled_at,
     })
-}
-
-/// The `loops` data face: `start`, `next`, `list` and `stop`, the owner
-/// operations the Session part calls on the native binding. The pass, recovery
-/// and `settle_delivering` stay internal (design §12.6).
-pub(crate) struct LoopsFace(pub(crate) Arc<Loops>);
-
-impl HostDispatch for LoopsFace {
-    fn methods(&self) -> Option<serde_json::Value> {
-        Some(json!({ "start": "async", "next": "async", "list": "async", "stop": "async" }))
-    }
-
-    fn invoke(&self, method: &str, args: BridgeValue) -> Reply {
-        let loops = self.0.clone();
-        let shared = loops.shared.clone();
-        let operation = match method {
-            "start" => {
-                let (request, cancelled) =
-                    match face_arguments::<LoopStartParams>(args, "invalid_params") {
-                        Ok(args) => args,
-                        Err(error) => return face_failure(error),
-                    };
-                let resolving = shared.clone();
-                face_call(&shared, cancelled, false, async move {
-                    let request = loop_start_request(&resolving, request).await?;
-                    let record = loops.start(request).await?;
-                    Ok(wire_loop(&record))
-                })
-            }
-            "next" => {
-                let (request, cancelled) =
-                    match face_arguments::<LoopNextParams>(args, "invalid_params") {
-                        Ok(args) => args,
-                        Err(error) => return face_failure(error),
-                    };
-                let (session_id, loop_id, delay) = match loop_next_target(request) {
-                    Ok(target) => target,
-                    Err(error) => {
-                        return face_failure(SchedulerError::new("invalid_params", error.message));
-                    }
-                };
-                face_call(&shared, cancelled, false, async move {
-                    let record = loops.next(&session_id, &loop_id, delay).await?;
-                    Ok(wire_loop(&record))
-                })
-            }
-            "list" => {
-                let (request, cancelled) =
-                    match face_arguments::<LoopListParams>(args, "invalid_params") {
-                        Ok(args) => args,
-                        Err(error) => return face_failure(error),
-                    };
-                let resolving = shared.clone();
-                face_call(&shared, cancelled, true, async move {
-                    let (session_id, branch) = loop_list_scope(&resolving, request).await?;
-                    let records = loops.list(&session_id, &branch).await?;
-                    Ok(json!({ "loops": records.iter().map(wire_loop).collect::<Vec<_>>() }))
-                })
-            }
-            "stop" => {
-                let (request, cancelled) =
-                    match face_arguments::<LoopStopParams>(args, "invalid_params") {
-                        Ok(args) => args,
-                        Err(error) => return face_failure(error),
-                    };
-                let (session_id, loop_id) = match loop_stop_target(request) {
-                    Ok(target) => target,
-                    Err(error) => {
-                        return face_failure(SchedulerError::new("invalid_params", error.message));
-                    }
-                };
-                face_call(&shared, cancelled, false, async move {
-                    let (record, settled) = loops.stop(&session_id, &loop_id).await?;
-                    let mut answer = wire_loop(&record);
-                    if !settled {
-                        answer["settled"] = json!(false);
-                    }
-                    Ok(answer)
-                })
-            }
-            _ => {
-                return Err(BridgeError::value(format!("unknown loops method {method}")));
-            }
-        };
-        Ok(operation)
-    }
 }

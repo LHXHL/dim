@@ -9,6 +9,7 @@ use crate::{
     connection::{ConnectionHub, Entry},
     outbound::MAX_FRAME_BYTES,
     protocol::{SERVER_VERSION, WebOpened, WebStatus, WebToggled},
+    transport::run_ws,
 };
 use axum::{
     Router,
@@ -616,20 +617,18 @@ async fn upgrade(
         return error(StatusCode::UNAUTHORIZED, "unauthorized", "Sign in again");
     }
     let hub = site.hub.clone();
-    if hub.control.shutdown().is_cancelled() {
+    if !crate::control::is_ready(&hub.control) {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     let closing = site.stopping.clone();
     ws.max_message_size(MAX_FRAME_BYTES)
         .max_frame_size(MAX_FRAME_BYTES)
         .on_upgrade(move |socket| async move {
-            let (sink, stream) = futures_util::StreamExt::split(socket);
-            hub.accept(
-                crate::connection::Reader::Ws(stream),
-                crate::connection::Writer::Ws(sink),
-                Entry::Web,
-                closing,
-            );
+            let tracker = hub.tasks.clone();
+            let task = tracker.spawn(async move {
+                run_ws(hub, socket, Entry::Web, closing).await;
+            });
+            let _ = task.await;
         })
 }
 

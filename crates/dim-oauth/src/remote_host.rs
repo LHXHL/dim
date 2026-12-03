@@ -93,7 +93,7 @@ pub fn run(
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(10))
             .build()?;
-        let store = Store::new(files, 0, client.clone());
+        let store = Store::new(files, root.clone(), 0, client.clone());
         let result = operation(&store, &client, profiles, input).await;
         root.shutdown().await?;
         serde_json::to_writer(std::io::stdout(), &result?)?;

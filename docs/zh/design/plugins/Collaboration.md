@@ -56,7 +56,7 @@ Session 部件在自己的 `apply` 中为每个标记各注册一个条目，按
 
 `agent` 工具的对外协调文本中，§1 标为 policy 的句子就是它的 policy：两段 description 中的指引。每段 description 是插件配置的一个出厂成员，`leader_description` 与 `member_description`，产品都不设置，因此内置文本生效。一个成员承载整段 description，其中的 protocol 句子由流程测试钉住：候选若改动其中一句，就是改动 protocol，必须与行为和测试一起落地（[面向模型的提示词 §9.2](../model-prompts.md#92-每个写入面向模型文字的能力)）。
 
-**配置如何到达 part。**`install_with_config` 把该配置的 Session 名注册为 shared instance 并提供其值；part 只在这时才声明并读取该键，即 [rutis 用法 A.2](../rutis-usage.md#a2-绑定) 所说的由配置启用的依赖。这个名字也是 `collaborationConfig` 数据面：`get` 返回 `{leaderDescription?, memberDescription?}`，供其他语言的 part 读取，`null` 表示内置文本。`serve` 为每个装配注册这些 part，因此一个按名要求这些 part 而不调用 install 的 profile 没有可声明的名字，内置 description 生效，而不是等待一个无人提供的配置；两条路径都有流程测试。
+**配置如何到达 part。**`install_with_config` 把该配置作为 Session 值提供；part 只在这时才声明并读取该键，即 [rutis 用法 A.2](../rutis-usage.md#a2-绑定) 所说的由配置启用的依赖，并为其他语言的读取方回答 `collaborationSession.agentDescriptions() -> {leader?, member?}`（缺省表示内置文本，[#2020](https://github.com/arcships/dim/issues/2020)）。`serve` 为每个装配注册这些 part，因此一个按名要求这些 part 而不调用 install 的 profile 没有可声明的名字，内置 description 生效，而不是等待一个无人提供的配置；两条路径都有流程测试。
 
 `collaborationSession.approvalDestination` 向其他语言的 Session 部件公开既有审批目的地读取，遵循[所有者契约](../../../design/subagent-tool-approval.md#31-data-face)。进程级 Collaboration 协调器仍是私有类型依赖；操作仍按 dispatch 顺序结算。
 
@@ -104,7 +104,7 @@ Issue：[#593](https://github.com/arcships/dim/issues/593)。本节拥有一次�
 
 临时 Agent 就是有 owner 的 Agent。没有单独的标志位：同一个字段同时决定它是否公开、哪个 Team 能寻址它。默认 Agent 与 Agents 的 `agent.create` 创建的 Agent 没有 owner，是公开的。
 
-Team 关系也是进程内存：`CollaborationDirectory` 持有这个进程已知的成员，其只读数据面 `collaborationDirectory.relations() -> {relations: [{memberSessionId, leaderSessionId, memberAgentId}]}` 让另一种语言的行读到它们（[service faces §4.9](../../../design/service-faces.md#49-旧主机端口credentialvariableshost-等六个)）。该面不提供写入：准入是 Collaboration 的业务，第二个写入者可能记下没有任何 Session 与 Agent 检查准入过的关系。
+Team 关系也是进程内存：`CollaborationDirectory` 持有这个进程已知的成员，只有 Collaboration 读取它们。进程不公开 relation 数据面：准入是 Collaboration 的业务，没有产品调用方读取这个集合，第二个写入者可能记下没有任何 Session 与 Agent 检查准入过的关系（[#2020](https://github.com/arcships/dim/issues/2020)）。
 
 生产方保证以下不变量：
 

@@ -1,5 +1,5 @@
 //! Typed MCP documents and the effective configuration of each entry.
-use crate::settings::{BusinessDocument, Result, SettingsError, SettingsScope, SettingsService};
+use crate::settings::{BusinessDocument, Result, Settings, SettingsError, SettingsScope};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
@@ -1801,12 +1801,11 @@ fn literal_scheme(value: &str) -> Option<&str> {
 
 /// The canonical workspace of an authorized project source, as the
 /// enablement key.
-pub(crate) fn workspace(settings: &SettingsService, scope: SettingsScope) -> Result<String> {
+pub(crate) fn workspace(settings: &Settings, scope: SettingsScope) -> Result<String> {
     let SettingsScope::Project(root) = scope else {
         return Err(SettingsError::Invalid("not a project MCP source"));
     };
-    settings
-        .project_path(root)?
+    crate::settings::project_path(settings, root)?
         .to_str()
         .map(str::to_owned)
         .ok_or(SettingsError::Invalid("project cwd must be UTF-8"))
@@ -1830,7 +1829,7 @@ pub(crate) struct Connection<'a> {
 /// `cwd` and enablement. Every caller uses this one order, so a probe and a
 /// published connection see the same values.
 pub(crate) fn connected(
-    settings: &SettingsService,
+    settings: &Settings,
     configuration: McpServerSettings,
     connection: Connection<'_>,
 ) -> Result<Expanded> {
@@ -1863,7 +1862,7 @@ pub(crate) fn connected(
 /// the project workspace `cwd` joined, with references kept as written so a
 /// client can edit them.
 pub(crate) fn viewed(
-    settings: &SettingsService,
+    settings: &Settings,
     scope: Option<SettingsScope>,
     id: &str,
     configuration: McpServerSettings,
@@ -1884,7 +1883,7 @@ pub(crate) fn viewed(
 /// cwd against the workspace and takes its enablement only from the user's
 /// record; its own `enabled` field is ignored.
 pub(crate) fn effective(
-    settings: &SettingsService,
+    settings: &Settings,
     scope: SettingsScope,
     id: &str,
     mut config: McpServerSettings,

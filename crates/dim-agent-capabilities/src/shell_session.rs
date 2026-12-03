@@ -10,7 +10,7 @@
 
 use crate::workspace_tools::background::{BackgroundExec, StartError, StartRequest, WaitError};
 use crate::{
-    host::{HostError, SessionFiles},
+    host::{HostError, SessionFilesHost},
     host_platform::{
         HostPlatform, HostPlatformError, OutputRequest, ShellCommandStart, ShellEdition,
         ShellJobStart, ShellRequest, ShellStatus, ShellWrite, TaskRequest, WaitReply, WaitRequest,
@@ -126,7 +126,7 @@ pub struct ShellSession {
     host: Arc<HostPlatform>,
     /// SessionStore's output ownership (ADR 013); absent in hosts without
     /// native storage, where shell output has no owner.
-    owner: Option<Arc<SessionFiles>>,
+    owner: Option<Arc<SessionFilesHost>>,
     session_id: String,
     /// Owns every shell task's terminal, notice and recovery.
     background: Arc<BackgroundExec>,
@@ -143,7 +143,7 @@ impl ShellSession {
     pub fn new(
         config: ShellSessionConfig,
         host: Arc<HostPlatform>,
-        owner: Option<Arc<SessionFiles>>,
+        owner: Option<Arc<SessionFilesHost>>,
         session_id: String,
         background: Arc<BackgroundExec>,
     ) -> Self {
@@ -1020,7 +1020,6 @@ impl ShellSession {
             ));
         }
         owner
-            .0
             .register(self.session_id.clone(), path.to_path_buf())
             .await
             .map_err(|failure| failure.to_string())
@@ -1262,7 +1261,8 @@ impl DynPlugin for ShellSessionPlugin {
                     .config,
             );
             let branch_lifecycle = ctx.require_at(&self.branch_lifecycle)?;
-            let owner = ctx.get::<SessionFiles>();
+            let identity = branch_lifecycle.identity();
+            let owner = ctx.get::<SessionFilesHost>();
             let home = host
                 .info()
                 .await
@@ -1275,12 +1275,12 @@ impl DynPlugin for ShellSessionPlugin {
                         == dim_agent_runtime::CollaborationRole::Member,
                     output_dir: Path::new(&home)
                         .join(".dim/exec")
-                        .join(branch_lifecycle.session_id())
-                        .join(branch_lifecycle.branch_id()),
+                        .join(&identity.session_id)
+                        .join(&identity.branch_id),
                 }),
                 host,
                 owner,
-                branch_lifecycle.session_id().clone(),
+                identity.session_id,
                 background,
             );
             session.facts = Some((ctx.clone(), self.facts.clone()));

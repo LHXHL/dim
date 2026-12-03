@@ -86,33 +86,31 @@ export interface SessionMetadata {
 }
 
 export interface ModelId { providerId: string; modelId: string }
-export interface AuxiliaryRequest {
-  system?: string | null;
-  /** Serialized dim-agent-types Message values, validated by Provider. */
-  messages: JsonObject[];
-  maxOutputTokens?: number | null;
+export interface ProviderUsage {
+  promptTokens: number; completionTokens: number; totalTokens: number;
+  cacheReadTokens?: number; cacheWriteTokens?: number;
+  /** The part of `completionTokens` spent thinking, already inside it and
+   * in `totalTokens`. It is the count the protocol adapter gives: absent
+   * when the adapter gives none, and zero when Gemini or a Responses adapter
+   * reads a missing field as zero, as it does for the cached count. */
+  reasoningTokens?: number;
+  cost?: number; currency?: string;
 }
-export interface AuxiliaryReply {
-  text: string;
-  stopReason: 'end_turn' | 'max_tokens' | 'stop_sequence';
-  usage?: {
-    promptTokens: number; completionTokens: number; totalTokens: number;
-    cacheReadTokens?: number; cacheWriteTokens?: number;
-    /** The part of `completionTokens` spent thinking, already inside it and
-     * in `totalTokens`. It is the count the protocol adapter gives: absent
-     * when the adapter gives none, and zero when Gemini or a Responses adapter
-     * reads a missing field as zero, as it does for the cached count. */
-    reasoningTokens?: number;
-    cost?: number; currency?: string;
-  };
-}
-export interface AuxiliaryError extends Error {
-  code: 'invalid_request' | 'model_unavailable' | 'failed' | 'cancelled';
-}
-/** Provider-owned process service; credentials and request lifetime stay with Provider. */
-export interface AuxiliaryModel {
-  /** Resolving or rejecting cancelled cancels and joins the original model call. */
-  complete(call: { model: ModelId; request: AuxiliaryRequest }, cancelled?: () => Promise<void>): Promise<AuxiliaryReply>;
+/** The model owner's process service; credentials and request lifetime stay with it. */
+export interface ProviderService {
+  /** The model a request resolves to, with the model's declared defaults. */
+  resolve(request: { explicit?: ModelId | null; cwd?: string | null }): Promise<JsonObject>;
+  /** Applies a per-field preference patch to an adopted configuration. */
+  preferences(request: { current: JsonObject; update: JsonObject }): Promise<JsonObject>;
+  /** One snapshot of the candidates, the default target and the modality candidates. */
+  selectable(request: Record<string, never>): Promise<JsonObject>;
+  /** Resolving or rejecting `cancelled` cancels and joins the original call. */
+  invoke(request: ProviderInvokeRequest, cancelled?: () => Promise<void>): Promise<ProviderInvokeReply>;
+  prepareStartup(request: JsonObject): Promise<JsonObject>;
+  retainStartup(request: JsonObject): Promise<void>;
+  releaseStartup(request: JsonObject): Promise<void>;
+  mediaRoute(request: JsonObject): Promise<JsonObject>;
+  credential(request: JsonObject): Promise<JsonObject>;
 }
 
 export type ModalityTargetReply =
@@ -124,7 +122,7 @@ export interface ModalityTargetError extends Error {
 }
 /** Process service `modalityTargets`; current operation selection, without credentials or execution. */
 export interface ModalityTargets {
-  resolve(request: { category: string; operation: string; model?: ModelId | null }): Promise<ModalityTargetReply>;
+  resolve(request: { category: string; operation: string; model?: ModelId | null }, cancelled?: () => Promise<void>): Promise<ModalityTargetReply>;
 }
 
 export type PermissionPreset = 'read-only' | 'workspace-write' | 'full-access';
@@ -278,6 +276,8 @@ export interface Sessions {
    * restorable Session exists. Reads only; never acquires or restores a
    * Session. */
   exists(request: { sessionId: string }): Promise<SessionsResult<{ exists: boolean }>>;
+  /** The current host bound on a new Session's policy. */
+  permissionDefaults(request: Record<string, never>): Promise<SessionsResult<import('./branch-services.js').PermissionPolicy>>;
   /** The line the Session's conversation is on; reads the tree's current
    * default and no history page. */
   defaultBranchId(request: { sessionId: string }): Promise<SessionsResult<{ defaultBranchId: string }>>;
@@ -346,39 +346,64 @@ export type EventHubErrorThrown = import('./branch-services.js').RustError<'Even
   'no_caller_row' | 'unknown_source' | 'unknown_type' | 'too_large' | 'storage' |
   'transport' | 'failed' | 'session_closed' | 'branch_missing' | 'branch_ended' |
   'reloading' | 'rejected' | 'ambiguous' | 'publication_unknown', undefined>;
-/** Process service `eventHub`, provided by EventHub to producer rows. A
- * `definePlugin` row injects `eventHub` and reads it with
- * `ctx.use<EventHub>('eventHub')`: the row loads only while EventHub runs,
- * and declares at `apply`. */
-export interface EventHub {
-  declare(declaration: EventHubDeclaration): Promise<void>;
-  publish(request: EventHubPublishRequest): Promise<EventHubPublishReply>;
+/** `eventHub.sources` (design A.3): the declared sources and their types. */
+export interface EventHubSource {
+  source: string;
+  guide: string;
+  types: Array<{ type: string; description: string; mode: 'queue' | 'steer' | 'append' }>;
 }
-
-/** `eventSubscriptions.subscribe`: the subscription the calling row creates
- * for one Session (design A.3, §3.3). */
-export interface EventSubscriptionCall {
-  sessionId: string;
+export interface EventHubSourcesReply {
+  sources: EventHubSource[];
+}
+/** Where a subscription was created (design §2.2). */
+export type EventHubOrigin = 'tool' | 'client';
+/** `eventHub.subscribe` (design A.3): the origin travels with the request. */
+export interface EventHubSubscribeRequest {
+  origin: EventHubOrigin;
   types: string[];
   match?: Record<string, string>;
+  target: { sessionId: string; /** Defaults to the Session's current default branch. */ branchId?: string };
   mode?: 'queue' | 'steer' | 'append';
-  /** Defaults to the Session's current default branch. */
-  branchId?: string;
 }
-/** `eventSubscriptions.unsubscribe` (design A.3). */
-export interface EventUnsubscribeCall {
+/** `eventHub.subscribe`'s reply (design A.3). */
+export interface EventHubSubscribeReply {
+  subscriptionId: string;
+}
+/** `eventHub.unsubscribe` (design A.3). */
+export interface EventHubUnsubscribeRequest {
   sessionId: string;
   subscriptionId: string;
 }
-/** Process service `eventSubscriptions`, EventHub's subscription core: a row
- * of any language manages the subscriptions of the Session it names, as
- * `eventhub.subscribe`, `eventhub.unsubscribe` and `eventhub.subscriptions`
- * do (design Appendix F). */
-export interface EventSubscriptions {
-  sources(): Promise<unknown>;
-  subscribe(call: EventSubscriptionCall): Promise<unknown>;
-  unsubscribe(call: EventUnsubscribeCall): Promise<unknown>;
-  list(call: { sessionId: string }): Promise<unknown>;
+/** `eventHub.list`: the Session whose subscriptions to answer; absent: all. */
+export interface EventHubListRequest {
+  sessionId?: string;
+}
+/** One stored subscription as `eventHub.list` answers it (design A.3). */
+export interface EventHubSubscription {
+  id: string;
+  types: string[];
+  match?: Record<string, string>;
+  target: { sessionId: string; branchId: string };
+  mode?: 'queue' | 'steer' | 'append';
+  origin: EventHubOrigin;
+  createdAt: string;
+  lastFailure?: { code: string; at: string };
+}
+export interface EventHubSubscriptionsReply {
+  subscriptions: EventHubSubscription[];
+}
+/** Process service `eventHub`, provided by EventHub: one owner for the
+ * producer operations (`declare`, `publish`) and the subscription operations
+ * the `events` tool drives (design Appendix F). A `definePlugin` row injects
+ * `eventHub` and reads it with `ctx.use<EventHub>('eventHub')`: the row loads
+ * only while EventHub runs, and declares at `apply`. */
+export interface EventHub {
+  declare(declaration: EventHubDeclaration): Promise<void>;
+  publish(request: EventHubPublishRequest): Promise<EventHubPublishReply>;
+  sources(): EventHubSourcesReply;
+  subscribe(request: EventHubSubscribeRequest): Promise<EventHubSubscribeReply>;
+  unsubscribe(request: EventHubUnsubscribeRequest): Promise<void>;
+  list(request: EventHubListRequest): EventHubSubscriptionsReply;
 }
 
 /** The host's creation-time snapshot (`sessionConfig.get()`, `ToolCall.config`);
@@ -626,12 +651,31 @@ export interface SessionFiles {
 }
 export interface StoredSessionFile { fileId: string; path: string; bytes: number }
 
-/** Process data face owned by the managed provider; credentials remain with the owner. */
-export interface ManagedSearch {
-  /** Rejects with unavailable or search_failed; abandoning the call cancels the request. */
-  search(request: { query: string; count: number }): Promise<{
+export type AccountTitleReply =
+  { kind: 'generated'; title: string } |
+  { kind: 'unavailable'; reason: 'unsupported_provider' | 'account_unavailable' | 'disabled' | 'not_entitled' | 'quota_exhausted' | 'service_reloading' } |
+  { kind: 'failed' } |
+  { kind: 'cancelled' };
+/** A route's credential value and generation; `ticket` is the value a rejection names. */
+export interface AccountCredential {
+  generation: string; ticket: string;
+  protocol: string; baseUrl: string; headers: Record<string, string>; bearer: string;
+  account: JsonObject;
+}
+/** The Dim account owner's process data face; credentials remain with the owner. */
+export interface DimAccount {
+  availability(): Promise<{ available: boolean }>;
+  /** Resolves on the owner's next availability change. */
+  subscribe(cancelled?: () => Promise<void>): Promise<{ available: boolean }>;
+  catalog(cancelled?: () => Promise<void>): Promise<{ account: JsonObject; models: JsonObject[] }>;
+  credential(request: { providerId: string; modelId: string }, cancelled?: () => Promise<void>): Promise<AccountCredential>;
+  /** A stale generation is a no-op, so it never signs out its successor. */
+  rejected(request: { generation: string; ticket: string }, cancelled?: () => Promise<void>): Promise<void>;
+  /** Rejects with unavailable or failed; abandoning the call cancels the request. */
+  search(request: { query: string; count: number }, cancelled?: () => Promise<void>): Promise<{
     results: { title: string; url: string; snippet: string; publishedAt?: string }[]
-  }>
+  }>;
+  title(request: { providerId: string; text: string }, cancelled?: () => Promise<void>): Promise<AccountTitleReply>;
 }
 
 export interface WorktreeDirectory { repository: string; root: string }
@@ -795,9 +839,16 @@ export type ApprovalDestination = {
   interactive: boolean;
   approvalTools: boolean;
 };
+export type AgentDescriptionsReply = {
+  leader?: string;
+  member?: string;
+};
 /** Session service owned by Collaboration; reads an active delegation without changing it. */
 export interface CollaborationSession {
   approvalDestination(request: { memberSessionId: string }): ApprovalDestination | null;
+  /** The two `agent` descriptions the assembly configured, each in place of its
+   * built-in text; absent means the built-in one. */
+  agentDescriptions(): AgentDescriptionsReply;
 }
 
 /** Process MCP owner operations for PluginManager content; credentials and connections stay private. */

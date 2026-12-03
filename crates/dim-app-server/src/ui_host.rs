@@ -8,7 +8,7 @@
 use crate::{
     connection::{ConnectionHub, Entry},
     protocol::{
-        Notification, Outbound, UiAttach, UiAttached, UiInstance, UiOpen, UiOpened, UiReplace,
+        Notification, UiAttach, UiAttached, UiInstance, UiOpen, UiOpened, UiReplace,
         UiShutdownNotice, UiStatusResult,
     },
     ui_leaf::{LeafSpec, UiLeaves, leaf_failed},
@@ -18,7 +18,7 @@ use dim_agent_capabilities::methods::RpcError;
 use rutis::host::FiberView;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicU64, Ordering},
@@ -475,7 +475,8 @@ impl UiHost {
                 )
             })?
         };
-        notify_shutdown(&self.hub, &connection, ui_id, reason)
+        let hub = self.hub()?;
+        notify_shutdown(&hub, &connection, ui_id, reason)
     }
 
     /// Removes a registration. Its connection gets the advisory notice; a
@@ -488,7 +489,8 @@ impl UiHost {
             self.hub()?.set_disposing(connection, true);
         }
         if let Some(connection) = instance.connection.as_deref() {
-            let _ = notify_shutdown(&self.hub()?, connection, ui_id, reason);
+            let hub = self.hub()?;
+            let _ = notify_shutdown(&hub, connection, ui_id, reason);
         }
         if let Some(view) = instance.leaf.and_then(|leaf| leaf.view) {
             let _ = view.dispose().await;

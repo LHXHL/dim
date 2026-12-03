@@ -51,7 +51,14 @@ impl Terminal {
         stopped: bool,
         retry: Option<String>,
     ) -> Result<TaskReport> {
-        let target = migration.ledger.files.root_path(0)?;
+        let target = std::path::PathBuf::from(
+            migration
+                .ledger
+                .files
+                .root_path(dim_agent_capabilities::file_storage::RootRef { root: 0 })
+                .await?
+                .path,
+        );
         let started = Instant::now();
         let mut screen = Screen::open(self.interactive).map_err(Error::Terminal)?;
         let mut progress = migration.progress();

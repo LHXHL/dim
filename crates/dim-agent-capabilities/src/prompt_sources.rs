@@ -397,34 +397,6 @@ pub trait BasePromptSettings: Send + Sync + 'static {
     fn base(&self, cancel: CancellationToken) -> HostFuture<'_, Option<Arc<str>>>;
 }
 
-pub struct BasePromptSettingsHost(pub Arc<dyn BasePromptSettings>);
-
-impl rutis_bridge::session::HostDispatch for BasePromptSettingsHost {
-    fn methods(&self) -> Option<serde_json::Value> {
-        Some(serde_json::json!({"base":"async"}))
-    }
-
-    fn invoke(
-        &self,
-        method: &str,
-        args: rutis_bridge::session::Value,
-    ) -> rutis_bridge::session::Reply {
-        const NAME: &str = "basePromptSettingsHost";
-        if method != "base" {
-            return Err(crate::port_faces::unknown_method(NAME, method));
-        }
-        let crate::port_faces::Empty {} = crate::port_faces::request(NAME, args)?;
-        let owner = self.0.clone();
-        crate::port_faces::serving(NAME, async move {
-            let cancel = CancellationToken::new();
-            let _abandoned = cancel.clone().drop_guard();
-            owner
-                .base(cancel)
-                .await
-                .map_err(crate::host::ModelPortError::from)
-        })
-    }
-}
 /// The Session's reply language, when the operator selected one: the live
 /// value the `dim/language` source reads and the App Server's
 /// `session.language.*` methods change. It starts from `SessionConfig.language`
@@ -596,7 +568,7 @@ pub struct PromptSourcesPlugin {
     tools: Key<ToolRegistry>,
     registry: Key<PromptRegistry>,
     language: Key<SessionLanguage>,
-    settings: Option<Key<BasePromptSettingsHost>>,
+    settings: Option<Key<dyn BasePromptSettings>>,
     pub today: Today,
     policy: PromptSourcesConfig,
 }
@@ -618,8 +590,8 @@ impl PromptSourcesPlugin {
             registry: names.key()?,
             language: names.key()?,
             settings: names
-                .registered::<BasePromptSettingsHost>()
-                .then(|| names.key::<BasePromptSettingsHost>())
+                .registered::<dyn BasePromptSettings>()
+                .then(|| names.key::<dyn BasePromptSettings>())
                 .transpose()?,
             today,
             policy,
@@ -662,11 +634,7 @@ impl DynPlugin for PromptSourcesPlugin {
                     None => None,
                 };
                 if let Some(settings) = settings {
-                    match settings
-                        .0
-                        .base(ctx.cancellation_token().child_token())
-                        .await
-                    {
+                    match settings.base(ctx.cancellation_token().child_token()).await {
                         Ok(Some(base)) => policy.base = Some(base),
                         Ok(None) => {}
                         Err(error) => {

@@ -98,7 +98,7 @@ impl ConfigurationPublisher {
                 PromptChange::Set { entry } => &entry.scope,
                 PromptChange::Revoke { scope, .. } => scope,
             };
-            if !scope_is_visible(scope, &self.lifecycle.branch_id(), &ancestry) {
+            if !scope_is_visible(scope, &self.lifecycle.identity().branch_id, &ancestry) {
                 return Err(AgentError::InvalidInput(
                     "prompt scope is outside branch ancestry".into(),
                 ));
@@ -191,7 +191,7 @@ impl ConfigurationPublisher {
                 })
                 .collect();
             let data = PromptChangedData {
-                timeline: self.lifecycle.branch_id().clone(),
+                timeline: self.lifecycle.identity().branch_id,
                 revision: revision.clone(),
                 previous: before.revision.clone(),
                 reason: if before.revision.is_some() {
@@ -214,19 +214,19 @@ impl ConfigurationPublisher {
                 })?;
                 drafts.push(
                     EventKind::ContextConfigured(ContextConfiguredData {
-                        timeline: self.lifecycle.branch_id().clone(),
+                        timeline: self.lifecycle.identity().branch_id,
                         revision: Uuid::new_v4().to_string(),
                         previous: previous_configuration.map(|data| PromptReference {
                             timeline: data.timeline.clone(),
                             revision: data.revision.clone(),
                         }),
                         prompt: Some(PromptReference {
-                            timeline: self.lifecycle.branch_id().clone(),
+                            timeline: self.lifecycle.identity().branch_id,
                             revision,
                         }),
                         settings: Box::new(settings),
                         system: Some(self.guide.compose_system(
-                            &self.lifecycle.branch_id(),
+                            &self.lifecycle.identity().branch_id,
                             Some(SystemPrompt::Text(system.clone())),
                         )),
                         system_source: Some(system),
@@ -319,7 +319,7 @@ impl ConfigurationPublisher {
     ) -> ContextConfiguredData {
         let (system, system_source) = self.rerendered(before, previous);
         ContextConfiguredData {
-            timeline: self.lifecycle.branch_id().clone(),
+            timeline: self.lifecycle.identity().branch_id,
             revision: Uuid::new_v4().to_string(),
             previous: previous.map(|data| PromptReference {
                 timeline: data.timeline.clone(),
@@ -335,15 +335,10 @@ impl ConfigurationPublisher {
     /// Waits until the batch ending at `sequence` is published, so a commit
     /// failure reaches the caller before the next adoption runs.
     pub(crate) async fn await_published(&self, sequence: u64) -> dim_agent_runtime::Result<u64> {
-        let mut publication = self.timeline.watch();
-        while publication.borrow().0 < sequence {
-            if let Some(error) = self.timeline.failure() {
-                return Err(error);
-            }
-            publication.changed().await.map_err(|_| {
-                AgentError::fault("ConfigurationPublisher", "publication channel ended")
-            })?;
-        }
+        self.timeline
+            .published(sequence)
+            .await
+            .map_err(AgentError::from)?;
         Ok(sequence)
     }
 
@@ -366,7 +361,7 @@ impl ConfigurationPublisher {
             None => before.system.clone(),
         };
         let system = Some(self.guide.compose_system(
-            &self.lifecycle.branch_id(),
+            &self.lifecycle.identity().branch_id,
             Some(SystemPrompt::Text(source.clone())),
         ));
         (system, Some(source))
@@ -819,8 +814,8 @@ impl ContextPreparationOwner {
     ) -> dim_agent_runtime::Result<()> {
         let span = tracing::info_span!(
             "context.prepare",
-            session_id = %self.lifecycle.session_id(),
-            branch_id = %self.lifecycle.branch_id(),
+            session_id = %self.lifecycle.identity().session_id,
+            branch_id = %self.lifecycle.identity().branch_id,
             turn_id = %source.turn_id,
             request_id = %source.request_id,
             outcome = tracing::field::Empty,
@@ -1083,7 +1078,7 @@ impl DynPlugin for ContextPreparationPlugin {
             if strategy.0.is_some() {
                 guide.register(
                     ctx,
-                    GuideScope::Branch(lifecycle.branch_id().clone()),
+                    GuideScope::Branch(lifecycle.identity().branch_id),
                     GuideEntry {
                         markers: vec!["dim-digest".into()],
                         order: 90,
@@ -1243,7 +1238,7 @@ impl DynPlugin for ContextPreparationPlugin {
                                         .and_then(|result| result);
                                 if let Err(error) = result {
                                     worker.errors.lock().unwrap().push(error.clone());
-                                    failures.fail(error);
+                                    failures.fail(error.into());
                                 }
                             });
                             Ok(())

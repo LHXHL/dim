@@ -191,7 +191,7 @@ with it (contract A.4); `service_unavailable` while it is Failed, Unresolved or
 Disposed; and `unknown_method` once it is disabled. Before it first registers,
 its methods return `unknown_method`. Rpc and Agents depend on no owner, directly or
 through each other: `session.create`, `session.model.update` and Collaboration
-member creation read Provider and the `ModelSelectionHost` per call and return a
+member creation read Provider and `providerService` per call and return a
 retryable error while it is not active. A transport flow asserts that no
 management owner is among Rpc's transitive dependencies. Other execution
 dependencies may still reload affected consumers and fail in-flight turns; this
@@ -363,11 +363,8 @@ item is one committed runtime change, and it is answered only when a later
 `runtime.watch` on the same connection takes over (`{}`) or its generation
 unloads (`operation_interrupted`)
 ([RuntimeManager §10](../plugins/RuntimeManager.md#10-client-change-notices)).
-`schedule.watch` declares `progress`: its call stays open while the
-connection watches, each item is one change, and it is answered only when a
-later `schedule.watch` on the same connection takes over (`{}`) or its
-generation unloads (`operation_interrupted`)
-([Scheduler §11.2](../plugins/Scheduler.md#112-jobs-and-runs)).
+Scheduler declares no `progress` method: its change stream had no client and
+is retired ([Scheduler §11](../plugins/Scheduler.md#11-client-change-notices)).
 Connection-bound notifications are the contract's `callChannel.notify`
 and `closed` ([A.2](../contracts/session-boundary.md#a2-call-channel)): a
 notification is written to the calling connection only, through the reply and

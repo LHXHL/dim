@@ -273,7 +273,7 @@ impl Agent {
                         // report that completed by now keeps it out of the
                         // published set, and one that waits for this decision
                         // is a fault of the published Session (#1955).
-                        let faults = session.0.owner.lifecycle.faults.hold();
+                        let faults = session.0.owner.activity.faults().hold();
                         if faults.failure().is_some() {
                             Some(session.clone())
                         } else {
@@ -494,7 +494,7 @@ impl Agent {
 /// [`Session::in_use`] reports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InUse {
-    /// A [`SessionHold`] exists.
+    /// A Session activity hold exists.
     Held,
     /// A line has a turn running, or accepted work its dispatch has not
     /// reached. A line that failed or is closing has neither.
@@ -551,7 +551,7 @@ impl Session {
     fn activate(&self) {
         self.0.owner.lifecycle.advance(SessionPhase::Active);
         let weak = Arc::downgrade(&self.0);
-        let mut faults = self.0.owner.lifecycle.faults.watch();
+        let mut faults = self.0.owner.activity.faults().watch();
         let stop = self.0.owner.closing.clone();
         let supervisor = tokio::spawn(async move {
             loop {
@@ -586,7 +586,7 @@ impl Session {
         update: ConfigureUpdate,
         branch: &str,
     ) -> Result<ConfigureOutcome> {
-        if let Some(error) = self.0.owner.lifecycle.faults.failure() {
+        if let Some(error) = self.0.owner.activity.faults().failure() {
             return Err(error);
         }
         if self.0.owner.closing.is_cancelled() {
@@ -603,24 +603,17 @@ impl Session {
             &loaded.children,
         ))
     }
-    pub fn get<S: Clone + Send + Sync + 'static>(&self, branch: &str) -> Result<Option<S>> {
-        Ok(self.published(branch)?.get::<S>())
-    }
-    /// Reads a capability service from the requested branch.
-    pub fn service<T: ?Sized + PublicService>(&self, branch: &str) -> Result<Arc<T>> {
-        self.published(branch)?.service::<T>()
-    }
-    /// Reads a service of the Session group from the currently loaded
-    /// Session subtree.
     pub fn session_service<T: ?Sized + PublicService>(&self) -> Result<Arc<T>> {
         self.0.owner.session_face::<T>()
     }
-    /// The line `id` as the facade read it, for the flow-test fixture: the
-    /// tree answers an ended line with `BranchEnded` and an unknown one with
-    /// `UnknownBranch`, and a line that is closing stays readable until it is
-    /// gone.
-    #[cfg(feature = "testing")]
-    pub(crate) fn line_for_test(&self, id: &str) -> Result<crate::route::Line> {
+    /// The line `id` as this caller holds it: the tree answers an ended line
+    /// with `BranchEnded` and an unknown one with `UnknownBranch`, and a line
+    /// that is closing stays readable until it is gone.
+    ///
+    /// The handle is the line's own: it reads the values and capability
+    /// services that line's instances publish ([`crate::route::Line`]), so a
+    /// caller names a line once and reads its owner there.
+    pub fn line(&self, id: &str) -> Result<crate::route::Line> {
         self.published(id).map(crate::route::Line::of)
     }
     /// The tree's assembly handle, for the flow-test binding.
@@ -645,12 +638,6 @@ impl Session {
     pub fn instance(&self) -> Result<rutis::host::InstanceId> {
         Ok(self.0.owner.loaded()?.scope.instance)
     }
-    pub fn on<S: Clone + Send + Sync + 'static>(
-        &self,
-        branch: &str,
-    ) -> Result<Option<watch::Receiver<S>>> {
-        Ok(self.published(branch)?.on::<S>())
-    }
     /// True when instance release preserves the stored Session for later use.
     pub fn is_unloading(&self) -> bool {
         self.0.owner.unloading.is_cancelled()
@@ -661,7 +648,7 @@ impl Session {
     }
     /// The runtime fault that stopped this Session, if any; separate from cleanup.
     pub fn failure(&self) -> Option<AgentError> {
-        self.0.owner.lifecycle.faults.failure()
+        self.0.owner.activity.faults().failure()
     }
     /// Resolves when this Session starts closing, including owner-initiated teardown.
     pub async fn closing(&self) {
@@ -671,7 +658,7 @@ impl Session {
     pub fn closed(&self) -> BoxFuture<'static, Result<()>> {
         self.0.close.wait()
     }
-    /// What uses this Session, or `None` when nothing does: a [`SessionHold`],
+    /// What uses this Session, or `None` when nothing does: an activity hold,
     /// or a line with a turn running or work its dispatch has not reached. A
     /// line that failed or is closing keeps nothing. A query that freezes,
     /// refuses and unloads nothing; [`Self::unload_if_idle`] takes its own,
@@ -696,7 +683,7 @@ impl Session {
     /// The host must exclude new uses while checking and releasing an instance.
     /// Idle release records no stop events and emits no business close notice.
     /// Every branch is checked while its commit lock is held; only when all
-    /// pass and no [`SessionHold`] exists is each frozen at that tail, and it
+    /// pass and no activity hold exists is each frozen at that tail, and it
     /// stays frozen until its dispatch stops so nothing slips past the release.
     /// A branch whose own close has finished has nothing left to release and
     /// is skipped; one still closing refuses the release.
@@ -765,7 +752,7 @@ impl Session {
             );
             let mut errors = vec![];
             this.0.tree.begin_close();
-            if let Some(error) = this.0.owner.lifecycle.faults.failure() {
+            if let Some(error) = this.0.owner.activity.faults().failure() {
                 for id in this.0.tree.published_ids() {
                     if let Ok(branch) = this.0.tree.published(&id) {
                         branch.0.mark_failure(&error);

@@ -38,24 +38,24 @@ part of this binding.
 
 ## 2. Read-only permission access
 
-The [target process binding](contracts/process-owner-operations.md) moves both reads to `sessions` and retires `sessionPermissions`. The following is the pre-migration generated binding.
+The [target process binding](contracts/process-owner-operations.md) moves both reads to `sessions` and retires `sessionPermissions`. `sessions.permissionDefaults` has landed ([#2020](https://github.com/arcships/dim/issues/2020)); `permission` stays on the generated `sessionPermissions` value until the Permission owner's read-by-line operation lands. The following is the generated binding `sessionPermissions` still has.
 
 Agents' stable directory provides one plain Rust `SessionPermissions(Ctx)` value.
-Its two public asynchronous methods look up the current `AgentIndex` per call,
-so consumers do not reload with that index. Export the type as
-`sessionPermissions` through the existing generator (§5), rather than adding
-methods to the hand-written `sessions` dispatcher. Each method takes one serde
-request object and returns `std::result::Result<_, SessionsError>`:
+Its remaining public asynchronous method looks up the current `AgentIndex` per
+call, so consumers do not reload with that index. Export the type as
+`sessionPermissions` through the existing generator (§5). Each method takes one
+serde request object and returns `std::result::Result<_, SessionsError>`:
 
 | Method | Request | Value |
 | --- | --- | --- |
 | `permission` | `{sessionId, branchId}` | `{version, policy}`, with the same fields and meanings as native `session.permission.get` |
-| `permissionDefaults` | `{}` | The current index's `ServerConfig.session_defaults.permission_policy`, as the existing `PermissionPolicy` |
 
+`sessions.permissionDefaults({})` answers the current index's
+`ServerConfig.session_defaults.permission_policy` inside the `sessions` envelope.
 `permission` returns the existing `PermissionState` with serde serialization
 added at its owner; do not introduce a second version/policy data type.
-`permission_defaults` returns the existing `PermissionPolicy`. Preserve the
-generator's integer representation for `version` (`number | bigint` in TS).
+Preserve the generator's integer representation for `version` (`number | bigint`
+in TS).
 
 Generated calls return the value directly. An `Err(SessionsError)` rejects with
 `RustError`: `name` is `SessionsError`, `code` is the existing snake-case error
@@ -285,7 +285,7 @@ closing storage.
 
 | Owner | Repository-local implementation |
 | --- | --- |
-| Agents / S2 | Provide `SessionPermissions`; make the existing owner error exportable with stable codes; preserve S2's envelope; implement admitted `input` lifetime |
+| Agents / S2 | Provide `SessionPermissions` and the typed `sessions` face; make the existing owner error exportable with stable codes; implement admitted `input` lifetime |
 | Settings / FileStorage | Provide plain `WorkflowFiles` with row-authorized definition directories, serde requests/errors and Bytes; keep FileStorage internal |
 | TypeScript assembly / SDK | List the two types in existing `build.rs` exports; commit generated declarations and SDK re-exports |
 | Workflow / Scheduler | Concrete Settings/source/package rows and business flows; actual recovery evidence |
@@ -297,7 +297,8 @@ Use the existing `rutis_bridge::build::Exports` list in
 `catalog.export_all(exports::all())` already installs that route. The owner
 plugins provide the typed values; no hand-written dispatch or additional wiring
 plugin is introduced. New exports use `&Ctx` wherever the original caller's row
-is needed. The existing `sessions` service keeps its hand-written dispatcher under §4,
+is needed. The `sessions` service is a typed `#[rutis::service]` whose operations carry the owner's
+envelope as their reply type (§4),
 rather than changing the S2 service's binding contract.
 
 Implementation regenerates [`npm/branch-services.d.ts`](../../npm/branch-services.d.ts)

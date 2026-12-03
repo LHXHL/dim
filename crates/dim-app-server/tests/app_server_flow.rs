@@ -6,7 +6,6 @@ mod attachments_flow;
 mod compaction_settings_flow;
 mod hooks_settings_flow;
 mod legacy_port_faces;
-mod legacy_session_faces;
 mod managed_oauth_flow;
 mod managed_provider_flow;
 mod mcp_flow;

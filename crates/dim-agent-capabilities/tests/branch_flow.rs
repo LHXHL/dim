@@ -242,7 +242,7 @@ impl DynPlugin for ProbePlugin {
             let probe = self.probe.clone();
             *probe.commands.lock().unwrap() = Some(commands);
             *probe.tool_registry.lock().unwrap() = Some(registry);
-            if identity.branch_id() == "main" {
+            if identity.identity().branch_id == "main" {
                 *probe.main_timeline.lock().unwrap() = Some(timeline.clone());
                 if probe.read_while_opening.load(Ordering::SeqCst) {
                     timeline_events(
@@ -284,7 +284,7 @@ impl DynPlugin for ProbePlugin {
                     )));
                 }
                 let observer = probe.clone();
-                let branch = identity.branch_id();
+                let branch = identity.identity().branch_id;
                 timeline.before(
                     ctx,
                     "observe publication",
@@ -323,11 +323,11 @@ impl DynPlugin for ProbePlugin {
                     Ok(event)
                 },
             )?;
-            dispatcher.subscribe(
+            dispatcher.listen(
                 ctx,
-                "pause before create",
-                &["input/message"],
-                move |event| {
+                "pause before create".to_owned(),
+                vec!["input/message".to_owned()],
+                Arc::new(move |event| {
                     let probe = probe.clone();
                     Box::pin(async move {
                         if matches!(&event.kind, EventKind::InputMessage(data) if matches!(
@@ -339,7 +339,7 @@ impl DynPlugin for ProbePlugin {
                         }
                         Ok(())
                     })
-                },
+                }),
             )?;
             Ok(Effect::Done)
         })
@@ -371,7 +371,9 @@ impl DynPlugin for CleanupWriter {
         Box::pin(async move {
             let timeline = ctx.require_at(&self.timeline)?;
             let identity = ctx.require_at(&self.identity)?;
-            if identity.branch_id() == "main" || !self.probe.fail_child.load(Ordering::SeqCst) {
+            if identity.identity().branch_id == "main"
+                || !self.probe.fail_child.load(Ordering::SeqCst)
+            {
                 return Ok(Effect::Done);
             }
             let probe = self.probe.clone();
@@ -1838,7 +1840,7 @@ impl DynPlugin for SettleOnActivation {
             let session = ctx.require_at(&self.session)?;
             let identity = ctx.require_at(&self.identity)?;
             let child = self.child.clone();
-            if identity.branch_id() != "main" {
+            if identity.identity().branch_id != "main" {
                 return Ok(Effect::Done);
             }
             let source = self.source.clone();
@@ -4452,7 +4454,7 @@ async fn open_line_from(session: &Session, opener: &str, purpose: &str) -> Strin
     let before = line_ids(session);
     let call = serde_json::json!({"action": "create", "prompt": purpose}).to_string();
     let result = tool_call(session, opener, &call).await;
-    assert_eq!(result.is_error, None, "{:?}", result.content);
+    assert_eq!(result.is_error, None, "{purpose}: {:?}", result.content);
     wait_new_line(session, &before).await
 }
 
@@ -8439,7 +8441,11 @@ async fn an_idle_line_wakes_the_wait_of_the_main_that_opened_it() {
         .await
         .unwrap();
     patient(gates.line_entered.notified()).await;
-    let mut subscribed = session.service::<Wait>("main").unwrap().subscription();
+    let mut subscribed = session
+        .line("main")
+        .and_then(|owner| owner.service::<Wait>())
+        .unwrap()
+        .subscription();
     let (call, at) = start_wait(&session).await;
     patient(subscribed.subscribed()).await;
     gates.line_release.notify_one();
@@ -8465,7 +8471,11 @@ async fn an_ended_line_wakes_the_wait_of_the_main_that_opened_it() {
         .unwrap();
     let child = open_line(&session, "watch the tests").await;
     soon(session.idle("main")).await.unwrap();
-    let mut subscribed = session.service::<Wait>("main").unwrap().subscription();
+    let mut subscribed = session
+        .line("main")
+        .and_then(|owner| owner.service::<Wait>())
+        .unwrap()
+        .subscription();
     let (call, at) = start_wait(&session).await;
     soon(subscribed.subscribed()).await;
     soon(session.end_branch(
@@ -8496,7 +8506,11 @@ async fn a_steer_message_from_a_line_wakes_the_wait_of_the_main_that_opened_it()
         .unwrap();
     let child = open_line(&session, "watch the tests").await;
     soon(session.idle("main")).await.unwrap();
-    let mut subscribed = session.service::<Wait>("main").unwrap().subscription();
+    let mut subscribed = session
+        .line("main")
+        .and_then(|owner| owner.service::<Wait>())
+        .unwrap()
+        .subscription();
     let (call, at) = start_wait(&session).await;
     soon(subscribed.subscribed()).await;
     let sent = tool_call(
@@ -8774,7 +8788,8 @@ async fn a_manual_compaction_replays_a_lines_identity() {
         .unwrap();
     let command = dim_agent_capabilities::agent_loop::compact(
         &session
-            .service::<dim_agent_capabilities::agent_loop::AgentLoop>(&line)
+            .line(&line)
+            .and_then(|owner| owner.service::<dim_agent_capabilities::agent_loop::AgentLoop>())
             .unwrap(),
     )
     .unwrap();
@@ -8968,7 +8983,7 @@ impl DynPlugin for CaptureTreeDispatch {
             let tree = ctx.require_at(&self.tree)?;
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let identity = ctx.require_at(&self.identity)?;
-            if identity.branch_id() == "main" {
+            if identity.identity().branch_id == "main" {
                 *self.ports.lock().unwrap() = Some((tree, dispatcher, ctx.clone()));
             }
             Ok(Effect::Done)
@@ -8997,14 +9012,14 @@ async fn closing_after_dispatch_before_the_build_first_poll_is_a_normal_cancella
         .unwrap();
     let (tree, dispatcher, root) = ports.lock().unwrap().take().unwrap();
     dispatcher
-        .subscribe(
+        .listen(
             &root,
-            "close after create dispatch",
-            &["branch/create"],
-            move |_| {
+            "close after create dispatch".to_owned(),
+            vec!["branch/create".to_owned()],
+            Arc::new(move |_| {
                 tree.begin_close();
                 Box::pin(async { Ok(()) })
-            },
+            }),
         )
         .unwrap();
     assert!(
@@ -9112,19 +9127,25 @@ impl DynPlugin for GatePlugin {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let identity = ctx.require_at(&self.identity)?;
             let gate = self.gate.clone();
-            let branch = identity.branch_id();
-            dispatcher.subscribe(ctx, "gate", &["branch/end"], move |_event| {
-                let gate = gate.clone();
-                let branch = branch.clone();
-                Box::pin(async move {
-                    let mine = gate.target.lock().unwrap().as_deref() == Some(branch.as_str());
-                    if mine && gate.armed.swap(false, Ordering::SeqCst) {
-                        gate.entered.notify_one();
-                        gate.release.notified().await;
-                    }
-                    Ok(())
-                })
-            })?;
+            let branch = identity.identity().branch_id;
+            dispatcher.listen(
+                ctx,
+                "gate".to_owned(),
+                vec!["branch/end".to_owned()],
+                Arc::new(move |_event| {
+                    let _event = Arc::new(_event);
+                    let gate = gate.clone();
+                    let branch = branch.clone();
+                    Box::pin(async move {
+                        let mine = gate.target.lock().unwrap().as_deref() == Some(branch.as_str());
+                        if mine && gate.armed.swap(false, Ordering::SeqCst) {
+                            gate.entered.notify_one();
+                            gate.release.notified().await;
+                        }
+                        Ok(())
+                    })
+                }),
+            )?;
             Ok(Effect::Done)
         })
     }
@@ -10043,16 +10064,13 @@ async fn timeline_store_binding_preserves_memory_batch_publication_and_wire_read
         .json()
         .unwrap();
     let native_records = native.read_page(&key, 0, 1, 2).await.unwrap();
+    assert_eq!(reply, serde_json::to_value(&native_records).unwrap());
     assert_eq!(
-        reply["events"],
-        serde_json::to_value(&native_records).unwrap()
-    );
-    assert_eq!(
-        reply["events"].as_array().unwrap().len(),
+        reply.as_array().unwrap().len(),
         2,
         "the event target cannot split an atomic batch"
     );
-    assert_eq!(reply["events"][1]["event"]["id"], batch[1].id);
+    assert_eq!(reply[1]["event"]["id"], batch[1].id);
     let segments = wire
         .invoke(
             "readSegments",
@@ -10071,7 +10089,7 @@ async fn timeline_store_binding_preserves_memory_batch_publication_and_wire_read
         .json()
         .unwrap();
     assert_eq!(
-        segments["segments"],
+        segments,
         json!([
             native.read(&key, 1..=2).await.unwrap(),
             native.read(&key, 2..=2).await.unwrap(),
@@ -10090,7 +10108,7 @@ async fn timeline_store_binding_preserves_memory_batch_publication_and_wire_read
         .unwrap()
         .json()
         .unwrap();
-    assert_eq!(boundary, json!({"sequence":2}));
+    assert_eq!(boundary, json!(2));
     let invalid = wire
         .invoke(
             "batchEnd",
@@ -10111,8 +10129,8 @@ async fn timeline_store_binding_preserves_memory_batch_publication_and_wire_read
         native.batch_end(&key, 1).await.unwrap_err().to_string()
     );
     assert!(
-        wire.invoke("head", json!([["parity", "main"]]).into())
-            .is_err()
+        wire.invoke("head", json!(["not a key"]).into()).is_err(),
+        "a malformed call is refused"
     );
     let mut local = native_records[1].clone();
     let event = Arc::make_mut(&mut local.event);
@@ -10130,7 +10148,7 @@ async fn timeline_store_binding_preserves_memory_batch_publication_and_wire_read
         .unwrap()
         .json()
         .unwrap();
-    assert_eq!(admitted, json!({"accepted":true}));
+    assert_eq!(admitted, serde_json::Value::Null);
     assert_eq!(native.head(&key).await.unwrap(), 3);
     wire.invoke("releaseSession", json!([{"sessionId":"parity"}]).into())
         .unwrap()

@@ -3,7 +3,7 @@
 //! no confinement backend, so the timeout, output caps and cancellation apply
 //! and the result reports `confined: false`.
 use base64::Engine;
-use dim_agent_capabilities::execution_settings::{ExecutionSettings, ExecutionSettingsHost};
+use dim_agent_capabilities::execution_settings::{Switches, fixed};
 use dim_agent_capabilities::host_platform::*;
 use std::{ffi::OsString, path::PathBuf, time::Duration};
 use tokio_util::sync::CancellationToken;
@@ -15,7 +15,7 @@ fn platform() -> HostPlatform {
         reason: String::new(),
     })
     .unwrap();
-    facts.execution = Some(ExecutionSettingsHost::fixed(ExecutionSettings::default()));
+    facts.execution = Some(fixed(Switches::default()));
     testing::platform_with(facts)
 }
 

@@ -2,7 +2,7 @@
 
 The Dim account provider (`dimcode-api-oauth`) as a Rust rutis plugin. It provides the host's `ManagedProvider` service: browser and device login, the `auth.json` account record, token refresh, the relay model catalog, usage and request credential leases. It replaces the TypeScript `dim-oauth-plugin` 0.2.0 and the Node runtime the account build embedded for it; signed-in accounts carry over unchanged. See the [runtime contract](docs/runtime-contract.md) and [design](docs/design.md).
 
-The plugin also offers SessionTitle an optional named generation service; SessionTitle owns routing and fallback, and DimOAuth owns the account request. See [title generation](docs/runtime-contract.md#session-title-generation).
+The plugin also offers SessionTitle the optional `dimAccount.title` operation; SessionTitle owns routing and fallback, and DimOAuth owns the account request. See [title generation](docs/runtime-contract.md#session-title-generation).
 
 ## Account build
 

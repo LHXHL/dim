@@ -92,7 +92,7 @@ fn missing() -> RpcError {
 
 pub(super) struct TemporaryMcp {
     identity: Key<dim_agent_runtime::SessionScope>,
-    files: Key<dim_agent_capabilities::host::SessionFiles>,
+    files: Key<dim_agent_capabilities::host::SessionFilesHost>,
     session: InstanceId,
     methods: Key<SessionMethods>,
     config: Key<SessionScope>,
@@ -372,7 +372,7 @@ impl ToolProvider for Tools {
     }
 }
 struct BindingPlugin {
-    files: Option<Arc<dim_agent_capabilities::host::SessionFiles>>,
+    files: Option<Arc<dim_agent_capabilities::host::SessionFilesHost>>,
     session_id: String,
     id: uuid::Uuid,
     session: InstanceId,

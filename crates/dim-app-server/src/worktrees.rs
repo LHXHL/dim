@@ -12,7 +12,7 @@
 //! removal meets the creation too. Git is the fact; a record is a candidate.
 use crate::methods::ManagementMethods;
 use crate::storage::{
-    PreparedWorktree, Store, WorktreeCreation, WorktreeDirectory, WorktreeDirectoryRecord,
+    PreparedWorktree, SessionStore, WorktreeCreation, WorktreeDirectory, WorktreeDirectoryRecord,
 };
 use dim_agent_capabilities::methods::{
     Interruption, MethodCall, MethodDecl, RpcError, params, reply,
@@ -39,7 +39,7 @@ const ALLOCATION_ATTEMPTS: usize = 3;
 /// or branch state; the records belong to SessionStore and Git to the host.
 pub struct ManagedWorktrees {
     root: PathBuf,
-    sessions: Arc<Store>,
+    sessions: Arc<SessionStore>,
     #[cfg(feature = "testing")]
     removal_hold: std::sync::Mutex<Option<Arc<crate::UnregisteredRemovalHold>>>,
     #[cfg(feature = "testing")]
@@ -202,7 +202,7 @@ async fn managed_root(
 }
 
 impl ManagedWorktrees {
-    pub fn new(root: PathBuf, sessions: Arc<Store>) -> Self {
+    pub fn new(root: PathBuf, sessions: Arc<SessionStore>) -> Self {
         Self {
             root,
             sessions,
@@ -661,7 +661,7 @@ impl ManagedWorktrees {
             .flat_map(|view| view.sessions.iter().cloned())
             .collect::<Vec<_>>();
         if !listed.is_empty() {
-            let origins = match self.sessions.worktree_origins(listed, cancel.clone()).await {
+            let origins = match self.sessions.worktree_origins(&listed, cancel).await {
                 Ok(origins) => origins,
                 Err(AgentError::Cancelled(reason)) => {
                     return Err(WorktreeError::Interrupted(reason));
@@ -706,11 +706,7 @@ impl ManagedWorktrees {
         let Some(root) = managed_root(lookup, cancel).await? else {
             return Ok(Vec::new());
         };
-        let origins = match self
-            .sessions
-            .worktree_origins(sessions.to_vec(), cancel.clone())
-            .await
-        {
+        let origins = match self.sessions.worktree_origins(sessions, cancel).await {
             Ok(origins) => origins,
             Err(AgentError::Cancelled(reason)) => return Err(WorktreeError::Interrupted(reason)),
             Err(error) => {
@@ -1692,7 +1688,7 @@ impl CreatedWorktree {
 /// The `worktree` management namespace: host commands that never take part in
 /// Permission approval and are never served to a paired device.
 pub struct ManagedWorktreesPlugin {
-    sessions: Key<Store>,
+    sessions: Key<SessionStore>,
     methods: Key<ManagementMethods>,
     root: PathBuf,
 }

@@ -4,6 +4,10 @@ use dim_agent_capabilities::tool_registry::{ToolProvider, ToolRegistry, ToolSour
 use dim_agent_runtime::Names;
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::{branch_events, chain_events};
+use dim_app_server::account::{
+    AccountError, AccountFuture, AccountOperations, AvailabilityReply, CatalogReply,
+    CredentialReply, CredentialRequest, DimAccount, RejectedRequest, TitleReply, TitleRequest,
+};
 use dim_app_server::managed_provider::{
     AccountSnapshot, CredentialLease, ManagedCatalog, ManagedError, ManagedFuture, ManagedProvider,
     ManagedProviderBinding, ManagedProviderRow, ProviderDescriptor, WebSearchHit, WebSearchRequest,
@@ -158,6 +162,93 @@ impl ManagedProvider for SearchProvider {
         Box::pin(async {})
     }
 }
+impl AccountOperations for SearchProvider {
+    fn availability(&self, _cancel: CancellationToken) -> AccountFuture<'_, AvailabilityReply> {
+        let observations = self.observations.clone();
+        let fail = self.fail_status.clone();
+        let signed_in = self.signed_in.clone();
+        Box::pin(async move {
+            observations.fetch_add(1, Ordering::SeqCst);
+            let _ = fail.load(Ordering::SeqCst);
+            Ok(AvailabilityReply {
+                available: signed_in.borrow().unwrap_or(false),
+            })
+        })
+    }
+
+    fn subscribe(&self, cancel: CancellationToken) -> AccountFuture<'_, AvailabilityReply> {
+        let mut account = self.signed_in.subscribe();
+        account.borrow_and_update();
+        Box::pin(async move {
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    Err(AccountError::new("cancelled", "cancelled"))
+                }
+                changed = account.changed() => {
+                    if changed.is_err() {
+                        Err(AccountError::new("reloading", "closed"))
+                    } else {
+                        Ok(AvailabilityReply {
+                            available: account.borrow_and_update().unwrap_or(false),
+                        })
+                    }
+                }
+            }
+        })
+    }
+
+    fn catalog(&self, _cancel: CancellationToken) -> AccountFuture<'_, CatalogReply> {
+        Box::pin(async { Err(AccountError::unavailable("no catalog")) })
+    }
+
+    fn credential(
+        &self,
+        _request: CredentialRequest,
+        _cancel: CancellationToken,
+    ) -> AccountFuture<'_, CredentialReply> {
+        Box::pin(async { Err(AccountError::unavailable("no credential")) })
+    }
+
+    fn rejected(
+        &self,
+        _request: RejectedRequest,
+        _cancel: CancellationToken,
+    ) -> AccountFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn search(
+        &self,
+        request: WebSearchRequest,
+        cancel: CancellationToken,
+    ) -> AccountFuture<'_, WebSearchResponse> {
+        let provider = SearchProvider {
+            signed_in: self.signed_in.clone(),
+            observations: self.observations.clone(),
+            reads: self.reads.clone(),
+            fail_status: self.fail_status.clone(),
+        };
+        Box::pin(async move {
+            provider
+                .web_search(request, cancel)
+                .await
+                .map_err(AccountError::from)
+        })
+    }
+
+    fn title(
+        &self,
+        _request: TitleRequest,
+        _cancel: CancellationToken,
+    ) -> AccountFuture<'_, TitleReply> {
+        Box::pin(async {
+            Ok(TitleReply::Unavailable {
+                reason: dim_app_server::account::TitleUnavailableReason::UnsupportedProvider,
+            })
+        })
+    }
+}
+
 struct SearchProviderPlugin {
     signed_in: watch::Sender<Option<bool>>,
     reads: Arc<AtomicUsize>,
@@ -189,12 +280,14 @@ impl Plugin for SearchProviderPlugin {
         "search-provider-fixture"
     }
     async fn apply(&self, ctx: &Ctx, (): ()) -> rutis::Result {
-        ctx.provide_as::<dyn ManagedProvider>(Arc::new(SearchProvider {
+        let provider = Arc::new(SearchProvider {
             signed_in: self.signed_in.clone(),
             observations: self.observations.clone(),
             reads: self.reads.clone(),
             fail_status: self.fail_status.clone(),
-        }))?;
+        });
+        ctx.provide_as::<dyn ManagedProvider>(provider.clone())?;
+        ctx.provide(DimAccount::new(provider))?;
         Ok(())
     }
 }
@@ -1045,21 +1138,19 @@ async fn web_search_follows_an_owner_account_transition_without_an_account_read(
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// Replacing the bound provider with one that already stores a signed-in
-/// account publishes that account at install: an open Session's next adopted
-/// request declares and calls `web_search`, with no account read.
+/// A signed-in account owner declares `web_search` at Session assembly, with
+/// no account read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn web_search_is_declared_after_a_signed_in_binding_replaces_a_signed_out_one() {
+async fn web_search_is_declared_with_a_signed_in_account_without_an_account_read() {
     disable_system_proxy();
     let home = std::fs::canonicalize("/tmp")
         .unwrap()
         .join(format!("dwv-{}", uuid::Uuid::new_v4()));
-    let signed_out = watch::Sender::new(Some(false));
     let signed_in = watch::Sender::new(Some(true));
     let reads = Arc::new(AtomicUsize::new(0));
     let slot = Arc::new(OnceLock::new());
     let row = slot.clone();
-    let start = signed_out.clone();
+    let start = signed_in.clone();
     let first_reads = reads.clone();
     let (server, mut requests, _) = super::session_typescript::start_with(
         ServerConfig {
@@ -1083,17 +1174,12 @@ async fn web_search_is_declared_after_a_signed_in_binding_replaces_a_signed_out_
     let id = provider_session(&mut client).await;
     let session = server.agent().unwrap().get_session(&id).unwrap();
     let names = text_turn(&mut client, &id, &mut requests, "hello").await;
-    assert!(!names.iter().any(|name| name == "web_search"), "{names:?}");
+    assert!(names.iter().any(|name| name == "web_search"), "{names:?}");
     assert_eq!(
         reads.load(Ordering::SeqCst),
         0,
         "a watched provider answers without an account read"
     );
-
-    let (ctx, provider, _binding) = slot.get().expect("the provider row was not installed");
-    provider.shutdown().await.unwrap();
-    ctx.plugin(SearchProviderPlugin::new(signed_in.clone(), reads.clone()));
-    await_search_declared(&session, true).await;
 
     let (names, managed) = tool_turn(
         &mut client,
@@ -1110,7 +1196,7 @@ async fn web_search_is_declared_after_a_signed_in_binding_replaces_a_signed_out_
     assert_eq!(
         reads.load(Ordering::SeqCst),
         0,
-        "installing the binding must publish its initialized account"
+        "the owner's watch answers without an account read"
     );
 
     drop(client);
@@ -1491,14 +1577,6 @@ async fn a_failed_account_read_keeps_an_open_session_search_declared() {
         2,
         "the second Session's initial account read failed"
     );
-    let managed = server
-        .service::<dim_app_server::managed_provider::ManagedSearch>()
-        .unwrap();
-    assert!(
-        managed.usable(),
-        "a failed read must not withdraw the last account observation"
-    );
-
     let (names, searched) = tool_turn(
         &mut client,
         &first_session,
@@ -2628,79 +2706,6 @@ async fn web_fetch_times_out_when_the_response_never_finishes() {
     stop.cancel();
     held.await.unwrap();
     drop(client);
-    server.shutdown();
-    server.join().await.unwrap();
-    std::fs::remove_dir_all(home).unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
-async fn node_managed_search_matches_native_results_and_errors() {
-    use dim_app_server::managed_provider::ManagedSearch;
-    let home = std::fs::canonicalize("/tmp")
-        .unwrap()
-        .join(format!("dms-{}", uuid::Uuid::new_v4()));
-    let signed_in = watch::Sender::new(Some(true));
-    let transition = signed_in.clone();
-    let reads = Arc::new(AtomicUsize::new(0));
-    let reads_row = reads.clone();
-    let mut parts = super::session_typescript::fixture();
-    parts.rows = vec![json!({
-        "id":"managed-search",
-        "name":parts.anchor.parent().unwrap().join("fixtures/managed-search.ts"),
-        "provides":{}, "config":{}
-    })];
-    let config = ServerConfig {
-        product_home: Some(home.clone()),
-        target_home: Some(home.join("rust")),
-        session_typescript: Some(parts),
-        managed_provider: Some(ManagedProviderRow(Arc::new(move |builtins, _| {
-            let (signed_in, reads) = (signed_in.clone(), reads_row.clone());
-            builtins
-                .builtins
-                .register::<Value, _, _>("SearchProviderFixture", move |_| {
-                    Ok(SearchProviderPlugin::new(signed_in.clone(), reads.clone()))
-                });
-            "SearchProviderFixture".to_owned()
-        }))),
-        ..Default::default()
-    };
-    let (server, _, _) = super::session_typescript::start(config).await;
-    let mut client = Client::new_version(&server, false, 3).await;
-    let search = server.service::<ManagedSearch>().unwrap();
-    for (query, logged_in) in [("dim", true), ("fail", true), ("dim", false)] {
-        transition.send_replace(Some(logged_in));
-        let request = WebSearchRequest {
-            query: query.into(),
-            count: 2,
-        };
-        let wire = super::process_typescript::files_available(
-            &mut client,
-            "searchprobe.search",
-            json!(request),
-        )
-        .await;
-        match search.search(request, &CancellationToken::new()).await {
-            Ok(reply) => assert_eq!(wire, json!({"reply":reply})),
-            Err(error) => {
-                let code = match error {
-                    dim_app_server::managed_provider::ManagedSearchError::Unavailable => {
-                        "unavailable"
-                    }
-                    dim_app_server::managed_provider::ManagedSearchError::SearchFailed => {
-                        "search_failed"
-                    }
-                };
-                assert_eq!(wire["error"]["code"], code);
-                assert!(
-                    wire["error"]["message"]
-                        .as_str()
-                        .unwrap()
-                        .contains(&error.to_string())
-                );
-            }
-        }
-    }
     server.shutdown();
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();

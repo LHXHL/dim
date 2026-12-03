@@ -1,49 +1,118 @@
-use crate::ServerError;
-use rutis::host::BoxFuture;
 use rutis::{Ctx, Plugin};
+use serde::{Deserialize, Serialize};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, Ordering},
 };
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-type ShutdownReply = Box<dyn FnOnce(bool) -> BoxFuture<'static, ()> + Send>;
-
-/// Admission for process-owned work, including work accepted before a Session
-/// exists. A hold starts before acceptance and ends after the last owned effect.
-/// It also observes the host's initial publication.
+/// The process's admission and lifecycle: the publication gate, shutdown
+/// intent and its completion, listener faults, and the holds accepted work
+/// keeps until it settles.
 pub struct ProcessActivity {
-    count: Arc<AtomicUsize>,
-    foreign: Mutex<ActivityState>,
-    ready: watch::Receiver<bool>,
+    ready: watch::Sender<bool>,
     shutdown: CancellationToken,
+    force: AtomicBool,
+    fault: Mutex<Option<ProcessFault>>,
+    holds: Mutex<Holds>,
+    requested: AtomicBool,
+    settled: watch::Sender<Option<bool>>,
 }
 
-const PAUSED: usize = 1 << (usize::BITS - 1);
-
 #[derive(Default)]
-struct ActivityState {
+struct Holds {
     next: u64,
-    holds: std::collections::HashMap<u64, ProcessHold>,
+    active: std::collections::BTreeSet<u64>,
 }
 
 impl Default for ProcessActivity {
     /// Creates a standalone admission owner whose publication is already complete.
     fn default() -> Self {
-        Self::observing(watch::channel(true).1, CancellationToken::new())
+        Self::observing(watch::channel(true).0, CancellationToken::new())
     }
 }
 
 impl ProcessActivity {
-    fn observing(ready: watch::Receiver<bool>, shutdown: CancellationToken) -> Self {
+    fn new() -> Self {
+        Self::observing(watch::channel(false).0, CancellationToken::new())
+    }
+
+    fn observing(ready: watch::Sender<bool>, shutdown: CancellationToken) -> Self {
+        let (settled, _) = watch::channel(None);
         Self {
-            count: Default::default(),
-            foreign: Default::default(),
             ready,
             shutdown,
+            force: AtomicBool::new(false),
+            fault: Mutex::new(None),
+            holds: Mutex::new(Holds::default()),
+            requested: AtomicBool::new(false),
+            settled,
         }
     }
+}
+
+/// Opens the publication gate once every required process row is Active.
+pub(crate) fn open(activity: &ProcessActivity) {
+    activity.ready.send_replace(true);
+}
+
+/// Whether the host opened and has not begun closing.
+pub(crate) fn is_ready(activity: &ProcessActivity) -> bool {
+    *activity.ready.borrow() && !activity.shutdown.is_cancelled()
+}
+
+/// Begins shutdown; only the first request is accepted. The caller that does
+/// not win reads [`shutdown_requested`] or the face's `shutdown`, which
+/// answers `conflict`.
+pub(crate) fn request_shutdown(activity: &ProcessActivity, force: bool) -> bool {
+    if force {
+        if activity.force.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        activity.requested.store(true, Ordering::Release);
+        activity.shutdown.cancel();
+        return true;
+    }
+    if activity.requested.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    activity.shutdown.cancel();
+    true
+}
+
+/// Resolves when shutdown has been requested.
+pub(crate) async fn shutdown_requested(activity: &ProcessActivity) {
+    activity.shutdown.cancelled().await;
+}
+
+/// The host's closing signal, for callers that end their own tasks.
+pub(crate) fn closing_token(activity: &ProcessActivity) -> CancellationToken {
+    activity.shutdown.clone()
+}
+
+pub(crate) fn forced(activity: &ProcessActivity) -> bool {
+    activity.force.load(Ordering::Acquire)
+}
+
+/// Settles every caller waiting on `shutdown` and ends the closing state.
+pub(crate) fn settle_shutdown(activity: &ProcessActivity, success: bool) {
+    activity.settled.send_replace(Some(success));
+}
+
+/// The listener fault that stopped the process, once.
+pub(crate) fn take_fault(activity: &ProcessActivity) -> Option<ProcessFault> {
+    activity.fault.lock().expect("process fault").take()
+}
+
+/// Resolves once the host has settled the shutdown it was asked for.
+pub(crate) async fn settled(activity: &ProcessActivity) -> bool {
+    let mut settled = activity.settled.subscribe();
+    settled
+        .wait_for(|success| success.is_some())
+        .await
+        .map(|success| success.unwrap_or(false))
+        .unwrap_or(false)
 }
 
 #[rutis::service]
@@ -53,7 +122,7 @@ impl ProcessActivity {
     /// before that observation. A row reload does not reset it.
     /// Calls after shutdown begins return false, even after an earlier true.
     pub async fn activated(&self) -> bool {
-        let mut ready = self.ready.clone();
+        let mut ready = self.ready.subscribe();
         tokio::select! {
             biased;
             _ = self.shutdown.cancelled() => false,
@@ -61,165 +130,156 @@ impl ProcessActivity {
         }
     }
 
-    /// The native binding of a hold. Dropping it releases the settled work.
-    #[must_use = "dropping the hold releases admission"]
-    #[rutis::service(skip)]
-    pub fn take_hold(&self) -> Option<ProcessHold> {
-        self.count
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                (count & PAUSED == 0).then_some(count + 1)
-            })
-            .ok()?;
-        Some(ProcessHold(self.count.clone()))
+    /// Resolves when closing begins; a call made after it begins resolves at
+    /// once.
+    pub async fn closing(&self) {
+        self.shutdown.cancelled().await;
     }
 
-    /// Admits work unless admission is paused. Release the returned id after
-    /// settlement. A lost owner leaves admission busy until process shutdown;
-    /// an unload or crash is not evidence that its accepted work settled.
+    /// Admits process-owned work unless closing has begun. Release the id
+    /// after settlement. A lost owner leaves admission busy until process
+    /// shutdown; an unload or crash is not evidence that its accepted work
+    /// settled.
     pub fn hold(&self) -> Option<u64> {
-        let hold = self.take_hold()?;
-        let mut state = self.foreign.lock().expect("process activity");
-        state.next += 1;
-        let id = state.next;
-        state.holds.insert(id, hold);
+        if self.shutdown.is_cancelled() {
+            return None;
+        }
+        let mut holds = self.holds.lock().expect("process holds");
+        holds.next += 1;
+        let id = holds.next;
+        holds.active.insert(id);
         Some(id)
     }
 
     /// Releases a settled operation's hold. Already released holds return false.
     pub fn release(&self, id: u64) -> bool {
-        self.foreign
-            .lock()
-            .expect("process activity")
-            .holds
-            .remove(&id)
-            .is_some()
+        self.holds.lock().expect("process holds").active.remove(&id)
     }
 
-    #[rutis::service(skip)]
-    pub(crate) fn pause(&self) -> Option<ProcessPause> {
-        self.count
-            .compare_exchange(0, PAUSED, Ordering::AcqRel, Ordering::Acquire)
-            .ok()?;
-        Some(ProcessPause(Some(self.count.clone())))
+    /// The accepted work this process still holds.
+    pub fn holds(&self) -> usize {
+        self.holds.lock().expect("process holds").active.len()
     }
-}
 
-/// A native operation admitted by [`ProcessActivity`].
-pub struct ProcessHold(Arc<AtomicUsize>);
-
-impl Drop for ProcessHold {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-pub(crate) struct ProcessPause(Option<Arc<AtomicUsize>>);
-
-impl ProcessPause {
-    fn commit(mut self) {
-        self.0.take();
-    }
-}
-
-impl Drop for ProcessPause {
-    fn drop(&mut self) {
-        if let Some(count) = &self.0 {
-            count.store(0, Ordering::Release);
-        }
-    }
-}
-
-/// Process admission: the readiness gate, shutdown intent and listener faults.
-pub struct ServerControl {
-    ready: watch::Sender<bool>,
-    shutdown: CancellationToken,
-    force: AtomicBool,
-    fault: Mutex<Option<ServerError>>,
-    shutdown_replies: Mutex<Vec<ShutdownReply>>,
-    pub(crate) activity: Arc<ProcessActivity>,
-    paused: Mutex<Vec<dim_agent_runtime::SessionPause>>,
-}
-impl ServerControl {
-    fn new() -> Self {
-        Self::with_shutdown(CancellationToken::new())
-    }
-    fn with_shutdown(shutdown: CancellationToken) -> Self {
-        let (ready, activity_ready) = watch::channel(false);
-        let activity = Arc::new(ProcessActivity::observing(activity_ready, shutdown.clone()));
-        Self {
-            ready,
-            shutdown,
-            force: AtomicBool::new(false),
-            fault: Mutex::new(None),
-            shutdown_replies: Mutex::new(Vec::new()),
-            activity,
-            paused: Mutex::new(Vec::new()),
-        }
-    }
-    pub(crate) fn keep_paused(
+    /// Requests shutdown and resolves once the host has settled it. A second
+    /// request is `conflict`; the first reply reports whether cleanup
+    /// succeeded.
+    pub async fn shutdown(
         &self,
-        pause: ProcessPause,
-        sessions: Vec<dim_agent_runtime::SessionPause>,
-    ) {
-        *self.paused.lock().expect("process pause") = sessions;
-        pause.commit();
+        request: ShutdownRequest,
+    ) -> std::result::Result<ShutdownReply, ShutdownError> {
+        if !request_shutdown(self, request.force) {
+            return Err(ShutdownError::Conflict {
+                message: "Shutdown already requested".into(),
+            });
+        }
+        Ok(ShutdownReply {
+            success: settled(self).await,
+        })
     }
-    pub(crate) fn defer_shutdown_reply(&self, reply: ShutdownReply) {
-        self.shutdown_replies
-            .lock()
-            .expect("shutdown replies")
-            .push(reply);
-    }
-    /// Called after all connection handoffs; success also requires graph cleanup.
-    pub(crate) async fn complete_shutdown(&self, success: bool) {
-        self.paused.lock().expect("process pause").clear();
-        let replies = std::mem::take(&mut *self.shutdown_replies.lock().expect("shutdown replies"));
-        futures_util::future::join_all(replies.into_iter().map(|reply| reply(success))).await;
-    }
-    pub(crate) fn open(&self) {
-        self.ready.send_replace(true);
-    }
-    /// Resolves once every selected plugin is ready; never after shutdown began.
-    pub(crate) async fn opened(&self) -> bool {
-        self.activity.activated().await
-    }
-    pub(crate) fn is_ready(&self) -> bool {
-        *self.ready.borrow() && !self.shutdown.is_cancelled()
-    }
-    pub(crate) fn shutdown(&self) -> &CancellationToken {
-        &self.shutdown
-    }
-    pub(crate) fn force(&self) {
-        self.force.store(true, Ordering::Release);
-    }
-    pub(crate) fn forced(&self) -> bool {
-        self.force.load(Ordering::Acquire)
-    }
-    /// A listener exit is a process failure; the first one is kept.
-    pub(crate) fn fail(&self, error: ServerError) {
+
+    /// A listener exit is a process failure; the first one is kept and
+    /// settles with shutdown.
+    pub fn fault(&self, fault: ProcessFault) {
         self.fault
             .lock()
-            .expect("server fault")
-            .get_or_insert(error);
+            .expect("process fault")
+            .get_or_insert(fault);
         self.shutdown.cancel();
     }
-    pub(crate) fn take_fault(&self) -> Option<ServerError> {
-        self.fault.lock().expect("server fault").take()
+}
+
+/// Admission for one accepted operation, released when its holder ends.
+/// Crate-internal: the data face exposes the id forms, and an owner keeps
+/// this guard when its work outlives the call that accepted it.
+pub(crate) struct Admission {
+    owner: Arc<ProcessActivity>,
+    id: u64,
+}
+
+impl Admission {
+    /// Takes admission for an operation; `None` when closing has begun, so
+    /// the caller must not accept the operation.
+    pub(crate) fn take(owner: &Arc<ProcessActivity>) -> Option<Self> {
+        Some(Self {
+            owner: owner.clone(),
+            id: owner.hold()?,
+        })
+    }
+}
+
+impl Drop for Admission {
+    fn drop(&mut self) {
+        self.owner.release(self.id);
+    }
+}
+
+/// A shutdown request: `force` skips the graceful settlement and does not
+/// roll back accepted work.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ShutdownRequest {
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// What a shutdown request settles with: whether cleanup succeeded.
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShutdownReply {
+    pub success: bool,
+}
+
+/// Why a shutdown request was refused: `conflict` when one is already under
+/// way.
+#[derive(Debug, Serialize, thiserror::Error)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum ShutdownError {
+    #[error("{message}")]
+    Conflict { message: String },
+}
+
+/// The first listener fault of one process, settled with shutdown.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProcessFault {
+    pub code: String,
+    pub message: String,
+}
+
+impl ProcessFault {
+    /// A listener read, accept or bind failure.
+    pub(crate) fn io(error: std::io::Error) -> Self {
+        Self {
+            code: "io".into(),
+            message: error.to_string(),
+        }
+    }
+
+    /// The listener task ended without a value.
+    pub(crate) fn join(error: tokio::task::JoinError) -> Self {
+        Self {
+            code: "join".into(),
+            message: error.to_string(),
+        }
     }
 }
 
 #[derive(Clone)]
-pub(crate) struct ServerControlPlugin(pub Arc<ServerControl>);
+pub(crate) struct ServerControlPlugin(pub Arc<ProcessActivity>);
 impl ServerControlPlugin {
     pub fn new() -> Self {
-        Self(Arc::new(ServerControl::new()))
+        Self(Arc::new(ProcessActivity::new()))
     }
     /// [`ServerControlPlugin::new`] sharing `shutdown` with the caller.
     /// Feature `testing` only, so a test can hold publication and exercise
     /// the host's own shutdown path through the same token.
     #[cfg(feature = "testing")]
     pub fn with_shutdown(shutdown: CancellationToken) -> Self {
-        Self(Arc::new(ServerControl::with_shutdown(shutdown)))
+        Self(Arc::new(ProcessActivity::observing(
+            watch::channel(false).0,
+            shutdown,
+        )))
     }
 }
 impl Plugin for ServerControlPlugin {
@@ -228,8 +288,7 @@ impl Plugin for ServerControlPlugin {
         "ServerControl"
     }
     async fn apply(&self, ctx: &Ctx, (): Self::Deps) -> rutis::Result {
-        ctx.provide_as::<ProcessActivity>(self.0.activity.clone())?;
-        ctx.provide_as::<ServerControl>(self.0.clone())?;
+        ctx.provide_as::<ProcessActivity>(self.0.clone())?;
         Ok(())
     }
 }

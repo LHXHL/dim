@@ -95,16 +95,11 @@ async fn releasable(dirs: &Dirs, probe: &Arc<LifecycleProbe>) -> Env {
     .await
 }
 
-/// A published, idle Session and the lifecycle its parts inject.
-async fn idle_session(
-    env: &Env,
-    dirs: &Dirs,
-    probe: &LifecycleProbe,
-) -> (Session, Arc<SessionLifecycle>) {
+/// A published, idle Session.
+async fn idle_session(env: &Env, dirs: &Dirs) -> Session {
     let session = env.session(&dirs.dir("work"), "").await.unwrap();
     session.idle("main").await.unwrap();
-    let lifecycle = probe.lifecycle(session.id());
-    (session, lifecycle)
+    session
 }
 
 async fn within<T>(what: &str, work: impl std::future::Future<Output = T>) -> T {
@@ -118,17 +113,17 @@ async fn idle_release_waits_until_every_hold_is_dropped() {
     let dirs = Dirs::new();
     let probe = Arc::new(LifecycleProbe::default());
     let env = releasable(&dirs, &probe).await;
-    let (session, lifecycle) = idle_session(&env, &dirs, &probe).await;
-    let first = lifecycle.take_hold().unwrap();
-    let second = lifecycle.take_hold().unwrap();
+    let session = idle_session(&env, &dirs).await;
+    let first = probe.hold(session.id()).unwrap();
+    let second = probe.hold(session.id()).unwrap();
     within("idle", session.idle("main")).await.unwrap();
     assert!(!session.unload_if_idle().await.unwrap());
-    drop(first);
+    probe.release(session.id(), first).await;
     assert!(!session.unload_if_idle().await.unwrap());
-    tokio::spawn(async move { drop(second) }).await.unwrap();
+    probe.release(session.id(), second).await;
     assert!(session.unload_if_idle().await.unwrap());
     within("release", session.closed()).await.unwrap();
-    assert!(lifecycle.take_hold().is_none());
+    assert!(probe.hold(session.id()).is_none());
     assert!(env.agent.sessions().is_empty());
     env.agent.close().await.unwrap();
 }
@@ -138,14 +133,14 @@ async fn no_hold_is_taken_once_a_release_is_under_way() {
     let dirs = Dirs::new();
     let probe = Arc::new(LifecycleProbe::default());
     let env = releasable(&dirs, &probe).await;
-    let (session, lifecycle) = idle_session(&env, &dirs, &probe).await;
+    let session = idle_session(&env, &dirs).await;
     probe.hold_next_close();
     let releasing = tokio::spawn({
         let session = session.clone();
         async move { session.unload_if_idle().await }
     });
     within("release start", probe.close_held.notified()).await;
-    assert!(lifecycle.take_hold().is_none());
+    assert!(probe.hold(session.id()).is_none());
     assert!(!session.unload_if_idle().await.unwrap());
     probe.release_close.notify_one();
     assert!(within("release", releasing).await.unwrap().unwrap());
@@ -157,12 +152,12 @@ async fn a_released_idle_pause_restores_input_and_hold_admission() {
     let dirs = Dirs::new();
     let probe = Arc::new(LifecycleProbe::default());
     let env = releasable(&dirs, &probe).await;
-    let (session, lifecycle) = idle_session(&env, &dirs, &probe).await;
-    let held = lifecycle.take_hold().unwrap();
+    let session = idle_session(&env, &dirs).await;
+    let held = probe.hold(session.id()).unwrap();
     assert!(session.pause_if_idle().is_none());
-    drop(held);
+    probe.release(session.id(), held).await;
     let paused = session.pause_if_idle().expect("idle Session pauses");
-    assert!(lifecycle.take_hold().is_none());
+    assert!(probe.hold(session.id()).is_none());
     assert!(session.pause_if_idle().is_none());
     assert!(
         session
@@ -171,14 +166,14 @@ async fn a_released_idle_pause_restores_input_and_hold_admission() {
             .is_err()
     );
     drop(paused);
-    let held = lifecycle.take_hold().expect("rollback restores holds");
+    let held = probe.hold(session.id()).expect("rollback restores holds");
     session
         .submit("admitted after rollback".into(), InputMode::Queue, "main")
         .await
         .unwrap();
     within("idle", session.idle("main")).await.unwrap();
     assert!(!session.unload_if_idle().await.unwrap());
-    drop(held);
+    probe.release(session.id(), held).await;
     assert!(session.unload_if_idle().await.unwrap());
     env.agent.close().await.unwrap();
 }
@@ -188,7 +183,7 @@ async fn cancelling_the_idle_unload_waiter_does_not_resume_admission() {
     let dirs = Dirs::new();
     let probe = Arc::new(LifecycleProbe::default());
     let env = releasable(&dirs, &probe).await;
-    let (session, lifecycle) = idle_session(&env, &dirs, &probe).await;
+    let session = idle_session(&env, &dirs).await;
     probe.hold_next_close();
     let releasing = tokio::spawn({
         let session = session.clone();
@@ -197,7 +192,7 @@ async fn cancelling_the_idle_unload_waiter_does_not_resume_admission() {
     within("release start", probe.close_held.notified()).await;
     releasing.abort();
     assert!(releasing.await.unwrap_err().is_cancelled());
-    assert!(lifecycle.take_hold().is_none());
+    assert!(probe.hold(session.id()).is_none());
     assert!(
         session
             .submit("not admitted".into(), InputMode::Queue, "main")
@@ -214,16 +209,16 @@ async fn close_ignores_holds_and_refuses_new_ones() {
     let dirs = Dirs::new();
     let probe = Arc::new(LifecycleProbe::default());
     let env = releasable(&dirs, &probe).await;
-    let (session, lifecycle) = idle_session(&env, &dirs, &probe).await;
-    let held = lifecycle.take_hold().unwrap();
+    let session = idle_session(&env, &dirs).await;
+    let held = probe.hold(session.id()).unwrap();
     probe.hold_next_close();
     let closing = session.close();
     within("close start", probe.close_held.notified()).await;
-    assert!(lifecycle.take_hold().is_none());
+    assert!(probe.hold(session.id()).is_none());
     assert!(!session.unload_if_idle().await.unwrap());
     probe.release_close.notify_one();
     within("close", closing).await.unwrap();
-    drop(held);
+    probe.release(session.id(), held).await;
     env.agent.close().await.unwrap();
 }
 
@@ -237,16 +232,17 @@ async fn holds_racing_an_idle_release_never_overlap_it() {
     let probe = Arc::new(LifecycleProbe::default());
     let env = releasable(&dirs, &probe).await;
     for _ in 0..ROUNDS {
-        let (session, lifecycle) = idle_session(&env, &dirs, &probe).await;
+        let session = idle_session(&env, &dirs).await;
         let start = Arc::new(tokio::sync::Barrier::new(2));
         let owner = tokio::spawn({
             let (session, start) = (session.clone(), start.clone());
+            let (probe, id) = (probe.clone(), session.id().to_owned());
             async move {
                 start.wait().await;
-                while let Some(hold) = lifecycle.take_hold() {
+                while let Some(hold) = probe.hold(&id) {
                     tokio::task::yield_now().await;
                     assert!(!session.is_unloading(), "a hold overlapped the release");
-                    drop(hold);
+                    probe.release(&id, hold).await;
                     tokio::task::yield_now().await;
                 }
             }
@@ -272,7 +268,7 @@ async fn a_closed_child_branch_no_longer_refuses_an_idle_release() {
     let dirs = Dirs::new();
     let probe = Arc::new(LifecycleProbe::default());
     let env = releasable(&dirs, &probe).await;
-    let (session, _) = idle_session(&env, &dirs, &probe).await;
+    let session = idle_session(&env, &dirs).await;
     env.model.push(Step::Tool("gate", serde_json::json!({})));
     let child = session
         .branch(

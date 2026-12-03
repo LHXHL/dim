@@ -13,7 +13,7 @@ use dim_agent_capabilities::{
     host::*,
     host_platform::{HostPlatform, testing},
     model_provider::ModelProviderPlugin,
-    permission::{CommandRules, NoCommandRules},
+    permission::{NoCommandRules, ReadCommandRules},
     prompt_guide::{GuideEntries, GuideEntry, GuideScope},
     prompt_sources,
     tool_registry::{
@@ -242,7 +242,7 @@ async fn both_paths_carry_one_composition() {
     // adopts with it, and the System comes from `context/configured`.
     let mut builder = AgentBuilder::new(AgentConfig::default());
     mock_model_hosts(&mut builder);
-    builder.session_data_value(Arc::new(CommandRules(Arc::new(NoCommandRules))));
+    builder.session_value(Arc::new(NoCommandRules) as Arc<dyn ReadCommandRules>);
     defaults::install_with_prompt_capability(&mut builder, ModelProviderPlugin::new);
     prompt_sources::install_with_clock(
         &mut builder,
@@ -391,7 +391,7 @@ async fn an_adopted_request_and_the_summarizers_request_carry_one_system() {
                 Ok(Box::new(DefaultPrepareModelPlugin::new(names)?))
             }),
         );
-    builder.session_data_value(Arc::new(CommandRules(Arc::new(NoCommandRules))));
+    builder.session_value(Arc::new(NoCommandRules) as Arc<dyn ReadCommandRules>);
     defaults::install_with_prompt_capability(&mut builder, ModelProviderPlugin::new);
     prompt_sources::install_with_clock(
         &mut builder,
@@ -1853,7 +1853,7 @@ impl DynPlugin for BranchGuideProbeOwner {
             let identity = ctx.require_at(&self.identity)?;
             let table = ctx.require_at(&self.key)?;
             self.tables.lock().unwrap().push(table.clone());
-            let branch = identity.branch_id().clone();
+            let branch = identity.identity().branch_id.clone();
             let view = mount_active(
                 ctx,
                 BranchGuideProbe {

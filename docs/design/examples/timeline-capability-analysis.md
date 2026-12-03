@@ -207,7 +207,7 @@
 ## 22. SessionBroadcast
 
 - **场景/状态**：无业务折叠状态；把分支 Dispatcher 已交付的 event 包装为 Session channel 通知。
-- **转换**：subscribe_all 收到事实 → 带 branch_id emit；Session 关闭通知由 SessionBroadcastEnd 在分支关闭后发出。emit 不等客户端消费确认。
+- **转换**：listen 收到事实 → 带 branch_id emit；Session 关闭通知由 SessionBroadcastEnd 在分支关闭后发出。emit 不等客户端消费确认。
 - **恢复**：不重播旧通知；重连/历史补读归 Session/RPC 客户端协议，不能通过加载此部件再次运行旧事实。
 - **性质/论证**：event 与 branch 身份直接搬运，不解释业务类型；每分支顺序由 Dispatcher 提供，但不同分支与无序号 SessionNotice 没有共同全序。此处不能承诺端到端 exactly-once。
 - **对应**：[session_broadcast.rs](../../../crates/dim-agent-capabilities/src/session_broadcast.rs)；dispatch_flow、session_lifecycle、transport_flow 的交付与关闭测试。它是投影机制，不因为依赖 Dispatcher 就拥有业务状态。

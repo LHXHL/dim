@@ -1,6 +1,6 @@
 use dim_agent_capabilities::{
-    host::{AuxiliaryModel, AuxiliaryRequest},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, reply},
+    provider_service::{InvokeMode, InvokeRequest, ProviderService, cancelled_by},
     session_broadcast::{SessionBroadcast, SessionBroadcastEvent, session_channel},
     timeline_tree::TimelineTree,
 };
@@ -10,18 +10,19 @@ use dim_agent_runtime::{
     SessionScope, TimelineQuery, TimelineQueryScope,
 };
 use dim_agent_types::{
-    ContentBlock, EventKind, InputBlock, Message, ModelId, ROOT_BRANCH_ID, Role, UserInput,
-    markup::runtime_context,
+    ContentBlock, EventKind, InputBlock, Message, ModelId, ModelRequest, ROOT_BRANCH_ID, Role,
+    SystemPrompt, UserInput, markup::runtime_context,
 };
 use dim_app_server::{
+    account::{DimAccount, TitleReply, TitleRequest},
     settings::{Settings, SettingsScope, SourceDeclaration},
-    storage::{MetadataError, SessionMetadataService, Title, TitleSource},
+    storage::{MetadataError, SessionStore, Title, TitleSource},
 };
 use regex::Regex;
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
-use rutis_bridge::session::{Value as ServiceValue, arg, host_key, settle};
-use serde::{Deserialize, Serialize};
+
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     num::NonZeroU64,
@@ -32,38 +33,14 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 const SOURCE: &str = "session-title";
 
-/// Installs SessionTitle in a host profile that provides Settings and SessionMetadataService.
+/// Installs SessionTitle in a host profile that provides Settings and the store.
 pub fn install(builder: &mut AgentBuilder) {
     builder.plugin(|names| Ok(Box::new(SessionTitlePlugin::new(names)?)));
 }
-pub const GENERATOR: &str = "sessionTitleGenerator";
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct GenerateTitleRequest {
-    pub provider_id: String,
-    pub text: String,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum GenerateTitleReply {
-    Generated { title: String },
-    Unavailable { reason: TitleUnavailableReason },
-    Failed,
-    Cancelled,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum TitleUnavailableReason {
-    UnsupportedProvider,
-    AccountUnavailable,
-    Disabled,
-    NotEntitled,
-    QuotaExhausted,
-    ServiceReloading,
-}
+pub use dim_app_server::account::{
+    TitleReply as GenerateTitleReply, TitleRequest as GenerateTitleRequest, TitleUnavailableReason,
+};
 
 const SYSTEM: &str = "Write a short title for this conversation: at most 8 words, in the language of the user's message, no quotes, no trailing punctuation. Reply with the title only.";
 static PUNCTUATION: LazyLock<Regex> = LazyLock::new(|| {
@@ -102,7 +79,9 @@ impl DynPlugin for SessionTitlePlugin {
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
-            ctx.require_at(&self.settings)?.register(
+            let settings = ctx.require_at(&self.settings)?;
+            dim_app_server::settings::register_declared(
+                &settings,
                 ctx,
                 SourceDeclaration {
                     source: SOURCE.into(),
@@ -139,8 +118,8 @@ impl DynPlugin for SessionTitlePlugin {
 struct SessionTitle {
     settings: Key<Settings>,
     tree: Key<TimelineTree>,
-    store: Key<SessionMetadataService>,
-    auxiliary: Key<AuxiliaryModel>,
+    store: Key<SessionStore>,
+    provider: Key<ProviderService>,
     identity: Key<SessionScope>,
     config: Key<SessionScope>,
     lifecycle: Key<SessionLifecycle>,
@@ -152,7 +131,7 @@ impl SessionTitle {
             settings: names.key()?,
             tree: names.key()?,
             store: names.key()?,
-            auxiliary: names.key()?,
+            provider: names.key()?,
             identity: names.key()?,
             config: names.key()?,
             lifecycle: names.key()?,
@@ -169,7 +148,7 @@ impl DynPlugin for SessionTitle {
             self.settings.erase(),
             self.tree.erase(),
             self.store.erase(),
-            self.auxiliary.erase(),
+            self.provider.erase(),
             self.identity.erase(),
             self.config.erase(),
             self.lifecycle.erase(),
@@ -194,7 +173,7 @@ impl DynPlugin for SessionTitle {
                 settings: ctx.require_at(&self.settings)?,
                 tree: ctx.require_at(&self.tree)?,
                 store: ctx.require_at(&self.store)?,
-                auxiliary: ctx.require_at(&self.auxiliary)?,
+                provider: ctx.require_at(&self.provider)?,
                 state: Mutex::new(State::default()),
                 stop: CancellationToken::new(),
                 tasks: TaskTracker::new(),
@@ -294,8 +273,8 @@ struct Owner {
     id: String,
     settings: Arc<Settings>,
     tree: Arc<TimelineTree>,
-    store: Arc<SessionMetadataService>,
-    auxiliary: Arc<AuxiliaryModel>,
+    store: Arc<SessionStore>,
+    provider: Arc<ProviderService>,
     state: Mutex<State>,
     stop: CancellationToken,
     tasks: TaskTracker,
@@ -305,11 +284,14 @@ impl Owner {
         !self.stop.is_cancelled() && self.state.lock().unwrap().epoch == epoch
     }
     async fn document(&self) -> Result<Document, ()> {
-        let snapshot = self
-            .settings
-            .read(SOURCE, SettingsScope::User, &self.stop)
-            .await
-            .map_err(|_| ())?;
+        let snapshot = dim_app_server::settings::read_declared(
+            &self.settings,
+            SOURCE,
+            SettingsScope::User,
+            &self.stop,
+        )
+        .await
+        .map_err(|_| ())?;
         serde_json::from_value(snapshot.document).map_err(|_| ())
     }
     /// Writes the title the Session's creation requested (#1421): only while
@@ -317,7 +299,7 @@ impl Owner {
     /// `maxLength`, as the first manual title. A `Conflict` means another
     /// writer titled the Session first, and that title wins.
     async fn initial(&self, requested: String) {
-        let stored = self.store.read(&self.id).await;
+        let stored = self.store.title(&self.id).await;
         let Ok(stored) = stored else {
             tracing::info!(target: "session_title", outcome = "initial_failed", "the title record is unreadable");
             return;
@@ -353,7 +335,7 @@ impl Owner {
             if !self.current(epoch) || document.as_ref().is_ok_and(|d| !d.enabled) {
                 return Ok("skipped");
             }
-            let stored = self.store.read(&self.id).await;
+            let stored = self.store.title(&self.id).await;
             if !self.current(epoch) || stored.as_ref().is_ok_and(|m| m.title.is_some()) {
                 return Ok("skipped");
             }
@@ -628,41 +610,24 @@ impl Owner {
         }
         if explicit.is_none()
             && let Some(model) = &adopted
-            && let Some(service) = self.ctx.get_at(&host_key(GENERATOR))
+            && let Some(account) = self.ctx.get::<DimAccount>()
         {
-            let request = GenerateTitleRequest {
+            let request = TitleRequest {
                 provider_id: model.provider_id.clone(),
                 text: text.into(),
             };
-            let cancelled = cancel.clone();
-            let callback = ServiceValue::callback(move |_| {
-                let cancelled = cancelled.clone();
-                Ok(ServiceValue::cancellable_future(async move {
-                    cancelled.cancelled().await;
-                    Ok(ServiceValue::Undefined)
-                }))
-            });
-            let reply = async {
-                let reply = service.invoke(
-                    "generate",
-                    ServiceValue::List(vec![arg(&request)?, callback]),
-                )?;
-                let data = settle(reply).await?.json()?;
-                serde_json::from_value::<GenerateTitleReply>(data)
-                    .map_err(|error| rutis_bridge::session::Error::value(error.to_string()))
-            }
-            .await;
+            let reply = account.title(request, cancelled_by(cancel.clone())).await;
             if cancel.is_cancelled() {
                 return Err(());
             }
             match reply {
-                Ok(GenerateTitleReply::Generated { title }) => {
+                Ok(TitleReply::Generated { title }) => {
                     let title = title_text(&title, max_length);
                     if !title.is_empty() {
                         return Ok(title);
                     }
                 }
-                Ok(GenerateTitleReply::Cancelled) => return Err(()),
+                Ok(TitleReply::Cancelled) => return Err(()),
                 _ => {}
             }
         }
@@ -670,17 +635,20 @@ impl Owner {
             return Err(());
         }
         if let Some(model) = explicit.or(adopted) {
+            let mut request = ModelRequest::new(
+                model.provider_id.clone(),
+                model.model_id.clone(),
+                vec![Message::text(Role::User, text)],
+            );
+            request.system = Some(Arc::new(SystemPrompt::Text(SYSTEM.into())));
             let reply = self
-                .auxiliary
-                .0
-                .complete(
-                    model,
-                    AuxiliaryRequest {
-                        system: Some(SYSTEM.into()),
-                        messages: vec![Message::text(Role::User, text)],
-                        max_output_tokens: None,
+                .provider
+                .invoke(
+                    InvokeRequest {
+                        request,
+                        mode: InvokeMode::Once,
                     },
-                    cancel.clone(),
+                    cancelled_by(cancel.clone()),
                 )
                 .await;
             if cancel.is_cancelled() {
@@ -727,7 +695,7 @@ impl Owner {
             return Err(RpcError::invalid("Invalid title length"));
         }
         for _ in 0..=3 {
-            let stored = self.store.read(&self.id).await;
+            let stored = self.store.title(&self.id).await;
             if self.stop.is_cancelled() || cancel.is_cancelled() {
                 return Err(reloading());
             }

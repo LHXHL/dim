@@ -2,6 +2,7 @@
 use super::*;
 use dim_agent_capabilities::methods::{Handler, Interruption, MethodCall};
 use dim_agent_runtime::{Modules, Names, names::register, register_part, wait_active};
+use rutis::Plugin;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, Key, TypeKey};
 use rutis_loader::{Layer, LoaderPlugin, Patch};
 use serde_json::json;
@@ -179,15 +180,8 @@ impl Assembly {
         }
     }
     fn dispatch(&self, method: &str, entry: &CancellationToken) -> Result<Accepted, RpcError> {
-        dispatch(
-            &self.table,
-            &self.loader,
-            method.into(),
-            json!({}),
-            None,
-            entry.clone(),
-            |_| {},
-        )
+        self.table
+            .call(method.into(), json!({}), None, entry.clone(), |_| {})
     }
     fn listed(&self) -> Vec<String> {
         self.table
