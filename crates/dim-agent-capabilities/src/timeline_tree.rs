@@ -7,7 +7,7 @@ pub use testing_ext::{SessionTreeExt, TreeTestExt, tree as session_tree};
 use crate::{
     host::{HostError, HostFuture, ToolExecutionContext},
     prompt_guide::{GuideEntries, GuideEntry, GuideScope},
-    tool_registry::{ToolContribution, ToolHandler, ToolRegistry},
+    tool_registry::{ToolContribution, ToolHandler, ToolTable},
 };
 use dim_agent_runtime::{
     AgentError, Branch, BranchDirectory, BranchDirectoryEntry, BranchDirectoryState,
@@ -3513,7 +3513,7 @@ impl DynPlugin for TimelineTreePlugin {
 pub struct BranchToolPlugin {
     tree: Key<TimelineTree>,
     scope: Key<SessionScope>,
-    tools: Key<ToolRegistry>,
+    tools: Key<ToolTable>,
     config: BranchToolConfig,
 }
 impl BranchToolPlugin {

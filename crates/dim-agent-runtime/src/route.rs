@@ -277,9 +277,10 @@ const RELOADING: &str = "Reloading";
 /// cancellation to settle, and a routed call carries data only. The list is
 /// maintained by hand; the generated authoring requests read this same
 /// constant, so the runtime and the declarations cannot disagree.
-pub const LIFECYCLE_METHODS: [(&str, &str); 15] = [
+pub const LIFECYCLE_METHODS: [(&str, &str); 18] = [
     ("dispatcher", "consume"),
     ("dispatcher", "listen"),
+    ("guideEntries", "observe"),
     ("guideEntries", "register"),
     ("permission", "check"),
     ("submitChecks", "register"),
@@ -287,8 +288,10 @@ pub const LIFECYCLE_METHODS: [(&str, &str); 15] = [
     ("toolRegistry", "adopt"),
     ("toolRegistry", "claim"),
     ("toolRegistry", "register"),
-    ("toolRegistry", "resolve_write"),
+    ("toolRegistry", "observeSources"),
+    ("toolRegistry", "resolveWrite"),
     ("toolRegistry", "run"),
+    ("toolSourcesView", "observe"),
     ("timelineTree", "create"),
     ("uiResources", "publishFile"),
     ("uiResources", "withdraw"),

@@ -11,7 +11,7 @@ use dim_agent_capabilities::{
         ToolExecutionContext, ToolHost,
     },
     timeline_tree::{BranchToolConfig, SessionTreeExt, TimelineTree, TreeTestExt},
-    tool_registry::ToolRegistry,
+    tool_registry::ToolTable,
     wait::Wait,
     workspace_tools::{file_reads::FileReads, files::FileTools},
 };
@@ -166,7 +166,7 @@ struct Probe {
     child_cleanups: Arc<AtomicUsize>,
     commands: Mutex<Option<Arc<TimelineTree>>>,
     /// The Session's tool registry, so a test can call the `branch` tool itself.
-    tool_registry: Mutex<Option<Arc<ToolRegistry>>>,
+    tool_registry: Mutex<Option<Arc<ToolTable>>>,
     /// main's Timeline as its capabilities receive it, for direct writes.
     main_timeline: Mutex<Option<Arc<Timeline>>>,
     /// A line's own Timeline: the binding its file tools keep reads in.
@@ -205,7 +205,7 @@ struct ProbePlugin {
     dispatcher: Key<Dispatcher>,
     identity: Key<BranchLifecycle>,
     commands: Key<TimelineTree>,
-    registry: Key<ToolRegistry>,
+    registry: Key<ToolTable>,
 }
 impl ProbePlugin {
     fn new(names: &Names<'_>, probe: Arc<Probe>) -> rutis::Result<Self> {

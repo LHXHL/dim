@@ -16,7 +16,7 @@ declaration splits into protocol and policy is ToolRegistry's
 
 | Service | Purpose |
 | --- | --- |
-| `S:ToolRegistry` | Current tools and their source-state watch (`sources_state()`). |
+| `S:ToolTable` | Current tools, handlers and their source-state watch (`sources_state()`). |
 | `B:Prompt` | Adopt tool configuration and await initial prompt completion. |
 | `B:Timeline` | Reconcile committed configuration/request pins. |
 | `B:BranchLifecycle` | This branch's phase, and its identity as one value (`identity()` carries `session_id` and `branch_id`). |

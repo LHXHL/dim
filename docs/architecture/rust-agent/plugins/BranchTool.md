@@ -29,7 +29,7 @@ descendant which is, is refused, because ending a line ends every line below it.
 | --- | --- |
 | `S:TimelineTree` | The Session's lines, read through the tree that owns them. |
 | `S:SessionScope` | Reach this line and its peers by id. |
-| `S:ToolRegistry` | Register `branch`, until this part unloads. |
+| `S:ToolTable` | Register `branch`, until this part unloads. |
 
 ## Events and lifetime
 

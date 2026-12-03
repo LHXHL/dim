@@ -4,9 +4,7 @@
 use crate::owner::{Caller, RunRequest, WorkflowError, WorkflowRuns};
 use dim_agent_capabilities::host::{HostFuture, ToolExecutionContext};
 use dim_agent_capabilities::prompt_guide::{GuideEntries, GuideEntry, GuideScope};
-use dim_agent_capabilities::tool_registry::{
-    ToolContribution, ToolHandler, ToolRegistry, definition,
-};
+use dim_agent_capabilities::tool_registry::{ToolContribution, ToolHandler, ToolTable, definition};
 use dim_agent_runtime::{Names, SessionConfig, SessionScope};
 use dim_agent_types::{ToolCall, ToolDefinition, ToolResult, ToolSource};
 use rutis::Ctx;
@@ -24,7 +22,7 @@ const ENTRY: &str = "<dim-workflow kind=\"report\" run=\"wf-7f2\" status=\"compl
 
 pub struct WorkflowSession {
     runs: Key<WorkflowRuns>,
-    tools: Key<ToolRegistry>,
+    tools: Key<ToolTable>,
     guide: Key<GuideEntries>,
     config: Key<SessionScope>,
     identity: Key<SessionScope>,

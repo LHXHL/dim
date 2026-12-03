@@ -15,7 +15,7 @@ use dim_agent_capabilities::{
     methods::SessionMethods,
     prompt_guide::{GuideEntries, PromptGuidePlugin},
     timeline_tree::{TimelineTreePlugin, TreeTimelinePlugin},
-    tool_registry::{ToolRegistry, ToolRegistryPlugin},
+    tool_registry::{ToolRegistryPlugin, ToolTable},
 };
 use dim_agent_runtime::LoopPhase;
 use dim_agent_runtime::testing::MinimalHost;
@@ -52,7 +52,7 @@ pub struct Probe {
     timelines: Mutex<HashMap<String, Arc<Timeline>>>,
     commands: Mutex<HashMap<String, Arc<TimelineTree>>>,
     dispatchers: Mutex<HashMap<String, Arc<Dispatcher>>>,
-    tools: Mutex<Option<Arc<ToolRegistry>>>,
+    tools: Mutex<Option<Arc<ToolTable>>>,
     guide: Mutex<Option<Arc<GuideEntries>>>,
     store: Mutex<Option<Arc<dyn TimelineStore>>>,
     /// One state record whose published status is changed before the commit,
@@ -93,8 +93,8 @@ impl Probe {
             .cloned()
             .unwrap_or_else(|| panic!("branch {branch} has no Dispatcher"))
     }
-    pub fn tools(&self) -> Arc<ToolRegistry> {
-        self.tools.lock().unwrap().clone().expect("ToolRegistry")
+    pub fn tools(&self) -> Arc<ToolTable> {
+        self.tools.lock().unwrap().clone().expect("ToolTable")
     }
     pub fn guide(&self) -> Arc<GuideEntries> {
         self.guide.lock().unwrap().clone().expect("GuideEntries")
@@ -134,7 +134,7 @@ impl Probe {
 
 struct ProbeSession {
     probe: Arc<Probe>,
-    tools: Key<ToolRegistry>,
+    tools: Key<ToolTable>,
     guide: Key<GuideEntries>,
     store: Key<dyn TimelineStore>,
 }
@@ -1444,7 +1444,24 @@ impl Env {
     /// The guide entry composition for `branch`: what the model's System
     /// carries.
     pub fn guide(&self, branch: &str) -> String {
-        self.probe.guide().compose(branch)
+        {
+            let system = self.probe.guide().compose(
+                dim_agent_capabilities::prompt_guide::GuideComposeRequest {
+                    branch: branch.into(),
+                    base: None,
+                },
+            );
+            match system {
+                dim_agent_types::SystemPrompt::Text(text) => text,
+                dim_agent_types::SystemPrompt::Parts(parts) => parts
+                    .iter()
+                    .map(|part| match part {
+                        dim_agent_types::SystemPromptPart::Text { text, .. } => text.clone(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n"),
+            }
+        }
     }
 
     /// The branch's live keyed blocks at its head, by the rule `session.keys`

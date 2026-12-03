@@ -1,7 +1,7 @@
 use crate::{CODEMODE_TOOL, runs::CodeModeRuns};
 use dim_agent_capabilities::{
     host::{HostError, HostFuture, ToolExecutionContext},
-    tool_registry::{ToolContribution, ToolHandler, ToolRegistry, definition},
+    tool_registry::{ToolContribution, ToolHandler, ToolTable, definition},
 };
 use dim_agent_runtime::{Names, SessionScope};
 use dim_agent_types::{ToolResult, ToolSource};
@@ -30,7 +30,7 @@ Child results never enter the model context.";
 
 pub struct CodeModeSessionPlugin {
     runs: Key<CodeModeRuns>,
-    tools: Key<ToolRegistry>,
+    tools: Key<ToolTable>,
     identity: Key<SessionScope>,
 }
 

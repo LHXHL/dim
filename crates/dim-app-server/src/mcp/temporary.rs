@@ -9,7 +9,7 @@ use super::{
 use dim_agent_capabilities::{
     methods::{self, Interruption, MethodCall, MethodDecl, RpcError, SessionMethods},
     tool_registry::{
-        ToolProvider, ToolProviderChanged, ToolRegistry, ToolSourceSet, tool_provider_changes,
+        ToolProvider, ToolProviderChanged, ToolSourceSet, ToolTable, tool_provider_changes,
     },
 };
 use dim_agent_runtime::{Names, SESSION_GROUP, SessionLifecycle, SessionScope};
@@ -96,7 +96,7 @@ pub(super) struct TemporaryMcp {
     session: InstanceId,
     methods: Key<SessionMethods>,
     config: Key<SessionScope>,
-    tools: Key<ToolRegistry>,
+    tools: Key<ToolTable>,
     lifecycle: Key<SessionLifecycle>,
 }
 impl TemporaryMcp {
@@ -377,7 +377,7 @@ struct BindingPlugin {
     id: uuid::Uuid,
     session: InstanceId,
     servers: BTreeMap<String, McpServerSettings>,
-    tools: Key<ToolRegistry>,
+    tools: Key<ToolTable>,
     lifecycle: Key<SessionLifecycle>,
     ready: watch::Sender<Option<Result<(), RpcError>>>,
     changed: Arc<Notify>,

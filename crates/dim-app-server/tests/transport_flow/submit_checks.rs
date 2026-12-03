@@ -105,7 +105,7 @@ impl DynPlugin for CheckPart {
         Box::pin(async move {
             let checks = ctx.require_at(&self.checks)?;
             let check = self.check.clone();
-            checks.register(ctx, "test".to_owned(), move |request, _| {
+            checks.register(ctx, "test".to_owned(), move |request| {
                 let check = check.clone();
                 Box::pin(async move { check.check(request).await })
             })?;

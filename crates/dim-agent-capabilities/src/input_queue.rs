@@ -606,7 +606,7 @@ pub enum SubmitCheckReply {
 /// with each check's context placed where the owner decided, and what the
 /// checks left undone for the caller to show. A block is
 /// [`SubmitCheckError::Blocked`], not an answer.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubmitCheckAnswer {
     /// The input to write. [`SubmitEntry::Branch`] writes no checked input:
@@ -645,7 +645,6 @@ pub trait CheckSubmission: Send + Sync + 'static {
 /// ([service faces §1](../../../docs/design/service-faces.md#1-规则)): it
 /// completes once the entry's own call is interrupted.
 pub(crate) fn cancelled_fn(cancel: CancellationToken) -> CancelledFn {
-    let _finish = cancel.drop_guard();
     Arc::new(move || {
         let cancel = cancel.clone();
         Box::pin(async move {
@@ -698,14 +697,19 @@ impl SubmitChecks {
         name: String,
         check: impl Fn(
             SubmitCheckRequest,
-            CancelledFn,
         ) -> BoxFuture<'static, std::result::Result<SubmitCheckReply, HostError>>
         + Send
         + Sync
         + 'static,
     ) -> std::result::Result<(), Error> {
+        let check = Arc::new(check);
         self.checks
-            .register(ctx, name, Arc::new(check) as Arc<dyn CheckSubmission>)
+            .register(
+                ctx,
+                name,
+                Arc::new(move |request, _cancelled: CancelledFn| check(request))
+                    as Arc<dyn CheckSubmission>,
+            )
             .map(|_| ())
     }
 
@@ -1007,6 +1011,10 @@ mod tests {
     use std::sync::Mutex;
     use tokio::sync::Notify;
 
+    fn never_cancelled() -> CancelledFn {
+        Arc::new(|| Box::pin(async { Ok(()) }))
+    }
+
     /// How a test check answers; `Gate` records that it is running, then waits
     /// for the cancellation it was handed and reports that it fired.
     #[derive(Clone)]
@@ -1070,10 +1078,13 @@ mod tests {
                     }
                     Answer::Block(message) => Ok(SubmitCheckReply::Block { message }),
                     Answer::Fail => Err(HostError::failed("the check failed")),
-                    Answer::Gate { entered, cancelled } => {
+                    Answer::Gate {
+                        entered,
+                        cancelled: fired,
+                    } => {
                         entered.notify_one();
                         let _ = cancelled().await;
-                        *cancelled.lock().unwrap() = true;
+                        *fired.lock().unwrap() = true;
                         Err(HostError::failed("cancelled while running"))
                     }
                 }
@@ -1119,8 +1130,9 @@ mod tests {
             for (name, check) in &self.entries {
                 let check = check.clone();
                 self.checks
-                    .register(ctx, (*name).to_owned(), move |request, cancelled| {
-                        check(request, cancelled)
+                    .register(ctx, (*name).to_owned(), move |request| {
+                        let check = check.clone();
+                        Box::pin(async move { check(request, never_cancelled()).await })
                     })?;
             }
             Ok(())
@@ -1376,13 +1388,15 @@ mod tests {
                 let check = check(&Arc::new(Mutex::new(Vec::new())), "dup", proceed(&[]));
                 let second = check.clone();
                 self.checks
-                    .register(ctx, "dup".to_owned(), move |request, cancelled| {
-                        check(request, cancelled)
+                    .register(ctx, "dup".to_owned(), move |request| {
+                        let check = check.clone();
+                        Box::pin(async move { check(request, never_cancelled()).await })
                     })?;
                 *self.second.lock().unwrap() = Some(
                     self.checks
-                        .register(ctx, "dup".to_owned(), move |request, cancelled| {
-                            second(request, cancelled)
+                        .register(ctx, "dup".to_owned(), move |request| {
+                            let second = second.clone();
+                            Box::pin(async move { second(request, never_cancelled()).await })
                         })
                         .is_err(),
                 );

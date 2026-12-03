@@ -11,7 +11,7 @@ use dim_agent_capabilities::{
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, reply},
     prompt_guide::{GuideEntries, GuideEntry, GuideScope},
     timeline_tree::TimelineTree,
-    tool_registry::{ToolContribution, ToolHandler, ToolRegistry},
+    tool_registry::{ToolContribution, ToolHandler, ToolTable},
 };
 use dim_agent_runtime::{Names, SessionScope, TimelineKey};
 use dim_agent_types::{ToolCall, ToolDefinition, ToolResult, ToolSource};
@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 pub struct GoalSession {
     tree: Key<TimelineTree>,
-    tools: Key<ToolRegistry>,
+    tools: Key<ToolTable>,
     methods: Key<SessionMethods>,
     guide: Key<GuideEntries>,
     identity: Key<SessionScope>,

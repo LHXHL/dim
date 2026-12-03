@@ -1736,6 +1736,7 @@ pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
         ("sessionStore", "owner-api"),
         ("timelineFactory", "control"),
         ("toolBinding", "hot-path"),
+        ("toolTable", "hot-path"),
         ("toolExecutor", "hot-path"),
         ("uiHost", "control"),
     ] {

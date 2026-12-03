@@ -550,7 +550,7 @@ impl dim_agent_capabilities::host::ModelDriver for DeclaredTools {
 /// contributor's generations.
 struct ProbeContributor(
     Arc<AtomicUsize>,
-    rutis::host::Key<dim_agent_capabilities::tool_registry::ToolRegistry>,
+    rutis::host::Key<dim_agent_capabilities::tool_registry::ToolTable>,
 );
 struct ProbeTool(Arc<AtomicUsize>);
 impl dim_agent_capabilities::tool_registry::ToolHandler for ProbeTool {

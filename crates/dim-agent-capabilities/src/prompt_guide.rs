@@ -8,8 +8,8 @@
 use crate::host::HostError;
 use dim_agent_runtime::{Names, Registrations};
 use dim_agent_types::{SystemPrompt, SystemPromptPart};
-use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, Key, TypeKey};
-use rutis::{Ctx, Error};
+use rutis::Ctx;
+use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
@@ -65,8 +65,6 @@ pub enum GuideScope {
     Branch(String),
 }
 
-/// The code of a refused registration ([Prompt §2](../../../docs/design/plugins/Prompt.md)).
-
 /// A refused registration: its §2 code and the message for the log.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error)]
 #[serde(tag = "code", rename_all = "snake_case")]
@@ -83,10 +81,26 @@ pub enum GuideEntryError {
     TooLarge { message: String },
 }
 
-impl From<GuideEntryError> for Error {
-    fn from(error: GuideEntryError) -> Self {
-        Error::from(ErrorKind::PluginFailed(Box::new(error)))
+fn meets(a: &GuideScope, b: &GuideScope) -> bool {
+    match (a, b) {
+        (GuideScope::Session, _) | (_, GuideScope::Session) => true,
+        (GuideScope::Branch(a), GuideScope::Branch(b)) => a == b,
     }
+}
+
+fn scope_name(scope: &GuideScope) -> String {
+    match scope {
+        GuideScope::Session => "session".into(),
+        GuideScope::Branch(branch) => format!("branch:{branch}"),
+    }
+}
+
+/// `[a-z][a-z0-9_-]{0,63}`: the element names the composition may carry.
+fn marker_ok(marker: &str) -> bool {
+    let mut chars = marker.chars();
+    matches!(chars.next(), Some(first) if first.is_ascii_lowercase())
+        && marker.len() <= 64
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
 }
 
 /// What a branch's System is composed for: the branch, and the text the guide
@@ -463,21 +477,26 @@ mod tests {
         });
         (&inside).await.unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while deliveries.lock().unwrap().len() < 2 {
+        while delivered(&deliveries) < 2 {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the change was not delivered"
             );
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        let deliveries = deliveries.lock().unwrap();
-        assert!(!deliveries[0].contains("two"), "{deliveries:?}");
-        assert!(deliveries[1].contains("two"), "{deliveries:?}");
-        drop(deliveries);
+        {
+            let deliveries = deliveries.lock().unwrap();
+            assert!(!deliveries[0].contains("two"), "{deliveries:?}");
+            assert!(deliveries[1].contains("two"), "{deliveries:?}");
+        }
         inside.shutdown().await.unwrap();
         part.shutdown().await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         root.shutdown().await.unwrap();
+    }
+
+    fn delivered(deliveries: &Arc<Mutex<Vec<String>>>) -> usize {
+        deliveries.lock().unwrap().len()
     }
 
     /// A part that observes the guide for `main` and keeps each composition it
@@ -496,7 +515,7 @@ mod tests {
             let cancel = ctx.cancellation_token();
             let table = self.table.clone();
             let observing = tokio::spawn(async move {
-                let callback = move |system: SystemPrompt| {
+                let callback = move |system: SystemPrompt| -> crate::host::HostFuture<'static, ()> {
                     let deliveries = deliveries.clone();
                     Box::pin(async move {
                         deliveries.lock().unwrap().push(match system {

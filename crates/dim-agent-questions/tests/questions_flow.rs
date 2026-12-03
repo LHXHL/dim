@@ -11,7 +11,7 @@ use dim_agent_capabilities::{
     host::*,
     methods::{RpcError, SessionMethods},
     session_broadcast::{SessionBroadcast, SessionBroadcastEvent, session_channel},
-    tool_registry::{ToolContribution, ToolRegistry},
+    tool_registry::{ToolContribution, ToolTable},
 };
 use dim_agent_runtime::testing::branch_events;
 use dim_agent_runtime::{testing::MinimalHost, *};
@@ -163,7 +163,7 @@ impl Channel {
 /// Reaches the `ask_user` registration of the latest Session, to call the
 /// tool contract directly where no model output can (a duplicate call id).
 #[derive(Clone, Default)]
-struct Probe(Arc<Mutex<Option<Arc<ToolRegistry>>>>);
+struct Probe(Arc<Mutex<Option<Arc<ToolTable>>>>);
 impl Probe {
     fn tool(&self) -> Arc<ToolContribution> {
         let registry = self.0.lock().unwrap().clone().unwrap();
@@ -173,7 +173,7 @@ impl Probe {
 }
 struct ProbePlugin {
     probe: Probe,
-    registry: Key<ToolRegistry>,
+    registry: Key<ToolTable>,
 }
 impl DynPlugin for ProbePlugin {
     fn name(&self) -> &str {

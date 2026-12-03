@@ -5866,7 +5866,7 @@ fn schema_set(
 struct SchemaPlugin {
     session: rutis::host::InstanceId,
     key: Key<SchemaSource>,
-    tools: Key<dim_agent_capabilities::tool_registry::ToolRegistry>,
+    tools: Key<dim_agent_capabilities::tool_registry::ToolTable>,
     source: Arc<SchemaSource>,
 }
 impl DynPlugin for SchemaPlugin {

@@ -14,7 +14,7 @@ use dim_agent_capabilities::{
     defaults,
     history::HistoryRenderer,
     host::*,
-    tool_registry::ToolSourcesView,
+    tool_registry::ToolTable,
 };
 use dim_agent_runtime::testing::chain_events;
 use dim_agent_runtime::{testing::MinimalHost, *};
@@ -805,8 +805,8 @@ async fn ready(session: &Session) -> String {
     version
 }
 async fn adopted(session: &Session, version: Option<&str>) {
-    let registry = session.session_service::<ToolSourcesView>().unwrap();
-    let mut changed = registry.subscribe();
+    let registry = session.session_service::<ToolTable>().unwrap();
+    let mut changed = registry.sources_state();
     tokio::time::timeout(FLOW_GUARD, async {
         loop {
             let current = changed
@@ -1005,14 +1005,16 @@ async fn temporary_mcp_binds_calls_isolates_and_disposes_without_settings_writes
             .unwrap()
             .contains("temporary:8")
     );
-    let sources = first.session_service::<ToolSourcesView>().unwrap();
+    let sources = first.session_service::<ToolTable>().unwrap();
     let (key, version) = sources
-        .get()
+        .sources_state()
+        .borrow()
+        .clone()
         .0
         .into_iter()
         .find(|(key, _)| key.starts_with("temporary_mcp_"))
         .unwrap();
-    let mut changes = sources.subscribe();
+    let mut changes = sources.sources_state();
     tokio::time::timeout(FLOW_GUARD, async {
         while env.remote.events.receiver_count() < 3 {
             tokio::task::yield_now().await;
@@ -2596,7 +2598,10 @@ async fn mcp_image_tool_results_reach_the_model_and_the_session_keeps_working() 
                     },
                 )),
             ))
-            .session_value(Arc::new(dim_agent_capabilities::permission::NoCommandRules) as Arc<dyn dim_agent_capabilities::permission::ReadCommandRules>);
+            .session_value(
+                Arc::new(dim_agent_capabilities::permission::NoCommandRules)
+                    as Arc<dyn dim_agent_capabilities::permission::ReadCommandRules>,
+            );
         dim_agent_aimux::install(&mut builder);
         mcp::install(&mut builder);
         mcp_host_rows(&mut builder, &home);

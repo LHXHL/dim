@@ -11,7 +11,7 @@ use dim_agent_capabilities::{
     },
     prompt_guide::{GuideEntries, GuideEntry, GuideScope},
     provider_service::{InvokeMode, InvokeRequest, ProviderService, ResolveRequest, cancelled_by},
-    tool_registry::{ToolConcurrency, ToolContribution, ToolHandler, ToolRegistry, definition},
+    tool_registry::{ToolConcurrency, ToolContribution, ToolHandler, ToolTable, definition},
 };
 use dim_agent_runtime::{AgentBuilder, Feature, Names, SessionScope};
 use dim_agent_types::{
@@ -362,7 +362,7 @@ impl ToolHandler for ImageUnderstanding {
 
 /// The Session part contributes `image_understand` and its reference guide.
 pub struct ImageUnderstandingPlugin {
-    tools: Key<ToolRegistry>,
+    tools: Key<ToolTable>,
     tree: Key<TimelineTree>,
     files: Key<SessionFilesHost>,
     identity: Key<SessionScope>,

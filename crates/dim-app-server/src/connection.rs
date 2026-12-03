@@ -13,6 +13,7 @@ use dim_agent_capabilities::{
     host::{HostError, HostErrorKind, ModelPortError},
     methods::{Accepted, CallSite, CallerConnection, Callers, NotifyError, RpcError},
     permission::{Permission, PermissionState, PermissionUpdateError},
+    prompt_state::PromptSnapshot,
     provider_service::ResolveRequest,
     skills::SkillsBranch,
     workspace_tools::background::{BackgroundExec, TaskError},
@@ -1576,7 +1577,9 @@ impl Connection {
                 if p.task_id.is_empty() {
                     return Err(RpcError::invalid("taskId must not be empty"));
                 }
-                let result = session.line(&p.branch_id).and_then(|owner| owner.service::<BackgroundExec>())?
+                let result = session
+                    .line(&p.branch_id)
+                    .and_then(|owner| owner.service::<BackgroundExec>())?
                     .stop(p.task_id)
                     .await
                     .map_err(|error| match error {
@@ -1616,9 +1619,7 @@ impl Connection {
                 let route_owner = rpc.ctx.get::<crate::provider::ProviderService>();
                 let current = session
                     .line(&branch)
-                    .map(|owner| {
-                        owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>()
-                    })?
+                    .map(|owner| owner.get::<PromptSnapshot>())?
                     .and_then(|state| state.configuration);
                 let scoped_target = p.startup.is_none() && p.provider_id.is_some();
                 let startup_input = p.startup.is_some();
@@ -1669,9 +1670,7 @@ impl Connection {
                     }
                     let state = session
                         .line(&branch)
-                        .map(|line| {
-                            line.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>()
-                        })?
+                        .map(|line| line.get::<PromptSnapshot>())?
                         .ok_or_else(RpcError::reloading)?;
                     let current = state
                         .configuration
@@ -1728,7 +1727,9 @@ impl Connection {
                                     ),
                                 ));
                             }
-                            let state = session.line(&branch,).map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())?
+                            let state = session
+                                .line(&branch)
+                                .map(|owner| owner.get::<PromptSnapshot>())?
                                 .ok_or_else(RpcError::reloading)?;
                             let current = state.configuration.ok_or_else(|| {
                             RpcError::invalid(
@@ -1785,9 +1786,7 @@ impl Connection {
                 // the branch runs, so it carries over until another adoption.
                 if let Some(agent_id) = session
                     .line(&branch)
-                    .map(|owner| {
-                        owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>()
-                    })?
+                    .map(|owner| owner.get::<PromptSnapshot>())?
                     .and_then(|state| state.configuration)
                     .and_then(|configuration| configuration.metadata)
                     .and_then(|metadata| metadata.agent_id)
@@ -1932,7 +1931,7 @@ impl Connection {
             let adopted = source
                 .session
                 .line(ROOT_BRANCH_ID)
-                .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())?
+                .map(|owner| owner.get::<PromptSnapshot>())?
                 .and_then(|state| state.configuration.clone())
                 .ok_or_else(|| RpcError::invalid("Source Session has no adopted model"))?;
             config.model = dim_agent_types::ModelSelection {
@@ -2951,7 +2950,11 @@ impl RpcService {
                 {
                     let deadline = tokio::time::Instant::now() + remaining;
                     let lookup =
-                        provider.expired_subscription(params.provider_id, deadline, &self.unloading);
+                        provider.expired_subscription(
+                            params.provider_id,
+                            deadline,
+                            &self.unloading,
+                        );
                     tokio::select! {
                         biased;
                         _ = connection.closed.cancelled() => None,
@@ -3081,7 +3084,9 @@ impl RpcService {
                             Ok(mut page) => {
                                 for summary in &mut page.sessions {
                                     summary.session.attached_clients =
-                                        connection.hub.attached_clients(&summary.session.session_id);
+                                        connection
+                                            .hub
+                                            .attached_clients(&summary.session.session_id);
                                 }
                                 Ok(Reply::Summaries(page.sessions))
                             }
@@ -3216,7 +3221,11 @@ impl RpcService {
                             RpcError::from(error)
                         });
                     match result {
-                        Ok(sequence) => connection.barrier(sequence, delivery, &self.unloading).await,
+                        Ok(sequence) => {
+                            connection
+                                .barrier(sequence, delivery, &self.unloading)
+                                .await
+                        }
                         Err(error) => Err(error),
                     }
                 }
@@ -3248,7 +3257,11 @@ impl RpcService {
                         } => result,
                     };
                     match result {
-                        Ok(sequence) => connection.barrier(sequence, delivery, &self.unloading).await,
+                        Ok(sequence) => {
+                            let awaiting =
+                                connection.barrier(sequence, delivery, &self.unloading);
+                            awaiting.await
+                        }
                         Err(error) => Err(error),
                     }
                 }

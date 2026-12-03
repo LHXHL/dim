@@ -559,7 +559,7 @@ async fn routing_resolves_only_data_faces_of_the_scope_it_reaches() {
     let session = rig.open().await;
     let scope = rig.scope(&session);
 
-    for service in ["sessionMethods", "toolRegistry", "guideEntries"] {
+    for service in ["sessionMethods"] {
         assert_eq!(
             scope
                 .call(SessionCall::new(service, "register", vec![]))
@@ -569,6 +569,19 @@ async fn routing_resolves_only_data_faces_of_the_scope_it_reaches() {
                 service: service.into()
             },
             "{service} is a registration point"
+        );
+    }
+    for service in ["toolRegistry", "guideEntries"] {
+        assert_eq!(
+            scope
+                .call(SessionCall::new(service, "register", vec![]))
+                .await
+                .unwrap_err(),
+            RouteError::MethodNotRoutable {
+                service: service.into(),
+                method: "register".into(),
+            },
+            "{service}.register takes a callback"
         );
     }
     for service in ["sessionLifecycle", "branchLifecycle"] {
@@ -604,11 +617,7 @@ async fn routing_resolves_only_data_faces_of_the_scope_it_reaches() {
         },
         "the Session's own scope is not one of the faces it resolves"
     );
-    for (service, group) in [
-        ("sessionMethods", "session"),
-        ("toolRegistry", "session"),
-        ("guideEntries", "session"),
-    ] {
+    for (service, group) in [("sessionMethods", "session")] {
         assert_eq!(
             scope
                 .call(SessionCall::new(service, "register", vec![]))
@@ -618,6 +627,19 @@ async fn routing_resolves_only_data_faces_of_the_scope_it_reaches() {
                 service: service.into()
             },
             "{service} is a registration point of the {group} group"
+        );
+    }
+    for (service, group) in [("toolRegistry", "session"), ("guideEntries", "session")] {
+        assert_eq!(
+            scope
+                .call(SessionCall::new(service, "register", vec![]))
+                .await
+                .unwrap_err(),
+            RouteError::MethodNotRoutable {
+                service: service.into(),
+                method: "register".into(),
+            },
+            "{service}.register takes a callback, not a routed call of the {group} group"
         );
     }
     for service in ["sessionLifecycle", "branchLifecycle"] {

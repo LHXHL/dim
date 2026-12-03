@@ -309,7 +309,7 @@ use dim_agent_capabilities::{
         ToolExecutionContext,
     },
     provider_service::{ProviderService, ResolveRequest},
-    tool_registry::{ToolContribution, ToolHandler, ToolRegistry, definition},
+    tool_registry::{ToolContribution, ToolHandler, ToolTable, definition},
     workspace_tools::FileToolBoundary,
 };
 use dim_agent_runtime::{AgentBuilder, Names, PartRegistry, PartScope};
@@ -7946,7 +7946,7 @@ impl DynPlugin for ExtraToolProducer {
 }
 
 struct ExtraToolSession {
-    tools: Key<ToolRegistry>,
+    tools: Key<ToolTable>,
 }
 
 impl ExtraToolSession {
@@ -8078,7 +8078,7 @@ impl DynPlugin for ScenarioProducer {
 
 /// The producer's Session part: the reply tools the scenario's sources name.
 struct ScenarioReplySession {
-    tools: Key<ToolRegistry>,
+    tools: Key<ToolTable>,
     tool_names: Vec<String>,
     state: Arc<ProducerState>,
 }
@@ -22545,7 +22545,7 @@ mod run_tools_tests {
 
     /// The probe Session's tool registry, once its parts have assembled.
     #[derive(Clone, Default)]
-    struct RegistryProbe(Arc<Mutex<Option<Arc<ToolRegistry>>>>);
+    struct RegistryProbe(Arc<Mutex<Option<Arc<ToolTable>>>>);
 
     fn probe_part(names: &Names<'_>, probe: RegistryProbe) -> rutis::Result<Box<dyn DynPlugin>> {
         Ok(Box::new(RegistryProbePart {
@@ -22555,7 +22555,7 @@ mod run_tools_tests {
     }
 
     struct RegistryProbePart {
-        tools: Key<ToolRegistry>,
+        tools: Key<ToolTable>,
         probe: RegistryProbe,
     }
 

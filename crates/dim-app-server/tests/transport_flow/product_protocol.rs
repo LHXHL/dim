@@ -1789,7 +1789,7 @@ async fn local_product_management_starts_without_configuration_and_isolates_inva
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn local_product_operations_use_real_tools_and_survive_rpc_reload() {
     use dim_agent_capabilities::{
-        model_provider::ModelProviderPlugin, tool_registry::ToolSourcesView,
+        model_provider::ModelProviderPlugin, tool_registry::ToolTable,
         workspace_tools::WorkspaceToolsConfig,
     };
     use dim_agent_runtime::SessionConfig;
@@ -2173,7 +2173,7 @@ async fn local_product_operations_use_real_tools_and_survive_rpc_reload() {
             .await,
     );
     let old_mcp = session.session_service::<McpSession>().unwrap();
-    let old_tools = session.session_service::<ToolSourcesView>().unwrap();
+    let old_tools = session.session_service::<ToolTable>().unwrap();
     client
         .notices
         .retain(|notice| notice["method"] != "session.mcp.state");
@@ -2191,7 +2191,7 @@ async fn local_product_operations_use_real_tools_and_survive_rpc_reload() {
     .await
     .expect("Session MCP owner replaced after process reload");
     assert!(Arc::ptr_eq(
-        &session.session_service::<ToolSourcesView>().unwrap(),
+        &session.session_service::<ToolTable>().unwrap(),
         &old_tools
     ));
     mcp_disabled(&mut client).await;

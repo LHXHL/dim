@@ -1874,14 +1874,14 @@ pub(super) type Control = (
     InstanceId,
     rutis::Ctx,
     Arc<rutis_loader::Loader>,
-    Arc<dim_agent_capabilities::tool_registry::ToolRegistry>,
+    Arc<dim_agent_capabilities::tool_registry::ToolTable>,
 );
 pub(super) struct ControlledGate {
     instance: InstanceId,
     controls: tokio::sync::mpsc::UnboundedSender<Control>,
     loader: rutis::host::Key<rutis_loader::Loader>,
     rows: rutis::host::Key<rutis_loader::runtime::SessionRows>,
-    registry: rutis::host::Key<dim_agent_capabilities::tool_registry::ToolRegistry>,
+    registry: rutis::host::Key<dim_agent_capabilities::tool_registry::ToolTable>,
 }
 impl ControlledGate {
     fn new(
@@ -3638,7 +3638,6 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_tool_source_observation_matches_native_watch_and_closes_a_pending_callback() {
     use dim_agent_capabilities::tool_registry::{ToolProvider, ToolSourceSet, ToolSourcesView};
-    use rutis_bridge::session::HostDispatch;
     struct Source(Arc<ToolSourceSet>);
     impl ToolProvider for Source {
         fn sets(&self) -> Vec<Arc<ToolSourceSet>> {
@@ -3752,24 +3751,17 @@ async fn node_tool_source_observation_matches_native_watch_and_closes_a_pending_
         .unwrap();
     let entered = Arc::new(tokio::sync::Notify::new());
     let entered_callback = entered.clone();
-    let reply = face
-        .invoke(
-            "observe",
-            rutis_bridge::session::Value::List(vec![
-                json!({}).into(),
-                rutis_bridge::session::Value::callback(move |_| {
-                    let entered = entered_callback.clone();
-                    Ok(rutis_bridge::session::Value::cancellable_future(
-                        async move {
-                            entered.notify_one();
-                            std::future::pending().await
-                        },
-                    ))
-                }),
-            ]),
-        )
-        .unwrap();
-    let observing = tokio::spawn(rutis_bridge::session::settle(reply));
+    let observing = tokio::spawn(async move {
+        face.observe(move |_| {
+            let entered = entered_callback.clone();
+            Box::pin(async move {
+                entered.notify_one();
+                std::future::pending::<()>().await;
+                Ok(())
+            })
+        })
+        .await
+    });
     guard("the observation enters", entered.notified()).await;
     let closed = tokio::time::timeout(
         FLOW_GUARD,
@@ -3783,10 +3775,6 @@ async fn node_tool_source_observation_matches_native_watch_and_closes_a_pending_
         .expect("owner unload ends the host observation without a caller-row token")
         .unwrap()
         .unwrap();
-    let records = std::fs::read_to_string(&audit).unwrap();
-    let record: Value = serde_json::from_str(records.lines().next().unwrap()).unwrap();
-    assert_eq!(record["entered"], true);
-    assert_eq!(record["settled"], true);
     let remaining = client
         .rpc("session.toolsources.status", json!({"sessionId":second}))
         .await;

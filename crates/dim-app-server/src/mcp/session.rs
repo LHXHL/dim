@@ -8,7 +8,7 @@ use dim_agent_capabilities::{
     host::{HostError, HostFuture, ToolExecutionContext},
     tool_registry::{
         ToolConcurrency, ToolContribution, ToolHandler, ToolProvider, ToolProviderChanged,
-        ToolRegistry, ToolSourceSet, tool_provider_changes,
+        ToolSourceSet, ToolTable, tool_provider_changes,
     },
 };
 use dim_agent_runtime::{
@@ -442,7 +442,7 @@ pub struct McpSessionPlugin {
     config: Key<SessionScope>,
     loader: Key<SessionLoader>,
     lifecycle: Key<SessionLifecycle>,
-    tools: Key<ToolRegistry>,
+    tools: Key<ToolTable>,
 }
 impl McpSessionPlugin {
     pub fn new(names: &Names<'_>) -> Result<Self, Error> {

@@ -11,7 +11,7 @@ use crate::{
     host::{ModelSettings, ToolExecutionContext},
     prompt::{Prompt, ToolAdoptOutcome},
     tool_registry::{
-        ToolCallPublication, ToolClaim, ToolContribution, ToolRegistry, ToolSourceSet, project,
+        ToolCallPublication, ToolClaim, ToolContribution, ToolSourceSet, ToolTable, project,
     },
 };
 use dim_agent_runtime::{
@@ -58,13 +58,13 @@ struct State {
 }
 
 pub struct ToolBinding {
-    registry: Arc<ToolRegistry>,
+    registry: Arc<ToolTable>,
     state: Mutex<State>,
     changed: tokio::sync::Notify,
 }
 
 /// The registry's tool part and the sets it was built from.
-fn current(registry: &ToolRegistry) -> (ToolSetAdoption, Vec<Arc<ToolSourceSet>>) {
+fn current(registry: &ToolTable) -> (ToolSetAdoption, Vec<Arc<ToolSourceSet>>) {
     let (tools, sets) = registry.snapshot();
     let adoption = ToolSetAdoption {
         tools,
@@ -462,7 +462,7 @@ fn register(
 
 pub struct ToolBindingPlugin {
     binding: Key<ToolBinding>,
-    registry: Key<ToolRegistry>,
+    registry: Key<ToolTable>,
     prompt: Key<Prompt>,
     timeline: Key<Timeline>,
     phase: Key<BranchLifecycle>,

@@ -7,7 +7,7 @@ use crate::{
     host::{HostError, HostFuture, ToolExecutionContext},
     narrative::{self, Person, Query},
     timeline_tree::TimelineTree,
-    tool_registry::{ToolConcurrency, ToolContribution, ToolHandler, ToolRegistry, definition},
+    tool_registry::{ToolConcurrency, ToolContribution, ToolHandler, ToolTable, definition},
 };
 use dim_agent_runtime::{AgentBuilder, Feature, Names};
 use dim_agent_types::*;
@@ -51,7 +51,7 @@ fn recall_definition() -> ToolDefinition {
 
 pub struct RecallPlugin {
     tree: Key<TimelineTree>,
-    tools: Key<ToolRegistry>,
+    tools: Key<ToolTable>,
 }
 
 impl RecallPlugin {

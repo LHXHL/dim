@@ -174,7 +174,7 @@ async fn resource_response<H: Send + 'static>(
     });
     *response.body_mut() = Body::from_stream(stream::unfold(
         (receiver, ()),
-        |(mut receiver, hold)| async move { receiver.recv().await.map(|item| (item, (receiver, hold))) },
+        |(mut rx, hold)| async move { rx.recv().await.map(|item| (item, (rx, hold))) },
     ));
     response
 }

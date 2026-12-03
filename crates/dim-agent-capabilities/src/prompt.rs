@@ -19,7 +19,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, Mutex},
 };
-use tokio::sync::{oneshot, watch};
+use tokio::sync::oneshot;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
 
@@ -30,9 +30,8 @@ fn composition_text(system: SystemPrompt) -> String {
         SystemPrompt::Text(text) => text,
         SystemPrompt::Parts(parts) => parts
             .into_iter()
-            .filter_map(|part| match part {
-                SystemPromptPart::Text { text, .. } => Some(text),
-                _ => None,
+            .map(|part| match part {
+                SystemPromptPart::Text { text, .. } => text,
             })
             .collect::<Vec<_>>()
             .join("\n\n"),
@@ -485,7 +484,7 @@ impl Prompt {
         self.tasks.spawn(async move {
             let seen = Arc::new(Mutex::new(composed));
             let moving = owner.clone();
-            let delivery = move |system: SystemPrompt| {
+            let delivery = move |system: SystemPrompt| -> crate::host::HostFuture<'static, ()> {
                 let owner = moving.clone();
                 let seen = seen.clone();
                 Box::pin(async move {

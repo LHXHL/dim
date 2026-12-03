@@ -19,7 +19,7 @@ use dim_agent_capabilities::{
     permission::ReadCommandRules,
     skill_settings::SkillSettingsHost,
     skills::{MemorySkillSettings, SkillsCatalogPlugin},
-    tool_registry::{ToolContribution, ToolHandler, ToolProvider, ToolRegistry, ToolSourceSet},
+    tool_registry::{ToolContribution, ToolHandler, ToolProvider, ToolSourceSet, ToolTable},
     workspace_tools::WorkspaceToolsConfig,
 };
 use dim_agent_runtime::testing::MinimalHost;
@@ -350,7 +350,7 @@ impl ToolHandler for Deploy {
 
 /// Registers `deploy`, a tool other than `exec` with risk `execute_process`.
 struct RegisteredTool {
-    registry: Key<ToolRegistry>,
+    registry: Key<ToolTable>,
 }
 impl DynPlugin for RegisteredTool {
     fn name(&self) -> &str {
@@ -421,7 +421,7 @@ impl ToolProvider for Served {
 
 /// Registers the `served` source, so the branch declares a tool part.
 struct ServedSource {
-    registry: Key<ToolRegistry>,
+    registry: Key<ToolTable>,
 }
 impl DynPlugin for ServedSource {
     fn name(&self) -> &str {
@@ -444,13 +444,13 @@ impl DynPlugin for ServedSource {
 #[derive(Default)]
 struct ToolsProbe {
     timeline: Mutex<Option<Arc<Timeline>>>,
-    registry: Mutex<Option<Arc<ToolRegistry>>>,
+    registry: Mutex<Option<Arc<ToolTable>>>,
 }
 /// Captures the Timeline and the registry for [`ToolsProbe`].
 struct ToolsProbePlugin {
     probe: Arc<ToolsProbe>,
     timeline: Key<Timeline>,
-    registry: Key<ToolRegistry>,
+    registry: Key<ToolTable>,
 }
 impl DynPlugin for ToolsProbePlugin {
     fn name(&self) -> &str {
@@ -3039,8 +3039,10 @@ async fn a_reloaded_entry_serves_the_current_check_table() {
                 .await
         }
     };
-    let blocked =
-        |reply: &Result<Option<serde_json::Value>, dim_agent_runtime::RouteError>| reply.is_err();
+    let blocked = |reply: &std::result::Result<
+        Option<serde_json::Value>,
+        dim_agent_runtime::RouteError,
+    >| reply.is_err();
     let before = decision(request.clone()).await;
     assert!(
         blocked(&before),

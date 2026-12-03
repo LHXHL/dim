@@ -9,7 +9,7 @@ use crate::{
     branch_input::{append_own, append_own_dispatched},
     host::ToolExecutionContext,
     settings::{SettingsChanged, settings_changes},
-    tool_registry::{ToolConcurrency, ToolContribution, ToolHandler, ToolRegistry},
+    tool_registry::{ToolConcurrency, ToolContribution, ToolHandler, ToolTable},
 };
 use dim_agent_runtime::{
     BRANCH_GROUP, BranchLifecycle, BranchOpening, BranchPhase, Dispatcher, Names, OpeningKind,
@@ -185,7 +185,7 @@ fn definition() -> ToolDefinition {
 
 struct SettingsTool {
     host: Key<dyn ExecutionSettingsRead>,
-    tools: Key<ToolRegistry>,
+    tools: Key<ToolTable>,
 }
 impl SettingsTool {
     fn new(names: &Names<'_>) -> rutis::Result<Self> {

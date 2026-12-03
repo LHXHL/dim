@@ -1285,10 +1285,11 @@ impl AgentLoop {
                                     .prepare(&turn_id, &request_id, &history, tools)
                                     .map_err(|error| AgentError::fault("Loop", error.to_string()))
                             })?;
-                        settings.system = Some(owner.guide.compose(crate::prompt_guide::GuideComposeRequest {
-                            branch: owner.branch.clone(),
-                            base: settings.system,
-                        }));
+                        settings.system =
+                            Some(owner.guide.compose(crate::prompt_guide::GuideComposeRequest {
+                                branch: owner.branch.clone(),
+                                base: settings.system,
+                            }));
                         settings
                     }
                 };

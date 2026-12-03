@@ -5,7 +5,7 @@ use crate::{
     agents::AgentHost,
     mcp::{McpSession, McpSessionState},
 };
-use dim_agent_capabilities::tool_registry::{ToolSourcesState, ToolSourcesView};
+use dim_agent_capabilities::tool_registry::{ToolSourcesState, ToolTable};
 use rutis::host::{FiberState, FiberStatusChanged};
 use tokio::sync::watch;
 
@@ -56,7 +56,11 @@ pub(super) fn session_state(session: &Session) -> Result<McpStateResult, RpcErro
     Ok(project_state(
         session.id(),
         session.session_service::<McpSession>()?.state(),
-        session.session_service::<ToolSourcesView>()?.get(),
+        session
+            .session_service::<ToolTable>()?
+            .sources_state()
+            .borrow()
+            .clone(),
     ))
 }
 
@@ -96,20 +100,20 @@ impl Connection {
         }) else {
             return;
         };
-        let mut owners: Option<(Arc<McpSession>, Arc<ToolSourcesView>)> = None;
+        let mut owners: Option<(Arc<McpSession>, Arc<ToolTable>)> = None;
         let mut watches = None;
         let mut last = None;
         loop {
             if let (Ok(mcp), Ok(tools)) = (
                 session.session_service::<McpSession>(),
-                session.session_service::<ToolSourcesView>(),
+                session.session_service::<ToolTable>(),
             ) && !mcp.state().closed
                 && owners.as_ref().is_none_or(|(old_mcp, old_tools)| {
                     !Arc::ptr_eq(old_mcp, &mcp) || !Arc::ptr_eq(old_tools, &tools)
                 })
             {
                 last = None;
-                watches = Some((mcp.subscribe(), tools.subscribe()));
+                watches = Some((mcp.subscribe(), tools.sources_state()));
                 owners = Some((mcp, tools));
             }
             if let Some((mcp, tools)) = &mut watches {

@@ -5,7 +5,7 @@ use super::{Manager, PluginError};
 use crate::settings::SettingsScope;
 use dim_agent_capabilities::{
     host::{HostFuture, ToolExecutionContext},
-    tool_registry::{ToolContribution, ToolHandler, ToolRegistry, definition},
+    tool_registry::{ToolContribution, ToolHandler, ToolTable, definition},
 };
 use dim_agent_runtime::{Names, SessionScope};
 use dim_agent_types::{ToolCall, ToolResult, ToolSource};
@@ -17,7 +17,7 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 pub(crate) struct PluginTools {
-    tools: Key<ToolRegistry>,
+    tools: Key<ToolTable>,
     config: Key<SessionScope>,
     manager: Manager,
 }

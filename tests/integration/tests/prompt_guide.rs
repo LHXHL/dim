@@ -17,7 +17,7 @@ use dim_agent_capabilities::{
     prompt_guide::{GuideEntries, GuideEntry, GuideScope},
     prompt_sources,
     tool_registry::{
-        ToolContribution, ToolHandler, ToolProvider, ToolRegistry, ToolSourceSet, definition,
+        ToolContribution, ToolHandler, ToolProvider, ToolSourceSet, ToolTable, definition,
     },
     workspace_tools::{self, WorkspaceToolsConfig},
 };
@@ -2090,7 +2090,7 @@ impl ToolHandler for ProbeCall {
 /// never races the Session's opening.
 struct GuideToolProbe {
     flag: Arc<AtomicBool>,
-    tools: Key<ToolRegistry>,
+    tools: Key<ToolTable>,
     guide: Key<GuideEntries>,
 }
 impl DynPlugin for GuideToolProbe {
@@ -2131,7 +2131,7 @@ impl DynPlugin for GuideToolProbe {
 struct GuideToolProbeOwner {
     flag: Arc<AtomicBool>,
     views: Arc<Mutex<Vec<FiberView>>>,
-    tools: Key<ToolRegistry>,
+    tools: Key<ToolTable>,
     guide: Key<GuideEntries>,
 }
 impl Plugin for GuideToolProbeOwner {

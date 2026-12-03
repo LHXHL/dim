@@ -1,7 +1,7 @@
 use dim_agent_capabilities::host::{HostFuture, ToolExecutionContext};
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::tool_registry::{
-    ToolContribution, ToolHandler, ToolProvider, ToolRegistry, ToolSourceSet, definition,
+    ToolContribution, ToolHandler, ToolProvider, ToolSourceSet, ToolTable, definition,
 };
 use dim_agent_runtime::testing::MinimalHost;
 use dim_agent_runtime::testing::{branch_events, chain_events};
@@ -368,7 +368,7 @@ impl Plugin for SlowProvider {
 /// A child whose own `apply` takes a while before it registers its tool.
 struct SlowChild {
     service: Key<SlowService>,
-    tools: Key<ToolRegistry>,
+    tools: Key<ToolTable>,
 }
 impl DynPlugin for SlowChild {
     fn name(&self) -> &str {
@@ -390,7 +390,7 @@ impl DynPlugin for SlowChild {
 /// The required row that mounts the slow child.
 struct SlowOwner {
     service: Key<SlowService>,
-    tools: Key<ToolRegistry>,
+    tools: Key<ToolTable>,
 }
 impl Plugin for SlowOwner {
     type Deps = ();

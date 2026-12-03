@@ -11,7 +11,7 @@
 //! as TS only commits inputs of a running turn.
 use crate::{
     host::{CancelledFn, HostError, HostFuture, ToolExecutionContext, call_until_cancelled},
-    tool_registry::{ToolConcurrency, ToolContribution, ToolHandler, ToolRegistry, definition},
+    tool_registry::{ToolConcurrency, ToolContribution, ToolHandler, ToolTable, definition},
     workspace_tools::background::{WAKE_TASK_TAG, tagged},
 };
 use dim_agent_runtime::{
@@ -516,7 +516,7 @@ impl ToolHandler for WaitTool {
 
 pub struct WaitPlugin {
     scope: Key<SessionScope>,
-    tools: Key<ToolRegistry>,
+    tools: Key<ToolTable>,
 }
 impl WaitPlugin {
     pub fn new(names: &Names<'_>) -> rutis::Result<Self> {

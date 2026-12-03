@@ -13,7 +13,7 @@ use dim_agent_capabilities::{
     host::{HostFuture, ToolExecutionContext},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply},
     prompt_guide::{GuideEntries, GuideEntry, GuideScope},
-    tool_registry::{ToolContribution, ToolHandler, ToolRegistry, definition},
+    tool_registry::{ToolContribution, ToolHandler, ToolTable, definition},
 };
 use dim_agent_runtime::{CollaborationRole, Names, SessionConfig, SessionScope};
 use dim_agent_types::{InputMode, ToolCall, ToolDefinition, ToolResult, ToolSource};
@@ -131,7 +131,7 @@ pub struct SchedulerSession {
     /// operations, so loops have no catalog name of their own (design §12.6).
     loops: Arc<Loops>,
     methods: Key<SessionMethods>,
-    tools: Key<ToolRegistry>,
+    tools: Key<ToolTable>,
     guide: Key<GuideEntries>,
     config: Key<SessionScope>,
     identity: Key<SessionScope>,

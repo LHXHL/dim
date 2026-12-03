@@ -13,7 +13,7 @@ its `ToolResult`, so Questions writes no events. Design:
 | Service | Purpose |
 | --- | --- |
 | `S:SessionScope` | `describe()`: identify the Session when a waiter changes the [attention summary](../../../design/appserver/session-catalog.md#341-watching-attention-and-locating-branches), and `interactive`, read on each call: a non-interactive Session gets an error result at once. |
-| `S:ToolRegistry` | Register `ask_user`, until this part unloads. |
+| `S:ToolTable` | Register `ask_user`, until this part unloads. |
 | `S:SessionMethods` | Register the `session.question` namespace, until this part unloads. |
 | `S:TimelineTree` | The Session's lines, read through the tree that owns them. |
 

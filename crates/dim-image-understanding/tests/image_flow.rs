@@ -9,7 +9,7 @@ use dim_agent_capabilities::{
         ProviderOperations, ProviderService, ReleaseStartupRequest, ResolveRequest,
         RetainStartupRequest, SelectableReply, SelectableRequest, cancelled_by,
     },
-    tool_registry::{ToolContribution, ToolRegistry, definition},
+    tool_registry::{ToolContribution, ToolTable, definition},
 };
 use dim_agent_runtime::{BranchLifecycle, testing::branch_events, *};
 use dim_agent_types::*;
@@ -221,7 +221,7 @@ impl ToolDriver for ReadImage {
     }
 }
 
-type Tools = Arc<Mutex<HashMap<String, Arc<ToolRegistry>>>>;
+type Tools = Arc<Mutex<HashMap<String, Arc<ToolTable>>>>;
 type Histories = Arc<Mutex<HashMap<(String, String), Arc<Timeline>>>>;
 struct CaptureHistory {
     timeline: Key<Timeline>,
@@ -250,7 +250,7 @@ impl DynPlugin for CaptureHistory {
     }
 }
 struct Probe {
-    registry: Key<ToolRegistry>,
+    registry: Key<ToolTable>,
     identity: Key<SessionScope>,
     tools: Tools,
 }

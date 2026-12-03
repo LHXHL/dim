@@ -35,7 +35,7 @@ this is not a constant-time search guarantee.
 | Service | Purpose |
 | --- | --- |
 | `S:TimelineTree` | The Session's lines, read through the tree that owns them. |
-| `S:ToolRegistry` | Register `recall`, until this part unloads. |
+| `S:ToolTable` | Register `recall`, until this part unloads. |
 
 ### Events and lifetime
 

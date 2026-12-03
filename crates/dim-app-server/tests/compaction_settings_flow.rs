@@ -57,7 +57,12 @@ async fn the_compaction_source_validates_writes_and_serves_typed_reads() {
         let settings = root.get::<Settings>().unwrap();
 
         // defaults before any write: auto, no per-model entries
-        let initial = dim_app_server::settings::read_user(&settings, COMPACTION_SOURCE, SettingsScope::User, &cancel)
+        let initial = dim_app_server::settings::read_user(
+            &settings,
+            COMPACTION_SOURCE,
+            SettingsScope::User,
+            &cancel,
+        )
             .await
             .unwrap();
         assert_eq!(
@@ -145,7 +150,12 @@ async fn the_compaction_source_validates_writes_and_serves_typed_reads() {
         // integer decode rejects 400000.0, so no write the model stacks
         // cannot read can be accepted (E2's choice: reject).
         // nothing of the invalid writes landed
-        let current = dim_app_server::settings::read_user(&settings, COMPACTION_SOURCE, SettingsScope::User, &cancel)
+        let current = dim_app_server::settings::read_user(
+            &settings,
+            COMPACTION_SOURCE,
+            SettingsScope::User,
+            &cancel,
+        )
             .await
             .unwrap();
         assert_eq!(current.document, document);

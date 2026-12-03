@@ -9,8 +9,8 @@ use dim_agent_capabilities::{
     host::*,
     tool_binding::ToolBinding,
     tool_registry::{
-        ToolContribution, ToolHandler, ToolProvider, ToolProviderChanged, ToolRegistry,
-        ToolSourceSet, ToolSourcesState, ToolSourcesView, definition, tool_provider_changes,
+        ToolContribution, ToolHandler, ToolProvider, ToolProviderChanged, ToolSourceSet,
+        ToolSourcesState, ToolTable, definition, tool_provider_changes,
     },
 };
 use dim_agent_runtime::testing::MinimalHost;
@@ -137,7 +137,7 @@ struct SourcePlugin {
     session: InstanceId,
     name: &'static str,
     key: Key<TestSource>,
-    tools: Key<ToolRegistry>,
+    tools: Key<ToolTable>,
     source: Arc<TestSource>,
 }
 /// Registers `source` as the Session tool source `name` of every Session.
@@ -380,7 +380,7 @@ struct OptionalContributor {
     /// Every generation's handler, to observe its release.
     provided: Arc<Mutex<Vec<std::sync::Weak<OptionalHandler>>>>,
     enabled: Key<ContributorEnabled>,
-    tools: Key<ToolRegistry>,
+    tools: Key<ToolTable>,
 }
 struct OptionalHandler {
     generation: usize,
@@ -759,7 +759,7 @@ async fn optional_contributors_do_not_gate_the_loop_and_follow_new_generations()
     let registry = snapshot
         .plugins
         .iter()
-        .find(|plugin| plugin.name == "ToolRegistry")
+        .find(|plugin| plugin.name == "ToolTable")
         .unwrap();
     let registry_id = registry.id;
     let registry_generation = registry.generation;
@@ -1030,7 +1030,12 @@ async fn an_accepted_source_change_is_adopted_after_its_emitter_closes() {
 
     adopted(&session, "main", &[("mcp:a", "v2")]).await;
     assert_eq!(
-        other.session_service::<ToolSourcesView>().unwrap().get().0["mcp:a"]
+        other
+            .session_service::<ToolTable>()
+            .unwrap()
+            .sources_state()
+            .borrow()
+            .0["mcp:a"]
             .adopted
             .as_deref(),
         Some("v1")
@@ -1102,7 +1107,12 @@ async fn conflicting_sets_are_rejected_whole_and_recover_once_the_name_is_free()
     let session = env.session().await;
     let source = session.session_service::<TestSource>().unwrap();
     adopted(&session, "main", &[("mcp:a", "a1")]).await;
-    let state = session.session_service::<ToolSourcesView>().unwrap().get();
+    let state = session
+        .session_service::<ToolTable>()
+        .unwrap()
+        .sources_state()
+        .borrow()
+        .clone();
     assert_eq!(state.0["mcp:a"].adopted.as_deref(), Some("a1"));
     assert_eq!(state.0["mcp:b"].adopted, None);
     assert_eq!(state.0["mcp:b"].rejected.as_ref().unwrap().version, "b1");
@@ -1135,9 +1145,9 @@ async fn a_name_freed_in_the_same_refresh_admits_the_rejected_set() {
         set("mcp:z", "z1", &["lookup"], &log, None),
     ]);
     let mut rejected = session
-        .session_service::<ToolSourcesView>()
+        .session_service::<ToolTable>()
         .unwrap()
-        .subscribe();
+        .sources_state();
     settled(
         "the named source was rejected",
         rejected.wait_for(|state| {
@@ -1279,12 +1289,11 @@ async fn a_model_update_and_a_tool_adoption_both_take_effect() {
 async fn tool_updates_wait_for_branch_activation_and_do_not_run_after_failed_assembly() {
     struct StartupGate {
         gate: Arc<Gate>,
-        ready:
-            tokio::sync::mpsc::UnboundedSender<(Arc<Timeline>, Arc<ToolRegistry>, Arc<TestSource>)>,
+        ready: tokio::sync::mpsc::UnboundedSender<(Arc<Timeline>, Arc<ToolTable>, Arc<TestSource>)>,
         fail: bool,
         binding: Key<ToolBinding>,
         timeline: Key<Timeline>,
-        registry: Key<ToolRegistry>,
+        registry: Key<ToolTable>,
         source: Key<TestSource>,
     }
     impl DynPlugin for StartupGate {
@@ -1530,9 +1539,9 @@ async fn contributed_tools_follow_their_provider_until_the_session_closes() {
         offered(&state)
     }
     let mut sources = session
-        .session_service::<ToolSourcesView>()
+        .session_service::<ToolTable>()
         .unwrap()
-        .subscribe();
+        .sources_state();
     let first = follow(&mut sources, |version| version.is_some()).await;
 
     disable(&agent).await;
@@ -1588,8 +1597,8 @@ async fn adopted_version(session: &Session, branch: &str, key: &str) -> Option<S
 
 /// Hands out the Session's registry, to resolve versions as `bind` does.
 struct RegistryProbe {
-    slot: Arc<Mutex<Option<Arc<ToolRegistry>>>>,
-    registry: Key<ToolRegistry>,
+    slot: Arc<Mutex<Option<Arc<ToolTable>>>>,
+    registry: Key<ToolTable>,
 }
 impl DynPlugin for RegistryProbe {
     fn name(&self) -> &str {
@@ -1612,7 +1621,7 @@ async fn a_persisted_contributed_version_names_one_generation_across_restores() 
     let store = Arc::new(MemoryTimelineStore::default());
     let generations = Arc::new(AtomicUsize::new(0));
     let log = Arc::new(Log::default());
-    let registry: Arc<Mutex<Option<Arc<ToolRegistry>>>> = Arc::default();
+    let registry: Arc<Mutex<Option<Arc<ToolTable>>>> = Arc::default();
     let build = || {
         let source = TestSource::new();
         source.seed(vec![set("mcp:a", "v1", &["lookup"], &log, None)]);

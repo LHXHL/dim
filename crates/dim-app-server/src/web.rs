@@ -11,7 +11,7 @@ use dim_agent_capabilities::{
     host::{HostFuture, ToolExecutionContext, cancelled_by},
     tool_registry::{
         ToolConcurrency, ToolContribution, ToolHandler, ToolProvider, ToolProviderChanged,
-        ToolRegistry, ToolSourceSet, tool_provider_changes,
+        ToolSourceSet, ToolTable, tool_provider_changes,
     },
 };
 use dim_agent_runtime::{
@@ -192,7 +192,7 @@ fn now_ms() -> u64 {
 
 pub struct WebSessionPlugin {
     settings: Key<Settings>,
-    tools: Key<ToolRegistry>,
+    tools: Key<ToolTable>,
     config: Key<SessionScope>,
     lifecycle: Key<SessionLifecycle>,
     session: InstanceId,

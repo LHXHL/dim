@@ -14,7 +14,7 @@ timeout or an interruption.
 | Service | Purpose |
 | --- | --- |
 | `S:SessionScope` | Reach the calling line's own face by id. |
-| `S:ToolRegistry` | Register `wait`, until this part unloads. |
+| `S:ToolTable` | Register `wait`, until this part unloads. |
 
 ### Events and lifetime
 

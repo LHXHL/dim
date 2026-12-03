@@ -1,6 +1,6 @@
 //! Web through actual C4, Settings, Permission and ToolExecutor boundaries.
 use super::*;
-use dim_agent_capabilities::tool_registry::{ToolProvider, ToolRegistry, ToolSourceSet};
+use dim_agent_capabilities::tool_registry::{ToolProvider, ToolSourceSet, ToolTable};
 use dim_agent_runtime::Names;
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::{branch_events, chain_events};
@@ -397,7 +397,7 @@ impl Drop for ReleaseOnDrop {
 
 struct GatedSourcePlugin {
     gate: Arc<AdoptionGate>,
-    registry: Key<ToolRegistry>,
+    registry: Key<ToolTable>,
 }
 impl GatedSourcePlugin {
     fn new(names: &Names<'_>, gate: Arc<AdoptionGate>) -> rutis::Result<Self> {
@@ -567,7 +567,7 @@ async fn create_with_tools(client: &mut Client, tools: Option<Value>) -> String 
 /// declared. Adoption runs in its own task; yielding lets it finish, so the
 /// test never depends on a sleep.
 async fn await_search_declared(session: &dim_agent_runtime::Session, present: bool) {
-    use dim_agent_capabilities::tool_registry::ToolSourcesView;
+    use dim_agent_capabilities::tool_registry::ToolTable;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         let declared = chain_events(session, "main", ..)
@@ -588,8 +588,8 @@ async fn await_search_declared(session: &dim_agent_runtime::Session, present: bo
             return;
         }
         let sources = session
-            .session_service::<ToolSourcesView>()
-            .map(|view| view.get());
+            .session_service::<ToolTable>()
+            .map(|view| view.sources_state().borrow().clone());
         assert!(
             tokio::time::Instant::now() < deadline,
             "web_search declaration did not become {present}: {declared:?}; sources {sources:?}"
@@ -1428,12 +1428,12 @@ async fn switching_an_open_session_to_managed_search_observes_the_account() {
 }
 
 async fn await_web_source(session: &dim_agent_runtime::Session, present: bool) {
-    use dim_agent_capabilities::tool_registry::ToolSourcesView;
+    use dim_agent_capabilities::tool_registry::ToolTable;
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let has = session
-                .session_service::<ToolSourcesView>()
-                .map(|view| view.get().0.contains_key("web"))
+                .session_service::<ToolTable>()
+                .map(|view| view.sources_state().borrow().0.contains_key("web"))
                 .unwrap_or(false);
             if has == present {
                 return;

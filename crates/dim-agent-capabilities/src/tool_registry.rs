@@ -1,17 +1,16 @@
 //! The Session's tools: the fixed table of host tools from
 //! `SessionConfig.tools`, the tools parts register and the dynamic sets of
 //! the tool sources parts register, see
-//! `docs/architecture/rust-agent/plugins/ToolRegistry.md`. A part in any
+//! `docs/architecture/rust-agent/plugins/ToolTable.md`. A part in any
 //! language registers a tool here; a registration is withdrawn when its part
 //! unloads ([rutis usage R6](../../../docs/design/rutis-usage.md#r6-contributions-register-with-their-owner)).
 use crate::host::*;
 use dim_agent_runtime::{
-    AgentError, Names, Registration, Registrations, SessionConfig, SessionLifecycle, SessionScope,
+    AgentError, Names, Registration, Registrations, SessionLifecycle, SessionScope,
 };
 use dim_agent_types::*;
 use rutis::host::{BoxFuture, CallError, CtxHost, DynPlugin, Effect, InstanceId, Key, TypeKey};
 use rutis::{Ctx, Error, Event};
-use serde_json::json;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::{Arc, Mutex, Weak},
@@ -56,7 +55,10 @@ pub enum ToolConcurrency {
 
 /// Tracks when the Timeline publishes the batch that owns a tool call.
 #[derive(Clone, Default)]
-pub struct ToolCallPublication(watch::Sender<Option<BatchPosition>>);
+pub struct ToolCallPublication {
+    position: watch::Sender<Option<BatchPosition>>,
+    immediate: bool,
+}
 
 #[derive(Clone)]
 struct BatchPosition {
@@ -65,8 +67,17 @@ struct BatchPosition {
 }
 
 impl ToolCallPublication {
+    /// A receipt for a claim made outside a batch: the registering part needs
+    /// no publication to release it.
+    pub(crate) fn published_now() -> Self {
+        Self {
+            position: watch::channel(None).0,
+            immediate: true,
+        }
+    }
+
     pub(crate) fn assign(&self, timeline: &dim_agent_runtime::Timeline, sequence: u64) {
-        let previous = self.0.send_replace(Some(BatchPosition {
+        let previous = self.position.send_replace(Some(BatchPosition {
             sequence,
             timeline: timeline.clone(),
         }));
@@ -74,15 +85,20 @@ impl ToolCallPublication {
     }
 
     pub fn is_published(&self) -> bool {
-        self.0
-            .borrow()
-            .as_ref()
-            .is_some_and(|batch| batch.timeline.publication_state().published >= batch.sequence)
+        self.immediate
+            || self
+                .position
+                .borrow()
+                .as_ref()
+                .is_some_and(|batch| batch.timeline.publication_state().published >= batch.sequence)
     }
 
     /// Resolves at this batch's publication, or returns false if its Timeline closes first.
     pub async fn published(&self) -> bool {
-        let mut assigned = self.0.subscribe();
+        if self.immediate {
+            return true;
+        }
+        let mut assigned = self.position.subscribe();
         let batch = match assigned.wait_for(Option::is_some).await {
             Ok(position) => position.clone().expect("assigned batch"),
             Err(_) => return false,
@@ -91,10 +107,31 @@ impl ToolCallPublication {
     }
 }
 
-/// A registered tool's execute callback: the call and the cancellation of
-/// the call it runs.
+/// A listener's own failure; it does not undo the source status.
+#[derive(Debug, Clone, thiserror::Error, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[error("{code}: {message}")]
+pub struct ToolListenerError {
+    pub code: String,
+    pub message: String,
+}
+
+impl From<CallError> for ToolListenerError {
+    fn from(error: CallError) -> Self {
+        Self {
+            code: "failed".into(),
+            message: error.message().into(),
+        }
+    }
+}
+
+/// A registered tool's execute callback: the call and the execution
+/// context. Cancelling the call drops its future.
 pub type ExecuteCallback = Arc<
-    dyn Fn(ToolCall, CancelledFn) -> BoxFuture<'static, Result<ToolResult, ToolCallbackError>>
+    dyn Fn(
+            ToolCall,
+            ToolExecutionContext,
+        ) -> BoxFuture<'static, Result<ToolResult, ToolCallbackError>>
         + Send
         + Sync,
 >;
@@ -189,10 +226,70 @@ pub trait ToolClaim: Send + Sync {
     ) -> HostFuture<'static, ToolResult>;
 }
 /// A tool and its handler: a host tool, or one a part registers with
-/// [`ToolRegistry::register`].
+/// [`ToolTable::register`].
 pub struct ToolContribution {
     pub definition: ToolDefinition,
     pub handler: Arc<dyn ToolHandler>,
+}
+
+/// The callbacks the `toolRegistry` face takes for a Rust part's handler.
+/// They keep the handler and its claim guards in the registering part's own
+/// closures, so no object crosses the face. #2028 replaces them when the
+/// branch chain adopts and runs by id.
+pub struct ToolCallbacks {
+    pub definition: ToolDefinition,
+    pub execute: ExecuteCallback,
+    pub claim: ClaimCallback,
+}
+
+pub fn tool_callbacks(tool: ToolContribution) -> ToolCallbacks {
+    let definition = tool.definition.clone();
+    let handler = tool.handler;
+    let claims: Claims = Arc::default();
+    let execute_handler = handler.clone();
+    let execute_claims = claims.clone();
+    let execute: ExecuteCallback = Arc::new(move |call, context| {
+        let handler = execute_handler.clone();
+        let claims = execute_claims.clone();
+        Box::pin(async move {
+            let claim = claims
+                .lock()
+                .unwrap()
+                .remove(&(context.request_id.clone(), call.id.clone()));
+            let cancel = CancellationToken::new();
+            let result = match claim {
+                Some(claim) => claim.dispatch(call, context, cancel).await,
+                None => handler.execute_in_batch(call, context, cancel, None).await,
+            };
+            result.map_err(|error| ToolCallbackError {
+                code: "failed".into(),
+                message: error.to_string(),
+            })
+        })
+    });
+    let claim_handler = handler;
+    let claim_claims = claims;
+    let claim: ClaimCallback = Arc::new(move |call, context| {
+        let handler = claim_handler.clone();
+        let claims = claim_claims.clone();
+        Box::pin(async move {
+            let guard =
+                handler.claim_in_batch(&call, &context, &ToolCallPublication::published_now());
+            let needed = guard.is_some();
+            if let Some(guard) = guard {
+                claims
+                    .lock()
+                    .unwrap()
+                    .insert((context.request_id.clone(), call.id.clone()), guard);
+            }
+            Ok(needed)
+        })
+    });
+    ToolCallbacks {
+        definition,
+        execute,
+        claim,
+    }
 }
 
 /// After replacing its sets, a provider emits `ToolProviderChanged` under
@@ -213,12 +310,14 @@ pub struct ToolSourceSet {
     pub tools: Vec<Arc<ToolContribution>>,
 }
 
-/// Read-only view of the source statuses for hosts; unlike `ToolRegistry`
+/// Read-only view of the source statuses for hosts; unlike `ToolTable`
 /// it exposes no handler, so a Session handle may obtain it.
 pub struct ToolSourcesView {
     state: watch::Receiver<ToolSourcesState>,
     generation: CancellationToken,
 }
+
+type StatusFuture = BoxFuture<'static, std::result::Result<(), HostError>>;
 
 #[rutis::service]
 impl ToolSourcesView {
@@ -232,10 +331,7 @@ impl ToolSourcesView {
     /// provided it, so a reloaded registry serves its own statuses.
     pub async fn observe(
         &self,
-        callback: impl Fn(ToolSourcesState) -> BoxFuture<'static, std::result::Result<(), HostError>>
-        + Send
-        + Sync
-        + 'static,
+        callback: impl Fn(ToolSourcesState) -> StatusFuture + Send + Sync + 'static,
     ) -> std::result::Result<(), HostError> {
         let cancel = CancellationToken::new();
         let _finish = cancel.clone().drop_guard();
@@ -467,12 +563,14 @@ struct AdoptionRecord {
     row: Option<String>,
 }
 
+type Claims = Arc<Mutex<HashMap<(String, String), Box<dyn ToolClaim>>>>;
+
 struct ClaimEntry {
     row: Option<String>,
     claim: Option<Box<dyn ToolClaim>>,
 }
 
-pub struct ToolRegistry {
+pub struct ToolTable {
     /// Every host tool, in the host's order; a part cannot register one of
     /// these names.
     host: Vec<Arc<ToolContribution>>,
@@ -491,10 +589,7 @@ pub struct ToolRegistry {
     /// The operator's chosen mode; the effective one may fall back to
     /// `normal` when its entry tool is not mounted.
     mode: Mutex<ToolMode>,
-    /// Serializes the record write and the live replacement of an update.
-    mode_update: tokio::sync::Mutex<()>,
     session_id: String,
-    config: Arc<SessionConfig>,
     /// Serializes refreshes from read to commit, so an earlier read never
     /// overwrites a later one.
     refreshing: Mutex<()>,
@@ -505,22 +600,19 @@ pub struct ToolRegistry {
     /// The pre-publish claims a request holds, by `(request, call)`.
     claims: Arc<Mutex<HashMap<(String, String), ClaimEntry>>>,
 }
-/// The `toolRegistry` data face: what a part in any language registers, what
-/// a branch adopts, runs and claims, and what a context fingerprint reads.
-/// The table, the generations and the claims stay with this owner; a caller
-/// holds ids and values.
-#[rutis::service(name = "toolRegistry")]
-impl ToolRegistry {
+/// The tool table: every host tool, registration and source version one
+/// Session offers, kept for the branch chain and the data face.
+impl ToolTable {
     /// Publishes `declaration` for the calling row's lifetime. `execute` runs
     /// one call; `claim` says whether the call needs a registration before it
     /// is published. The declaration must name its risk.
-    pub fn register(
+    pub fn register_callbacks(
         &self,
         ctx: &Ctx,
         declaration: ToolDefinition,
         execute: impl Fn(
             ToolCall,
-            CancelledFn,
+            ToolExecutionContext,
         ) -> BoxFuture<'static, Result<ToolResult, ToolCallbackError>>
         + Send
         + Sync
@@ -534,11 +626,6 @@ impl ToolRegistry {
         + 'static,
         options: Option<ToolRegistrationOptions>,
     ) -> Result<(), ToolError> {
-        if declaration.risk.as_ref().is_none_or(|risk| risk.is_empty()) {
-            return Err(ToolError::Invalid {
-                message: format!("tool {} must declare its risk", declaration.name),
-            });
-        }
         let concurrency = match options.and_then(|options| options.concurrency) {
             Some(OrderClass::Concurrent) => ToolConcurrency::Concurrent,
             Some(OrderClass::Exclusive) | None => ToolConcurrency::Exclusive,
@@ -596,6 +683,39 @@ impl ToolRegistry {
         }
     }
 
+    /// The status now and after each change, until the calling row unloads
+    /// or the listener fails.
+    pub async fn observe_sources(
+        &self,
+        ctx: &Ctx,
+        listener: impl Fn(SourcesReply) -> BoxFuture<'static, Result<(), ToolListenerError>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Result<(), ToolError> {
+        let mut state = self.state.subscribe();
+        let cancelled = ctx.cancellation_token();
+        loop {
+            listener(self.sources())
+                .await
+                .map_err(|cause| ToolError::Callback {
+                    cause: ToolCallbackError {
+                        code: cause.code,
+                        message: cause.message,
+                    },
+                })?;
+            tokio::select! {
+                biased;
+                _ = cancelled.cancelled() => return Ok(()),
+                changed = state.changed() => {
+                    if changed.is_err() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+
     /// The declarations the model request carries now, projected by the mode
     /// in force.
     pub fn visible_declarations(&self) -> Vec<ToolDefinition> {
@@ -617,6 +737,13 @@ impl ToolRegistry {
     /// not mounted.
     pub fn effective_mode(&self) -> ToolMode {
         self.effective_tool_mode()
+    }
+
+    /// The mode in force from the current sets, without reading providers:
+    /// for callers on the input or prompt path that must not wait on a
+    /// source read.
+    pub fn effective_mode_now(&self) -> ToolMode {
+        self.effective_tool_mode_now()
     }
 
     /// Replaces the live mode. It does not re-adopt a tool set: the next
@@ -824,6 +951,125 @@ impl ToolRegistry {
     }
 }
 
+pub struct ToolRegistry {
+    table: Arc<ToolTable>,
+}
+
+/// The `toolRegistry` data face: what a part in any language registers, what
+/// a branch adopts, runs and claims, and what a context fingerprint reads.
+/// The table, the generations and the claims stay with [`ToolTable`]; a
+/// caller holds ids and values.
+#[rutis::service(name = "toolRegistry")]
+impl ToolRegistry {
+    pub fn register(
+        &self,
+        ctx: &Ctx,
+        declaration: ToolDefinition,
+        execute: impl Fn(
+            ToolCall,
+            ToolExecutionContext,
+        ) -> BoxFuture<'static, Result<ToolResult, ToolCallbackError>>
+        + Send
+        + Sync
+        + 'static,
+        claim: impl Fn(
+            ToolCall,
+            ToolExecutionContext,
+        ) -> BoxFuture<'static, Result<bool, ToolCallbackError>>
+        + Send
+        + Sync
+        + 'static,
+        options: Option<ToolRegistrationOptions>,
+    ) -> Result<(), ToolError> {
+        self.table
+            .register_callbacks(ctx, declaration, execute, claim, options)
+    }
+
+    pub fn declarations(&self) -> Declarations {
+        self.table.declarations()
+    }
+
+    pub fn sources(&self) -> SourcesReply {
+        self.table.sources()
+    }
+
+    pub async fn observe_sources(
+        &self,
+        ctx: &Ctx,
+        listener: impl Fn(SourcesReply) -> BoxFuture<'static, Result<(), ToolListenerError>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Result<(), ToolError> {
+        self.table.observe_sources(ctx, listener).await
+    }
+
+    pub fn visible_declarations(&self) -> Vec<ToolDefinition> {
+        self.table.visible_declarations()
+    }
+
+    pub fn delegated_declarations(&self) -> Vec<ToolDefinition> {
+        self.table.delegated_declarations()
+    }
+
+    pub fn mode(&self) -> ToolMode {
+        self.table.mode()
+    }
+
+    pub fn effective_mode(&self) -> ToolMode {
+        self.table.effective_mode()
+    }
+
+    pub fn effective_mode_now(&self) -> ToolMode {
+        self.table.effective_mode_now()
+    }
+
+    pub fn set_mode(&self, mode: ToolMode) {
+        self.table.set_mode(mode)
+    }
+
+    pub fn adopt(
+        &self,
+        ctx: &Ctx,
+        tools: Vec<ToolDefinition>,
+        sources: Vec<ToolSourceVersion>,
+    ) -> Result<Adoption, ToolError> {
+        self.table.adopt(ctx, tools, sources)
+    }
+
+    pub fn release(&self, adoption: AdoptionId) -> Released {
+        self.table.release(adoption)
+    }
+
+    pub async fn run(
+        &self,
+        request: RunCall,
+        cancelled: CancelledFn,
+    ) -> Result<ToolResult, ToolError> {
+        self.table.run(request, cancelled).await
+    }
+
+    pub async fn resolve_write(
+        &self,
+        request: ResolveWrite,
+        cancelled: CancelledFn,
+    ) -> Result<ToolCall, ToolError> {
+        self.table.resolve_write(request, cancelled).await
+    }
+
+    pub fn ordering(&self, adoption: AdoptionId, call: ToolCall) -> Result<OrderClass, ToolError> {
+        self.table.ordering(adoption, call)
+    }
+
+    pub async fn claim(&self, ctx: &Ctx, request: ClaimCalls) -> Result<Claimed, ToolError> {
+        self.table.claim(ctx, request).await
+    }
+
+    pub fn release_claims(&self, request: ReleaseClaims) {
+        self.table.release_claims(request)
+    }
+}
+
 fn tool_failure(error: HostError) -> ToolError {
     match error {
         HostError::Cancelled(_) => ToolError::Cancelled,
@@ -831,12 +1077,19 @@ fn tool_failure(error: HostError) -> ToolError {
     }
 }
 
-impl ToolRegistry {
+impl ToolTable {
     /// Registers `tool` under its name on behalf of the part that owns
     /// `ctx`, until that part unloads. It is offered from the next read when
     /// the Session has no mount list or its list names it (#364); Permission
     /// still admits each call. The name must follow the tool name grammar,
     /// and neither a host tool nor another registration may have it.
+    /// Registers `tool` under its name on behalf of the part that owns
+    /// `ctx`, until that part unloads. This is the in-process path the branch
+    /// chain and native parts use; other languages register through the
+    /// `toolRegistry` face.
+    pub fn register(&self, ctx: &Ctx, tool: ToolContribution) -> Result<(), Error> {
+        self.insert_tool(ctx, tool)
+    }
     fn insert_tool(&self, ctx: &Ctx, tool: ToolContribution) -> Result<(), Error> {
         let name = tool.definition.name.clone();
         if !valid_tool_name(&name) {
@@ -904,14 +1157,18 @@ impl ToolRegistry {
     }
     /// Declarations and the source sets they were built from, read together,
     /// after taking in what is registered now.
-    fn snapshot(&self) -> (Vec<ToolDefinition>, Vec<Arc<ToolSourceSet>>) {
+    pub fn snapshot(&self) -> (Vec<ToolDefinition>, Vec<Arc<ToolSourceSet>>) {
         self.refresh();
         let sources = self.sources.lock().unwrap();
         let sets: Vec<_> = sources.current.values().cloned().collect();
         (self.declared(&sources), sets)
     }
+    /// Every declaration, after taking in what is registered now.
+    pub fn definitions(&self) -> Vec<ToolDefinition> {
+        self.snapshot().0
+    }
     /// The mounted host tool of this name.
-    fn fixed(&self, name: &str) -> Option<Arc<ToolContribution>> {
+    pub fn fixed(&self, name: &str) -> Option<Arc<ToolContribution>> {
         if !self.mounts(name) {
             return None;
         }
@@ -920,8 +1177,24 @@ impl ToolRegistry {
             .find(|tool| tool.definition.name == name)
             .cloned()
     }
+    /// Registers a dynamic tool source under `name` on behalf of the part
+    /// that owns `ctx`, until that part unloads.
+    pub fn register_source(
+        &self,
+        ctx: &Ctx,
+        name: impl Into<String>,
+        source: Arc<dyn ToolProvider>,
+    ) -> Result<(), Error> {
+        let name = name.into();
+        if !valid_tool_name(&name) {
+            return Err(invalid(format!(
+                "tool source name {name} must match [A-Za-z0-9_-]{{1,64}}"
+            )));
+        }
+        self.providers.register(ctx, name, source).map(|_| ())
+    }
     /// The current version of a registered tool.
-    fn contributed(&self, name: &str) -> Option<Arc<ToolContribution>> {
+    pub fn contributed(&self, name: &str) -> Option<Arc<ToolContribution>> {
         if self.excluded.contains(name) {
             return None;
         }
@@ -930,7 +1203,7 @@ impl ToolRegistry {
         set.tools.first().cloned()
     }
     /// The mode in force if `mode` were chosen now.
-    fn effective_of_mode(&self, mode: ToolMode) -> ToolMode {
+    pub fn effective_of_mode(&self, mode: ToolMode) -> ToolMode {
         let declared = self.snapshot().0;
         match mode.entry_tool() {
             Some(entry) if declared.iter().any(|tool| tool.name == entry) => mode,
@@ -950,7 +1223,7 @@ impl ToolRegistry {
     /// The effective mode from the current sets, without reading providers:
     /// for callers on the input or prompt path that must not wait on a
     /// source read.
-    fn effective_tool_mode_now(&self) -> ToolMode {
+    pub fn effective_tool_mode_now(&self) -> ToolMode {
         let sources = self.sources.lock().unwrap();
         let declared = self.declared(&sources);
         self.effective_of(&declared)
@@ -961,10 +1234,6 @@ impl ToolRegistry {
             Some(entry) if declared.iter().any(|tool| tool.name == entry) => mode,
             _ => ToolMode::Normal,
         }
-    }
-    /// Holds the update gate across the record write and the live change.
-    async fn lock_mode(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.mode_update.lock().await
     }
     /// Replaces the live mode. It does not re-adopt a tool set: the next
     /// request projects the same callable set under the new mode.
@@ -983,7 +1252,7 @@ impl ToolRegistry {
         project(self.tool_mode(), &declared).1
     }
     /// The current or a still-held replaced version of a key.
-    fn source(&self, key: &str, version: &str) -> Option<Arc<ToolSourceSet>> {
+    pub fn source(&self, key: &str, version: &str) -> Option<Arc<ToolSourceSet>> {
         let sources = self.sources.lock().unwrap();
         match sources.current.get(key) {
             Some(set) if set.version == version => Some(set.clone()),
@@ -993,7 +1262,7 @@ impl ToolRegistry {
                 .and_then(Weak::upgrade),
         }
     }
-    fn sources_state(&self) -> watch::Receiver<ToolSourcesState> {
+    pub fn sources_state(&self) -> watch::Receiver<ToolSourcesState> {
         self.state.subscribe()
     }
 
@@ -1264,7 +1533,7 @@ impl ToolHandler for CallbackTool {
     fn execute(
         &self,
         call: ToolCall,
-        _: ToolExecutionContext,
+        context: ToolExecutionContext,
         cancel: CancellationToken,
     ) -> HostFuture<'_, ToolResult> {
         Box::pin(async move {
@@ -1273,19 +1542,11 @@ impl ToolHandler for CallbackTool {
                     "tool provider generation is unloading; this call was not made. The tool is offered again once its provider is active; a later request uses the current provider.",
                 ));
             }
-            let cancel_for_callback = cancel.clone();
-            let cancelled: CancelledFn = Arc::new(move || {
-                let cancel = cancel_for_callback.clone();
-                Box::pin(async move {
-                    cancel.cancelled().await;
-                    Ok(())
-                })
-            });
             let result = tokio::select! {
                 biased;
                 _ = self.generation.cancelled() => return Err(HostError::failed("tool provider generation is unloading; this call may already have taken effect. Check the operation's state before repeating it with the current provider.")),
                 _ = cancel.cancelled() => return Err(HostError::Cancelled("tool call cancelled".into())),
-                result = (self.execute.as_ref())(call, cancelled) => result,
+                result = (self.execute.as_ref())(call, context) => result,
             };
             result.map_err(|error| HostError::failed(error.to_string()))
         })
@@ -1345,7 +1606,8 @@ pub fn definition(name: &str, description: &str, schema: serde_json::Value) -> T
 
 pub struct ToolRegistryPlugin {
     session: InstanceId,
-    registry: Key<ToolRegistry>,
+    registry: Key<ToolTable>,
+    face: Key<ToolRegistry>,
     view: Key<ToolSourcesView>,
     host: Key<ToolHost>,
     config: Key<SessionScope>,
@@ -1357,6 +1619,7 @@ impl ToolRegistryPlugin {
         Ok(Self {
             session: names.instance(dim_agent_runtime::SESSION_GROUP)?,
             registry: names.key()?,
+            face: names.key()?,
             view: names.key()?,
             host: names.key()?,
             config: names.key()?,
@@ -1410,7 +1673,7 @@ impl DynPlugin for ToolRegistryPlugin {
             {
                 return Err(AgentError::InvalidInput(format!("duplicate tool {name}")).into());
             }
-            let registry = Arc::new(ToolRegistry {
+            let registry = Arc::new(ToolTable {
                 host: host_tools,
                 configured: config.tools.clone(),
                 excluded: config.excluded_tools.iter().cloned().collect(),
@@ -1419,9 +1682,7 @@ impl DynPlugin for ToolRegistryPlugin {
                 offered: Mutex::default(),
                 missing: Mutex::default(),
                 mode: Mutex::new(config.tool_mode),
-                mode_update: tokio::sync::Mutex::new(()),
                 session_id: identity.session_id().clone(),
-                config: config.clone(),
                 refreshing: Mutex::default(),
                 sources: Mutex::default(),
                 state: watch::Sender::new(ToolSourcesState::default()),
@@ -1466,13 +1727,13 @@ impl DynPlugin for ToolRegistryPlugin {
                 generation: ctx.cancellation_token(),
             });
             ctx.provide_at(self.view.clone(), view.clone())?;
-            // The same face in the session instance this part runs in: the
-            // exposer serves it as `toolSourcesView`.
-            ctx.provide_at(
-                rutis::host::Key::<ToolSourcesView>::of().instance(self.session),
-                view,
-            )?;
             ctx.provide_at(self.registry.clone(), registry.clone())?;
+            ctx.provide_at(
+                self.face.clone(),
+                Arc::new(ToolRegistry {
+                    table: registry.clone(),
+                }),
+            )?;
             Ok(Effect::Done)
         })
     }
@@ -1481,6 +1742,8 @@ impl DynPlugin for ToolRegistryPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dim_agent_runtime::SessionConfig;
+    use serde_json::json;
 
     struct Noop;
 
@@ -1495,13 +1758,13 @@ mod tests {
         }
     }
 
-    fn registry(tools: Option<Vec<String>>, excluded_tools: Vec<String>) -> ToolRegistry {
+    fn registry(tools: Option<Vec<String>>, excluded_tools: Vec<String>) -> ToolTable {
         let config = Arc::new(SessionConfig {
             tools,
             excluded_tools,
             ..Default::default()
         });
-        ToolRegistry {
+        ToolTable {
             host: vec![Arc::new(ToolContribution {
                 definition: definition("codemode", "code", json!({"type": "object"})),
                 handler: Arc::new(Noop),
@@ -1513,9 +1776,7 @@ mod tests {
             offered: Mutex::default(),
             missing: Mutex::default(),
             mode: Mutex::new(ToolMode::Normal),
-            mode_update: tokio::sync::Mutex::new(()),
             session_id: "session".into(),
-            config,
             refreshing: Mutex::default(),
             sources: Mutex::default(),
             state: watch::Sender::new(ToolSourcesState::default()),
@@ -1529,7 +1790,7 @@ mod tests {
             tools: Some(names.iter().map(|name| (*name).to_owned()).collect()),
             ..Default::default()
         });
-        let registry = ToolRegistry {
+        let registry = ToolTable {
             host: names
                 .iter()
                 .map(|name| {
@@ -1546,9 +1807,7 @@ mod tests {
             offered: Mutex::default(),
             missing: Mutex::default(),
             mode: Mutex::new(mode),
-            mode_update: tokio::sync::Mutex::new(()),
             session_id: "session".into(),
-            config,
             refreshing: Mutex::default(),
             sources: Mutex::default(),
             state: watch::Sender::new(ToolSourcesState::default()),

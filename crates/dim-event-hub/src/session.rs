@@ -8,7 +8,7 @@ use crate::{
 use dim_agent_capabilities::{
     host::{HostFuture, ToolExecutionContext},
     prompt_guide::{GuideEntries, GuideEntry, GuideScope},
-    tool_registry::{ToolContribution, ToolHandler, ToolRegistry, definition},
+    tool_registry::{ToolContribution, ToolHandler, ToolTable, definition},
 };
 use dim_agent_runtime::{Names, SessionScope};
 use dim_agent_types::{InputMode, ToolCall, ToolDefinition, ToolResult, ToolSource};
@@ -130,7 +130,7 @@ impl EventsArgs {
 
 pub struct EventHubSession {
     guide: Key<GuideEntries>,
-    tools: Key<ToolRegistry>,
+    tools: Key<ToolTable>,
     identity: Key<SessionScope>,
     /// The process part's face: injecting it means the tool exists exactly
     /// while that part is active (design §1, §6).

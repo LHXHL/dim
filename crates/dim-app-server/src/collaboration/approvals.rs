@@ -802,7 +802,7 @@ impl ToolHandler for DecisionTool {
 pub(super) fn install(
     ctx: &Ctx,
     service: &Arc<CollaborationSession>,
-    tools: &ToolRegistry,
+    tools: &ToolTable,
     guide: &GuideEntries,
     methods: &SessionMethods,
 ) -> rutis::Result<()> {

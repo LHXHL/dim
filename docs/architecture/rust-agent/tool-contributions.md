@@ -233,7 +233,7 @@ ToolRegistry 的来源变化是 Session 内状态，不写 Timeline。以下通�
 来源方记录发送失败。
 ToolBinding 先取得注册表的来源状态 watch 再初读注册表，状态变化只唤醒它自己的采用任务；发布前的唤醒保留到原有 BranchLifecycle 激活后处理，关闭时退出。
 每个分支继续通过 Prompt 串行采用工具集合，只有该采用事实影响后续请求；现有请求的 handler 快照不变。
-`ToolSourcesView::subscribe` 仍提供只读状态，不用作部件间的空变更信号。
+`ToolSourcesView::observe` 仍提供只读状态，不用作部件间的空变更信号。
 
 ### 7.5 服务接口
 

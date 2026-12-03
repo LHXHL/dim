@@ -13,7 +13,7 @@ use crate::{
         HookEvent, HookHandler, HookSourceId, HookSourcesHost, HookSourcesSnapshot, OnFailure,
         handlers,
     },
-    host::{CancelledFn, HostError, HostFuture, call_until_cancelled},
+    host::{HostError, HostFuture},
     host_platform::{
         HostInfo, HostPlatform, HostPlatformError, Os, OutputLimits, SpawnWithStdinReply,
         SpawnWithStdinRequest, SpawnWithStdinStatus,
@@ -979,19 +979,10 @@ struct PromptSubmitCheck {
     runtime: Arc<HooksRuntime>,
 }
 impl PromptSubmitCheck {
-    async fn check(
-        &self,
-        request: SubmitCheckRequest,
-        cancelled: CancelledFn,
-    ) -> Result<SubmitCheckReply, HostError> {
+    async fn check(&self, request: SubmitCheckRequest) -> Result<SubmitCheckReply, HostError> {
         let cancel = CancellationToken::new();
         let _dropped = cancel.clone().drop_guard();
-        call_until_cancelled(
-            cancelled,
-            cancel.clone(),
-            self.runtime.submit_check(&request, &cancel),
-        )
-        .await
+        self.runtime.submit_check(&request, &cancel).await
     }
 }
 
@@ -1061,11 +1052,12 @@ impl DynPlugin for HooksSessionPlugin {
                 closing.tasks.wait().await;
                 Ok(())
             })?;
-            let check = PromptSubmitCheck {
+            let check = Arc::new(PromptSubmitCheck {
                 runtime: runtime.clone(),
-            };
-            checks.register(ctx, "hooks".to_owned(), move |request, cancelled| {
-                Box::pin(async move { check.check(request, cancelled).await })
+            });
+            checks.register(ctx, "hooks".to_owned(), move |request| {
+                let check = check.clone();
+                Box::pin(async move { check.check(request).await })
             })?;
             ctx.provide_at(self.runtime.clone(), runtime)?;
             Ok(Effect::Done)

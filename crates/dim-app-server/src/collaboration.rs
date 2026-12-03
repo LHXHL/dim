@@ -26,7 +26,7 @@ use dim_agent_capabilities::{
     prompt_state::PromptSnapshot,
     provider_service::{ProviderService, ResolveRequest, SelectableRequest},
     timeline_tree::TimelineTree,
-    tool_registry::{ToolContribution, ToolHandler, ToolRegistry, definition},
+    tool_registry::{ToolContribution, ToolHandler, ToolTable, definition},
 };
 use dim_agent_runtime::{
     AgentBuilder, AgentError, BranchLifecycle, CollaborationRole, Dispatcher, LineCall, Names,
@@ -579,7 +579,7 @@ impl Collaboration {
             crate::agents::session_config(&host.profile, self.index.session_defaults());
         config.cwd = leader.config().cwd.clone();
         config.tool_mode = leader
-            .session_service::<dim_agent_capabilities::tool_registry::ToolRegistry>()
+            .session_service::<dim_agent_capabilities::tool_registry::ToolTable>()
             .map(|registry| registry.mode())
             .map_err(|error| member_create_failed(error.to_string()))?;
         config.permission_policy = permission;
@@ -3831,7 +3831,7 @@ struct CollaborationSessionPlugin {
     identity: Key<SessionScope>,
     config: Key<SessionScope>,
     tree: Key<TimelineTree>,
-    tools: Key<ToolRegistry>,
+    tools: Key<ToolTable>,
     guide: Key<GuideEntries>,
     methods: Key<dim_agent_capabilities::methods::SessionMethods>,
     service: Key<CollaborationSession>,

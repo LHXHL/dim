@@ -20,8 +20,8 @@ use dim_agent_capabilities::{
     session_broadcast::AttentionSource,
     timeline_tree::TimelineTree,
     tool_registry::{
-        ToolCallPublication, ToolClaim, ToolConcurrency, ToolContribution, ToolHandler,
-        ToolRegistry, definition,
+        ToolCallPublication, ToolClaim, ToolConcurrency, ToolContribution, ToolHandler, ToolTable,
+        definition,
     },
 };
 use dim_agent_runtime::{AgentBuilder, CAPABILITY_RELOADING, Names, SessionConfig, SessionScope};
@@ -611,7 +611,7 @@ pub struct QuestionsPlugin {
     identity: Key<dim_agent_runtime::SessionScope>,
     questions: Key<Questions>,
     config: Key<SessionScope>,
-    tools: Key<ToolRegistry>,
+    tools: Key<ToolTable>,
     methods: Key<SessionMethods>,
     tree: Key<TimelineTree>,
 }

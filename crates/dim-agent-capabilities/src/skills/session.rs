@@ -1,12 +1,10 @@
 use super::{CatalogChanged, SkillDefinition, SkillSummary, SkillView, SkillsCatalog, SkillsError};
 use crate::{
-    host::{
-        CancelledFn, HostError, HostFuture, LoadPrompt, ToolExecutionContext, call_until_cancelled,
-    },
+    host::{HostError, HostFuture, LoadPrompt, ToolExecutionContext},
     input_queue::{SubmitCheckReply, SubmitCheckRequest, SubmitChecks, SubmitEntry},
     prompt_registry::{PromptRegistry, targets},
     prompt_sources::sha256_version,
-    tool_registry::{ToolConcurrency, ToolContribution, ToolHandler, ToolRegistry},
+    tool_registry::{ToolConcurrency, ToolContribution, ToolHandler, ToolTable},
 };
 use dim_agent_runtime::{
     BRANCH_GROUP, BranchLifecycle, ConfigureControl, ConfigureUpdate, Names, PromptSourceTarget,
@@ -133,7 +131,7 @@ pub struct SkillsPlugin {
     loader: Key<SessionLoader>,
     lifecycle: Key<SessionLifecycle>,
     prompts: Key<PromptRegistry>,
-    tools: Key<ToolRegistry>,
+    tools: Key<ToolTable>,
     checks: Key<SubmitChecks>,
     skills: Key<SessionSkills>,
     /// The assembly's [`super::SkillsConfig`], when the assembly installed
@@ -316,12 +314,13 @@ impl DynPlugin for SkillsPlugin {
                 },
             )?;
             let checks = ctx.require_at(&self.checks)?;
-            let check = SkillSubmitCheck {
+            let check = Arc::new(SkillSubmitCheck {
                 skills: skills.clone(),
                 stopped: lifecycle,
-            };
-            checks.register(ctx, "skills".to_owned(), move |request, cancelled| {
-                Box::pin(async move { check.check(request, cancelled).await })
+            });
+            checks.register(ctx, "skills".to_owned(), move |request| {
+                let check = check.clone();
+                Box::pin(async move { check.check(request).await })
             })?;
             for source in [INSTRUCTIONS_SOURCE, LIST] {
                 prompts.register(ctx, source, skills.clone())?;
@@ -376,14 +375,10 @@ struct SkillSubmitCheck {
     stopped: CancellationToken,
 }
 impl SkillSubmitCheck {
-    async fn check(
-        &self,
-        request: SubmitCheckRequest,
-        cancelled: CancelledFn,
-    ) -> Result<SubmitCheckReply, HostError> {
+    async fn check(&self, request: SubmitCheckRequest) -> Result<SubmitCheckReply, HostError> {
         let cancel = CancellationToken::new();
         let _dropped = cancel.clone().drop_guard();
-        call_until_cancelled(cancelled, cancel.clone(), self.check_until(request, cancel)).await
+        self.check_until(request, cancel).await
     }
 
     async fn check_until(

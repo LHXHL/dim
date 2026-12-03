@@ -1005,7 +1005,7 @@ export interface InputQueue {
   /**
    * Withdraws a held input, optionally replacing it with a Steer candidate.
    * The candidate runs the Session's submit checks here, through
-   * `submitChecksFace` by name: a part that reaches this operation directly
+   * `submitChecks` by name: a part that reaches this operation directly
    * gets the same checks a submission does, so no caller can skip them.
    * @throws {AgentErrorThrown}
    */
@@ -1036,33 +1036,63 @@ export type SubmitCheckRequest = {
   mode: InputMode
 }
 
-/**
- * What the table decided for the input (Hooks A.6.2): every check that ran,
- * combined in name order. A block ends the table's work and carries neither
- * blocks nor warnings.
- */
-export type SubmitDecision =
-  | /** The input may be written. */ { kind: "proceed"; blocks: string[]; warnings: SubmitWarning[] }
+/** What one check decided for the input (Hooks A.6.2). */
+export type SubmitCheckReply =
+  | /** The input may be written; these contexts go after the operator's own content, in name order. `warnings` are for the caller to show, never for the model: work the check did not do, which is not a block. */ { kind: "proceed"; blocks: string[]; warnings: string[] }
   | /** The input must not be written; the message is the caller's error. */ { kind: "block"; message: string }
 
 /**
- * The check-only face of [`SubmitChecks`], the name `submitChecksFace` a
- * branch resolves: it exposes `check` and no `register`, so reaching it by
- * name cannot add a check. The registry itself stays a Session part's own
- * table.
+ * What the entry may write after its checks ran (Hooks A.6.2): the input
+ * with each check's context placed where the owner decided, and what the
+ * checks left undone for the caller to show. A block is
+ * [`SubmitCheckError::Blocked`], not an answer.
  */
-export interface SubmitChecksFace {
+export type SubmitCheckAnswer = {
   /**
-   * Runs every registered check for `request` and answers its decision.
-   *
-   * The token the checks receive is cancelled when this future is dropped,
-   * so a check ends with the call that asked for it. A caller that
-   * disconnects cancels nothing (session-boundary A.1) and the check runs to
-   * completion; an interruption of the entry's own call drops this call and
-   * ends the check, and nothing is written (Hooks A.6.2).
-   * @throws {AgentErrorThrown}
+   * The input to write. [`SubmitEntry::Branch`] writes no checked input:
+   * a branch's first input is the prompt alone, so its contexts are
+   * dropped here.
    */
-  check(request: SubmitCheckRequest): Promise<SubmitDecision>
+  user?: UserInput | null
+  /** Work a check did not do; the caller shows it and never the model. */
+  warnings: SubmitWarning[]
+}
+
+/** Why the checks answered no input (Hooks A.6.2). */
+export type SubmitCheckError =
+  | /** The input must not be written; the message is the caller's error. */ { code: "blocked"; message: string }
+  | /** The entry's own call was interrupted while a check ran, so nothing may be written. */ { code: "interrupted" }
+
+/**
+ * The Session's registration point for submit checks (Hooks A.6.2), provided
+ * by InputQueue's Session part: a part registers a check while it runs, and
+ * the operator-input entries ask this face before writing anything. No check
+ * is registered unless a part registers one, and then the entries write
+ * unchecked.
+ *
+ * `register` takes the calling row's context, so only a part can add a check
+ * and the registration ends with that part; `check` runs the table and places
+ * what it produced, so no caller can write an input beside its checks.
+ */
+export interface SubmitChecks {
+  /**
+   * Registers `check` under `name` on behalf of the part that owns `ctx`,
+   * until that part unloads. A second check of the same name fails.
+   * @throws {ErrorThrown}
+   */
+  register(name: string, check: (arg0: SubmitCheckRequest) => SubmitCheckReply | Promise<SubmitCheckReply>): Promise<void>
+  /**
+   * Runs every registered check in name order and answers the input to
+   * write. The first block in name order is the answer; otherwise every
+   * check's contexts are placed after the operator's own content, in name
+   * order, and its warnings are returned.
+   *
+   * The checks' cancellation follows this call: dropping it ends the check
+   * that was running, so a caller that abandons the call writes nothing.
+   * A caller that disconnects cancels nothing (session-boundary A.1).
+   * @throws {SubmitCheckErrorThrown}
+   */
+  check(request: SubmitCheckRequest): Promise<SubmitCheckAnswer>
 }
 
 /**
@@ -1329,6 +1359,88 @@ export interface Prompt {
 }
 
 /**
+ * Where a registration applies. It is the `scope` of the bridge's request:
+ * `"session"`, or `{"branch": "<branch id>"}`
+ * ([Prompt §2](../../../docs/design/plugins/Prompt.md#2-the-entry-route)).
+ */
+export type GuideScope =
+  | /** Every branch of the Session. */ "session"
+  | /** One branch, by its timeline id. */ { branch: string }
+
+/**
+ * One entry of the input guide: the markers it explains and its text. It is
+ * the `entry` of the bridge's request as it stands
+ * ([Prompt §2](../../../docs/design/plugins/Prompt.md#2-the-entry-route)).
+ */
+export type GuideEntry = {
+  /** The marker element names this entry explains. */
+  markers: string[]
+  /**
+   * The entry's position among the entries; ties break by the first
+   * marker's name.
+   */
+  order: number
+  /** The entry, verbatim, as the model reads it. */
+  text: string
+}
+
+/** A refused registration: its §2 code and the message for the log. */
+export type GuideEntryError =
+  | /** No marker, a marker outside the grammar, or an empty branch id. */ { code: "invalid_entry"; message: string }
+  | /** A marker this entry names already has an entry whose scope meets this one. */ { code: "duplicate_marker"; message: string }
+  | /** The entry's text is longer than the limit. */ { code: "too_large"; message: string }
+
+export type CacheControl = { type: "ephemeral" }
+
+export type SystemPromptPart = { type: "text"; text: string; cache_control?: CacheControl | null }
+
+export type SystemPrompt = string | SystemPromptPart[]
+
+/**
+ * What a branch's System is composed for: the branch, and the text the guide
+ * follows.
+ */
+export type GuideComposeRequest = {
+  branch: string
+  /** A missing or empty base is the guide alone. */
+  base?: SystemPrompt | null
+}
+
+/**
+ * The Session's guide entries, and the composition over them. Provided in
+ * the Session by the Prompt plugin's `PromptGuide` part.
+ */
+export interface GuideEntries {
+  /**
+   * Registers `entry` for `scope` on behalf of the part that owns `ctx`,
+   * until that part unloads. Refuses the registration when it would leave a
+   * branch with two entries for one marker: an entry whose scope meets
+   * this one already explains a marker it names. A session scope meets
+   * every scope; two branch scopes meet when they name the same branch.
+   * A refusal carries its §2 code in [`GuideEntryError`].
+   * @throws {GuideEntryErrorThrown}
+   */
+  register(scope: GuideScope, entry: GuideEntry): Promise<void>
+  /**
+   * The System for the branch `request` names, over the entries in force
+   * at this moment.
+   */
+  compose(request: GuideComposeRequest): Promise<SystemPrompt>
+  /**
+   * Delivers the composition for the branch `request` names to `callback`,
+   * now and after every registration or withdrawal that may change it,
+   * until the callback fails or the call is dropped.
+   *
+   * The caller's drop ends the observation, so a part that unloads leaves
+   * no listener behind. The registrations are watched before the first
+   * composition, so a registration made while it composes is delivered
+   * next rather than lost.
+   * @throws {HostErrorThrown}
+   */
+  observe(request: GuideComposeRequest, callback: (arg0: SystemPrompt) => void | Promise<void>): Promise<void>
+}
+
+/**
  * The operator's reply-language choices, by their stable wire codes. The
  * names are the ones the operator selects, named in English for the prompt
  * text ([PromptSources §3]).
@@ -1534,12 +1646,6 @@ export type Message = {
   role: Role
   content: MessageContent
 }
-
-export type CacheControl = { type: "ephemeral" }
-
-export type SystemPromptPart = { type: "text"; text: string; cache_control?: CacheControl | null }
-
-export type SystemPrompt = string | SystemPromptPart[]
 
 export type ModelRequest = {
   providerId: string
@@ -2154,6 +2260,159 @@ export interface BranchLine {
    * @throws {AgentErrorThrown}
    */
   view(): Promise<BranchLineView>
+}
+
+export type ToolSourceRejection = {
+  version: string
+  reason: string
+}
+
+export type ToolSourceStatus = {
+  adopted?: string | null
+  rejected?: ToolSourceRejection | null
+}
+
+/** What the registry did with each source key, for management views. */
+export type ToolSourcesState = Record<string, ToolSourceStatus>
+
+/**
+ * Read-only view of the source statuses for hosts; unlike `ToolTable`
+ * it exposes no handler, so a Session handle may obtain it.
+ */
+export interface ToolSourcesView {
+  /** The status of every source key now. */
+  get(): Promise<ToolSourcesState>
+  /**
+   * Delivers the statuses now and after each change, until the callback
+   * fails or the call is dropped. The view ends with the generation that
+   * provided it, so a reloaded registry serves its own statuses.
+   * @throws {HostErrorThrown}
+   */
+  observe(callback: (arg0: ToolSourcesState) => void | Promise<void>): Promise<void>
+}
+
+/**
+ * Whether a call may run beside the other calls of its batch, as the data
+ * face names it.
+ */
+export type OrderClass = "concurrent" | "exclusive"
+
+/**
+ * A registration's ordering option: an execution property of the bound
+ * handler, never a declaration field.
+ */
+export type ToolRegistrationOptions = {
+  concurrency?: OrderClass | null
+}
+
+/** A contributor's own failure, carried unchanged. */
+export type ToolCallbackError = {
+  code: string
+  message: string
+}
+
+/**
+ * Why a `toolRegistry` operation did not reach its reply. A tool's own
+ * failure is a `ToolResult`, not one of these.
+ */
+export type ToolError =
+  | { code: "invalid"; message: string }
+  | { code: "unavailable"; message: string }
+  | { code: "callback"; cause: ToolCallbackError }
+  | { code: "cancelled" }
+  | { code: "closed" }
+
+/**
+ * The declarations in force and the source versions they came from, read
+ * together for a context fingerprint.
+ */
+export type Declarations = {
+  tools: ToolDefinition[]
+  sources: ToolSourceVersion[]
+}
+
+/** What the owner did with one source key. */
+export type SourceStatus = {
+  adopted?: string | null
+  rejected?: ToolSourceRejection | null
+}
+
+export type SourcesReply = {
+  sources: Record<string, SourceStatus>
+}
+
+/**
+ * The working style a Session runs: which tool surface the model sees. The
+ * mode is Session configuration and does not change what the Session mounts;
+ * see `docs/design/agent-tool-modes.md`.
+ */
+export type ToolMode =
+  | /** One tool call per decision: every mounted tool except the two entry tools is declared. */ "normal"
+  | /** One program per step: only `codemode` and `skill` are declared, and a program may call every mounted tool except `codemode`. */ "codemode"
+  | /** One persistent shell: only `execute`, `ask_user`, `goal_update` and `recall` are declared. */ "shell"
+
+/** The generation a request prefix adopted. */
+export type Adoption = {
+  adoption: string
+}
+
+export type Released = {
+  released: boolean
+}
+
+export type RunCall = {
+  adoption: string
+  call: { id: string; name: string; input: { [key: string]: unknown } }
+  caller: ToolExecutionContext
+}
+
+export type ResolveWrite = {
+  adoption: string
+  call: { id: string; name: string; input: { [key: string]: unknown } }
+}
+
+/** The calls a request asks the registry to claim before it publishes them. */
+export type ClaimCalls = {
+  adoption: string
+  request: string
+  calls: { id: string; name: string; input: { [key: string]: unknown } }[]
+  context: ToolExecutionContext
+}
+
+export type Claimed2 = {
+  claimed: string[]
+}
+
+export type ReleaseClaims = {
+  request: string
+  calls: { id: string; name: string; input: { [key: string]: unknown } }[]
+}
+
+export interface ToolRegistry {
+  /** @throws {ToolErrorThrown} */
+  register(declaration: ToolDefinition, execute: (arg0: { id: string; name: string; input: { [key: string]: unknown } }, arg1: ToolExecutionContext) => import('./plugin.js').ToolResult | Promise<import('./plugin.js').ToolResult>, claim: (arg0: { id: string; name: string; input: { [key: string]: unknown } }, arg1: ToolExecutionContext) => boolean | Promise<boolean>, options?: ToolRegistrationOptions | null): Promise<void>
+  declarations(): Promise<Declarations>
+  sources(): Promise<SourcesReply>
+  /** @throws {ToolErrorThrown} */
+  observeSources(listener: (arg0: SourcesReply) => void | Promise<void>): Promise<void>
+  visibleDeclarations(): Promise<ToolDefinition[]>
+  delegatedDeclarations(): Promise<ToolDefinition[]>
+  mode(): Promise<ToolMode>
+  effectiveMode(): Promise<ToolMode>
+  effectiveModeNow(): Promise<ToolMode>
+  setMode(mode: ToolMode): Promise<void>
+  /** @throws {ToolErrorThrown} */
+  adopt(tools: ToolDefinition[], sources: ToolSourceVersion[]): Promise<Adoption>
+  release(adoption: string): Promise<Released>
+  /** @throws {ToolErrorThrown} */
+  run(request: RunCall, cancelled: () => void | Promise<void>): Promise<import('./plugin.js').ToolResult>
+  /** @throws {ToolErrorThrown} */
+  resolveWrite(request: ResolveWrite, cancelled: () => void | Promise<void>): Promise<{ id: string; name: string; input: { [key: string]: unknown } }>
+  /** @throws {ToolErrorThrown} */
+  ordering(adoption: string, call: { id: string; name: string; input: { [key: string]: unknown } }): Promise<OrderClass>
+  /** @throws {ToolErrorThrown} */
+  claim(request: ClaimCalls): Promise<Claimed2>
+  releaseClaims(request: ReleaseClaims): Promise<void>
 }
 
 /**
@@ -4430,6 +4689,9 @@ export type ExecutionSettingsErrorThrown = RustError<"ExecutionSettingsError", "
 /** What a method returning `Err(FileError)` throws. */
 export type FileErrorThrown = RustError<"FileError", "invalid" | "missing_parent" | "too_large" | "rejected" | "io" | "unsynced" | "cancelled" | "closed", FileError>
 
+/** What a method returning `Err(GuideEntryError)` throws. */
+export type GuideEntryErrorThrown = RustError<"GuideEntryError", "invalid_entry" | "duplicate_marker" | "too_large", GuideEntryError>
+
 /** What a method returning `Err(HostError)` throws. */
 export type HostErrorThrown = RustError<"HostError", "Failed" | "Cancelled", undefined>
 
@@ -4493,8 +4755,14 @@ export type ShutdownErrorThrown = RustError<"ShutdownError", "conflict", Shutdow
 /** What a method returning `Err(StoreFault)` throws. */
 export type StoreFaultThrown = RustError<"StoreFault", "invalid" | "closed" | "cancelled" | "storage", StoreFault>
 
+/** What a method returning `Err(SubmitCheckError)` throws. */
+export type SubmitCheckErrorThrown = RustError<"SubmitCheckError", "blocked" | "interrupted", SubmitCheckError>
+
 /** What a method returning `Err(TaskError)` throws. */
 export type TaskErrorThrown = RustError<"TaskError", "read" | "unknown" | "closed" | "running", TaskError>
+
+/** What a method returning `Err(ToolError)` throws. */
+export type ToolErrorThrown = RustError<"ToolError", "invalid" | "unavailable" | "callback" | "cancelled" | "closed", ToolError>
 
 /** What a method returning `Err(ToolchainSourceError)` throws. */
 export type ToolchainSourceErrorThrown = RustError<"ToolchainSourceError", "failed", ToolchainSourceError>
@@ -4527,17 +4795,20 @@ export interface Services {
   hostPlatform: HostPlatform
   execShellSettingsHost: ExecShellSettingsHost
   inputQueue: InputQueue
-  submitChecksFace: SubmitChecksFace
+  submitChecks: SubmitChecks
   reservedMethods: ReservedMethods
   permission: Permission
   initialPromptConfiguration: InitialPromptConfiguration
   prompt: Prompt
+  guideEntries: GuideEntries
   sessionLanguage: SessionLanguage
   providerService: ProviderService
   shellSession: ShellSession
   skillsConfig: SkillsConfig
   timelineTree: TimelineTree
   branchLine: BranchLine
+  toolSourcesView: ToolSourcesView
+  toolRegistry: ToolRegistry
   toolchainSourceHost: ToolchainSourceHost
   wait: Wait
   backgroundExec: BackgroundExec
@@ -4590,15 +4861,18 @@ export type LineFaces = {
 /** The data faces a Session reaches. */
 export type SessionFaces = {
   collaborationSession: CollaborationSession
+  guideEntries: Omit<GuideEntries, 'observe' | 'register'>
   initialPromptConfiguration: InitialPromptConfiguration
   mcpSession: McpSession
   questions: Questions
   sessionLanguage: SessionLanguage
   sessionLoader: SessionLoader
   skillsConfig: SkillsConfig
-  submitChecksFace: SubmitChecksFace
+  submitChecks: Omit<SubmitChecks, 'register'>
   timelineTree: Omit<TimelineTree, 'create'>
   toolHost: Omit<ToolHost, 'execute'>
+  toolRegistry: Omit<ToolRegistry, 'adopt' | 'claim' | 'register' | 'observeSources' | 'resolveWrite' | 'run'>
+  toolSourcesView: Omit<ToolSourcesView, 'observe'>
   uiResources: Omit<UiResources, 'publishFile' | 'withdraw'>
 }
 
