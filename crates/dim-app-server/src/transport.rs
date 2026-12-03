@@ -889,10 +889,7 @@ async fn run_connection(
         }
     }
     connection.finish().await;
-    let mut writer = match writer_task.await {
-        Ok(writer) => writer,
-        Err(_) => None,
-    };
+    let mut writer = writer_task.await.unwrap_or_default();
     if let Some(id) = connection
         .shutdown_reply
         .lock()

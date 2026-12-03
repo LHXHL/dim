@@ -2177,7 +2177,10 @@ impl AgentIndex {
         result
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the owner signature mirrors the fields the Session is created with"
+    )]
     async fn create_held(
         &self,
         host: &AgentHost,

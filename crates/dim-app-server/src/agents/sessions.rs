@@ -627,6 +627,10 @@ impl AgentIndex {
     }
 
     /// One launch's creation, holding process admission until it settles.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the launch's inputs are the request's fields"
+    )]
     async fn create_launch(
         self: &Arc<Self>,
         activity_owner: Arc<super::ProcessActivity>,
