@@ -27,15 +27,17 @@ async function show(session: SessionView, revealCitation?: (origin: CitationOrig
   const host = document.body.appendChild(document.createElement("div"))
   const root = createRoot(host)
   const ref = createRef<ComposerHandle>()
-  await act(async () => root.render(createElement(Composer, {
-    ref, key: session.sessionId, connected: true, session, branchId: "main", revealCitation,
+  const render = (view: SessionView) => root.render(createElement(Composer, {
+    ref, key: view.sessionId, connected: true, session: view, branchId: "main", revealCitation,
     actions: { newSession: vi.fn(), scheduled: vi.fn() },
-  })))
+  }))
+  await act(async () => render(session))
   const field = host.querySelector<HTMLElement>('.rw-prompt-editor')!
   return {
     host,
     root,
     field,
+    render,
     quote: (text: string, origin?: CitationOrigin) => act(async () => ref.current!.quote(text, origin)),
     type: (text: string, html?: string) => act(async () => pastePrompt(field, text, html)),
     focus: () => act(async () => field.focus()),
@@ -209,7 +211,53 @@ test("the Enter that confirms a composition does not send the message", async ()
   }
 })
 
-test("restoring a stashed draft appends its rich text to the current draft and consumes the entry", async () => {
+test("choosing a model with reasoning options keeps the picker open for its new effort", async () => {
+  vi.spyOn(connection, "supports").mockImplementation(method => method === "provider.models.query" || method === "session.model.update")
+  const previous = { providerId: "fixture", modelId: "previous" }
+  const next = { providerId: "fixture", modelId: "next" }
+  const plain = { providerId: "fixture", modelId: "plain" }
+  const entry = (id: string, name: string, choices: string[]) => ({ providerId: "fixture", providerName: "Fixture", disabled: false,
+    model: { id, name, capabilities: { reasoning: choices.length > 0 }, metadata: { reasoning: { supported: choices.length > 0, effortOptions: choices } } } })
+  const catalog = [entry(previous.modelId, "Previous model", ["low"]), entry(next.modelId, "Next model", ["max"]), entry(plain.modelId, "Plain model", [])]
+  vi.spyOn(connection.client, "call").mockImplementation(async (method, params, read) => {
+    if (method !== "provider.models.query") throw new Error(`Unexpected method: ${method}`)
+    return read({ models: catalog.filter(({ model }) => params.modelId === undefined || model.id === params.modelId), next: null })
+  })
+  const effort = vi.spyOn(chat, "setEffort").mockResolvedValue("applied")
+  const session = { ...sessionOf("picker-effort"), model: previous }
+  const page = await show(session)
+  vi.spyOn(chat, "setModel").mockImplementation(async (_id, model) => page.render({ ...session, model }))
+  const button = (root: ParentNode, label: string) => [...root.querySelectorAll("button")].find(node => node.textContent?.trim() === label)
+  const menu = () => document.querySelector('[role="dialog"][aria-label="Choose a model"]')
+  const open = () => act(async () => page.host.querySelector<HTMLButtonElement>('button[aria-label^="Choose a model:"]')!.click())
+  const choose = (label: string) => act(async () => button(menu()!, label)!.click())
+  const wait = (check: () => void) => act(async () => { await vi.waitFor(check) })
+  try {
+    await open()
+    await wait(() => expect(button(menu()!, "Next model")).toBeDefined())
+    expect(button(menu()!, "low")).toBeDefined()
+    await choose("Next model")
+    expect(menu()).not.toBeNull()
+    expect(menu()?.querySelector("legend")?.textContent).toContain("Next model")
+    expect(button(menu()!, "low")).toBeUndefined()
+    await choose("max")
+    expect(effort).toHaveBeenCalledExactlyOnceWith("picker-effort", "max", "main")
+    expect(menu()).toBeNull()
+
+    await open()
+    await wait(() => expect(button(menu()!, "Plain model")).toBeDefined())
+    await choose("Plain model")
+    expect(menu()).toBeNull()
+    expect(page.host.querySelector('button[aria-label="Choose a model: Plain model"]')).not.toBeNull()
+  } finally {
+    await act(async () => page.root.unmount())
+    page.host.remove()
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+  }
+})
+
+test("the stash shortcut restores a saved rich draft after reopening and consumes the entry", async () => {
   vi.stubGlobal("indexedDB", new IDBFactory())
   vi.spyOn(connection, "supports").mockReturnValue(false)
   const send = vi.spyOn(chat, "submit").mockResolvedValue("sent")
@@ -218,8 +266,7 @@ test("restoring a stashed draft appends its rich text to the current draft and c
   try {
     await first.type("Check the example", "<p><strong>Check</strong> the example</p>")
     await first.stash()
-    await act(async () => { await vi.waitFor(() => expect(first.host.querySelector('[aria-label="Draft stash"]')?.textContent).toBe("1")) })
-    expect(promptText(first.field)).toBe("")
+    await act(async () => { await vi.waitFor(() => expect(promptText(first.field)).toBe("")) })
   } finally {
     await act(async () => first.root.unmount())
     first.host.remove()
@@ -227,17 +274,21 @@ test("restoring a stashed draft appends its rich text to the current draft and c
 
   const second = await show(session)
   try {
-    await vi.waitFor(async () => {
-      await act(async () => new Promise(requestAnimationFrame))
-      expect(second.host.querySelector('[aria-label="Draft stash"]')?.textContent).toBe("1")
-    })
-    await second.type("Start with ~/a_b")
-    await act(async () => second.host.querySelector<HTMLButtonElement>('button[aria-label="Draft stash"]')!.click())
-    await act(async () => document.querySelector<HTMLButtonElement>('button[aria-label="Restore draft 1"]')!.click())
+    expect(second.host.querySelector('button[aria-label="Draft stash"]')).toBeNull()
+    await second.stash()
+    if (second.host.querySelector('[aria-label="Stashed drafts"]')) {
+      const saved = () => second.host.querySelector<HTMLButtonElement>('button[aria-label="Restore draft 1"]')
+      await vi.waitFor(async () => {
+        await act(async () => new Promise(requestAnimationFrame))
+        expect(saved()).not.toBeNull()
+      })
+      await act(async () => saved()!.click())
+    }
     await act(async () => { await vi.waitFor(() => expect(second.field.querySelector("strong")?.textContent).toBe("Check")) })
-    expect(second.host.querySelector('[aria-label="Draft stash"]')?.textContent).toBe("")
     await second.enter()
-    expect(send).toHaveBeenCalledExactlyOnceWith("stash", "main", "Start with ~/a_b\n\n**Check** the example", expect.anything(), "queue")
+    expect(send).toHaveBeenCalledExactlyOnceWith("stash", "main", "**Check** the example", expect.anything(), "queue")
+    await second.stash()
+    expect(second.host.querySelector('[aria-label="Stashed drafts"]')?.textContent).toBe("Nothing stashed yet.")
   } finally {
     await act(async () => second.root.unmount())
     second.host.remove()
@@ -284,7 +335,7 @@ test("quoted messages and selected files restore as chips without changing the s
     expect(chips("file")).toEqual(["a.ts"])
     expect(chips("skill")).toEqual(["dim-release"])
     await page.stash()
-    await wait(() => expect(page.host.querySelector('[aria-label="Draft stash"]')?.textContent).toBe("1"))
+    await wait(() => expect(promptText(page.field)).toBe(""))
     await page.stash()
     await wait(() => expect(chips("quote")).toEqual(["First line Last line", "Second quote"]))
     expect(page.field.querySelector("strong")?.textContent).toBe("Check")
@@ -322,7 +373,7 @@ test("a citation keeps its comment and exact source when stashed and sends the c
     expect(send).not.toHaveBeenCalled()
     await act(async () => new Promise(requestAnimationFrame))
     await page.stash()
-    await act(async () => { await vi.waitFor(() => expect(page.host.querySelector('[aria-label="Draft stash"]')?.textContent).toBe("1")) })
+    await act(async () => { await vi.waitFor(() => expect(promptText(page.field)).toBe("")) })
     await page.stash()
     await act(async () => { await vi.waitFor(() => expect(page.host.querySelector('[aria-label="Edit citation comment"]')).not.toBeNull()) })
     await act(async () => page.host.querySelector<HTMLButtonElement>('[aria-label="View original message: Retry only once"]')!.click())
@@ -348,7 +399,6 @@ test("stash keys cycle the highlight, restore focus and never send or edit on a 
   const page = await show(sessionOf("stash-keys"))
   const opener = page.host.appendChild(document.createElement("button"))
   const search = page.host.appendChild(document.createElement("input"))
-  const badge = () => page.host.querySelector<HTMLButtonElement>('button[aria-label="Draft stash"]')!
   const panel = () => page.host.querySelector('ul[aria-label="Stashed drafts"]')
   const waitFor = (check: () => void) => vi.waitFor(async () => { await act(async () => new Promise(requestAnimationFrame)); check() })
   const key = async (target: Element, key: string, options: KeyboardEventInit = {}, type = "keydown") => {
@@ -366,10 +416,10 @@ test("stash keys cycle the highlight, restore focus and never send or edit on a 
     expect(panel()).toBeNull()
     expect(document.activeElement).toBe(opener)
 
-    for (const [index, message] of ["Older draft", "Newer draft"].entries()) {
+    for (const message of ["Older draft", "Newer draft"]) {
       await page.type(message)
       await key(opener, "s", { metaKey: true })
-      await waitFor(() => expect(badge().textContent).toBe(String(index + 1)))
+      await waitFor(() => expect(promptText(page.field)).toBe(""))
     }
     await key(opener, "s", { ctrlKey: true })
     expect(panel()?.querySelector('[data-highlighted="true"]')?.textContent).toBe("Newer draft")
@@ -397,17 +447,18 @@ test("stash keys cycle the highlight, restore focus and never send or edit on a 
     expect(send).not.toHaveBeenCalled()
     await key(page.field, "Enter", {}, "keyup")
 
-    await act(async () => badge().click())
+    await page.stash()
+    await waitFor(() => expect(promptText(page.field)).toBe(""))
+    await page.stash()
+    await key(page.field, "ArrowDown")
     await key(page.field, "Backspace", { metaKey: true })
-    await waitFor(() => expect(panel()).toBeNull())
-    expect(badge().textContent).toBe("")
+    await waitFor(() => expect(panel()?.textContent).toBe("Older draft"))
     expect(await key(search, "Backspace", { metaKey: true, repeat: true })).toBe(false)
     expect(await key(page.field, "Backspace", { metaKey: true, repeat: true })).toBe(true)
     await key(page.field, "Backspace", {}, "keyup")
-    expect(promptText(page.field)).toBe("Older draft")
+    await key(page.field, "Escape")
+    expect(promptText(page.field)).toBe("")
 
-    await page.stash()
-    await waitFor(() => expect(badge().textContent).toBe("1"))
     await page.stash()
     await waitFor(() => expect(promptText(page.field)).toBe("Older draft"))
     expect(panel()).toBeNull()

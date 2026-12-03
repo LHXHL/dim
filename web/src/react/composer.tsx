@@ -1,5 +1,5 @@
 import { Button, Dropdown } from "@heroui/react"
-import { ArrowUp, Bookmark, Check, ChevronDown, FileText, Image as ImageIcon, ListOrdered, Paperclip, Square, X } from "lucide-react"
+import { ArrowUp, Check, ChevronDown, FileText, Image as ImageIcon, ListOrdered, Paperclip, Square, X } from "lucide-react"
 import { useCallback, useEffect, useEffectEvent, useId, useImperativeHandle, useLayoutEffect, useRef, useState, type FormEvent, type Ref } from "react"
 import { alwaysCommand, fileGrant } from "../approvals"
 import { RpcError } from "../rpc/client"
@@ -75,8 +75,6 @@ export function Composer({ session, connected, branchId, active = true, readOnly
   const [skills, setSkills] = useState<readonly SkillChoice[]>([])
   const [stash, setStash] = useState<StashedDraft[]>([])
   const [stashOpen, setStashOpen] = useState(false)
-  const stashId = useId()
-  const stashBadge = useRef<HTMLButtonElement>(null)
   const commandId = useId()
   const picker = useRef<HTMLInputElement>(null)
   const messageField = useRef<PromptEditorHandle>(null)
@@ -515,7 +513,7 @@ export function Composer({ session, connected, branchId, active = true, readOnly
     }}>
       {menuOpen && <CommandPalette id={commandId} choices={choices} selected={activeCommand}
         choose={(index) => selectCommand(choices[index]!, false)} />}
-      {showStash && <StashPanel id={stashId} form={form} badge={stashBadge} entries={stash} canEdit={canStash} canSave={hasDraft} composing={composing}
+      {showStash && <StashPanel form={form} entries={stash} canEdit={canStash} canSave={hasDraft} composing={composing}
         close={() => setStashOpen(false)} save={() => { void updateStash("save") }}
         restore={(id) => { void updateStash("restore", id) }} remove={(id) => { void updateStash("remove", id) }} />}
       <div className="rw-message-field">
@@ -617,10 +615,6 @@ export function Composer({ session, connected, branchId, active = true, readOnly
           }} />
           <Button size="sm" variant="tertiary" isIconOnly aria-label={translate("composer.attachImages")} isDisabled={!enabled || busy} onPress={() => picker.current?.click()}><Paperclip size={17} /></Button>
         </>}
-        <Button ref={stashBadge} type="button" size="sm" variant="tertiary" isIconOnly={!stash.length} aria-label={translate("composer.stash")}
-          aria-controls={showStash ? stashId : undefined} aria-expanded={showStash}
-          isDisabled={!canStash || (!hasDraft && !stash.length && !showStash)}
-          onPointerDown={(event) => event.preventDefault()} onPress={() => setStashOpen((open) => !open)}><Bookmark size={16} />{stash.length || null}</Button>
         {permission !== undefined &&
           <PermissionPicker ref={permissionPicker} policy={permission} disabled={!enabled} openSettings={actions.settings} choose={async (preset) => {
             if (await chat.setPermission(session.sessionId, preset) === "conflict") throw new Error(translate("permission.conflict"))

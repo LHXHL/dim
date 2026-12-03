@@ -40,6 +40,7 @@ export function ModelPicker({ model, disabled, choose, efforts, chooseEffort, fo
   const target = browsing ?? model
   const preview = catalog.providers?.find(p => p.providerId === target?.providerId)?.models.find(row => row.id === target?.modelId)
     ?? catalog.providers?.[0]?.models[0]
+  const modelEfforts = catalog.providers?.find(p => p.providerId === model?.providerId)?.models.find(row => row.id === model?.modelId)?.reasoningEfforts ?? efforts
   const key = model === undefined ? undefined : `${model.providerId}/${model.modelId}`
   const resolved = model === undefined ? undefined : models.nameOf(model)
   const known = useRef<{ key: string; name: string }>(undefined)
@@ -70,14 +71,17 @@ export function ModelPicker({ model, disabled, choose, efforts, chooseEffort, fo
     }
   }
 
-  async function apply(update: () => void | Promise<void>) {
+  async function apply(update: () => void | Promise<void>, keepOpen = false) {
     if (saving) return
     setSaving(true)
     setError("")
     try {
       await update()
-      commandApplied.current?.()
-      changeOpen(false)
+      const applied = commandApplied.current
+      commandApplied.current = undefined
+      applied?.()
+      if (keepOpen) search.current?.focus({ preventScroll: true })
+      else changeOpen(false)
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause))
     } finally {
@@ -113,9 +117,9 @@ export function ModelPicker({ model, disabled, choose, efforts, chooseEffort, fo
               if (first) { event.preventDefault(); first.focus() }
             }} />
         </label>
-        {chooseEffort && !!efforts?.length && <fieldset className="rw-model-efforts" disabled={saving || disabled}>
+        {chooseEffort && !!modelEfforts?.length && <fieldset className="rw-model-efforts" disabled={saving || disabled}>
           <legend>{modelName} · {translate("composer.supportedEfforts")}</legend>
-          {efforts.map(value => <Button key={value} size="sm" variant="tertiary" onPress={() => { void apply(() => chooseEffort(value)) }}>{value}</Button>)}
+          {modelEfforts.map(value => <Button key={value} size="sm" variant="tertiary" onPress={() => { void apply(() => chooseEffort(value)) }}>{value}</Button>)}
         </fieldset>}
         {follow && <Button size="sm" variant="tertiary" onPress={() => { follow(); changeOpen(false) }}>{translate("composer.followDefaults")}</Button>}
         {(catalog.error || error) && <p className="rw-error" role="alert">{error || catalog.error}</p>}
@@ -137,7 +141,8 @@ export function ModelPicker({ model, disabled, choose, efforts, chooseEffort, fo
               const selected = model?.providerId === provider.providerId && model.modelId === row.id
               const id = { providerId: provider.providerId, modelId: row.id }
               return <Button key={row.id} size="sm" variant="tertiary" data-preview={preview === row || undefined}
-                aria-pressed={selected} isDisabled={saving} onPointerMove={() => { if (preview !== row) setBrowsing(id) }} onFocus={() => setBrowsing(id)} onPress={() => { void apply(() => choose(id)) }}>
+                aria-pressed={selected} isDisabled={saving} onPointerMove={() => { if (preview !== row) setBrowsing(id) }} onFocus={() => setBrowsing(id)}
+                onPress={() => { void apply(() => choose(id), chooseEffort !== undefined && Boolean(row.reasoningEfforts?.length)) }}>
                 <Boxes size={15} aria-hidden="true" /><span>{row.name}</span>{selected && <Check size={14} aria-hidden="true" />}
               </Button>
             })}

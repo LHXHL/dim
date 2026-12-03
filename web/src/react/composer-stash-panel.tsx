@@ -20,10 +20,8 @@ function suppressHeldKey(key: string, form: HTMLFormElement | null) {
   window.addEventListener("blur", () => controller.abort(), { signal: controller.signal })
 }
 
-export function StashPanel({ id, form, badge, entries, canEdit, canSave, composing, close, save, restore, remove }: {
-  id: string
+export function StashPanel({ form, entries, canEdit, canSave, composing, close, save, restore, remove }: {
   form: RefObject<HTMLFormElement | null>
-  badge: RefObject<HTMLButtonElement | null>
   entries: StashedDraft[]
   canEdit: boolean
   canSave: boolean
@@ -49,7 +47,7 @@ export function StashPanel({ id, form, badge, entries, canEdit, canSave, composi
     const target = event.target
     const drawer = panel.current
     if (!drawer || composing || event.isComposing || event.keyCode === 229 || !(target instanceof Element)) return
-    if (target !== document.body && !drawer.contains(target) && !badge.current?.contains(target) && !editor()?.contains(target)) return
+    if (target !== document.body && !drawer.contains(target) && !editor()?.contains(target)) return
     if (event.key === "Escape") {
       event.preventDefault()
       event.stopPropagation()
@@ -93,14 +91,14 @@ export function StashPanel({ id, form, badge, entries, canEdit, canSave, composi
   })
 
   const outside = useEffectEvent((event: PointerEvent) => {
-    if (event.target instanceof Node && !panel.current?.contains(event.target) && !badge.current?.contains(event.target)) close()
+    if (event.target instanceof Node && !panel.current?.contains(event.target)) close()
   })
 
   useEffect(() => {
     const active = document.activeElement
     if (!opener.current && active instanceof HTMLElement && active !== document.body && !panel.current?.contains(active)) {
       opener.current = active
-      if (!badge.current?.contains(active) && !active.closest('[role="dialog"], [role="alertdialog"]')) {
+      if (!active.closest('[role="dialog"], [role="alertdialog"]')) {
         const field = form.current?.querySelector<HTMLElement>('.rw-prompt-editor[contenteditable="true"]')
         if (field) field.focus({ preventScroll: true })
         else panel.current?.focus({ preventScroll: true })
@@ -114,9 +112,9 @@ export function StashPanel({ id, form, badge, entries, canEdit, canSave, composi
       window.removeEventListener("keydown", keydown, true)
       document.removeEventListener("pointerdown", pointerdown, true)
     }
-  }, [badge, form])
+  }, [form])
 
-  return <section id={id} ref={panel} className="rw-stash" aria-label={translate("composer.stash")} tabIndex={-1}>
+  return <section ref={panel} className="rw-stash" aria-label={translate("composer.stash")} tabIndex={-1}>
     <div className="rw-stash-heading">
       <Button type="button" size="sm" variant="tertiary" aria-label={translate("composer.stashClose")} aria-expanded="true"
         onPointerDown={(event) => event.preventDefault()} onPress={dismiss}>

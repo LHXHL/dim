@@ -444,7 +444,6 @@ button.rw-sent-citation-card:focus-visible { outline: 2px solid var(--primary); 
   pointer-events: none;
 }
 .rw-timeline-controls > button { grid-row: 1; pointer-events: auto; }
-.rw-find-trigger { grid-column: 1; justify-self: start; }
 .rw-find {
   position: absolute; z-index: 3; inset-block-start: .65rem; inset-inline-end: var(--rw-chat-gutter);
   width: min(24rem, calc(100% - 2 * var(--rw-chat-gutter))); padding: .3rem; display: flex; align-items: center;

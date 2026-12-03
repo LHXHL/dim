@@ -505,7 +505,7 @@ test("a direct member link stays read-only during directory failure and retry, i
     expect(parent.textContent).toBe("Parent · Leader")
     await act(async () => parent.click())
     expect(session().querySelector(".rw-prompt-editor")).not.toBeNull()
-    expect(session().querySelector('button[aria-label="Find in loaded messages"]')).not.toBeNull()
+    expect(session().querySelector('button[aria-label="Find in loaded messages"]')).toBeNull()
   } finally {
     await act(async () => root.unmount())
     host.remove()

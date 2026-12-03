@@ -1,6 +1,6 @@
 import { Button, Popover } from "@heroui/react"
 import { useVirtualizer } from "@tanstack/react-virtual"
-import { ArrowDown, Check, ChevronDown, ChevronRight, ChevronUp, Copy, GitBranch, GitFork, List, Quote, Search, X } from "lucide-react"
+import { ArrowDown, Check, ChevronDown, ChevronRight, ChevronUp, Copy, GitBranch, GitFork, List, Quote, X } from "lucide-react"
 import { lazy, Suspense, type ReactNode, type Ref, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { copyText } from "../clipboard"
 import { resolveToolDisplay } from "../features/chat/tool-display"
@@ -70,7 +70,6 @@ type TimelineProps = {
   connected: boolean
   loadEarlier: () => Promise<unknown>
   actions?: MessageActions
-  showFindButton?: boolean
   /** The model retry this line is waiting for, when one is due. */
   retry?: ModelRetryProgress
   children: ReactNode
@@ -78,7 +77,7 @@ type TimelineProps = {
 
 export type TimelineHandle = { revealCitation: (target: CitationTarget) => boolean }
 
-export function Timeline({ ref, sessionId, rows, queued, active, earlier, loadingEarlier, historyError, connected, loadEarlier, actions, showFindButton = true, retry, children }: TimelineProps) {
+export function Timeline({ ref, sessionId, rows, queued, active, earlier, loadingEarlier, historyError, connected, loadEarlier, actions, retry, children }: TimelineProps) {
   const viewport = useRef<HTMLDivElement>(null)
   const historyBar = useRef<HTMLDivElement>(null)
   const [historyHeight, setHistoryHeight] = useState(0)
@@ -90,7 +89,6 @@ export function Timeline({ ref, sessionId, rows, queued, active, earlier, loadin
   const [query, setQuery] = useState("")
   const [selectedMatch, setSelectedMatch] = useState<string>()
   const findInput = useRef<HTMLInputElement>(null)
-  const findTrigger = useRef<HTMLButtonElement>(null)
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set())
   const [citation, setCitation] = useState<CitationTarget>()
   const previousWorkKeys = useRef(new Map<string, string>())
@@ -262,7 +260,6 @@ export function Timeline({ ref, sessionId, rows, queued, active, earlier, loadin
   const followsEnd = useRef(following)
   followsEnd.current = following && !findOpen
   const hasRows = items.length !== 0
-  const showFindTrigger = showFindButton && hasRows && !findOpen
   useLayoutEffect(() => {
     if (!active || !hasRows || !viewport.current) return
     const element = viewport.current
@@ -313,7 +310,7 @@ export function Timeline({ ref, sessionId, rows, queued, active, earlier, loadin
   function closeFind() {
     setFindOpen(false)
     setFollowing(atEnd(viewport.current))
-    requestAnimationFrame(() => (findTrigger.current ?? viewport.current)?.focus({ preventScroll: true }))
+    viewport.current?.focus({ preventScroll: true })
   }
 
   function stepMatch(step: number) {
@@ -407,9 +404,7 @@ export function Timeline({ ref, sessionId, rows, queued, active, earlier, loadin
       {markers.length >= 2 && <TurnMinimap markers={markers} items={items} firstVisible={firstVisible}
         lastVisible={lastVisible} following={following} jump={jumpToTurn} viewport={viewport} />}
       <div className="rw-dock">
-        {(!following || markers.length > 0 || showFindTrigger) && <nav className="rw-timeline-controls" data-minimap={markers.length >= 2 || undefined} aria-label="Conversation navigation">
-          {showFindTrigger && <Button ref={findTrigger} className="rw-find-trigger" size="sm" variant="tertiary" isIconOnly
-            aria-label={translate("chat.findMessages")} onPress={() => setFindOpen(true)}><Search size={16} /></Button>}
+        {(!following || markers.length > 0) && <nav className="rw-timeline-controls" data-minimap={markers.length >= 2 || undefined} aria-label="Conversation navigation">
           {markers.length > 0 && <Popover isOpen={outlineOpen} onOpenChange={setOutlineOpen}>
             <Button className="rw-outline-trigger" size="sm" variant="tertiary" aria-label="Conversation outline">
               <List size={16} aria-hidden="true" /><span>Outline</span>
