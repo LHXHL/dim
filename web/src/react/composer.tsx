@@ -69,8 +69,6 @@ export function Composer({ session, connected, branchId, active = true, readOnly
 }) {
   const [{ draft, files, pastes, restored, mentions: fileMentions, quotes, literalSlash, uploadProgress, busy }, store] = useComposerDraft(session.sessionId, branchId)
   const [stopping, setStopping] = useState(false)
-  const [destination, setDestination] = useState<string>()
-  const run = useRef(0)
   const [focused, setFocused] = useState(false)
   const [composing, setComposing] = useState(false)
   const [selectedCommand, setSelectedCommand] = useState(0)
@@ -86,12 +84,6 @@ export function Composer({ session, connected, branchId, active = true, readOnly
   const recalled = useRef<{ id: string; draft: Draft } | null>(null)
   const historyLoad = useRef<AbortController | null>(null)
   const branch = branchId === session.defaultBranchId ? session : session.branches[branchId]
-  useEffect(() => {
-    if (!branch?.running) {
-      run.current++
-      setDestination(undefined)
-    }
-  }, [branch?.running])
   const enabled = connected && session.status === "ready" && branch?.status === "ready"
   const sendMode = useStoreValue(readSendMode)
   const alternate = sendMode === "steer" ? "queue" : "steer"
@@ -100,17 +92,6 @@ export function Composer({ session, connected, branchId, active = true, readOnly
   const hasAttachment = session.methods.includes("attachment.put")
   const prompt = approval !== undefined || questions.length > 0
   const queued = branch?.queued ?? []
-  const held = queued.some(({ id }) => id === destination)
-  useEffect(() => {
-    if (!active) {
-      setDestination(undefined)
-      return
-    }
-    if (!branch?.running || !held) return
-    const toasts = useToastStore()
-    const id = toasts.push({ tone: "info", title: translate("composer.heldForNextTurn"), persistent: true })
-    return () => toasts.dismiss(id)
-  }, [active, branch?.running, destination, held])
   const canWithdraw = enabled && !readOnly && session.methods.includes("session.input.withdraw")
   const hasDraft = draft.trim() !== "" || files.length > 0 || pastes.length > 0 || restored.length > 0
   const canStash = active && !readOnly && !prompt && !composing && !busy
@@ -408,21 +389,16 @@ export function Composer({ session, connected, branchId, active = true, readOnly
       return { ...image, at: body.length }
     })
     append(text.length)
-    const id = await chat.submit(session.sessionId, branchId, body, { images: files, pastes, restored: placements,
+    await chat.submit(session.sessionId, branchId, body, { images: files, pastes, restored: placements,
       ...(citations.length ? { citations } : {}),
       onProgress: (uploadProgress) => store.write({ uploadProgress }) }, mode)
     store.write({ ...emptyDraft, busy: true })
     mentions.blur()
-    return id
   }
 
   function submit(mode: SubmitMode) {
     if (enabled && !prompt && !readOnly && hasDraft && !store.read().busy && !composing && !handleCommand()) {
-      const origin = branch?.running && mode === "queue" ? run.current : undefined
-      void operate(async () => {
-        const id = await submitDraft(draft, restored, mode, quotes)
-        if (id !== undefined && origin === run.current) setDestination(id)
-      })
+      void operate(() => submitDraft(draft, restored, mode, quotes))
     }
   }
 
@@ -476,21 +452,24 @@ export function Composer({ session, connected, branchId, active = true, readOnly
   }
 
   return <>
-    {queued.length > 0 && <p className="rw-queue-label" aria-hidden="true">
-      <ListOrdered size={14} />{translate("queue.title")} <span>{queued.length}</span>
-    </p>}
-    {queued.length > 0 && <ul className="rw-queue" aria-label={translate("queue.title")}>
-      {queued.map((input, index) => <li key={input.id}>
-        <span onMouseEnter={(event) => {
-          const preview = event.currentTarget
-          preview.title = preview.scrollWidth > preview.clientWidth ? input.text : ""
-        }}>{input.text || "Attachment"}</span>
-        {index === 0 && branch?.running && <Button size="sm" variant="ghost" className="rw-queue-steer" isDisabled={!canWithdraw || busy}
-          onPress={() => withdraw(input, true)}>{translate("queue.steer")}</Button>}
-        <Button size="sm" variant="ghost" isDisabled={!canWithdraw || busy}
-          aria-label={translate("queue.removeNumber", { number: index + 1 })} onPress={() => withdraw(input, false)}>{translate("queue.remove")}</Button>
-      </li>)}
-    </ul>}
+    {queued.length > 0 && <details className="rw-queue-drawer">
+      <summary className="rw-dock-chip">
+        <ListOrdered size={14} aria-hidden="true" />{translate("queue.title")} <span className="rw-queue-count">{queued.length}</span>
+        <span className="rw-dock-chip-caret" aria-hidden="true"><ChevronDown size={13} /></span>
+      </summary>
+      <ul className="rw-queue" aria-label={translate("queue.title")}>
+        {queued.map((input, index) => <li key={input.id}>
+          <span onMouseEnter={(event) => {
+            const preview = event.currentTarget
+            preview.title = preview.scrollWidth > preview.clientWidth ? input.text : ""
+          }}>{input.text || "Attachment"}</span>
+          {index === 0 && branch?.running && <Button size="sm" variant="ghost" className="rw-queue-steer" isDisabled={!canWithdraw || busy}
+            onPress={() => withdraw(input, true)}>{translate("queue.steer")}</Button>}
+          <Button size="sm" variant="ghost" isDisabled={!canWithdraw || busy}
+            aria-label={translate("queue.removeNumber", { number: index + 1 })} onPress={() => withdraw(input, false)}>{translate("queue.remove")}</Button>
+        </li>)}
+      </ul>
+    </details>}
     {approval && <Approval key={approval.requestId} request={approval} sessionId={session.sessionId} enabled={enabled && !readOnly} methods={session.methods} />}
     {!approval && questions.map((question) => <Question key={`${question.requestId}:${question.callId}`} question={question} sessionId={session.sessionId} enabled={enabled && !readOnly} />)}
     {prompt && branch?.running && <div className="rw-prompt-stop">

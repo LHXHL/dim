@@ -1237,7 +1237,7 @@ switches it, so a missing or unknown stored value means `steer`.
 | Failed withdrawal | The gesture stops where it is: no later message is withdrawn and the run is not stopped, and the messages recalled so far stay in the composer with the reason |
 | Moved centre | The gesture belongs to the line it started on, and it finishes there: the recalled draft is that line's, so a centre that moved mid-gesture neither abandons the submit nor loses the stop. Nothing is written to the line the centre moved to |
 | Guards | An empty draft with nothing held is a no-op. A run that already took every held message, with no draft behind them, stops nothing: the composer says the message was adopted, as Remove does. While that stop is out, no other action sends anything and the ordinary Stop is unavailable, because the gesture owns that stop; a second trigger sends no second stop: one reply decides one submit. A command or `@` menu open takes `Ctrl+Enter` as Enter itself, and text composition (IME) never reaches the gesture |
-| Destination | In React, a Steer appears in the transcript on `input/applied`, with a pending label on that row until `input/consumed`. There is no separate Steer notice. A queued submit shows `Held for the next turn` in a toast once the message appears in the queue. The toast clears when the message leaves the queue, the run ends, the line is no longer shown, or the user dismisses it |
+| Destination | In React, a Steer appears in the transcript on `input/applied`, with a pending label on that row until `input/consumed`. A held Queue input appears in the queue strip. Neither destination needs a separate toast |
 | Preference | `Appearance` → `Send during a run`, saved in this browser beside the theme and font size, applying immediately. Browser storage that refuses the write keeps the choice for this page and says it will not survive a reload |
 
 An idle line always submits as `queue`, whatever the default: the mode decides
@@ -1246,19 +1246,21 @@ which of a run's two destinations a draft takes, and an idle line has only one.
 The React queue strip above the composer lists only held operator Queue inputs,
 not Steer inputs or inputs that have already been applied. A held message is not
 duplicated in the transcript. A Steer awaiting consumption has no withdrawal
-or conversion action, as in the [TUI](cli-commands.md#queue-strip). Each queue
-entry has a lightly shaded rounded row with its available actions beside the
-preview. Its actions need a live line: a line that has ended offers none, as it
-offers no composer.
+or conversion action, as in the [TUI](cli-commands.md#queue-strip). The strip
+starts collapsed behind a count chip and disappears when the queue is empty.
+Expanding it shows each message preview and its available actions. These actions
+need a live line: a line that has ended offers none, as it offers no composer.
+Outline, Return to latest and live retry use the same chip styling; approvals
+and questions keep their own prompts.
 
 ```text
 ┌──────────────────────────────────────────────────────────┐
 │ Timeline: the run in flight                              │
 │                                                          │
-│ queued messages (default branch strip)                   │
+│ [≡ Queued messages 2 ▾]  ←  click or press Enter          │
+│   When expanded:                                         │
 │   1  run the linter                     [Steer] [Remove] │
 │   2  then fix the warnings              [Remove]         │
-│                             [Held for the next turn] [×] │
 ├──────────────────────────────────────────────────────────┤
 │ and then commit                                          │
 │ [Attach] [Permission] [Model]         [Stop] [Steer] [▾] │
@@ -1434,8 +1436,8 @@ Ran 1 search, ran 1 command, read 1 file v
   | Read src/workspace.ts    L12-27
 ```
 
-The queue sits above the composer with a gap between them. Three complete
-rows fit in the queue viewport, or two on short displays. Additional rows
+The queue chip sits above the composer with a gap between them. When expanded,
+three complete rows fit in the queue viewport, or two on short displays. Additional rows
 scroll within the queue. Pending approvals and questions remain actionable
 beside the composer. An approval's details scroll independently of its
 decision buttons, which stay visible below them.

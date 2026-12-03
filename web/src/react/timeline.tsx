@@ -1,6 +1,6 @@
 import { Button, Popover } from "@heroui/react"
 import { useVirtualizer } from "@tanstack/react-virtual"
-import { ArrowDown, Check, ChevronDown, ChevronRight, ChevronUp, Copy, GitBranch, GitFork, List, Quote, X } from "lucide-react"
+import { ArrowDown, Check, ChevronDown, ChevronRight, ChevronUp, Copy, GitBranch, GitFork, List, Quote, RefreshCw, X } from "lucide-react"
 import { lazy, Suspense, type ReactNode, type Ref, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { copyText } from "../clipboard"
 import { resolveToolDisplay } from "../features/chat/tool-display"
@@ -406,8 +406,8 @@ export function Timeline({ ref, sessionId, rows, queued, active, earlier, loadin
       <div className="rw-dock">
         {(!following || markers.length > 0) && <nav className="rw-timeline-controls" data-minimap={markers.length >= 2 || undefined} aria-label="Conversation navigation">
           {markers.length > 0 && <Popover isOpen={outlineOpen} onOpenChange={setOutlineOpen}>
-            <Button className="rw-outline-trigger" size="sm" variant="tertiary" aria-label="Conversation outline">
-              <List size={16} aria-hidden="true" /><span>Outline</span>
+            <Button className="rw-dock-chip rw-outline-trigger" size="sm" variant="tertiary" aria-label="Conversation outline">
+              <List size={14} aria-hidden="true" /><span>Outline</span>
             </Button>
             <Popover.Content placement="top end" className="rw-outline">
               <Popover.Dialog aria-label="Conversation outline">
@@ -419,8 +419,8 @@ export function Timeline({ ref, sessionId, rows, queued, active, earlier, loadin
               </Popover.Dialog>
             </Popover.Content>
           </Popover>}
-          {!following && <Button className="rw-latest-pill" size="sm" variant="secondary" onPress={jumpToEnd}>
-            <ArrowDown size={15} aria-hidden="true" /><span>{newOutput ? "New messages · Return to latest" : "Return to latest"}</span>
+          {!following && <Button className="rw-dock-chip rw-latest-pill" size="sm" variant="secondary" onPress={jumpToEnd}>
+            <ArrowDown size={14} aria-hidden="true" /><span>{newOutput ? "New messages · Return to latest" : "Return to latest"}</span>
           </Button>}
         </nav>}
         {retry && <RetryBar retry={retry} />}
@@ -793,8 +793,8 @@ function RetryBar({ retry }: { retry: ModelRetryProgress }) {
     const timer = setInterval(() => setNow(Date.now()), 1000)
     return () => clearInterval(timer)
   }, [])
-  return <p className="rw-notice rw-retry" role="status">
-    {retryStatus(retry, retrySeconds(retry.retryAtMs, now))}
+  return <p className="rw-dock-chip rw-retry" role="status">
+    <RefreshCw size={14} aria-hidden="true" /><span>{retryStatus(retry, retrySeconds(retry.retryAtMs, now))}</span>
     <span className="rw-visually-hidden" aria-live="polite">{retryAnnouncement(retry)}</span>
   </p>
 }

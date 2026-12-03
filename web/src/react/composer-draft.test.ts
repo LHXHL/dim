@@ -147,6 +147,7 @@ test("an operation failure stays in the toast stack until dismissed without chan
   try {
     await show("failing")
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+    await act(async () => host.querySelector<HTMLElement>("summary")!.click())
     const remove = [...host.querySelectorAll("button")].find((button) => button.textContent === "Remove")!
     await act(async () => remove.click())
     const alert = () => host.querySelector('.rw-toasts [role="alert"]')

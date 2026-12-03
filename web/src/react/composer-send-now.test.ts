@@ -155,7 +155,7 @@ test("stopping leaves the draft editable and says it is stopping", async () => {
   }
 })
 
-test("the send menu dismisses without sending and queues a draft without changing the default", async () => {
+test("the send menu dismisses without sending and queues a draft without a duplicate notice", async () => {
   const send = vi.spyOn(chat, "submit").mockResolvedValue("held")
   const stop = vi.spyOn(chat, "stop")
   const page = await show(sessionOf(view({ running: true }), [], "notices"))
@@ -179,9 +179,16 @@ test("the send menu dismisses without sending and queues a draft without changin
     await page.render(sessionOf(view({ running: true, queued: [
       { id: "held", text: "follow up", user: { content: [] }, content: [{ type: "text", text: "follow up" }] },
     ] }), [], "notices"))
-    expect(page.host.querySelector('.rw-toasts [role="status"]')?.textContent).toBe("Held for the next turn")
-    await page.render(sessionOf(view({ running: true }), [], "notices"))
-    expect(page.host.querySelector('.rw-toasts [role="status"]')).toBeNull()
+    const chip = page.host.querySelector<HTMLElement>("summary")!
+    expect(chip.textContent).toMatch(/Queued messages\s+1/)
+    expect(page.host.querySelector('details[open] ul[aria-label="Queued messages"]')).toBeNull()
+    expect(page.host.querySelector('.rw-toasts')).toBeNull()
+    await act(async () => chip.click())
+    expect(page.host.querySelector('details[open] ul[aria-label="Queued messages"] li')?.textContent).toContain("follow up")
+    await act(async () => chip.click())
+    expect(page.host.querySelector('details[open] ul[aria-label="Queued messages"]')).toBeNull()
+    await page.render(sessionOf(view({ running: true, queued: [] }), [], "notices"))
+    expect(page.host.contains(chip)).toBe(false)
   } finally {
     await act(async () => page.root.unmount())
     page.host.remove()
