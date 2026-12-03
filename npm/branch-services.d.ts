@@ -3314,9 +3314,6 @@ export type SessionsError =
   | { code: "publication_unknown"; message: string }
   | { code: "failed"; message: string }
 
-export type Empty2 = {
-}
-
 /** Read-only policy access through the stable Agents directory. */
 export interface SessionPermissions {
   /**
@@ -3327,14 +3324,232 @@ export interface SessionPermissions {
 }
 
 /**
+ * The creation origins a `sessions.launch` caller may declare: work a saved
+ * configuration runs with no person present. A closed enum, so a caller
+ * names a purpose the App Server owns rather than a free-form visibility.
+ */
+export type LaunchOrigin = "automation"
+
+/**
+ * The optional managed-worktree request for `session.create` and `sessions.launch`:
+ * `cwd` is the source workspace, and the reply names the worktree and the Session's
+ * starting directory. Sent only when `hello.features` carries the entry's
+ * `session.create.worktree` or `sessions.launch.worktree` feature.
+ */
+export type CreateWorktree = {
+  base?: string | null
+  /** Create-only: an existing branch is refused, never attached. */
+  branch?: string | null
+}
+
+export type LaunchRequest = {
+  /** Stable caller key for a retryable launch; absent: create every time. */
+  launchId?: string | null
+  /** Agent id; absent: the default Agent. */
+  agent?: string | null
+  cwd: string
+  /** Replaces the Agent profile's model. */
+  model?: ModelId | null
+  /** Capped by the bound; absent: the starter's policy, else read-only. */
+  policy?: import('./plugin.js').PermissionPolicy | null
+  /**
+   * The branch whose current policy bounds the launch; absent: the host's
+   * Session defaults.
+   */
+  starter?: SessionRef | null
+  /**
+   * The class of work the launch runs; absent: the caller's own work, which
+   * makes the Session `internal`.
+   */
+  origin?: LaunchOrigin | null
+  /**
+   * The title the caller knows for the Session before its first input
+   * (#1421). Agents only checks that it is a string; SessionTitle applies
+   * its text rules and writes it as the first manual title.
+   */
+  title?: string | null
+  /**
+   * The workspace to create; requires the `sessions.launch.worktree` feature.
+   * See [managed worktrees §3](https://github.com/arcships/dim/blob/main/docs/design/worktree-management.md#3-创建).
+   */
+  worktree?: CreateWorktree | null
+}
+
+/**
+ * One failed call: the owner's code and message, and whether the caller may
+ * retry exactly this call.
+ */
+export type SessionsFailure = {
+  retryable: boolean
+} & SessionsError
+
+/**
+ * The reply of one `sessions` call: the operation's value, or its failure
+ * with the code, the message and whether the caller may retry.
+ */
+export type SessionsReply<T> = {
+  ok: boolean
+  value?: T | null
+  error?: SessionsFailure | null
+}
+
+/**
+ * The managed-worktree reply of `session.create` and `sessions.launch`: the
+ * task id, the management root, and the directory the Session starts in.
+ */
+export type CreatedWorktreeReply = {
+  taskId: string
+  root: string
+  cwd: string
+  repository: string
+  /**
+   * The canonical source workspace this creation started from, as the
+   * creation records it.
+   */
+  sourceCwd?: string | null
+  base: string
+  branch: string
+}
+
+export type LaunchReply = {
+  sessionId: string
+  /** The effective policy the Session was created with. */
+  policy: import('./plugin.js').PermissionPolicy
+  /**
+   * The created workspace for `sessions.launch.worktree`; omitted if not requested.
+   * See [managed worktrees §3](https://github.com/arcships/dim/blob/main/docs/design/worktree-management.md#3-创建).
+   */
+  worktree?: CreatedWorktreeReply | null
+}
+
+/**
+ * One Session named by its id: `exists` (§6.9) and `defaultBranchId`
+ * (§6.10).
+ */
+export type SessionRequest = {
+  sessionId: string
+}
+
+export type ExistsReply = {
+  exists: boolean
+}
+
+export type Empty2 = {
+}
+
+/** The line the Session's conversation is on (§6.10). */
+export type DefaultBranchReply = {
+  defaultBranchId: string
+}
+
+export type HistoryRequest = {
+  sessionId: string
+  branchId: string
+  /** Exclusive lower bound that ends a batch; absent: the branch start. */
+  after?: number | bigint | null
+  /** At most the published head; absent: the head. */
+  through?: number | bigint | null
+  /**
+   * A fixed-prefix read: `through` is the published head, which must
+   * reach this sequence.
+   */
+  atLeast?: number | bigint | null
+  /**
+   * Events per page before the page runs to the end of its batch;
+   * 1 to 256, absent: 256.
+   */
+  limit?: number | bigint | null
+}
+
+/** The branch's own events in `(after, through]`, ending on a batch boundary. */
+export type HistoryPage = {
+  through: number | bigint
+  events: import('./plugin.js').BranchEvent[]
+}
+
+/** A call by id to a data face of a Session, or of one of its lines. */
+export type CallRequest = {
+  sessionId: string
+  /** The line whose faces this call reaches; absent: the Session's own. */
+  lineId?: string | null
+  service: string
+  method: string
+  /** The method's arguments, in order. */
+  args?: import('./plugin.js').BridgeJsonValue[]
+}
+
+/**
+ * The `sessions` process face: Agents' operations by id, served by name to
+ * the process plugins of every language. The face itself never reloads; each
+ * call reads the Agents generation that holds the Session now.
+ */
+export interface Sessions {
+  /**
+   * Creates a non-interactive Session whose policy is the request capped
+   * by the starter branch's current policy, or by the host's Session
+   * defaults without a starter.
+   */
+  launch(request: LaunchRequest): Promise<SessionsReply<LaunchReply>>
+  /**
+   * Answers whether Session `id` still exists: a closed Session with rows
+   * left exists, a deleted one does not.
+   */
+  exists(request: SessionRequest): Promise<SessionsReply<ExistsReply>>
+  /** Deletes Session `id` and its rows; refused while it is in use. */
+  delete(request: SessionRequest): Promise<SessionsReply<Empty2>>
+  /** The current host bound on a new Session's policy. */
+  permissionDefaults(request: Empty2): Promise<SessionsReply<import('./plugin.js').PermissionPolicy>>
+  /** The line the Session's conversation is on. */
+  defaultBranchId(request: SessionRequest): Promise<SessionsReply<DefaultBranchReply>>
+  /** Pages the branch's own events through a fixed sequence. */
+  history(request: HistoryRequest): Promise<SessionsReply<HistoryPage>>
+  /**
+   * Calls one of a Session's data faces, or one of its lines', by id. A
+   * routed call from a runtime row is admitted only while that row lives
+   * (S2 §6.2).
+   */
+  call(request: CallRequest): Promise<SessionsReply<import('./plugin.js').BridgeJsonValue>>
+}
+
+/**
  * The `agentDescriptions` reply: each description text the assembly
  * configured, absent for the built-in one.
  */
 export type AgentDescriptionsReply = {
-  leader?: string
-  member?: string
+  leader?: string | null
+  member?: string | null
 }
 
+export type DestinationRequest = {
+  memberSessionId: string
+}
+
+/** The active delegation destination and its immutable approval capability flags. */
+export type ApprovalDestination = {
+  branchId: string
+  delegationId: string
+  agentId: string
+  interactive: boolean
+  approvalTools: boolean
+}
+
+/**
+ * Per-Session collaboration: operations this Session starts and the
+ * collaboration facts of its Timeline.
+ */
+export interface CollaborationSession {
+  /**
+   * The two `agent` descriptions the assembly configured, each in place of
+   * its built-in text; absent means the built-in one.
+   */
+  agentDescriptions(): Promise<AgentDescriptionsReply>
+  /**
+   * The active delegation destination and its immutable approval capability
+   * flags: the branch an approval for `memberSessionId` is written to. No
+   * destination while no delegation is requested or while it closes.
+   */
+  approvalDestination(request: DestinationRequest): Promise<ApprovalDestination | null>
+}
 
 /**
  * Admission for process-owned work, including work accepted before a Session
@@ -4100,6 +4315,8 @@ export interface Services {
   timelineStore: TimelineStoreFace
   dimAccount: DimAccount
   sessionPermissions: SessionPermissions
+  sessions: Sessions
+  collaborationSession: CollaborationSession
   processActivity: ProcessActivity
   executionSettings: ExecutionSettingsOwner
   mcpSession: McpSession
@@ -4132,6 +4349,7 @@ export type LineFaces = {
 
 /** The data faces a Session reaches. */
 export type SessionFaces = {
+  collaborationSession: CollaborationSession
   initialPromptConfiguration: InitialPromptConfiguration
   mcpSession: McpSession
   questions: Questions
