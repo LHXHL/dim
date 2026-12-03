@@ -120,7 +120,7 @@ impl ToolHandler for CodeModeTool {
                 })?;
             let line = context.branch_id.clone();
             let run =
-                line_owner::<CodeModeLine>(&self.identity, &line).map_err(|error| routed(error))?;
+                line_owner::<CodeModeLine>(&self.identity, &line).map_err(routed)?;
             run.run(RunProgram {
                 outer_call_id: call.id,
                 code: input.code,

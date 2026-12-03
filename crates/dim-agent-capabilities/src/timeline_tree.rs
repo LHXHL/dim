@@ -298,6 +298,11 @@ pub mod testing {
     }
 }
 
+/// What a line's build publishes: its runtime, or the error that ended it.
+type Ready = watch::Sender<Option<Result<Arc<BranchRuntime>>>>;
+/// The wait for one line's build.
+type ReadyWait = watch::Receiver<Option<Result<Arc<BranchRuntime>>>>;
+
 /// How a loaded branch begins on its Timeline.
 enum Opening {
     /// A new branch: the root of a new Session, or a child with its first
@@ -314,7 +319,7 @@ struct Node {
     opening_idle_notice: IdleNotice,
     /// The built branch, before and after publication.
     context: Option<Arc<BranchRuntime>>,
-    ready: watch::Sender<Option<Result<Arc<BranchRuntime>>>>,
+    ready: Ready,
     /// The sequence of the line's latest `turn/end`, 0 before the first.
     turn_end: watch::Sender<u64>,
     started: bool,
@@ -1252,7 +1257,7 @@ impl TimelineTree {
         state: &mut TreeState,
         info: TimelineInfo,
         idle_notice: IdleNotice,
-    ) -> Result<watch::Receiver<Option<Result<Arc<BranchRuntime>>>>> {
+    ) -> Result<ReadyWait> {
         if state.closing {
             return Err(AgentError::Closed("TimelineTree".into()));
         }
@@ -2732,9 +2737,7 @@ impl TimelineTree {
         );
         Ok(())
     }
-    async fn await_branch(
-        mut ready: watch::Receiver<Option<Result<Arc<BranchRuntime>>>>,
-    ) -> Result<Arc<BranchRuntime>> {
+    async fn await_branch(mut ready: ReadyWait) -> Result<Arc<BranchRuntime>> {
         loop {
             if let Some(result) = ready.borrow().clone() {
                 return result;
@@ -2745,13 +2748,7 @@ impl TimelineTree {
                 .map_err(|_| AgentError::fault("TimelineTree", "build result channel closed"))?;
         }
     }
-    fn cancel_pending(
-        state: &mut TreeState,
-        parent: Option<&str>,
-    ) -> Vec<(
-        TimelineInfo,
-        watch::Sender<Option<Result<Arc<BranchRuntime>>>>,
-    )> {
+    fn cancel_pending(state: &mut TreeState, parent: Option<&str>) -> Vec<(TimelineInfo, Ready)> {
         let mut cancelled = Vec::new();
         state.nodes.retain(|_, node| {
             if !node.started
@@ -2765,13 +2762,7 @@ impl TimelineTree {
         });
         cancelled
     }
-    fn settle_cancelled(
-        &self,
-        cancelled: Vec<(
-            TimelineInfo,
-            watch::Sender<Option<Result<Arc<BranchRuntime>>>>,
-        )>,
-    ) {
+    fn settle_cancelled(&self, cancelled: Vec<(TimelineInfo, Ready)>) {
         for (info, ready) in cancelled {
             let error = AgentError::Cancelled("branch creation closed before dispatch".into());
             let outcome = self.settle_failed(&info, error);
