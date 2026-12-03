@@ -140,10 +140,10 @@ impl ProviderOperations for Face {
     ) -> dim_agent_capabilities::host::HostFuture<'_, ()> {
         let owner = self.0.clone();
         Box::pin(async move {
-            if let Some(index) = &owner.index {
-                if let Some((_, session)) = index.session(&request.session_id) {
-                    owner.retain_startup(&session, &request.model)?;
-                }
+            if let Some(index) = &owner.index
+                && let Some((_, session)) = index.session(&request.session_id)
+            {
+                owner.retain_startup(&session, &request.model)?;
             }
             owner.check(&cancel)
         })

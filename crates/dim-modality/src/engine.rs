@@ -482,10 +482,6 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one parameter per host handle the modality part is assembled from"
-    )]
     pub(crate) fn new(
         files: Arc<PluginFiles>,
         settings: Arc<Settings>,
