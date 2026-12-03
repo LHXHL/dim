@@ -4,13 +4,13 @@
 //! depends on no provider, so a provider that is reloading, Pending or Failed
 //! affects only its own namespace. Accepted calls belong to their provider.
 use dim_agent_capabilities::methods::{
-    Accepted, CallSite, Check, MethodDecl, MethodTable, ReservedMethods, ReservedMethodsRequest,
-    RpcError, SessionMethods, valid_name, within,
+    Accepted, CallSite, Check, MethodDecl, MethodTable, ReservedMethods, RpcError, SessionMethods,
+    valid_name, within,
 };
 use dim_agent_runtime::Session;
 use rutis::Ctx;
-use rutis::host::FiberState;
 use rutis::host::{CtxHost, ErrorKind, Key};
+use rutis::host::{FiberState, Snapshot};
 use rutis_bridge::session::{Error as BridgeError, HostDispatch, Reply, Value as BridgeValue};
 use rutis_loader::Loader;
 use rutis_loader::report::EntryStatus;
@@ -78,12 +78,24 @@ impl ManagementMethods {
         })
     }
 
+    /// Registers `namespace` on behalf of the part that owns `ctx`, until
+    /// that part unloads.
+    pub fn register(
+        &self,
+        ctx: &Ctx,
+        namespace: &str,
+        declarations: Vec<MethodDecl>,
+        handler: dim_agent_capabilities::methods::Handler,
+    ) -> Result<(), rutis::Error> {
+        self.table.register(ctx, namespace, declarations, handler)
+    }
+
     /// Dispatches one client call to the namespace that registered it. The
     /// lookup, the admission and the answer for a namespace that was
     /// withdrawn are this table's: a name no namespace holds is
     /// `unknown_method`, a withdrawn one answers from the status of the row
     /// that registered it.
-    pub(crate) fn call(
+    pub fn call(
         &self,
         method: String,
         params: Value,
@@ -215,13 +227,13 @@ fn not_active(status: EntryStatus) -> Result<(), RpcError> {
     match status {
         EntryStatus::Disabled => Err(RpcError::unknown_method()),
         EntryStatus::Inactive => Err(RpcError::reloading()),
-        EntryStatus::Running(FiberState::Pending)
-        | EntryStatus::Running(FiberState::Loading)
-        | EntryStatus::Running(FiberState::Unloading) => Err(RpcError::reloading()),
-        EntryStatus::Running(FiberState::Active) => Ok(()),
-        EntryStatus::Running(FiberState::Failed) | EntryStatus::Running(FiberState::Disposed) => {
-            Err(unavailable())
-        }
+        EntryStatus::Running(Snapshot { state, .. }) => match state {
+            FiberState::Pending | FiberState::Loading | FiberState::Unloading => {
+                Err(RpcError::reloading())
+            }
+            FiberState::Active => Ok(()),
+            FiberState::Failed | FiberState::Disposed => Err(unavailable()),
+        },
         EntryStatus::Unresolved(_) | EntryStatus::Stopped => Err(unavailable()),
         _ => Err(unavailable()),
     }

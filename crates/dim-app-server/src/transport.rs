@@ -1,7 +1,7 @@
 mod upload;
 
 use crate::{
-    ServerConfig, ServerError,
+    ServerConfig,
     connection::{ClientIdentity, Connection, ConnectionHub, Entry},
     control::{ProcessActivity, ProcessFault, ShutdownRequest},
     outbound::MAX_FRAME_BYTES,
@@ -409,7 +409,9 @@ impl DynPlugin for TransportPlugin {
                     match first {
                         Some(Ok(Err(error))) => control.fault(ProcessFault::io(error)),
                         Some(Err(error)) => control.fault(ProcessFault::join(error)),
-                        _ => control.request_shutdown(false),
+                        _ => {
+                            control.request_shutdown(false);
+                        }
                     }
                 }
                 watch_stop.cancel();

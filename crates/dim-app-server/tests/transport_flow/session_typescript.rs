@@ -7,7 +7,7 @@ use dim_agent_capabilities::{
         CompactionStrategyHost, ContextModelHost, IdentityContext, ModelChunk, ModelConnection,
         ModelDriver, ModelHost, ModelStopReason, ModelStream, PrepareContextHost,
     },
-    methods::SessionMethods,
+    methods::{RpcError, SessionMethods},
     tool_registry::definition,
 };
 use dim_agent_runtime::SESSION_GROUP;
@@ -978,12 +978,9 @@ async fn node_session_typescript_creation_config_and_misplaced_rows() {
             .unwrap();
         let methods = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                match session
-                    .session_service::<SessionMethods>()
-                    .map(|table| table.provider("session.observer.status"))
-                {
-                    Ok(Some(methods)) => break methods,
-                    Ok(None) | Err(dim_agent_runtime::AgentError::Reloading(_)) => {
+                match session.session_service::<SessionMethods>() {
+                    Ok(table) if table.holds("session.observer.status") => break table,
+                    Ok(_) | Err(dim_agent_runtime::AgentError::Reloading(_)) => {
                         tokio::task::yield_now().await;
                     }
                     Err(error) => panic!("observer methods: {error}"),
@@ -993,7 +990,7 @@ async fn node_session_typescript_creation_config_and_misplaced_rows() {
         .await
         .expect("observer methods publication");
         let status = methods
-            .accept(
+            .call(
                 "session.observer.status".into(),
                 json!({"sessionId":session.id()}),
                 None,
@@ -1676,11 +1673,7 @@ async fn node_session_typescript_tools_methods_and_generation_lifetimes() {
             .await,
     );
 
-    let retained = session
-        .session_service::<SessionMethods>()
-        .unwrap()
-        .provider("session.typescript.report")
-        .unwrap();
+    let retained = session.session_service::<SessionMethods>().unwrap();
     let report = client
         .send("session.typescript.report", json!({"sessionId":first}))
         .await;
@@ -1704,12 +1697,13 @@ async fn node_session_typescript_tools_methods_and_generation_lifetimes() {
     assert_eq!(drained["result"]["alive"], true);
     assert_eq!(
         retained
-            .accept(
+            .call_with_withdrawn(
                 "session.typescript.status".into(),
                 json!({}),
                 None,
                 CancellationToken::new(),
-                |_| {}
+                |_| {},
+                |_| Err(RpcError::reloading()),
             )
             .err()
             .unwrap()

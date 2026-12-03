@@ -3,7 +3,7 @@ use crate::{
     render::{self, InstructionsStatus, Reviewed},
 };
 use dim_agent_capabilities::{
-    methods::{Caller, Interruption, MethodCall, MethodDecl, MethodTable, RpcError, params, reply},
+    methods::{Caller, Handler, Interruption, MethodCall, MethodDecl, RpcError, params, reply},
     timeline_tree::TimelineTree,
 };
 use dim_agent_runtime::{SessionLifecycle, SessionScope};
@@ -36,7 +36,7 @@ pub(super) struct Session {
 
 pub(super) fn register(
     ctx: &Ctx,
-    methods: &MethodTable,
+    register: impl FnOnce(&Ctx, &str, Vec<MethodDecl>, Handler) -> rutis::Result,
     namespace: &str,
     session: Option<Session>,
 ) -> rutis::Result {
@@ -56,7 +56,7 @@ pub(super) fn register(
         Ok(())
     })?;
 
-    methods.register(
+    register(
         ctx,
         namespace,
         ["prepare", "plan", "generate", "cancel"]

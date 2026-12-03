@@ -2879,7 +2879,6 @@ impl AgentIndex {
             profile,
             owner,
         };
-        let creating = activity.clone();
         let deadline = tokio::time::Instant::now() + self.startup_timeout;
         let timed_out = || AgentError::Build(format!("agent {agent_id} initialization timed out"));
         let creating_loader = loader.clone();

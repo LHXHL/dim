@@ -2,12 +2,12 @@
 //! operations by id for process plugins in any language. The typed methods
 //! live on [`AgentIndex`]; Agents' directory part, which never reloads, serves
 //! them by name and looks up the index on each call.
-use super::AgentIndex;
+use super::{AgentHost, AgentIndex};
 use crate::protocol::{Empty, PROTOCOL_VERSION, SessionOrigin, session_cwd};
 use dim_agent_capabilities::{
     permission::PermissionState, provider_service::ResolveRequest, timeline_tree::TimelineTree,
 };
-use dim_agent_runtime::AgentError;
+use dim_agent_runtime::{AgentError, Session, SessionConfig};
 use dim_agent_types::{AgentEvent, ModelId, ModelSelection, PermissionPolicy};
 use rutis::Ctx;
 use rutis_bridge::session::caller_row;
@@ -631,7 +631,7 @@ impl AgentIndex {
         self: &Arc<Self>,
         activity_owner: Arc<super::ProcessActivity>,
         activity: u64,
-        host: AgentHost,
+        host: Arc<AgentHost>,
         config: SessionConfig,
         origin: Option<SessionOrigin>,
         worktree: Option<super::CreateWorktree>,

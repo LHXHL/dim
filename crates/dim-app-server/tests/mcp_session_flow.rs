@@ -910,9 +910,7 @@ async fn temporary(
     session
         .session_service::<dim_agent_capabilities::methods::SessionMethods>()
         .unwrap()
-        .provider(method)
-        .unwrap()
-        .accept(
+        .call(
             method.into(),
             params,
             None,
@@ -935,9 +933,7 @@ async fn management(
         .root()
         .get::<dim_app_server::methods::ManagementMethods>()
         .expect("management methods are installed")
-        .provider(method)
-        .expect("the method is registered")
-        .accept(
+        .call(
             method.into(),
             params,
             None,

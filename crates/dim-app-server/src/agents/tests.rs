@@ -592,6 +592,7 @@ fn settlements_end_only_the_ownership_they_name() {
         inner: Mutex::new(Inner::default()),
         settings: Mutex::new(std::sync::Weak::new()),
         finished: std::sync::atomic::AtomicBool::new(false),
+        paused: Mutex::new(Vec::new()),
         default_agent_id: std::sync::OnceLock::new(),
         server_instance_id: "test".to_owned(),
     });
@@ -640,6 +641,7 @@ fn a_guard_dropped_after_a_later_load_keeps_that_loads_ownership() {
         inner: Mutex::new(Inner::default()),
         settings: Mutex::new(std::sync::Weak::new()),
         finished: std::sync::atomic::AtomicBool::new(false),
+        paused: Mutex::new(Vec::new()),
         default_agent_id: std::sync::OnceLock::new(),
         server_instance_id: "test".to_owned(),
     });

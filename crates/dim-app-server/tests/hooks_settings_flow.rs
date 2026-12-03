@@ -1,7 +1,7 @@
 //! Hooks configuration: the `hooks`, `hooks-projects` and `hooks-plugins`
 //! Settings sources, the project file `.dimcode/hooks.json` and the `hooks.*`
 //! management methods (Hooks design A.1, A.2, A.7, appendix D item 8).
-use dim_agent_capabilities::{file_storage::FileStoragePlugin, methods::Owner};
+use dim_agent_capabilities::file_storage::FileStoragePlugin;
 use dim_agent_runtime::Names;
 use dim_agent_runtime::wait_active;
 use dim_app_server::{
@@ -63,13 +63,9 @@ impl Fixture {
         params: Value,
     ) -> Result<Value, dim_agent_capabilities::methods::RpcError> {
         let table = self.root.get::<ManagementMethods>().unwrap();
-        let provider = match table.owner(method) {
-            Owner::Active(provider) => provider,
-            _ => panic!("{method} has no active provider"),
-        };
-        provider
-            .accept(method.to_owned(), params, None, self.cancel.clone(), |_| {})
-            .unwrap()
+        table
+            .call(method.to_owned(), params, None, self.cancel.clone(), |_| {})
+            .unwrap_or_else(|error| panic!("{method}: {error:?}"))
             .reply
             .await
             .unwrap()

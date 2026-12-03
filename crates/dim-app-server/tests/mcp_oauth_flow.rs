@@ -767,9 +767,7 @@ async fn sign_in_connects_refreshes_once_per_key_and_signs_out() {
         .service::<dim_app_server::methods::ManagementMethods>()
         .unwrap();
     let accepted = methods
-        .provider("mcp.auth.start")
-        .unwrap()
-        .accept(
+        .call(
             "mcp.auth.start".into(),
             user("docs"),
             None,

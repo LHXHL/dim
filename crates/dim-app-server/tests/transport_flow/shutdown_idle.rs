@@ -335,7 +335,7 @@ async fn the_process_face_settles_holds_and_requests_shutdown_once() {
     .await;
     let activity = captured.get().unwrap().clone();
     let first = activity.hold().expect("the host published");
-    let second = activity.hold().expect("the host published");
+    let _second = activity.hold().expect("the host published");
     assert_eq!(activity.holds(), 2);
     assert!(activity.release(first));
     assert!(!activity.release(first), "a released hold stays released");
