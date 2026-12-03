@@ -191,7 +191,7 @@ with it (contract A.4); `service_unavailable` while it is Failed, Unresolved or
 Disposed; and `unknown_method` once it is disabled. Before it first registers,
 its methods return `unknown_method`. Rpc and Agents depend on no owner, directly or
 through each other: `session.create`, `session.model.update` and Collaboration
-member creation read Provider and the `ModelSelectionHost` per call and return a
+member creation read Provider and `providerService` per call and return a
 retryable error while it is not active. A transport flow asserts that no
 management owner is among Rpc's transitive dependencies. Other execution
 dependencies may still reload affected consumers and fail in-flight turns; this

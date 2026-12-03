@@ -8,11 +8,11 @@ use axum::{
 use dim_agent_capabilities::{
     file_storage::FileStoragePlugin,
     host::{
-        AuxiliaryErrorCode, AuxiliaryModel, AuxiliaryRequest, AwsCredentials, BedrockAuth,
-        HostError, ModalityConnectionHost, ModalityTarget, ModelChunk, ModelConnection, ModelHost,
+        AuxiliaryErrorCode, AuxiliaryRequest, AwsCredentials, BedrockAuth, HostError,
+        ModalityConnectionHost, ModalityTarget, ModelChunk, ModelConnection, ModelHost,
         ModelPortError, ModelProtocol, ModelStopReason, ProviderConnectionResolver,
-        SelectableModelsHost,
     },
+    provider_service::{ProviderService as ProviderFace, SelectableRequest},
 };
 use dim_agent_runtime::{Names, names::ServiceCatalog};
 use dim_agent_types::{Message, ModelId, ModelRequest, Role};
@@ -131,7 +131,6 @@ async fn completion(
 
 struct Capture {
     captured: Arc<OnceLock<(Arc<ProviderService>, Arc<ProviderConnectionResolver>)>>,
-    provider: Key<ProviderService>,
     resolver: Key<ProviderConnectionResolver>,
 }
 impl Capture {
@@ -141,7 +140,6 @@ impl Capture {
     ) -> rutis::Result<Self> {
         Ok(Self {
             captured,
-            provider: names.key()?,
             resolver: names.key()?,
         })
     }
@@ -151,11 +149,13 @@ impl DynPlugin for Capture {
         "test.provider.capture"
     }
     fn injects(&self) -> Vec<TypeKey> {
-        vec![self.provider.erase(), self.resolver.erase()]
+        vec![self.resolver.erase()]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
-            let provider = ctx.require_at(&self.provider)?;
+            let provider = ctx
+                .get::<ProviderService>()
+                .ok_or_else(|| rutis::Error::msg("ProviderService is not provided"))?;
             let resolver = ctx.require_at(&self.resolver)?;
             self.captured.set((provider, resolver)).map_err(|_| {
                 rutis::Error::from(ErrorKind::PluginFailed("duplicate capture".into()))
@@ -2315,7 +2315,7 @@ async fn selectable_models_match_execution_and_hide_unavailable_models() {
         .await
         .unwrap();
     let provider = root.get::<ProviderService>().unwrap();
-    let selectable = root.get::<SelectableModelsHost>().unwrap();
+    let selectable = root.get::<ProviderFace>().unwrap();
     let cancel = CancellationToken::new();
     let bundled = BundledCatalog::load().unwrap();
     const MINE: &str = "00000000-0000-4000-8000-000000000030";
@@ -2396,7 +2396,7 @@ async fn selectable_models_match_execution_and_hide_unavailable_models() {
     provider.create(route, &cancel).await.unwrap();
 
     let first = selectable
-        .selectable_models(cancel.clone())
+        .selectable(SelectableRequest {})
         .await
         .unwrap()
         .models;
@@ -2589,7 +2589,7 @@ async fn selectable_models_match_execution_and_hide_unavailable_models() {
     // disables the served model and nothing else.
     assert_eq!(enabled_text.disabled_model_ids, ["served"]);
     let second = selectable
-        .selectable_models(cancel.clone())
+        .selectable(SelectableRequest {})
         .await
         .unwrap()
         .models;
@@ -2600,15 +2600,9 @@ async fn selectable_models_match_execution_and_hide_unavailable_models() {
         .collect();
     assert_eq!(second_ids, ["text"]);
     assert_eq!(ids, ["served"], "the earlier reply must not change");
-    let cancelled = CancellationToken::new();
-    cancelled.cancel();
-    assert!(matches!(
-        selectable.selectable_models(cancelled).await,
-        Err(ModelPortError::Cancelled { .. })
-    ));
     root.shutdown().await.unwrap();
     let error = selectable
-        .selectable_models(cancel.clone())
+        .selectable(SelectableRequest {})
         .await
         .err()
         .unwrap();
@@ -2649,7 +2643,7 @@ async fn bundled_chat_unavailability_marks_the_route_without_ruling_out_another_
         .await
         .unwrap();
     let provider = root.get::<ProviderService>().unwrap();
-    let selectable = root.get::<SelectableModelsHost>().unwrap();
+    let selectable = root.get::<ProviderFace>().unwrap();
     let resolver = root.get::<ProviderConnectionResolver>().unwrap();
     let cancel = CancellationToken::new();
     let bundled = BundledCatalog::load().unwrap();
@@ -2697,7 +2691,7 @@ async fn bundled_chat_unavailability_marks_the_route_without_ruling_out_another_
         ),
     ];
     let listed = selectable
-        .selectable_models(cancel.clone())
+        .selectable(SelectableRequest {})
         .await
         .unwrap()
         .models;
@@ -2815,7 +2809,7 @@ async fn bundled_chat_unavailability_marks_the_route_without_ruling_out_another_
     .to_vec();
     provider.create(dedicated, &cancel).await.unwrap();
     let listed = selectable
-        .selectable_models(cancel.clone())
+        .selectable(SelectableRequest {})
         .await
         .unwrap()
         .models;
@@ -2917,7 +2911,7 @@ async fn bundled_chat_unavailability_marks_the_route_without_ruling_out_another_
         .unwrap();
     assert!(entry.unavailable_reason.is_none());
     let listed = selectable
-        .selectable_models(cancel.clone())
+        .selectable(SelectableRequest {})
         .await
         .unwrap()
         .models;
@@ -3048,7 +3042,7 @@ async fn selectable_modality_models_carry_declared_operations_without_chat_rules
         .await
         .unwrap();
     let provider = root.get::<ProviderService>().unwrap();
-    let selectable = root.get::<SelectableModelsHost>().unwrap();
+    let selectable = root.get::<ProviderFace>().unwrap();
     let cancel = CancellationToken::new();
     const MINE: &str = "00000000-0000-4000-8000-000000000040";
     const OFF: &str = "00000000-0000-4000-8000-000000000041";
@@ -3144,10 +3138,10 @@ async fn selectable_modality_models_carry_declared_operations_without_chat_rules
     .unwrap();
 
     let modality = selectable
-        .selectable_for_modality(cancel.clone())
+        .selectable(SelectableRequest {})
         .await
         .unwrap()
-        .models;
+        .modality;
     let listed: Vec<(String, Vec<String>)> = modality
         .iter()
         .filter(|model| model.target.provider_id == MINE)
@@ -3209,8 +3203,8 @@ async fn selectable_modality_models_carry_declared_operations_without_chat_rules
     // the Rust consumer sees, in its order.
     let listed = face_call(
         &root,
-        "selectableModelsHost",
-        "selectableModels",
+        "providerService",
+        "selectable",
         vec![json!({}).into()],
     )
     .await;
@@ -3218,15 +3212,15 @@ async fn selectable_modality_models_carry_declared_operations_without_chat_rules
         serde_json::from_value(listed["models"].clone()).unwrap();
     let listed = face_call(
         &root,
-        "selectableModelsHost",
-        "selectableForModality",
+        "providerService",
+        "selectable",
         vec![json!({}).into()],
     )
     .await;
     let modality_face: Vec<dim_agent_types::ModalityModelSnapshot> =
-        serde_json::from_value(listed["models"].clone()).unwrap();
+        serde_json::from_value(listed["modality"].clone()).unwrap();
     let chat = selectable
-        .selectable_models(cancel.clone())
+        .selectable(SelectableRequest {})
         .await
         .unwrap()
         .models;
@@ -3234,14 +3228,14 @@ async fn selectable_modality_models_carry_declared_operations_without_chat_rules
     assert_eq!(
         modality_face,
         selectable
-            .selectable_for_modality(cancel.clone())
+            .selectable(SelectableRequest {})
             .await
             .unwrap()
-            .models
+            .modality
     );
     let resolved = face_call(
         &root,
-        "modelSelectionHost",
+        "providerService",
         "resolve",
         vec![json!({"explicit": {"providerId": MINE, "modelId": "modality-text"}}).into()],
     )
@@ -3280,10 +3274,10 @@ async fn selectable_modality_models_carry_declared_operations_without_chat_rules
     );
     assert!(
         selectable
-            .selectable_for_modality(CancellationToken::new())
+            .selectable(SelectableRequest {})
             .await
             .unwrap()
-            .models
+            .modality
             .iter()
             .any(|model| model.target.model_id == "modality-media"),
         "its conversational reason does not exclude the model from modality"
@@ -3299,10 +3293,10 @@ async fn selectable_modality_models_carry_declared_operations_without_chat_rules
         .await
         .unwrap();
     let modality = selectable
-        .selectable_for_modality(cancel.clone())
+        .selectable(SelectableRequest {})
         .await
         .unwrap()
-        .models;
+        .modality;
     let listed: Vec<&str> = modality
         .iter()
         .filter(|model| model.target.provider_id == MINE)
@@ -3313,15 +3307,9 @@ async fn selectable_modality_models_carry_declared_operations_without_chat_rules
         ["modality-media", "arcship-image", "modality-inferred"],
         "a disabled model leaves the modality options"
     );
-    let cancelled = CancellationToken::new();
-    cancelled.cancel();
-    assert!(matches!(
-        selectable.selectable_for_modality(cancelled).await,
-        Err(ModelPortError::Cancelled { .. })
-    ));
     root.shutdown().await.unwrap();
     let error = selectable
-        .selectable_for_modality(cancel.clone())
+        .selectable(SelectableRequest {})
         .await
         .err()
         .unwrap();
@@ -3365,7 +3353,7 @@ async fn selectable_modality_models_recognize_video_speech_and_transcription() {
         .await
         .unwrap();
     let provider = root.get::<ProviderService>().unwrap();
-    let selectable = root.get::<SelectableModelsHost>().unwrap();
+    let selectable = root.get::<ProviderFace>().unwrap();
     let cancel = CancellationToken::new();
     const MINE: &str = "00000000-0000-4000-8000-000000000045";
     let undeclared = |id: &str, raw: Value| -> ModelEntry {
@@ -3551,10 +3539,10 @@ async fn selectable_modality_models_recognize_video_speech_and_transcription() {
     provider.create(mine, &cancel).await.unwrap();
 
     let modality = selectable
-        .selectable_for_modality(cancel.clone())
+        .selectable(SelectableRequest {})
         .await
         .unwrap()
-        .models;
+        .modality;
     let operations_of = |id: &str| -> Option<Vec<String>> {
         modality
             .iter()
@@ -3661,7 +3649,7 @@ async fn modality_connection_resolution_reaches_the_stub_and_refuses_unselectabl
         "the credential-bearing connection is a private typed binding, not a catalog service"
     );
     let modality = root.get::<ModalityConnectionHost>().unwrap();
-    let selectable = root.get::<SelectableModelsHost>().unwrap();
+    let selectable = root.get::<ProviderFace>().unwrap();
     let cancel = CancellationToken::new();
     const MINE: &str = "00000000-0000-4000-8000-000000000050";
     const UNKNOWN: &str = "00000000-0000-4000-8000-000000000051";
@@ -3750,10 +3738,10 @@ async fn modality_connection_resolution_reaches_the_stub_and_refuses_unselectabl
         operation: operation.into(),
     };
     let listed = selectable
-        .selectable_for_modality(cancel.clone())
+        .selectable(SelectableRequest {})
         .await
         .unwrap()
-        .models;
+        .modality;
     assert!(
         listed.iter().any(|model| model.target.provider_id == MINE
             && model.target.model_id == "media"
@@ -6609,7 +6597,9 @@ async fn the_builtin_xai_route_takes_only_the_native_xai_image_formats() {
     let (root, provider) = provider_root(&home).await;
     let resolver = root.get::<ProviderConnectionResolver>().unwrap();
     let host = root.get::<ModelHost>().unwrap();
-    let auxiliary = root.get::<AuxiliaryModel>().unwrap();
+    let auxiliary = root
+        .get::<dim_agent_capabilities::provider_service::ProviderService>()
+        .unwrap();
     let cancel = CancellationToken::new();
     let base = format!("http://{address}");
     let view = provider
@@ -6711,24 +6701,23 @@ async fn the_builtin_xai_route_takes_only_the_native_xai_image_formats() {
         );
     }
     let sent = seen.lock().unwrap().len();
-    let error = auxiliary
-        .0
-        .complete(
-            target,
-            AuxiliaryRequest {
-                system: None,
-                messages: vec![Message {
-                    role: Role::User,
-                    content: dim_agent_types::MessageContent::Parts(vec![
-                        dim_agent_types::MessagePart::Image { source: gif },
-                    ]),
-                }],
-                max_output_tokens: None,
-            },
-            cancel.clone(),
-        )
-        .await
-        .unwrap_err();
+    let error = invoke_auxiliary(
+        &auxiliary,
+        target,
+        AuxiliaryRequest {
+            system: None,
+            messages: vec![Message {
+                role: Role::User,
+                content: dim_agent_types::MessageContent::Parts(vec![
+                    dim_agent_types::MessagePart::Image { source: gif },
+                ]),
+            }],
+            max_output_tokens: None,
+        },
+        cancel.clone(),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.code, AuxiliaryErrorCode::InvalidRequest, "{error:?}");
     assert_eq!(
         seen.lock().unwrap().len(),
@@ -9703,7 +9692,9 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
     let view = root.plugin(provider_part(ProviderPlugin::new));
     active(&view).await;
     let provider = root.get::<ProviderService>().unwrap();
-    let auxiliary = root.get::<AuxiliaryModel>().unwrap();
+    let auxiliary = root
+        .get::<dim_agent_capabilities::provider_service::ProviderService>()
+        .unwrap();
     let cancel = CancellationToken::new();
     let mut spec = input(
         AUX,
@@ -9760,11 +9751,14 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
             .and_then(Value::as_u64)
     };
 
-    let reply = auxiliary
-        .0
-        .complete(target(AUX), request("hello", Some(32)), cancel.clone())
-        .await
-        .unwrap();
+    let reply = invoke_auxiliary(
+        &auxiliary,
+        target(AUX),
+        request("hello", Some(32)),
+        cancel.clone(),
+    )
+    .await
+    .unwrap();
     assert_eq!(reply.text, "ok");
     assert_eq!(reply.stop_reason, ModelStopReason::EndTurn);
     let sent = seen.lock().unwrap().pop().unwrap();
@@ -9777,19 +9771,34 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
     assert_eq!(max_tokens(&sent.body), Some(32));
     let face = root
         .get_at::<dyn rutis_bridge::session::HostDispatch>(&rutis_bridge::session::host_key(
-            "auxiliaryModel",
+            "providerService",
         ))
         .unwrap();
+    let model = target(AUX);
+    let mut model_request = ModelRequest::new(
+        model.provider_id,
+        model.model_id,
+        vec![Message::text(Role::User, "hello")],
+    );
+    model_request.system = Some(Arc::new(dim_agent_types::SystemPrompt::Text(
+        "Title this conversation".into(),
+    )));
+    model_request.config = Some(dim_agent_types::ModelConfig {
+        max_tokens: Some(32.),
+        ..Default::default()
+    });
+    let callback = rutis_bridge::session::Value::callback(|_| {
+        Ok(rutis_bridge::session::Value::cancellable_future(async {
+            std::future::pending::<()>().await;
+            Ok(rutis_bridge::session::Value::Undefined)
+        }))
+    });
     let wire = rutis_bridge::session::settle(
         face.invoke(
-            "complete",
+            "invoke",
             rutis_bridge::session::Value::List(vec![
-                json!({"model": target(AUX), "request": {
-                    "system": "Title this conversation",
-                    "messages": [{"role": "user", "content": "hello"}],
-                    "maxOutputTokens": 32
-                }})
-                .into(),
+                json!({"request": model_request, "mode": "once"}).into(),
+                callback,
             ]),
         )
         .unwrap(),
@@ -9800,15 +9809,14 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
     .unwrap();
     assert_eq!(wire, serde_json::to_value(&reply).unwrap());
     assert_eq!(seen.lock().unwrap().pop().unwrap().body, sent.body);
-    auxiliary
-        .0
-        .complete(
-            target(AUX),
-            request("hello", Some(1_000_000)),
-            cancel.clone(),
-        )
-        .await
-        .unwrap();
+    invoke_auxiliary(
+        &auxiliary,
+        target(AUX),
+        request("hello", Some(1_000_000)),
+        cancel.clone(),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         max_tokens(&seen.lock().unwrap().pop().unwrap().body),
         Some(4096)
@@ -9817,9 +9825,7 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
     let mut explicit = request("images", None);
     let image_message: Message = serde_json::from_value(json!({"role":"user","content":[{"type":"image","source":{"type":"base64","mediaType":"image/png","data":"aW1hZ2U="}}]})).unwrap();
     explicit.messages = vec![image_message.clone(), image_message.clone()];
-    auxiliary
-        .0
-        .complete(target(AUX), explicit.clone(), cancel.clone())
+    invoke_auxiliary(&auxiliary, target(AUX), explicit.clone(), cancel.clone())
         .await
         .unwrap();
     assert_eq!(
@@ -9835,18 +9841,14 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
     );
     let mut limited = explicit.clone();
     limited.system = Some("reject this batch".into());
-    auxiliary
-        .0
-        .complete(target(AUX), limited, cancel.clone())
+    invoke_auxiliary(&auxiliary, target(AUX), limited, cancel.clone())
         .await
         .unwrap_err();
     let refused = std::mem::take(&mut *seen.lock().unwrap());
     assert_eq!(refused.len(), 1);
     assert_eq!(refused[0].body.to_string().matches("aW1hZ2U=").count(), 2);
     explicit.messages.push(image_message);
-    let refused = auxiliary
-        .0
-        .complete(target(AUX), explicit, cancel.clone())
+    let refused = invoke_auxiliary(&auxiliary, target(AUX), explicit, cancel.clone())
         .await
         .unwrap_err();
     assert_eq!(refused.code, AuxiliaryErrorCode::InvalidRequest);
@@ -9854,9 +9856,7 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
     let mut empty = request("hello", None);
     empty.messages.clear();
     for invalid in [empty, request("hello", Some(0))] {
-        let error = auxiliary
-            .0
-            .complete(target(AUX), invalid, cancel.clone())
+        let error = invoke_auxiliary(&auxiliary, target(AUX), invalid, cancel.clone())
             .await
             .unwrap_err();
         assert_eq!(error.code, AuxiliaryErrorCode::InvalidRequest);
@@ -9864,9 +9864,12 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
     assert!(seen.lock().unwrap().is_empty());
 
     let call_cancel = CancellationToken::new();
-    let call = auxiliary
-        .0
-        .complete(target(HANG), request("first", None), call_cancel.clone());
+    let call = invoke_auxiliary(
+        &auxiliary,
+        target(HANG),
+        request("first", None),
+        call_cancel.clone(),
+    );
     tokio::pin!(call);
     tokio::select! {
         result = &mut call => panic!("unexpected {result:?}"),
@@ -9884,9 +9887,12 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
     assert!(
         tokio::time::timeout(
             std::time::Duration::from_millis(100),
-            auxiliary
-                .0
-                .complete(target(HANG), request("second", None), cancel.clone()),
+            invoke_auxiliary(
+                &auxiliary,
+                target(HANG),
+                request("second", None),
+                cancel.clone()
+            ),
         )
         .await
         .is_err()
@@ -9896,36 +9902,41 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
         .set_enabled_models(AUX.into(), saved.info.version.unwrap(), vec![], &cancel)
         .await
         .unwrap();
-    let error = auxiliary
-        .0
-        .complete(target(AUX), request("hello", None), cancel.clone())
-        .await
-        .unwrap_err();
+    let error = invoke_auxiliary(
+        &auxiliary,
+        target(AUX),
+        request("hello", None),
+        cancel.clone(),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.code, AuxiliaryErrorCode::ModelUnavailable);
     assert!(seen.lock().unwrap().is_empty());
     provider
         .delete_static(AUX.into(), disabled.version, &cancel)
         .await
         .unwrap();
-    let error = auxiliary
-        .0
-        .complete(target(AUX), request("hello", None), cancel.clone())
-        .await
-        .unwrap_err();
+    let error = invoke_auxiliary(
+        &auxiliary,
+        target(AUX),
+        request("hello", None),
+        cancel.clone(),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.code, AuxiliaryErrorCode::ModelUnavailable);
     assert!(seen.lock().unwrap().is_empty());
 
     let pending = tokio::spawn({
         let auxiliary = auxiliary.clone();
         async move {
-            auxiliary
-                .0
-                .complete(
-                    target(HANG),
-                    request("third", None),
-                    CancellationToken::new(),
-                )
-                .await
+            invoke_auxiliary(
+                &auxiliary,
+                target(HANG),
+                request("third", None),
+                CancellationToken::new(),
+            )
+            .await
         }
     });
     entered(&mut hang_requests, "third").await;
@@ -13045,3 +13056,49 @@ mod indexed;
 
 #[path = "provider_flow/identity.rs"]
 mod identity;
+
+async fn invoke_auxiliary(
+    provider: &dim_agent_capabilities::provider_service::ProviderService,
+    model: ModelId,
+    request: AuxiliaryRequest,
+    cancel: CancellationToken,
+) -> Result<
+    dim_agent_capabilities::host::AuxiliaryReply,
+    dim_agent_capabilities::host::AuxiliaryError,
+> {
+    let mut model_request = ModelRequest::new(model.provider_id, model.model_id, request.messages);
+    model_request.system = request
+        .system
+        .map(|text| Arc::new(dim_agent_types::SystemPrompt::Text(text)));
+    if let Some(max) = request.max_output_tokens {
+        model_request.config = Some(dim_agent_types::ModelConfig {
+            max_tokens: Some(f64::from(max)),
+            ..Default::default()
+        });
+    }
+    let reply = provider
+        .invoke(
+            dim_agent_capabilities::provider_service::InvokeRequest {
+                request: model_request,
+                mode: dim_agent_capabilities::provider_service::InvokeMode::Once,
+            },
+            dim_agent_capabilities::provider_service::cancelled_by(cancel),
+        )
+        .await
+        .map_err(|error| dim_agent_capabilities::host::AuxiliaryError {
+            code: match error {
+                ModelPortError::Cancelled { .. } | ModelPortError::OwnerClosed { .. } => {
+                    AuxiliaryErrorCode::Cancelled
+                }
+                ModelPortError::ModelUnavailable { .. } => AuxiliaryErrorCode::ModelUnavailable,
+                ModelPortError::InvalidRequest { .. } => AuxiliaryErrorCode::InvalidRequest,
+                ModelPortError::Failed { .. } => AuxiliaryErrorCode::Failed,
+            },
+            message: error.to_string(),
+        })?;
+    Ok(dim_agent_capabilities::host::AuxiliaryReply {
+        text: reply.text,
+        stop_reason: reply.stop_reason,
+        usage: reply.usage,
+    })
+}

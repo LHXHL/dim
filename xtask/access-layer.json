@@ -17,23 +17,8 @@
     },
     {
       "kind": "host-dispatch",
-      "file": "crates/dim-agent-capabilities/src/auxiliary_model.rs",
-      "item": "AuxiliaryModel"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-agent-capabilities/src/host.rs",
-      "item": "ModelSelectionHost"
-    },
-    {
-      "kind": "host-dispatch",
       "file": "crates/dim-agent-capabilities/src/host.rs",
       "item": "PromptHost"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-agent-capabilities/src/host.rs",
-      "item": "SelectableModelsHost"
     },
     {
       "kind": "rust-only-field",
@@ -247,11 +232,6 @@
     },
     {
       "kind": "host-dispatch",
-      "file": "crates/dim-app-server/src/managed_provider.rs",
-      "item": "ManagedSearch"
-    },
-    {
-      "kind": "host-dispatch",
       "file": "crates/dim-app-server/src/mcp/face.rs",
       "item": "McpService"
     },
@@ -291,20 +271,19 @@
       "item": "UiResources::read"
     },
     {
-      "kind": "host-dispatch",
-      "file": "crates/dim-modality/src/targets.rs",
-      "item": "ModalityTargets"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-oauth/src/session_title.rs",
-      "item": "DimOAuth"
+      "kind": "rust-only-field",
+      "file": "crates/dim-app-server/src/agents/sessions.rs",
+      "item": "SessionPermissions::0"
     }
   ],
   "removed": [
     "agentConfig",
+    "auxiliaryModel",
     "eventSubscriptions",
     "loops",
+    "managedSearch",
+    "modelSelectionHost",
+    "selectableModelsHost",
     "sessionConfig",
     "sessionIdentity",
     "timelineIdentity",

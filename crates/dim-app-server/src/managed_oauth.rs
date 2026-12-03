@@ -111,6 +111,12 @@ impl CredentialLease {
     pub fn bearer(&self) -> &str {
         &self.access
     }
+
+    /// The value's generation: a rejected generation never signs out its
+    /// successor.
+    pub fn generation(&self) -> String {
+        self.generation.to_string()
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]

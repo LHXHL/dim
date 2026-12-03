@@ -806,6 +806,11 @@ fn declarations(root: &Path) -> Result<String> {
             "dim_agent_types::TimelinePosition",
             "{ branch_id: string; sequence: number | bigint }",
         )
+        .declared("dim_agent_types::Usage", "import('./plugin.js').ProviderUsage")
+        .declared(
+            "dim_agent_capabilities::provider_service::CompactPercent",
+            "string",
+        )
         .declarations(root.join("crates/dim-app-server"))?;
     let calls = calls(root, &services)?;
     let mut text = replaced(services);

@@ -358,7 +358,7 @@ The process dependencies specified by [Scheduler §1](plugins/Scheduler.md#1-str
 dependencies still propagate. The owner rows must keep this stable dependency
 boundary: adding a frequently reloading dependency needs a new availability
 decision. If an owner also injects a reloading service such
-as Provider's `auxiliaryModel`, every Provider reload would retire that owner and
+as Provider's `providerService`, every Provider reload would retire that owner and
 its dependent Session tool rows, bringing the availability cost below to every
 existing Session.
 

@@ -1083,7 +1083,7 @@ async fn cancelling_target_reads_releases_only_the_callers_pending_work() {
             operation: "recognize".into(),
             model: None,
         },
-        cancel,
+        dim_agent_capabilities::host::cancelled_by(cancel),
     );
     tokio::pin!(native);
     let activity = fixture.activity();
@@ -1114,6 +1114,7 @@ async fn cancelling_target_reads_releases_only_the_callers_pending_work() {
             "resolve",
             ServiceValue::List(vec![
                 json!({"category":"ocr", "operation":"recognize"}).into(),
+                never_callback(),
             ]),
         )
         .unwrap();
@@ -1158,12 +1159,21 @@ async fn cancelling_target_reads_releases_only_the_callers_pending_work() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
+fn never_callback() -> ServiceValue {
+    ServiceValue::callback(|_| {
+        Ok(ServiceValue::cancellable_future(async {
+            std::future::pending::<()>().await;
+            Ok(ServiceValue::Undefined)
+        }))
+    })
+}
+
 async fn resolve_target(ctx: &Ctx, request: Value) -> Value {
     let targets = ctx.get::<ModalityTargets>().unwrap();
     let native = targets
         .resolve(
             serde_json::from_value(request.clone()).unwrap(),
-            CancellationToken::new(),
+            dim_agent_capabilities::host::cancelled_by(CancellationToken::new()),
         )
         .await
         .unwrap();
@@ -1171,8 +1181,11 @@ async fn resolve_target(ctx: &Ctx, request: Value) -> Value {
         .get_at::<dyn HostDispatch>(&host_key("modalityTargets"))
         .unwrap();
     let wire = rutis_bridge::session::settle(
-        face.invoke("resolve", ServiceValue::List(vec![request.into()]))
-            .unwrap(),
+        face.invoke(
+            "resolve",
+            ServiceValue::List(vec![request.into(), never_callback()]),
+        )
+        .unwrap(),
     )
     .await
     .unwrap()
@@ -1297,7 +1310,7 @@ async fn target_reads_follow_defaults_and_provider_changes_without_media_executi
     let after_removal = targets
         .resolve(
             serde_json::from_value(understand.clone()).unwrap(),
-            CancellationToken::new(),
+            dim_agent_capabilities::host::cancelled_by(CancellationToken::new()),
         )
         .await
         .unwrap();
@@ -1327,7 +1340,10 @@ async fn target_reads_follow_defaults_and_provider_changes_without_media_executi
     cancel.cancel();
     assert_eq!(
         targets
-            .resolve(serde_json::from_value(understand.clone()).unwrap(), cancel)
+            .resolve(
+                serde_json::from_value(understand.clone()).unwrap(),
+                dim_agent_capabilities::host::cancelled_by(cancel),
+            )
             .await
             .unwrap_err()
             .code,
@@ -1340,7 +1356,10 @@ async fn target_reads_follow_defaults_and_provider_changes_without_media_executi
     };
     assert_eq!(
         targets
-            .resolve(unknown, CancellationToken::new())
+            .resolve(
+                unknown,
+                dim_agent_capabilities::host::cancelled_by(CancellationToken::new()),
+            )
             .await
             .unwrap_err()
             .code,
@@ -1369,7 +1388,10 @@ async fn target_reads_follow_defaults_and_provider_changes_without_media_executi
     };
     assert_eq!(
         targets
-            .resolve(stopped, CancellationToken::new())
+            .resolve(
+                stopped,
+                dim_agent_capabilities::host::cancelled_by(CancellationToken::new()),
+            )
             .await
             .unwrap_err()
             .code,

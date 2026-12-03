@@ -8,7 +8,7 @@ Login selects a directory (`--directory` or the CLI entry's default) and optiona
 
 ## Session title generation
 
-DimOAuth also provides the optional process service `sessionTitleGenerator`, implementing the
+DimOAuth also provides the optional `dimAccount.title` operation, implementing the
 [SessionTitle contract](../../../docs/design/plugins/SessionTitle.md#33-generation-routing-and-optional-service).
 It accepts only its own provider id; another provider returns `unsupported_provider` before
 reading account data or making a request. It sends `POST {issuer}/v1/session/rename` with

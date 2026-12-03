@@ -305,9 +305,10 @@ use crate::summary_eval::{
 use dim_agent_capabilities::{
     context_model::{output_allowance, window_facts},
     host::{
-        HostFuture, ModelHost, ModelSelectionHost, ModelSelectionRequest, ModelStopReason,
-        ProviderConnectionResolver, ResolveContextModel, ToolExecutionContext,
+        HostFuture, ModelHost, ModelStopReason, ProviderConnectionResolver, ResolveContextModel,
+        ToolExecutionContext,
     },
+    provider_service::{ProviderService, ResolveRequest},
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry, definition},
     workspace_tools::FileToolBoundary,
 };
@@ -6711,16 +6712,21 @@ pub(crate) async fn selection(
     server: &RunningServer,
     target: &ModelId,
     cwd: &Path,
-    cancel: &CancellationToken,
+    _cancel: &CancellationToken,
 ) -> Result<ModelSelection> {
     let host = server
-        .service::<ModelSelectionHost>()
+        .service::<ProviderService>()
         .ok_or("the served profile resolves no model selection")?;
-    host.resolve(
-        ModelSelectionRequest::at(Some(target.clone()), Some(cwd))
-            .map_err(|error| format!("{}/{}: {error}", target.provider_id, target.model_id))?,
-        cancel.clone(),
-    )
+    let cwd = cwd.to_str().ok_or_else(|| {
+        format!(
+            "{}/{}: the working directory is not UTF-8",
+            target.provider_id, target.model_id
+        )
+    })?;
+    host.resolve(ResolveRequest {
+        explicit: Some(target.clone()),
+        cwd: Some(cwd.to_owned()),
+    })
     .await
     .map_err(|error| format!("{}/{}: {error}", target.provider_id, target.model_id).into())
 }

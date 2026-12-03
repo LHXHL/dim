@@ -19,14 +19,12 @@ use crate::protocol::SessionOrigin;
 use crate::settings::{Settings, SettingsScope};
 use dim_agent_capabilities::{
     context_block,
-    host::{
-        HostError, HostFuture, ModelPortError, ModelSelectionRequest, SelectableModelsHost,
-        ToolExecutionContext,
-    },
+    host::{HostError, HostFuture, ModelPortError, ToolExecutionContext},
     methods::RpcError,
     narrative::{self, Person, Query},
     prompt_guide::{GuideEntries, GuideEntry, GuideScope},
     prompt_state::PromptSnapshot,
+    provider_service::{ProviderService, ResolveRequest, SelectableRequest},
     timeline_tree::TimelineTree,
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry, definition},
 };
@@ -599,19 +597,12 @@ impl Collaboration {
                 ModelPolicy::Fixed { model } => Some(model),
                 _ => host.profile.model.clone(),
             };
-            let selected = match self.index.model_selection() {
+            let selected = match self.index.provider_service() {
                 Some(selection) => selection
-                    .resolve(
-                        ModelSelectionRequest::at(
-                            explicit,
-                            Some(std::path::Path::new(&config.cwd)),
-                        )
-                        .map_err(|error| Failure {
-                            code: Refusal::MemberCreateFailed,
-                            detail: Some(error.to_string()),
-                        })?,
-                        self.stop.clone(),
-                    )
+                    .resolve(ResolveRequest {
+                        explicit,
+                        cwd: Some(config.cwd.clone()),
+                    })
                     .await
                     .map_err(|error| error.to_string()),
                 None => Err("model selection is unavailable while its provider reloads".into()),
@@ -1299,7 +1290,7 @@ pub struct CollaborationSession {
     ctx: Ctx,
     /// The deployment's selectable models, when it reads them: the `models`
     /// action is offered exactly then.
-    selectable: Option<Arc<SelectableModelsHost>>,
+    model: Option<Arc<ProviderService>>,
     state: Mutex<State>,
     interactive: bool,
     approval_tools: bool,
@@ -1611,14 +1602,14 @@ impl CollaborationSession {
     /// The models a new member can run, with their provider IDs. The
     /// deployment's model owner answers the read; without one, no `models`
     /// action is offered.
-    async fn models(&self, cancel: &CancellationToken) -> Result<ToolResult, HostError> {
-        let Some(selectable) = &self.selectable else {
+    async fn models(&self, _cancel: &CancellationToken) -> Result<ToolResult, HostError> {
+        let Some(model) = &self.model else {
             return Ok(refusal(
                 Refusal::InvalidInput,
                 "this deployment does not describe selectable models",
             ));
         };
-        let models = match selectable.selectable_models(cancel.clone()).await {
+        let models = match model.selectable(SelectableRequest {}).await {
             Ok(reply) => reply.models,
             Err(ModelPortError::Cancelled { message }) => {
                 return Err(HostError::Cancelled(message));
@@ -3911,7 +3902,7 @@ impl DynPlugin for CollaborationSessionPlugin {
                 tree,
                 scope: identity.clone(),
                 ctx: ctx.clone(),
-                selectable: ctx.get::<SelectableModelsHost>(),
+                model: ctx.get::<ProviderService>(),
                 state: Mutex::new(State::default()),
                 interactive: config.interactive,
                 approval_tools: config.tools.as_ref().is_none_or(|tools| {
@@ -3925,7 +3916,7 @@ impl DynPlugin for CollaborationSessionPlugin {
                     definition: agent_definition(
                         config.collaboration_role,
                         &factory,
-                        service.selectable.is_some(),
+                        service.model.is_some(),
                     ),
                     handler: Arc::new(AgentTool {
                         session: service.clone(),

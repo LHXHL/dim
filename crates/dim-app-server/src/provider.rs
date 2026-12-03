@@ -1,8 +1,8 @@
 //! Product catalog, static connections and model selection. OAuth plugins own
 //! managed credentials; this plugin owns provider configuration and SQLite records.
-mod auxiliary;
 mod drivers;
 mod editing;
+mod face;
 mod legacy;
 pub(crate) mod management;
 mod models;
@@ -20,6 +20,10 @@ pub(crate) mod scoped_routes;
 mod secrets;
 mod startup;
 mod view;
+use crate::protocol::optional_non_null;
+pub use dim_agent_capabilities::provider_service::{
+    AutoCompactWindow, AutoCompactWindowElevation, StartupConnectionInput, StartupInput,
+};
 pub use dim_agent_types::ModelPreferences;
 pub use editing::{
     ConnectionInput, CreateProvider, ManagementUpdateSummary, ProbeProvider, ProbeResult,
@@ -33,7 +37,7 @@ pub use legacy::{
 pub use models::PreferencesPatch;
 use secrets::StaticCredential;
 pub use secrets::{ProviderSecret, ProviderSecretHost, ResolveProviderSecret};
-pub use startup::{AutoCompactWindowElevation, StartupInput, StartupSelection};
+pub use startup::StartupSelection;
 pub use view::{
     ManagementInfo, ManagementModelPage, ManagementPage, ManagementPageRequest, ManagementProvider,
     ManagementView, ModelsListed,
@@ -442,14 +446,6 @@ pub enum StaticAuth {
     CustomHeader { header_name: String },
     Anonymous,
     AwsBedrock,
-}
-
-fn optional_non_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    T::deserialize(deserializer).map(Some)
 }
 
 #[derive(Clone, Deserialize)]
@@ -1650,10 +1646,12 @@ fn reseed_candidate(
 pub struct ProviderService {
     db: Arc<SqliteStorage>,
     sessions: Option<Arc<crate::storage::SessionStore>>,
+    index: Option<Arc<crate::agents::AgentIndex>>,
     oauth: Arc<ManagedProviders>,
     codex: Arc<OpenAICodexOAuthService>,
     grok: Arc<GrokOAuthService>,
     secret_host: Option<Arc<ProviderSecretHost>>,
+    host: Arc<ModelHost>,
     bundled: Arc<BundledCatalog>,
     client: OnceCell<Client>,
     stop: CancellationToken,
@@ -3549,42 +3547,6 @@ impl ResolveModelConnection for ProductResolver {
         })
     }
 }
-impl ProductResolver {
-    /// The model one request resolves to, resolved once. A caller's token
-    /// reaches the owner's read: dropping the call cancels it.
-    pub(crate) fn resolve(
-        &self,
-        explicit: Option<ModelId>,
-        cwd: Option<std::path::PathBuf>,
-        cancel: CancellationToken,
-    ) -> HostFuture<'static, ModelSelection> {
-        let owner = self.0.clone();
-        Box::pin(async move {
-            owner
-                .configuration_at_defaults(explicit, cwd.as_deref(), &cancel)
-                .await
-        })
-    }
-
-    /// Every model execution would accept, read under the caller's token.
-    pub(crate) fn selectable(
-        &self,
-        cancel: CancellationToken,
-    ) -> HostFuture<'static, Vec<ModelCapabilitySnapshot>> {
-        let owner = self.0.clone();
-        Box::pin(async move { owner.selectable_models(&cancel).await })
-    }
-
-    /// Every model a non-conversational use could select.
-    pub(crate) fn selectable_for_modality(
-        &self,
-        cancel: CancellationToken,
-    ) -> HostFuture<'static, Vec<ModalityModelSnapshot>> {
-        let owner = self.0.clone();
-        Box::pin(async move { owner.selectable_modality_models(&cancel).await })
-    }
-}
-
 impl ResolveModalityConnection for ProductResolver {
     fn resolve_for_modality(
         &self,
@@ -3868,10 +3830,12 @@ impl DynPlugin for ProviderPlugin {
                 Arc::new(ProviderService {
                     db,
                     sessions,
+                    index: index.clone(),
                     oauth,
                     codex,
                     grok,
                     secret_host,
+                    host: host.clone(),
                     bundled: Arc::new(BundledCatalog::load().map_err(|error| {
                         rutis::Error::from(ErrorKind::PluginFailed(error.into()))
                     })?),
@@ -3911,28 +3875,11 @@ impl DynPlugin for ProviderPlugin {
             })?;
             let resolver = Arc::new(ProductResolver(service.clone()));
             ctx.provide(ProviderConnectionResolver(resolver.clone()))?;
-            let selection = resolver.clone();
-            dim_agent_capabilities::host::provide_model_selection(
-                ctx,
-                &ModelSelectionHost::new(Arc::new(move |explicit, cwd, cancel| {
-                    selection.resolve(explicit, cwd, cancel)
-                })),
-            )?;
-            ctx.provide(ModalityConnectionHost(resolver.clone()))?;
-            let selectable = resolver.clone();
-            let modalities = resolver;
-            dim_agent_capabilities::host::provide_selectable_models(
-                ctx,
-                &SelectableModelsHost::new(
-                    Arc::new(move |cancel| selectable.selectable(cancel)),
-                    Arc::new(move |cancel| modalities.selectable_for_modality(cancel)),
-                ),
-            )?;
-            let auxiliary = Arc::new(auxiliary::AuxiliaryModel {
-                owner: service.clone(),
-                host,
-            });
-            dim_agent_capabilities::auxiliary_model::provide(ctx, auxiliary)?;
+            ctx.provide(ModalityConnectionHost(resolver))?;
+            let face = dim_agent_capabilities::provider_service::ProviderService::new(Arc::new(
+                face::Face(service.clone()),
+            ));
+            ctx.provide(face)?;
             management::provide(ctx, &methods, service.clone())?;
             ctx.provide_as::<ProviderService>(service)?;
             Ok(Effect::Done)

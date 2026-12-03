@@ -2,8 +2,7 @@ use crate::history::HistoryEntry;
 use dim_agent_runtime::{AgentError, CAPABILITY_RELOADING, PromptSourceTarget};
 use dim_agent_types::*;
 use futures_util::Stream;
-use rutis::Ctx;
-use rutis::host::{CtxHost, Key};
+use rutis::host::CtxHost;
 use rutis_bridge::session::{HostDispatch, Reply, Value as BridgeValue};
 use serde_json::json;
 use std::{collections::HashMap, future::Future, path::PathBuf, pin::Pin, sync::Arc};
@@ -331,7 +330,7 @@ pub enum ModelChunk {
     },
     Usage(Usage),
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelStopReason {
     EndTurn,
@@ -817,128 +816,11 @@ impl From<HostError> for ModelPortError {
                 ..
             } => Self::InvalidRequest { message },
             HostError::Failed {
-                kind: HostErrorKind::Unsupported,
+                kind: HostErrorKind::Unsupported | HostErrorKind::NoAvailableModel,
                 ..
             } => Self::ModelUnavailable { message },
             HostError::Failed { .. } => Self::Failed { message },
         }
-    }
-}
-
-/// The `resolve` request of `modelSelectionHost`: the model the caller names,
-/// if any, and the directory a project's configuration is read from.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ModelSelectionRequest {
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "optional_non_null"
-    )]
-    pub explicit: Option<ModelId>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "optional_non_null"
-    )]
-    pub cwd: Option<String>,
-}
-
-impl ModelSelectionRequest {
-    /// The request of a Rust caller: `cwd` crosses as its UTF-8 path, as every
-    /// path that crosses does.
-    pub fn at(
-        explicit: Option<ModelId>,
-        cwd: Option<&std::path::Path>,
-    ) -> std::result::Result<Self, ModelPortError> {
-        let cwd = cwd
-            .map(|path| {
-                path.to_str()
-                    .map(str::to_owned)
-                    .ok_or_else(|| ModelPortError::InvalidRequest {
-                        message: format!("the working directory is not UTF-8: {}", path.display()),
-                    })
-            })
-            .transpose()?;
-        Ok(Self { explicit, cwd })
-    }
-}
-
-/// An owner's resolution of one configuration, as the face's one operation.
-/// Resolved once: executing an adopted request must not call the owner again
-/// to replace its capabilities with the latest catalog.
-pub type ResolveModelSelection = Arc<
-    dyn Fn(
-            Option<ModelId>,
-            Option<std::path::PathBuf>,
-            CancellationToken,
-        ) -> HostFuture<'static, ModelSelection>
-        + Send
-        + Sync,
->;
-
-/// The `modelSelectionHost` face: `resolve` is the one operation, served under
-/// the name for any language and called directly by a Rust reader through the
-/// binding that holds it.
-#[derive(Clone)]
-pub struct ModelSelectionHost(ResolveModelSelection);
-
-impl ModelSelectionHost {
-    /// Binds an owner's resolution as the face's operation.
-    pub fn new(resolve: ResolveModelSelection) -> Self {
-        Self(resolve)
-    }
-
-    /// The model one request resolves to.
-    pub async fn resolve(
-        &self,
-        request: ModelSelectionRequest,
-        cancel: CancellationToken,
-    ) -> std::result::Result<ModelSelection, ModelPortError> {
-        crate::port_faces::read(
-            cancel,
-            || ModelPortError::Cancelled {
-                message: format!("{MODEL_SELECTION}: cancelled"),
-            },
-            |cancel| async move {
-                (self.0)(
-                    request.explicit,
-                    request.cwd.map(std::path::PathBuf::from),
-                    cancel,
-                )
-                .await
-                .map_err(ModelPortError::from)
-            },
-        )
-        .await
-    }
-}
-
-/// Provides one owner's [`ModelSelectionHost`]: the binding its Rust readers
-/// hold and the face any other language calls by name.
-pub fn provide_model_selection(ctx: &Ctx, host: &ModelSelectionHost) -> rutis::Result<()> {
-    let host = Arc::new(host.clone());
-    ctx.provide_at(Key::<ModelSelectionHost>::of(), host.clone())?;
-    ctx.provide_at(crate::port_faces::face_key::<ModelSelectionHost>(), host)?;
-    Ok(())
-}
-
-const MODEL_SELECTION: &str = "modelSelectionHost";
-
-impl HostDispatch for ModelSelectionHost {
-    fn methods(&self) -> Option<serde_json::Value> {
-        Some(json!({"resolve": "async"}))
-    }
-
-    fn invoke(&self, method: &str, args: BridgeValue) -> Reply {
-        if method != "resolve" {
-            return Err(crate::port_faces::unknown_method(MODEL_SELECTION, method));
-        }
-        let request: ModelSelectionRequest = crate::port_faces::request(MODEL_SELECTION, args)?;
-        let host = self.clone();
-        crate::port_faces::serving(MODEL_SELECTION, async move {
-            host.resolve(request, CancellationToken::new()).await
-        })
     }
 }
 
@@ -974,130 +856,6 @@ impl CredentialVariablesHost {
     pub fn variables(&self) -> CredentialVariablesReply {
         CredentialVariablesReply {
             variables: (self.0)(),
-        }
-    }
-}
-
-/// The `selectableModels` reply: the models the owner would serve, with the
-/// rules execution applies.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SelectableModelsReply {
-    pub models: Vec<ModelCapabilitySnapshot>,
-}
-
-/// The `selectableForModality` reply: the models the owner would serve for a
-/// non-conversational use.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ModalityModelsReply {
-    pub models: Vec<ModalityModelSnapshot>,
-}
-
-/// An owner's enumeration of the models it would serve: the same
-/// selectability rules as execution, one read, no live request.
-pub type SelectableModelsRead = Arc<
-    dyn Fn(CancellationToken) -> HostFuture<'static, Vec<ModelCapabilitySnapshot>> + Send + Sync,
->;
-
-/// An owner's enumeration of the models it would serve for a
-/// non-conversational use, with the modality operation ids each declares.
-pub type ModalityModelsRead =
-    Arc<dyn Fn(CancellationToken) -> HostFuture<'static, Vec<ModalityModelSnapshot>> + Send + Sync>;
-
-/// The `selectableModelsHost` face: its two reads are its operations, served
-/// under the name for any language and called directly by a Rust reader
-/// through the binding that holds them.
-#[derive(Clone)]
-pub struct SelectableModelsHost {
-    selectable: SelectableModelsRead,
-    modality: ModalityModelsRead,
-}
-
-impl SelectableModelsHost {
-    /// Binds an owner's two enumerations as the face's operations.
-    pub fn new(selectable: SelectableModelsRead, modality: ModalityModelsRead) -> Self {
-        Self {
-            selectable,
-            modality,
-        }
-    }
-
-    /// The models the owner would serve, as execution would select them.
-    pub async fn selectable_models(
-        &self,
-        cancel: CancellationToken,
-    ) -> std::result::Result<SelectableModelsReply, ModelPortError> {
-        crate::port_faces::read(
-            cancel,
-            || ModelPortError::Cancelled {
-                message: format!("{SELECTABLE_MODELS}: cancelled"),
-            },
-            |cancel| async move {
-                let models = (self.selectable)(cancel)
-                    .await
-                    .map_err(ModelPortError::from)?;
-                Ok(SelectableModelsReply { models })
-            },
-        )
-        .await
-    }
-
-    /// The models the owner would select for a non-conversational use, with
-    /// the modality operation ids each declares: the same provider, account,
-    /// model, route, credential and status rules as [`Self::selectable_models`],
-    /// without its text-modality, chat-kind and declared-text-limit
-    /// requirements. A model that declares no modality operation is omitted.
-    pub async fn selectable_for_modality(
-        &self,
-        cancel: CancellationToken,
-    ) -> std::result::Result<ModalityModelsReply, ModelPortError> {
-        crate::port_faces::read(
-            cancel,
-            || ModelPortError::Cancelled {
-                message: format!("{SELECTABLE_MODELS}: cancelled"),
-            },
-            |cancel| async move {
-                let models = (self.modality)(cancel)
-                    .await
-                    .map_err(ModelPortError::from)?;
-                Ok(ModalityModelsReply { models })
-            },
-        )
-        .await
-    }
-}
-
-/// Provides one owner's [`SelectableModelsHost`]: the binding its Rust readers
-/// hold and the face any other language calls by name.
-pub fn provide_selectable_models(ctx: &Ctx, host: &SelectableModelsHost) -> rutis::Result<()> {
-    let host = Arc::new(host.clone());
-    ctx.provide_at(Key::<SelectableModelsHost>::of(), host.clone())?;
-    ctx.provide_at(crate::port_faces::face_key::<SelectableModelsHost>(), host)?;
-    Ok(())
-}
-
-const SELECTABLE_MODELS: &str = "selectableModelsHost";
-
-impl HostDispatch for SelectableModelsHost {
-    fn methods(&self) -> Option<serde_json::Value> {
-        Some(json!({"selectableModels": "async", "selectableForModality": "async"}))
-    }
-
-    fn invoke(&self, method: &str, args: BridgeValue) -> Reply {
-        if !matches!(method, "selectableModels" | "selectableForModality") {
-            return Err(crate::port_faces::unknown_method(SELECTABLE_MODELS, method));
-        }
-        let crate::port_faces::Empty {} = crate::port_faces::request(SELECTABLE_MODELS, args)?;
-        let host = self.clone();
-        if method == "selectableModels" {
-            crate::port_faces::serving(SELECTABLE_MODELS, async move {
-                host.selectable_models(CancellationToken::new()).await
-            })
-        } else {
-            crate::port_faces::serving(SELECTABLE_MODELS, async move {
-                host.selectable_for_modality(CancellationToken::new()).await
-            })
         }
     }
 }
@@ -1156,18 +914,6 @@ impl From<HostError> for AuxiliaryError {
         }
     }
 }
-/// The caller chooses the model; the owner of credentials never falls back
-/// to another one and never returns the connection.
-pub trait CompleteAuxiliary: Send + Sync + 'static {
-    fn complete(
-        &self,
-        model: ModelId,
-        request: AuxiliaryRequest,
-        cancel: CancellationToken,
-    ) -> Pin<Box<dyn Future<Output = Result<AuxiliaryReply, AuxiliaryError>> + Send + '_>>;
-}
-pub struct AuxiliaryModel(pub Arc<dyn CompleteAuxiliary>);
-
 pub trait ModelDriver: Send + Sync + 'static {
     fn invoke(
         &self,
@@ -1191,6 +937,18 @@ pub type CancelledFn = Arc<
 /// Runs `call`, which observes `cancel`, until it returns or the caller's
 /// `cancelled` function completes: then `cancel` ends the call and the call's
 /// own result is the answer.
+/// The caller's cancellation as the face takes it: the function completes
+/// when `token` is cancelled.
+pub fn cancelled_by(token: CancellationToken) -> CancelledFn {
+    std::sync::Arc::new(move || {
+        let token = token.clone();
+        Box::pin(async move {
+            token.cancelled().await;
+            Ok(())
+        })
+    })
+}
+
 pub async fn call_until_cancelled<'a, T, E, F>(
     cancelled: CancelledFn,
     cancel: CancellationToken,
