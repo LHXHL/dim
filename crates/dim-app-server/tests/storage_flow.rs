@@ -10,6 +10,8 @@ mod array_reads;
 mod member_queries;
 #[path = "storage_flow/property_queries.rs"]
 mod property_queries;
+#[path = "fixtures/timeline_identity.rs"]
+mod timeline_identity;
 
 use dim_agent_capabilities::file_storage::FileStoragePlugin;
 use dim_agent_capabilities::history::HistoryRenderer;
@@ -999,6 +1001,83 @@ async fn documented_native_records_restore_with_legacy_snapshot_bypassed() {
 }
 
 #[tokio::test]
+async fn five_identity_queries_preserve_verified_hits_and_misses_across_stores() {
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let sqlite = SqliteTimelineStore::new(db.clone());
+    let memory = MemoryTimelineStore::default();
+    let session = "identity";
+    let events = timeline_identity::events();
+    let scope = timeline_identity::scope(session, events.len() as u64);
+    for store in [&*sqlite as &dyn TimelineStore, &memory] {
+        store
+            .create_session(session, &SessionConfig::default())
+            .await
+            .unwrap();
+    }
+    append(&sqlite, scope.key.clone(), events.clone())
+        .await
+        .unwrap();
+    sqlite.close().await.unwrap();
+    db.close().await.unwrap();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let sqlite = SqliteTimelineStore::new(db.clone());
+    let restored = sqlite.read(&scope.key, 1..=scope.through).await.unwrap();
+    assert_eq!(restored.len(), events.len());
+    for (stored, input) in restored.iter().zip(&events) {
+        assert_eq!(stored.event, input.event);
+        assert_eq!(stored.batch_end, input.batch_end);
+    }
+    memory
+        .append(scope.key.clone(), events, Box::new(|r| r.unwrap()))
+        .unwrap();
+    for (target, expected) in [("line-wanted", 1), ("absent-line", 0)] {
+        for (name, query, page) in timeline_identity::queries(target) {
+            let mut exact = query.clone();
+            timeline_identity::without_hint(&mut exact);
+            let oracle = memory.query(&scope, &exact, Some(&page)).await.unwrap();
+            let dim_agent_runtime::QueryOutput::Rows { rows } = &oracle.result else {
+                panic!("{name} expected fields")
+            };
+            assert_eq!(rows.len(), expected, "{name} {target}");
+            if let Some(row) = rows.first() {
+                use serde_json::json;
+                let (column, value) = match name {
+                    "tree-terminal" => (1, json!(4)),
+                    "tree-block" => (0, json!("legacy-id-2")),
+                    "tree-read-cursor" => (1, json!("call-0")),
+                    "collaboration-delivery" => (1, json!("worker-0")),
+                    "goal-inherited" => (
+                        0,
+                        json!([{"type":"raw", "key":"goal:active", "text":"branch goal evidence"}]),
+                    ),
+                    _ => unreachable!(),
+                };
+                assert_eq!(
+                    row.values[column],
+                    dim_agent_runtime::QueryValue::Value { value },
+                    "{name}"
+                );
+            }
+            for (store, spec) in [
+                (&memory as &dyn TimelineStore, &query),
+                (&*sqlite, &query),
+                (&*sqlite, &exact),
+            ] {
+                let actual = store.query(&scope, spec, Some(&page)).await.unwrap();
+                assert_eq!(
+                    serde_json::to_value(actual).unwrap(),
+                    serde_json::to_value(&oracle).unwrap(),
+                    "{name} {target}"
+                );
+            }
+        }
+    }
+    sqlite.close().await.unwrap();
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn committed_history_round_trips_requests_outputs_traces_and_branch_directory() {
     let database = Database::new();
     let db = SqliteStorage::open(database.0.clone()).unwrap();
@@ -1204,6 +1283,7 @@ async fn committed_history_round_trips_requests_outputs_traces_and_branch_direct
     assert_eq!(child_info.branch_point, Some(2));
     assert_eq!(child_info.create_anchor, Some(6));
     let restored = store.read(&key("session", "main"), 1..=10).await.unwrap();
+    assert_eq!(restored.len(), expected.len());
     for (actual, expected) in restored.iter().zip(&expected) {
         assert_eq!(actual.event, expected.event);
         assert_eq!(actual.batch_end, expected.batch_end);
