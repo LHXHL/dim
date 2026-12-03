@@ -1,3 +1,4 @@
+use crate::outbound::MAX_FRAME_BYTES;
 use crate::session_tree::{default_line, ended_head, lines};
 use crate::{
     ServerConfig,
@@ -8,6 +9,7 @@ use crate::{
     skills_management::skills_error,
 };
 use dim_agent_capabilities::{
+    environment_clients::{ClientChannel, DeclaredClientKind},
     host::{HostError, HostErrorKind, ModelPortError},
     methods::{Accepted, CallSite, CallerConnection, Callers, NotifyError, RpcError},
     permission::{Permission, PermissionState, PermissionUpdateError},
@@ -25,12 +27,18 @@ mod subscription;
 mod tree;
 mod ui_extensions;
 mod upload_staging;
+use axum::extract::ws::{Message, WebSocket};
+use futures_util::{
+    SinkExt, StreamExt,
+    stream::{SplitSink, SplitStream},
+};
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
 use rutis_bridge::session::HostDispatch;
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
+    io,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock, RwLock, Weak,
@@ -38,7 +46,13 @@ use std::{
     },
 };
 use subscription::Attachment;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
+
+#[cfg(unix)]
+use tokio::net::UnixStream as LocalStream;
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::NamedPipeServer as LocalStream;
 pub(crate) use upload_staging::UploadStaging;
 
 const MAX_REQUESTS: usize = 64;
@@ -119,6 +133,82 @@ pub(crate) enum Entry {
     Web,
 }
 
+pub(crate) enum Reader {
+    #[cfg(any(unix, windows))]
+    Local(BufReader<ReadHalf<LocalStream>>, Vec<u8>),
+    Ws(SplitStream<WebSocket>),
+}
+pub(crate) enum Writer {
+    #[cfg(any(unix, windows))]
+    Local(WriteHalf<LocalStream>),
+    Ws(SplitSink<WebSocket, Message>),
+}
+impl Reader {
+    async fn next(&mut self) -> io::Result<Option<Vec<u8>>> {
+        match self {
+            #[cfg(any(unix, windows))]
+            Self::Local(reader, bytes) => loop {
+                let part = reader.fill_buf().await?;
+                if part.is_empty() {
+                    return if bytes.is_empty() {
+                        Ok(None)
+                    } else {
+                        Err(io::Error::other("unterminated NDJSON frame"))
+                    };
+                }
+                let newline = part.iter().position(|byte| *byte == b'\n');
+                let n = newline.unwrap_or(part.len());
+                if bytes.len() + n > MAX_FRAME_BYTES + 1 {
+                    return Err(io::Error::other("NDJSON frame exceeds 16 MiB"));
+                }
+                bytes.extend_from_slice(&part[..n]);
+                reader.consume(n + usize::from(newline.is_some()));
+                if newline.is_some() {
+                    if bytes.last() == Some(&b'\r') {
+                        bytes.pop();
+                    }
+                    if bytes.len() > MAX_FRAME_BYTES {
+                        return Err(io::Error::other("NDJSON frame exceeds 16 MiB"));
+                    }
+                    return Ok(Some(std::mem::take(bytes)));
+                }
+                if bytes.len() > MAX_FRAME_BYTES && bytes.last() != Some(&b'\r') {
+                    return Err(io::Error::other("NDJSON frame exceeds 16 MiB"));
+                }
+            },
+            Self::Ws(reader) => loop {
+                match reader.next().await {
+                    Some(Ok(Message::Text(text))) => return Ok(Some(text.as_bytes().to_vec())),
+                    Some(Ok(Message::Close(_))) | None => return Ok(None),
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                    Some(Ok(Message::Binary(_))) => {
+                        return Err(io::Error::other("expected a text message"));
+                    }
+                    Some(Err(error)) => return Err(io::Error::other(error)),
+                }
+            },
+        }
+    }
+}
+impl Writer {
+    async fn write(&mut self, bytes: Vec<u8>) -> io::Result<()> {
+        match self {
+            #[cfg(any(unix, windows))]
+            Self::Local(writer) => {
+                writer.write_all(&bytes).await?;
+                writer.write_all(b"\n").await?;
+                writer.flush().await
+            }
+            Self::Ws(writer) => writer
+                .send(Message::Text(
+                    String::from_utf8(bytes).map_err(io::Error::other)?.into(),
+                ))
+                .await
+                .map_err(io::Error::other),
+        }
+    }
+}
+#[cfg(any(unix, windows))]
 pub(crate) struct Connection {
     pub id: String,
     pub version: OnceLock<u32>,
@@ -325,6 +415,382 @@ impl Connection {
             .insert(connection.id.clone(), Arc::downgrade(&connection));
         (connection, receiver)
     }
+
+    /// Runs one accepted connection: the frames and the writer belong here
+    /// from accept until the connection settles.
+    async fn run(
+        self: Arc<Self>,
+        mut reader: Reader,
+        mut writer: Writer,
+        mut outbound: tokio::sync::mpsc::UnboundedReceiver<Frame>,
+    ) {
+        let local = self.entry == Entry::Local;
+        let closed = self.closed.clone();
+        let timeout = self.hub.config().write_timeout;
+        let writer_task = tokio::spawn(async move {
+            loop {
+                let mut frame = tokio::select! {
+                    biased;
+                    _ = closed.cancelled() => break,
+                    frame = outbound.recv() => match frame {
+                        Some(frame) => frame,
+                        None => break,
+                    },
+                };
+                let bytes = std::mem::take(&mut frame.bytes);
+                let result = tokio::time::timeout(timeout, writer.write(bytes)).await;
+                if !matches!(result, Ok(Ok(()))) {
+                    closed.cancel();
+                    return None;
+                }
+                if let Some(ack) = frame.written.take() {
+                    let _ = ack.send(());
+                }
+            }
+            Some(writer)
+        });
+        let deadline = tokio::time::Instant::now() + self.hub.config().hello_timeout;
+        let mut hello = false;
+        let mut first_operation = true;
+        loop {
+            let frame = tokio::select! {
+                biased;
+                _=self.closed.cancelled()=>break,
+                _=tokio::time::sleep_until(deadline),if !hello=>break,
+                result=reader.next()=>match result{Ok(Some(frame))=>frame,_=>break},
+            };
+            let request = match decode(&frame) {
+                Ok(request) => request,
+                Err((id, error)) => {
+                    let _ = self.sender.send(
+                        Outbound::Error {
+                            jsonrpc: "2.0",
+                            id,
+                            error,
+                        },
+                        false,
+                    );
+                    continue;
+                }
+            };
+            if !hello {
+                match request.call {
+                    Call::Hello(params)
+                        if (1..=PROTOCOL_VERSION).contains(&params.protocol_version)
+                            && (self.entry != Entry::Web
+                                || params.protocol_version == PROTOCOL_VERSION) =>
+                    {
+                        // An idle shutdown that found the daemon idle has decided
+                        // to close it; the handshake is refused instead of joining
+                        // a daemon that is leaving. Before the decision, this
+                        // self is counted by it.
+                        let _admitted = match self.hub.admit() {
+                            Ok(admitted) => admitted,
+                            Err(error) => {
+                                let _ = self
+                                    .sender
+                                    .send(Outbound::result(request.id, Err(error)), false);
+                                break;
+                            }
+                        };
+                        let declared = match &params.client_kind {
+                            ClientKind::Cli => DeclaredClientKind::Cli,
+                            ClientKind::Web => DeclaredClientKind::Web,
+                            ClientKind::Other => DeclaredClientKind::Other,
+                        };
+                        self.client
+                            .set(ClientIdentity {
+                                channel: ClientChannel::declared(
+                                    declared,
+                                    params.client_name.as_deref(),
+                                ),
+                                label: params.client_name.clone(),
+                            })
+                            .ok();
+                        let instance = self
+                            .hub
+                            .with_rpc(|rpc| {
+                                if rpc.stopping.is_cancelled() {
+                                    return Err(RpcError::reloading());
+                                }
+                                if params.protocol_version == PROTOCOL_VERSION
+                                    && self.entry != Entry::Bare
+                                {
+                                    self.follow_ui_extensions(&rpc.ctx).map_err(|error| {
+                                        RpcError::service("service_unavailable", error.to_string())
+                                    })?;
+                                }
+                                let instance = rpc.index.server_instance_id().to_owned();
+                                self.instance
+                                    .set(instance.clone())
+                                    .expect("first handshake");
+                                Ok((
+                                    instance,
+                                    rpc.management
+                                        .listed()
+                                        .into_iter()
+                                        .map(|decl| decl.name)
+                                        .collect::<Vec<_>>(),
+                                ))
+                            })
+                            .and_then(|instance| instance);
+                        let (instance_id, methods) = match instance {
+                            Ok(instance) => instance,
+                            Err(error) => {
+                                let _ = self
+                                    .sender
+                                    .send(Outbound::result(request.id, Err(error)), false);
+                                continue;
+                            }
+                        };
+                        let _ = self.sender.send(
+                            Outbound::result(
+                                request.id,
+                                Ok(Reply::Hello(HelloResult {
+                                    instance_id,
+                                    server_version: SERVER_VERSION,
+                                    build_id: dim_agent_capabilities::build::build_id()
+                                        .map(str::to_owned),
+                                    protocol_version: params.protocol_version,
+                                    daemon_profile: self.hub.config().daemon_profile.clone(),
+                                    features: (params.protocol_version >= 3).then(|| {
+                                        let trusted = self.entry != Entry::Bare;
+                                        let mut features =
+                                            if trusted || !self.hub.config().protected_profile() {
+                                                let mut methods = vec![
+                                                    "session.summaries",
+                                                    "session.summaries.attention",
+                                                    "session.attention.list",
+                                                    "session.attention.watch",
+                                                    "session.active",
+                                                    "daemon.shutdown.completed",
+                                                    "daemon.shutdown.ifIdle",
+                                                ];
+                                                if self.hub.config().database_path.is_some() {
+                                                    methods.push("session.catalog");
+                                                    methods.push("session.catalog.cancel");
+                                                    methods.push("session.catalog.origins");
+                                                    methods.push("session.catalog.workspaces");
+                                                    methods.push("session.catalog.includeClosed");
+                                                    methods.push("session.catalog.acpHistory");
+                                                    methods.push("session.catalog.automation");
+                                                    methods.push("session.catalog.sessionIds");
+                                                    methods.push("session.workspace.summaries");
+                                                }
+                                                methods
+                                            } else {
+                                                vec![]
+                                            };
+                                        if self.hub.config().session_execution
+                                            && (trusted || !self.hub.config().protected_profile())
+                                        {
+                                            features.extend([
+                                                "session.history",
+                                                "session.branches",
+                                                "session.branch.get",
+                                                "session.model.get",
+                                                "session.turn.get",
+                                                "session.turn.get.inputId",
+                                                "session.input.pending.blockPresence",
+                                                "session.submit",
+                                                "session.stop",
+                                                "session.keys",
+                                                "session.input_lookup",
+                                                "session.create",
+                                                "session.delete",
+                                                "session.model.progress",
+                                                "session.methods",
+                                                "session.branch_create",
+                                                "session.branch_end",
+                                                "session.branch_set_default",
+                                                "session.create.origin",
+                                                "session.language",
+                                                "session.tool_mode",
+                                                "session.create.toolMode",
+                                                "session.attach.expectedCwd",
+                                                "session.attach.expectedConfig",
+                                            ]);
+                                            if self.hub.config().product_home.is_some() {
+                                                features
+                                                    .push("session.create.clearModelPreferences");
+                                            }
+                                            if self.hub.config().database_path.is_some()
+                                                && self.hub.config().product_home.is_some()
+                                            {
+                                                features.extend([
+                                                    "session.create.worktree",
+                                                    "sessions.launch.worktree",
+                                                ]);
+                                            }
+                                            if params.protocol_version >= 3 {
+                                                features.extend([
+                                                    "session.history.display",
+                                                    "session.history.detail",
+                                                ]);
+                                            }
+                                            if trusted {
+                                                features.push("session.model.preview");
+                                            }
+                                            if local && self.hub.config().product_home.is_some() {
+                                                features.push("account.plan.expiration");
+                                                features.push("session.create.modelFromSession");
+                                                features.push(
+                                                    "session.model.update.requireExpiredRoute",
+                                                );
+                                            }
+                                            if self.hub.config().database_path.is_some() {
+                                                features.push("session.fork");
+                                                features.push("session.fork.expectedConfig");
+                                                features.push("session.history.latestTurn");
+                                                if params.protocol_version >= 3 {
+                                                    features.push("session.history.display.tail");
+                                                    features
+                                                        .push("session.history.display.transcript");
+                                                }
+                                            }
+                                        }
+                                        if trusted && self.hub.config().local_execution() {
+                                            for mode in &self.hub.config().tool_modes {
+                                                match mode {
+                                                    dim_agent_types::ToolMode::Codemode => {
+                                                        features.push("session.tool_mode.codemode")
+                                                    }
+                                                    dim_agent_types::ToolMode::Shell => {
+                                                        features.push("session.tool_mode.shell")
+                                                    }
+                                                    dim_agent_types::ToolMode::Normal => {}
+                                                }
+                                            }
+                                            features.extend(LOCAL_EXECUTION_METHODS);
+                                        }
+                                        if local {
+                                            if params.protocol_version == PROTOCOL_VERSION
+                                                && self.hub.config().session_execution
+                                            {
+                                                features
+                                                    .push(dim_agent_types::native_files::UPLOAD);
+                                            }
+                                            features.extend(WEB_ENTRY_METHODS);
+                                            features.extend(UI_HOST_METHODS);
+                                            features.push("ui.leaf.2");
+                                        }
+                                        let mut features: Vec<String> =
+                                            features.into_iter().map(str::to_owned).collect();
+                                        features.extend(
+                                            methods
+                                                .into_iter()
+                                                .filter(|method| {
+                                                    local
+                                                        || WEB_MANAGEMENT_METHODS
+                                                            .contains(&method.as_str())
+                                                })
+                                                .filter(|_| trusted),
+                                        );
+                                        features
+                                    }),
+                                })),
+                            ),
+                            false,
+                        );
+                        self.version
+                            .set(params.protocol_version)
+                            .expect("first handshake");
+                        hello = true;
+                    }
+                    Call::Hello(_) => {
+                        if let Ok(Some(ack)) = self.sender.send(
+                            Outbound::result(
+                                request.id,
+                                Err(RpcError::app(
+                                    -32000,
+                                    "protocol_version",
+                                    "Unsupported protocol version",
+                                )),
+                            ),
+                            true,
+                        ) {
+                            let _ = tokio::time::timeout(timeout, ack).await;
+                        }
+                        break;
+                    }
+                    _ => {
+                        let _ = self.sender.send(
+                            Outbound::result(
+                                request.id,
+                                Err(RpcError::wire(-32600, "hello is required")),
+                            ),
+                            false,
+                        );
+                    }
+                }
+            } else if let Call::Contributed { method, params } = &request.call
+                && method == dim_agent_types::native_files::UPLOAD
+            {
+                let result = match &mut reader {
+                    #[cfg(any(unix, windows))]
+                    Reader::Local(input, _)
+                        if first_operation && self.version.get() == Some(&PROTOCOL_VERSION) =>
+                    {
+                        crate::transport::upload::receive(&self.hub, &self, params.clone(), input)
+                            .await
+                    }
+                    _ => {
+                        let _ = self.sender.send(
+                            Outbound::result(request.id, Err(RpcError::unknown_method())),
+                            false,
+                        );
+                        continue;
+                    }
+                };
+                if let Ok(Some(written)) =
+                    self.sender.send(Outbound::result(request.id, result), true)
+                {
+                    let _ = tokio::time::timeout(timeout, written).await;
+                }
+                break;
+            } else if !crate::control::is_ready(&self.hub.control) {
+                eprintln!(
+                    "[loop] refusing frame {:?} id={:?}",
+                    std::mem::discriminant(&request.call),
+                    request.id
+                );
+                let _ = self.sender.send(
+                    Outbound::result(
+                        request.id,
+                        Err(RpcError::wire(-32603, "Server is shutting down")),
+                    ),
+                    false,
+                );
+            } else {
+                first_operation = false;
+                self.dispatch(request);
+            }
+        }
+        self.finish().await;
+        let mut writer = writer_task.await.unwrap_or_default();
+        if let Some(id) = self.shutdown_reply.lock().expect("shutdown reply").take() {
+            let control = self.hub.control.clone();
+            self.hub.replies.spawn(async move {
+                let success = crate::control::settled(&control).await;
+                let result = if success {
+                    Ok(Reply::empty())
+                } else {
+                    Err(RpcError::app(
+                        -32000,
+                        "shutdown_failed",
+                        "Daemon cleanup failed",
+                    ))
+                };
+                if let (Some(writer), Ok(bytes)) = (
+                    writer.as_mut(),
+                    serde_json::to_vec(&Outbound::result(id, result)),
+                ) {
+                    let _ = tokio::time::timeout(timeout, writer.write(bytes)).await;
+                }
+            });
+        }
+    }
+
     pub fn is_attached(&self, id: &str) -> bool {
         self.attachments
             .lock()
@@ -2471,6 +2937,21 @@ pub(crate) enum IdleRefusal {
     ProcessWork,
 }
 impl ConnectionHub {
+    /// Accepts one client stream: from here the connection owns its frames,
+    /// its writer and its settlement.
+    pub(crate) fn accept(
+        self: &Arc<Self>,
+        reader: Reader,
+        writer: Writer,
+        entry: Entry,
+        closing: CancellationToken,
+    ) -> String {
+        let (connection, outbound) = Connection::new(self.clone(), entry, closing);
+        let id = connection.id.clone();
+        self.tasks
+            .spawn(async move { connection.run(reader, writer, outbound).await });
+        id
+    }
     /// Whether `connection_id` is attached to `session_id`.
     pub(crate) fn attached(&self, connection_id: &str, session_id: &str) -> bool {
         self.connection(connection_id)
