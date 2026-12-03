@@ -540,8 +540,7 @@ async fn management_pages_keep_hidden_models_and_single_enablement_is_scoped() {
     let methods = root
         .get::<dim_app_server::methods::ManagementMethods>()
         .unwrap();
-    let owner = methods.provider("provider.model.set_enabled").unwrap();
-    let written = owner.accept(
+    let written = methods.call(
         "provider.model.set_enabled".into(),
         json!({"providerId":id,"expectedVersion":version,"modelId":"model-001","enabled":false}),
         None, cancel.clone(), |_| {},
@@ -563,8 +562,8 @@ async fn management_pages_keep_hidden_models_and_single_enablement_is_scoped() {
             )
             .await
             .unwrap();
-        let wire = owner
-            .accept(
+        let wire = methods
+            .call(
                 "provider.management".into(),
                 json!({"providerId":id,"page":{"after":after,"limit":16}}),
                 None,
@@ -627,8 +626,8 @@ async fn management_pages_keep_hidden_models_and_single_enablement_is_scoped() {
             .iter()
             .all(|m| !m.disabled && m.model.unavailable_reason.is_none())
     );
-    let written = owner
-        .accept(
+    let written = methods
+        .call(
             "provider.models.edit".into(),
             json!({"providerId":id,"expectedVersion":version,"modelId":"model-002",
             "edit":{"displayName":"Edited"},"reply":"summary"}),
@@ -642,8 +641,8 @@ async fn management_pages_keep_hidden_models_and_single_enablement_is_scoped() {
         .unwrap()
         .unwrap();
     assert_eq!(written, json!({"version":version + 1}));
-    let written = owner
-        .accept(
+    let written = methods
+        .call(
             "provider.preferences.update".into(),
             json!({"providerId":id,"expectedVersion":version + 1,"modelId":"model-002",
                 "patch":{"reasoningEffort":{"action":"clear"}},"reply":"summary"}),

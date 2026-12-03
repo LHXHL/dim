@@ -10,7 +10,7 @@ mod settings;
 mod source;
 pub mod terminal;
 
-use dim_agent_capabilities::file_storage::{FileStorage, FileStorageError, FileStoragePlugin};
+use dim_agent_capabilities::file_storage::{FileError, FileStorage, FileStoragePlugin, RootRef};
 use rutis::host::ErrorKind;
 use rutis::{Ctx, Plugin};
 use serde::{Deserialize, Serialize};
@@ -38,16 +38,16 @@ pub enum Error {
     #[error("{0}")]
     Target(String),
     #[error("{0}")]
-    Storage(FileStorageError),
+    Storage(FileError),
     #[error("Migration terminal output failed: {0}")]
     Terminal(std::io::Error),
     #[error("Migration was cancelled after accepted work settled")]
     Cancelled,
 }
-impl From<FileStorageError> for Error {
-    fn from(error: FileStorageError) -> Self {
+impl From<FileError> for Error {
+    fn from(error: FileError) -> Self {
         match error {
-            FileStorageError::Cancelled => Self::Cancelled,
+            FileError::Cancelled { .. } => Self::Cancelled,
             error => Self::Storage(error),
         }
     }
@@ -210,7 +210,8 @@ impl Migration {
                 "Exit legacy CLI and Desktop using this home, then pass --source-stopped".into(),
             ));
         }
-        let source_home = validate_source_home(&source_home, &self.ledger.files.root_path(0)?)?;
+        let home = self.ledger.files.root_path(RootRef { root: 0 }).await?;
+        let source_home = validate_source_home(&source_home, std::path::Path::new(&home.path))?;
         let task = {
             let _guard = self.admission.lock().unwrap();
             if self.stopping.is_cancelled() {

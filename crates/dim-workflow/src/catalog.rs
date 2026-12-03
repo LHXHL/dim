@@ -47,15 +47,14 @@ impl Catalog {
     }
 
     pub async fn load(&self, cwd: &str) -> Result<Loaded, CatalogError> {
-        let snapshot = self
-            .settings
-            .read(
-                "workflow",
-                SettingsScope::User,
-                &self.ctx.cancellation_token(),
-            )
-            .await
-            .map_err(CatalogError::settings)?;
+        let snapshot = dim_app_server::settings::read_declared(
+            &self.settings,
+            "workflow",
+            SettingsScope::User,
+            &self.ctx.cancellation_token(),
+        )
+        .await
+        .map_err(CatalogError::settings)?;
         let document: WorkflowDocument = serde_json::from_value(snapshot.document)
             .map_err(|error| CatalogError::source(error.to_string()))?;
         document.validate().map_err(CatalogError::settings)?;
@@ -241,15 +240,14 @@ impl Catalog {
         }
         match request.source {
             DefinitionSource::User => {
-                let snapshot = self
-                    .settings
-                    .read(
-                        "workflow",
-                        SettingsScope::User,
-                        &self.ctx.cancellation_token(),
-                    )
-                    .await
-                    .map_err(CatalogError::settings)?;
+                let snapshot = dim_app_server::settings::read_user(
+                    &self.settings,
+                    "workflow",
+                    SettingsScope::User,
+                    &self.ctx.cancellation_token(),
+                )
+                .await
+                .map_err(CatalogError::settings)?;
                 let mut document: WorkflowDocument = serde_json::from_value(snapshot.document)
                     .map_err(|error| CatalogError::source(error.to_string()))?;
                 let value = serde_json::to_value(&definition)
@@ -270,16 +268,16 @@ impl Catalog {
                     .unwrap_or(&snapshot.revision);
                 let value = serde_json::to_value(&document)
                     .map_err(|error| CatalogError::source(error.to_string()))?;
-                self.settings
-                    .update(
-                        "workflow",
-                        SettingsScope::User,
-                        expected,
-                        value,
-                        &self.ctx.cancellation_token(),
-                    )
-                    .await
-                    .map_err(CatalogError::settings)?;
+                dim_app_server::settings::replace_user(
+                    &self.settings,
+                    "workflow",
+                    SettingsScope::User,
+                    expected,
+                    value,
+                    &self.ctx.cancellation_token(),
+                )
+                .await
+                .map_err(CatalogError::settings)?;
             }
             DefinitionSource::Project => {
                 let cwd = request.cwd.ok_or_else(|| {

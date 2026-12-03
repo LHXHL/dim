@@ -15,8 +15,27 @@ use dim_agent_capabilities::methods::{
 use dim_agent_runtime::{AgentBuilder, Names, PartRegistry, PartScope, PublicService};
 use dim_agent_types::{PermissionPolicy, PermissionPreset};
 use dim_app_server::ProcessActivity;
+
+/// Process admission for one operation, released when it ends. The face
+/// exposes ids; the operation's holder owns the settlement.
+pub(crate) struct Activity(Arc<ProcessActivity>, u64);
+
+impl Activity {
+    /// Takes admission for one operation; `None` when closing has begun, so
+    /// the caller must not accept it.
+    pub(crate) fn take(activity: &Arc<ProcessActivity>) -> Option<Self> {
+        Some(Self(activity.clone(), activity.hold()?))
+    }
+}
+
+impl Drop for Activity {
+    fn drop(&mut self) {
+        self.0.release(self.1);
+    }
+}
+
 use dim_app_server::methods::ManagementMethods;
-use dim_app_server::plugin_files::{FileScope, PluginFileError, PluginFiles};
+use dim_app_server::plugin_files::{PluginFileError, PluginFiles, WithLock, WithLockChange};
 use dim_app_server::settings::{Settings, WorkflowFiles};
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
@@ -86,8 +105,10 @@ impl From<PluginFileError> for WorkflowError {
     fn from(error: PluginFileError) -> Self {
         match error {
             PluginFileError::InvalidData => Self::new("invalid_data", error.to_string()),
+            PluginFileError::Rejected { message, .. } => Self::new("invalid_data", message),
+            PluginFileError::Unsynced(_) => Self::new("unsynced", error.to_string()),
+            PluginFileError::Cancelled => Self::new("cancelled", error.to_string()),
             PluginFileError::Io(_) => Self::new("io", error.to_string()),
-            PluginFileError::Locked => Self::new("locked", error.to_string()),
             PluginFileError::Closed | PluginFileError::InvalidPath => {
                 Self::new("service_unavailable", error.to_string())
             }
@@ -157,7 +178,7 @@ impl RunReply {
 pub struct Shared {
     pub ctx: Ctx,
     pub catalog: Catalog,
-    pub store: Arc<FileScope>,
+    pub store: Arc<PluginFiles>,
     pub sessions: Arc<dyn HostDispatch>,
     pub activity: Arc<ProcessActivity>,
     pub closing: CancellationToken,
@@ -175,7 +196,7 @@ impl Shared {
         if self.closing.is_cancelled() {
             return false;
         }
-        let Some(hold) = self.activity.take_hold() else {
+        let Some(hold) = Activity::take(&self.activity) else {
             return false;
         };
         self.tasks.spawn(async move {
@@ -194,7 +215,7 @@ impl Shared {
         if self.closing.is_cancelled() {
             return None;
         }
-        let hold = self.activity.take_hold()?;
+        let hold = Activity::take(&self.activity)?;
         Some(self.tasks.spawn(async move {
             let _hold = hold;
             task.await;
@@ -307,10 +328,8 @@ impl WorkflowRuns {
     async fn call_checked(&self, request: RunRequest) -> Result<RunReply, WorkflowError> {
         let shared = &self.shared;
         shared.available()?;
-        let _hold = shared
-            .activity
-            .take_hold()
-            .ok_or_else(WorkflowError::service_reloading)?;
+        let _hold =
+            Activity::take(&shared.activity).ok_or_else(WorkflowError::service_reloading)?;
         let cwd = request.caller.cwd.clone();
         match request.action {
             RunAction::List => {
@@ -426,18 +445,19 @@ impl DynPlugin for WorkflowPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let activity = ctx.require_at(&self.activity)?;
-            let startup = activity.take_hold().ok_or_else(|| {
+            let startup = Activity::take(&activity).ok_or_else(|| {
                 Error::from(rutis::host::ErrorKind::PluginFailed(
                     "Process admission is paused".into(),
                 ))
             })?;
             let settings = ctx.require_at(&self.settings)?;
-            let files = ctx.require_at(&self.files)?.open(ctx)?;
+            let files = ctx.require_at(&self.files)?;
             let workflow_files = ctx.require_at(&self.workflow_files)?;
             let methods = ctx.require_at(&self.methods)?;
             let sessions = ctx.require_at(&self.sessions)?;
             let parts = ctx.require_at(&self.parts)?;
-            settings.register_checked(
+            dim_app_server::settings::register_declared_checked(
+                &settings,
                 ctx,
                 crate::document::declaration(),
                 crate::document::check,
@@ -514,7 +534,7 @@ impl DynPlugin for WorkflowPlugin {
                     if startup_owner.closing.is_cancelled() {
                         return;
                     }
-                    let Some(hold) = startup_owner.activity.take_hold() else {
+                    let Some(hold) = Activity::take(&startup_owner.activity) else {
                         return;
                     };
                     engine::retain(&startup_owner).await;
@@ -539,27 +559,62 @@ pub fn install(builder: &mut AgentBuilder) {
 }
 
 pub async fn read_store(shared: &Shared) -> Result<RunStore, WorkflowError> {
-    let result = shared
+    let result: std::sync::Arc<std::sync::Mutex<Option<RunStore>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let slot = result.clone();
+    shared
         .store
-        .with_lock(STORE_FILE, |text| {
-            let runs = match text {
-                None => Ok(RunStore { runs: Vec::new() }),
-                Some(text) => RunStore::decode(text.as_bytes()),
-            };
-            (None, runs)
-        })
+        .with_lock(
+            WithLock {
+                name: STORE_FILE.into(),
+            },
+            move |text| {
+                let slot = slot.clone();
+                Box::pin(async move {
+                    let runs = match text {
+                        None => Ok(RunStore { runs: Vec::new() }),
+                        Some(text) => RunStore::decode(text.as_bytes()),
+                    };
+                    match runs {
+                        Ok(runs) => {
+                            *slot.lock().unwrap() = Some(runs);
+                            Ok(Some(WithLockChange {
+                                text: None,
+                                value: serde_json::Value::Null,
+                            }))
+                        }
+                        Err(error) => Err(PluginFileError::Rejected {
+                            reason: "workflow".into(),
+                            message: error.to_string(),
+                        }),
+                    }
+                })
+            },
+        )
         .await
         .map_err(WorkflowError::from)?;
-    result.map_err(WorkflowError::from)
+    Ok(result.lock().unwrap().take().expect("one store read"))
 }
 
 pub async fn read_token(shared: &Shared) -> Result<String, WorkflowError> {
-    shared
+    let value = shared
         .store
-        .with_lock(CHANGE_TOKEN_FILE, |text| (None, text.map(str::to_owned)))
+        .with_lock(
+            WithLock {
+                name: CHANGE_TOKEN_FILE.into(),
+            },
+            |text| {
+                Box::pin(async move {
+                    Ok(Some(WithLockChange {
+                        text: None,
+                        value: text.map(serde_json::Value::String).unwrap_or_default(),
+                    }))
+                })
+            },
+        )
         .await
-        .map_err(WorkflowError::from)
-        .map(|text| text.unwrap_or_default())
+        .map_err(WorkflowError::from)?;
+    Ok(value.as_str().unwrap_or_default().to_owned())
 }
 
 pub async fn update_store<T: Send + 'static>(
@@ -567,36 +622,86 @@ pub async fn update_store<T: Send + 'static>(
     change: impl FnOnce(&mut RunStore) -> Result<T, WorkflowError> + Send + 'static,
 ) -> Result<T, WorkflowError> {
     let token = uuid::Uuid::new_v4().to_string();
-    let result = shared
+    let result: std::sync::Arc<std::sync::Mutex<Option<T>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let slot = result.clone();
+    let change = std::sync::Arc::new(std::sync::Mutex::new(Some(change)));
+    let written = shared
         .store
-        .with_lock_pair(STORE_FILE, CHANGE_TOKEN_FILE, move |text, _token_text| {
-            let mut store = match text {
-                None => RunStore { runs: Vec::new() },
-                Some(text) => match RunStore::decode(text.as_bytes()) {
-                    Ok(store) => store,
-                    Err(error) => {
-                        return (None, None, Err(WorkflowError::from(error)));
+        .with_lock(
+            WithLock {
+                name: STORE_FILE.into(),
+            },
+            move |text| {
+                let slot = slot.clone();
+                let change = change.lock().unwrap().take().expect("one store change");
+                Box::pin(async move {
+                    let mut store = match text {
+                        None => RunStore { runs: Vec::new() },
+                        Some(text) => match RunStore::decode(text.as_bytes()) {
+                            Ok(store) => store,
+                            Err(error) => {
+                                return Err(PluginFileError::Rejected {
+                                    reason: "workflow".into(),
+                                    message: error.to_string(),
+                                });
+                            }
+                        },
+                    };
+                    let value = match change(&mut store) {
+                        Ok(value) => value,
+                        Err(error) => {
+                            return Err(PluginFileError::Rejected {
+                                reason: "workflow".into(),
+                                message: error.message,
+                            });
+                        }
+                    };
+                    *slot.lock().unwrap() = Some(value);
+                    match store.encode() {
+                        Ok(text) => Ok(Some(WithLockChange {
+                            text: Some(text),
+                            value: serde_json::Value::Null,
+                        })),
+                        Err(error) => Err(PluginFileError::Rejected {
+                            reason: "workflow".into(),
+                            message: error.to_string(),
+                        }),
                     }
-                },
-            };
-            let value = match change(&mut store) {
-                Ok(value) => value,
-                Err(error) => return (None, None, Err(error)),
-            };
-            match store.encode() {
-                Ok(text) => (Some(text), Some(token), Ok(value)),
-                Err(error) => (None, None, Err(WorkflowError::from(error))),
-            }
-        })
+                })
+            },
+        )
         .await;
-    match result {
-        Ok(value) => value,
-        Err(error) => {
-            let error = WorkflowError::from(error);
-            shared.fail(error.message.clone()).await;
-            Err(error)
-        }
+    if let Err(error) = written {
+        let error = WorkflowError::from(error);
+        shared.fail(error.message.clone()).await;
+        return Err(error);
     }
+    let token = std::sync::Arc::new(std::sync::Mutex::new(Some(
+        dim_agent_capabilities::file_storage::Bytes::new(token),
+    )));
+    let written = shared
+        .store
+        .write(
+            dim_app_server::plugin_files::NameRequest {
+                name: CHANGE_TOKEN_FILE.into(),
+            },
+            move || {
+                let token = token.clone();
+                Box::pin(async move { Ok(token.lock().unwrap().take()) })
+            },
+        )
+        .await;
+    if let Err(error) = written {
+        let error = WorkflowError::from(error);
+        shared.fail(error.message.clone()).await;
+        return Err(error);
+    }
+    Ok(result
+        .lock()
+        .unwrap()
+        .take()
+        .expect("one store change value"))
 }
 
 pub fn now() -> String {
@@ -657,9 +762,7 @@ async fn dispatch(
     shared
         .available()
         .map_err(|error| RpcError::service(&error.code, error.message))?;
-    let _hold = shared
-        .activity
-        .take_hold()
+    let _hold = Activity::take(&shared.activity)
         .ok_or_else(|| RpcError::service("service_reloading", "Process admission is paused"))?;
     match call.method.as_str() {
         "workflow.list" => {

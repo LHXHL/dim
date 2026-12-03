@@ -146,7 +146,7 @@ pub struct Prompt {
     publisher: Arc<ConfigurationPublisher>,
     timeline: Arc<Timeline>,
     dispatcher: Arc<Dispatcher>,
-    session_lifecycle: Arc<SessionLifecycle>,
+    scope: Arc<dim_agent_runtime::SessionScope>,
     lifecycle: CancellationToken,
     branch_phase: Arc<BranchLifecycle>,
     opening: Arc<BranchOpening>,
@@ -250,8 +250,8 @@ impl Prompt {
             }
             let span = tracing::info_span!(
                 "prompt.load",
-                session_id = %self.branch_phase.session_id(),
-                branch_id = %self.branch_phase.branch_id(),
+                session_id = %self.branch_phase.identity().session_id,
+                branch_id = %self.branch_phase.identity().branch_id,
                 prompt_source = %target.source,
                 prompt_scope = match target.scope {
                     PromptScope::Branch { .. } => "branch",
@@ -304,7 +304,7 @@ impl Prompt {
 
     fn report_panic(&self, panic: Box<dyn std::any::Any + Send>) -> AgentError {
         let error = AgentError::fault("Prompt", panic_message(panic));
-        self.session_lifecycle.report_native_fault(error.clone());
+        self.scope.report_fault(error.clone().into());
         error
     }
 
@@ -464,7 +464,7 @@ impl Prompt {
     /// already seen.
     fn guide_baseline(&self) -> String {
         composition_text(self.guide.compose(GuideComposeRequest {
-            branch: self.branch_phase.branch_id(),
+            branch: self.branch_phase.identity().branch_id,
             base: None,
         }))
     }
@@ -479,7 +479,7 @@ impl Prompt {
     /// starts closing: an entry that withdraws only because the branch is
     /// shutting down must not move its System.
     fn listen_guide(self: &Arc<Self>, composed: String) {
-        let branch_id = self.branch_phase.branch_id().clone();
+        let branch_id = self.branch_phase.identity().branch_id;
         let branch_phase = self.branch_phase.clone();
         let owner = self.clone();
         self.tasks.spawn(async move {
@@ -754,7 +754,7 @@ pub struct PromptPlugin {
     initial: rutis::host::Key<InitialPromptConfiguration>,
     publisher: rutis::host::Key<ConfigurationPublisher>,
     lifecycle: rutis::host::Key<BranchLifecycle>,
-    session_lifecycle: rutis::host::Key<SessionLifecycle>,
+    scope: rutis::host::Key<dim_agent_runtime::SessionScope>,
     branch_phase: rutis::host::Key<BranchLifecycle>,
     opening: rutis::host::Key<BranchOpening>,
     guide: rutis::host::Key<GuideEntries>,
@@ -771,7 +771,7 @@ impl PromptPlugin {
             initial: names.key()?,
             publisher: names.key()?,
             lifecycle: names.key()?,
-            session_lifecycle: names.key()?,
+            scope: names.key()?,
             branch_phase: names.key()?,
             opening: rutis::host::Key::of().instance(names.instance(BRANCH_GROUP)?),
             guide: names.key()?,
@@ -793,7 +793,7 @@ impl DynPlugin for PromptPlugin {
             self.host.erase(),
             self.initial.erase(),
             self.publisher.erase(),
-            self.session_lifecycle.erase(),
+            self.scope.erase(),
             self.branch_phase.erase(),
             self.opening.erase(),
             self.guide.erase(),
@@ -807,7 +807,7 @@ impl DynPlugin for PromptPlugin {
             let initial = ctx.require_at(&self.initial)?;
             let publisher = ctx.require_at(&self.publisher)?;
             let _lifecycle = ctx.require_at(&self.lifecycle)?;
-            let session_lifecycle = ctx.require_at(&self.session_lifecycle)?;
+            let scope = ctx.require_at(&self.scope)?;
             let branch_phase = ctx.require_at(&self.branch_phase)?;
             let opening = ctx.require_at(&self.opening)?;
             let guide = ctx.require_at(&self.guide)?;
@@ -823,7 +823,7 @@ impl DynPlugin for PromptPlugin {
                 publisher,
                 timeline: timeline.clone(),
                 dispatcher: dispatcher.clone(),
-                session_lifecycle,
+                scope,
                 lifecycle: ctx.cancellation_token(),
                 branch_phase,
                 opening,
@@ -866,150 +866,154 @@ impl DynPlugin for PromptPlugin {
             let mut projecting = gate.lock().await;
             let handler_gate = gate.clone();
             let prompt = service.clone();
-            dispatcher.subscribe(
+            dispatcher.listen(
                 ctx,
-                "Prompt",
-                &[
-                    "prompt/configure-request",
-                    "prompt/configure-result",
-                    "prompt/changed",
-                    "context/configured",
-                    "turn/start",
-                    "turn/end",
-                    "branch/start",
-                    "branch/resume",
-                    "context/scope",
-                    "stop/interrupt",
-                    recovery::KEY,
+                "Prompt".to_owned(),
+                vec![
+                    "prompt/configure-request".to_owned(),
+                    "prompt/configure-result".to_owned(),
+                    "prompt/changed".to_owned(),
+                    "context/configured".to_owned(),
+                    "turn/start".to_owned(),
+                    "turn/end".to_owned(),
+                    "branch/start".to_owned(),
+                    "branch/resume".to_owned(),
+                    "context/scope".to_owned(),
+                    "stop/interrupt".to_owned(),
+                    recovery::KEY.to_owned(),
                 ],
-                move |event| {
+                Arc::new(move |event| {
                     let prompt = prompt.clone();
                     let gate = handler_gate.clone();
                     Box::pin(async move {
-                        let projected_through = *gate.lock().await;
-                        if event.sequence <= projected_through {
-                            return Ok(());
-                        }
-                        {
-                            let state = prompt.state.lock().unwrap();
-                            for pending in state.pending.values() {
-                                let sources = &pending.update.sources;
-                                let expired = sources.iter().any(|target| match &event.kind {
-                                    EventKind::TurnEnd(data) => matches!(
-                                        &target.scope,
-                                        PromptScope::Turn { id, .. } if id == &data.turn_id
-                                    ),
-                                    EventKind::BranchStart(_) => {
-                                        matches!(target.scope, PromptScope::Turn { .. })
+                        let result: std::result::Result<(), AgentError> = async move {
+                            let projected_through = *gate.lock().await;
+                            if event.sequence <= projected_through {
+                                return Ok(());
+                            }
+                            {
+                                let state = prompt.state.lock().unwrap();
+                                for pending in state.pending.values() {
+                                    let sources = &pending.update.sources;
+                                    let expired = sources.iter().any(|target| match &event.kind {
+                                        EventKind::TurnEnd(data) => matches!(
+                                            &target.scope,
+                                            PromptScope::Turn { id, .. } if id == &data.turn_id
+                                        ),
+                                        EventKind::BranchStart(_) => {
+                                            matches!(target.scope, PromptScope::Turn { .. })
+                                        }
+                                        EventKind::ContextScope(data)
+                                            if data.status == ContextScopeStatus::Ended =>
+                                        {
+                                            target.scope == data.scope
+                                        }
+                                        _ => false,
+                                    });
+                                    let interrupted = matches!(
+                                        &event.kind,
+                                        EventKind::StopInterrupt(data)
+                                            if data.scope == InterruptScope::Branch
+                                    );
+                                    if expired || interrupted {
+                                        pending.cancel.cancel();
                                     }
-                                    EventKind::ContextScope(data)
-                                        if data.status == ContextScopeStatus::Ended =>
+                                }
+                            }
+                            // The consumption query a gate needs cannot run with
+                            // the projection locked, so it is answered first.
+                            let delivered = match &event.kind {
+                                EventKind::PromptChanged(data) => {
+                                    recovery::delivered(
+                                        &prompt.timeline,
+                                        &prompt.branch_phase.identity().branch_id,
+                                        data,
+                                        event.sequence,
+                                    )
+                                    .await?
+                                }
+                                _ => true,
+                            };
+                            let opening = {
+                                let mut projection = prompt.projection.lock().unwrap();
+                                if event.kind.key() == recovery::KEY {
+                                    let EventKind::Extension(data) = &event.kind else {
+                                        unreachable!("private recovery event")
+                                    };
+                                    if data
+                                        .data()
+                                        .get("schema")
+                                        .and_then(serde_json::Value::as_str)
+                                        != Some(recovery::SCHEMA)
                                     {
-                                        target.scope == data.scope
+                                        return Err(AgentError::fault(
+                                            "Prompt",
+                                            "unsupported recovery schema",
+                                        ));
                                     }
-                                    _ => false,
-                                });
-                                let interrupted = matches!(
-                                    &event.kind,
-                                    EventKind::StopInterrupt(data)
-                                        if data.scope == InterruptScope::Branch
-                                );
-                                if expired || interrupted {
-                                    pending.cancel.cancel();
+                                    projection.publish(&prompt, event.sequence);
+                                } else {
+                                    projection.step(
+                                        &prompt,
+                                        &event.id,
+                                        event.sequence,
+                                        &event.kind,
+                                        delivered,
+                                    )?;
                                 }
-                            }
-                        }
-                        // The consumption query a gate needs cannot run with
-                        // the projection locked, so it is answered first.
-                        let delivered = match &event.kind {
-                            EventKind::PromptChanged(data) => {
-                                recovery::delivered(
-                                    &prompt.timeline,
-                                    &prompt.branch_phase.branch_id(),
-                                    data,
-                                    event.sequence,
-                                )
-                                .await?
-                            }
-                            _ => true,
-                        };
-                        let opening = {
-                            let mut projection = prompt.projection.lock().unwrap();
-                            if event.kind.key() == recovery::KEY {
-                                let EventKind::Extension(data) = &event.kind else {
-                                    unreachable!("private recovery event")
-                                };
-                                if data
-                                    .data()
-                                    .get("schema")
-                                    .and_then(serde_json::Value::as_str)
-                                    != Some(recovery::SCHEMA)
-                                {
-                                    return Err(AgentError::fault(
-                                        "Prompt",
-                                        "unsupported recovery schema",
-                                    ));
+                                if matches!(
+                                    event.kind,
+                                    EventKind::BranchStart(_) | EventKind::BranchResume(_)
+                                ) {
+                                    let (sequence, snapshot) =
+                                        projection.opening.take().ok_or_else(|| {
+                                            AgentError::fault("Prompt", "missing opening snapshot")
+                                        })?;
+                                    if sequence != event.sequence {
+                                        return Err(AgentError::fault(
+                                            "Prompt",
+                                            "opening snapshot has advanced",
+                                        ));
+                                    }
+                                    Some(snapshot)
+                                } else {
+                                    None
                                 }
-                                projection.publish(&prompt, event.sequence);
-                            } else {
-                                projection.step(
-                                    &prompt,
-                                    &event.id,
-                                    event.sequence,
-                                    &event.kind,
-                                    delivered,
-                                )?;
-                            }
-                            if matches!(
+                            };
+                            if let Some(snapshot) = opening {
+                                let (reply, opened) = oneshot::channel();
+                                prompt.opening.admit(Box::pin(async move {
+                                    opened
+                                        .await
+                                        .map_err(|_| AgentError::Closed("Prompt".into()))?
+                                }))?;
+                                prompt
+                                    .adoption
+                                    .send(Adoption::Open {
+                                        event: event.clone(),
+                                        snapshot: Box::new(snapshot),
+                                        reply,
+                                    })
+                                    .map_err(|_| AgentError::Closed("Prompt".into()))?;
+                            } else if matches!(
                                 event.kind,
-                                EventKind::BranchStart(_) | EventKind::BranchResume(_)
+                                EventKind::PromptConfigureRequest(_)
+                                    | EventKind::PromptConfigureResult(_)
                             ) {
-                                let (sequence, snapshot) =
-                                    projection.opening.take().ok_or_else(|| {
-                                        AgentError::fault("Prompt", "missing opening snapshot")
-                                    })?;
-                                if sequence != event.sequence {
-                                    return Err(AgentError::fault(
-                                        "Prompt",
-                                        "opening snapshot has advanced",
-                                    ));
-                                }
-                                Some(snapshot)
-                            } else {
-                                None
+                                prompt.schedule_adoption(event)?;
                             }
-                        };
-                        if let Some(snapshot) = opening {
-                            let (reply, opened) = oneshot::channel();
-                            prompt.opening.admit(Box::pin(async move {
-                                opened
-                                    .await
-                                    .map_err(|_| AgentError::Closed("Prompt".into()))?
-                            }))?;
-                            prompt
-                                .adoption
-                                .send(Adoption::Open {
-                                    event: event.clone(),
-                                    snapshot: Box::new(snapshot),
-                                    reply,
-                                })
-                                .map_err(|_| AgentError::Closed("Prompt".into()))?;
-                        } else if matches!(
-                            event.kind,
-                            EventKind::PromptConfigureRequest(_)
-                                | EventKind::PromptConfigureResult(_)
-                        ) {
-                            prompt.schedule_adoption(event)?;
+                            Ok(())
                         }
-                        Ok(())
+                        .await;
+                        result.map_err(Into::into)
                     })
-                },
+                }),
             )?;
             let projected_through = timeline.sequence();
             #[cfg(feature = "testing")]
             testing::rebuild_stopped(
-                &service.branch_phase.session_id(),
-                &service.branch_phase.branch_id(),
+                &service.branch_phase.identity().session_id,
+                &service.branch_phase.identity().branch_id,
             )
             .await;
             let projection = recovery::Projection::restore(&service, projected_through).await?;
@@ -1088,7 +1092,7 @@ impl DynPlugin for PromptPlugin {
                                 | AgentError::InvalidInput(_)
                         )
                     {
-                        owner.session_lifecycle.report_native_fault(error);
+                        owner.scope.report_fault(error.into());
                         break;
                     }
                 }
@@ -1173,8 +1177,8 @@ impl Prompt {
         let captured = self.timeline.committed();
         #[cfg(feature = "testing")]
         testing::read_captured(
-            &self.branch_phase.session_id(),
-            &self.branch_phase.branch_id(),
+            &self.branch_phase.identity().session_id,
+            &self.branch_phase.identity().branch_id,
         )
         .await;
         if self.branch_phase.phase() >= BranchPhase::Closing {
@@ -1182,8 +1186,8 @@ impl Prompt {
         }
         #[cfg(feature = "testing")]
         testing::read_checked(
-            &self.branch_phase.session_id(),
-            &self.branch_phase.branch_id(),
+            &self.branch_phase.identity().session_id,
+            &self.branch_phase.identity().branch_id,
         )
         .await;
         let through = self.advance_active(captured).await?;

@@ -1,11 +1,12 @@
-use super::{Connection, ConnectionHub, Outbound, Reply};
+use super::{ConnectionHub, Outbound, Reply};
+use crate::connection::Connection;
 use dim_agent_capabilities::methods::{RpcError, params};
 use dim_agent_types::native_files::{Header, READY};
 use serde::Serialize;
 use std::{sync::Arc, time::Duration};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
-pub(super) async fn receive(
+pub(crate) async fn receive(
     hub: &ConnectionHub,
     connection: &Connection,
     value: serde_json::Value,
@@ -30,18 +31,12 @@ pub(super) async fn receive(
         return Err(RpcError::reloading());
     }
     connection.authorize(&rpc, &header.session_id)?;
-    let _active = rpc
-        .control
-        .activity
-        .take_hold()
-        .ok_or_else(RpcError::reloading)?;
+    let _active = crate::control::Admission::take(&rpc.control).ok_or_else(RpcError::reloading)?;
     let _permit = hub
         .uploads
         .try_acquire()
         .map_err(|_| RpcError::service("uploads_busy", "Upload concurrency limit reached"))?;
     let usage = rpc.index.acquire(&header.session_id).await?;
-    let provider =
-        crate::methods::session_provider(&rpc.loader, &usage.session, "attachment.import")?;
     let dir = tempfile::Builder::new()
         .prefix("upload-")
         .tempdir_in(&hub.upload_staging().await?.path)
@@ -115,7 +110,9 @@ pub(super) async fn receive(
     .map_err(|e| RpcError::invalid(e.to_string()))?;
     let cancel = rpc.unloading.child_token();
     let guard = cancel.clone().drop_guard();
-    let mut accepted = provider.accept(
+    let mut accepted = crate::methods::session_call(
+        &rpc.loader,
+        &usage.session,
         "attachment.import".into(),
         value,
         None,

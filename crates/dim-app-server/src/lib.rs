@@ -1,3 +1,4 @@
+pub mod account;
 mod agent_records;
 mod agents;
 mod approval;
@@ -50,14 +51,14 @@ mod web_entry;
 mod workspace_files;
 mod worktrees;
 
-use agents::{AgentIndex, AgentsPlugin};
+use agents::{AgentIndex, AgentsPlugin, Sessions};
 pub use agents::{SessionDeleted, SessionPermissions, SessionRef, SessionsError};
 use collaboration::CollaborationPlugin;
 use connection::{ConnectionHub, ConnectionPlugin, RpcPlugin};
 #[cfg(feature = "testing")]
 pub use control::PublicationHold;
-pub use control::{ProcessActivity, ProcessHold};
-use control::{ServerControl, ServerControlPlugin};
+use control::ServerControlPlugin;
+pub use control::{ProcessActivity, ProcessFault, ShutdownError, ShutdownReply, ShutdownRequest};
 use dim_agent_runtime::{
     Agent, AgentBuilder, AgentError, Modules, SessionConfig, StartupProgress, register_part,
     wait_active,
@@ -307,16 +308,16 @@ pub struct RunningServer {
     root: Ctx,
     config: Arc<ServerConfig>,
     processes: Processes,
-    control: Arc<ServerControl>,
+    control: Arc<ProcessActivity>,
     task: Option<JoinHandle<Result<ShutdownReason>>>,
 }
 impl RunningServer {
     /// Starts owned cleanup; dropping the returned future does not stop it.
     pub fn shutdown(&self) {
-        self.control.shutdown().cancel();
+        crate::control::request_shutdown(&self.control, false);
     }
     pub fn shutdown_signal(&self) -> CancellationToken {
-        self.control.shutdown().clone()
+        crate::control::closing_token(&self.control)
     }
     /// Explicitly reloads one process plugin; plugins that inject its services
     /// reload with it, and this returns once every process plugin is Active.
@@ -505,7 +506,7 @@ impl RunningServer {
 }
 impl Drop for RunningServer {
     fn drop(&mut self) {
-        self.control.shutdown().cancel();
+        crate::control::request_shutdown(&self.control, false);
     }
 }
 
@@ -643,13 +644,13 @@ fn timed_out_message(root: &Ctx) -> String {
 /// `RunningServer`, including when the `serve` future is dropped.
 struct Startup {
     root: Ctx,
-    control: Arc<ServerControl>,
+    control: Arc<ProcessActivity>,
     armed: bool,
 }
 impl Drop for Startup {
     fn drop(&mut self) {
         if self.armed {
-            self.control.shutdown().cancel();
+            crate::control::request_shutdown(&self.control, false);
             let shutdown = self.root.shutdown();
             self.root.handle().spawn(async move {
                 if let Err(error) = shutdown.await {
@@ -662,19 +663,6 @@ impl Drop for Startup {
 
 /// Builds the process tree, opens admission once required host rows are Active
 /// and the runtimes have released their rows, and returns the listener addresses.
-/// The `localId` data face: the daemon's peer id, readable by a leaf.
-struct LocalIdDispatch(rutis_bridge::PeerId);
-
-impl rutis_bridge::session::HostDispatch for LocalIdDispatch {
-    fn invoke(&self, _: &str, _: rutis_bridge::session::Value) -> rutis_bridge::session::Reply {
-        Ok(serde_json::json!({ "id": self.0.to_string() }).into())
-    }
-
-    fn methods(&self) -> Option<serde_json::Value> {
-        Some(serde_json::json!({ "get": "sync" }))
-    }
-}
-
 pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Result<RunningServer> {
     if config.managed_provider.is_some() && config.product_home.is_none() {
         return Err(ServerError::Configuration(
@@ -898,13 +886,8 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         armed: true,
     };
     let peer = rutis_bridge::PeerId::new("dim-daemon").expect("a peer id");
-    root.provide(rutis_bridge::LocalId(peer.clone()))
+    root.provide(rutis_bridge::LocalId(peer))
         .map_err(|error| ServerError::Runtime(error.into()))?;
-    root.provide_at(
-        rutis_bridge::session::host_key("localId"),
-        std::sync::Arc::new(LocalIdDispatch(peer)),
-    )
-    .map_err(|error| ServerError::Runtime(error.into()))?;
     // One reservation check for the process: every Session table consults it
     // (methods contract A.1). A process-wide value stays the one the served
     // rows resolve, as a per-Agent value did, and keeps its name's one
@@ -1161,20 +1144,22 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                 names,
             )?))
         })?);
+        dim_agent_runtime::names::register::<
+            dyn dim_agent_capabilities::prompt_suggestion::PromptSuggestionSettingsRead,
+        >(builder.catalog_mut(), None);
         builder
             .catalog_mut()
-            .register_shared(dim_agent_runtime::names::name_of::<
-                dim_agent_capabilities::prompt_suggestion::PromptSuggestionSettingsHost,
-            >());
-        builder
-            .catalog_mut()
-            .register_shared("basePromptSettingsHost");
-        builder
-            .catalog_mut()
-            .register_shared("skillsInstructionsSettingsHost");
-        builder
-            .catalog_mut()
-            .register_shared("summaryPromptSettingsHost");
+            .register_shared("promptSuggestionSettings");
+        dim_agent_runtime::names::register::<
+            dyn dim_agent_capabilities::prompt_sources::BasePromptSettings,
+        >(builder.catalog_mut(), None);
+        dim_agent_runtime::names::register::<
+            dyn dim_agent_capabilities::skills::SkillsInstructionsSettings,
+        >(builder.catalog_mut(), None);
+        dim_agent_runtime::names::register::<
+            dyn dim_agent_capabilities::summary_strategy::SummaryPromptSettings,
+        >(builder.catalog_mut(), None);
+        builder.catalog_mut().register_shared("promptSettings");
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
             Ok(Box::new(
                 prompt_suggestion_settings::PromptSuggestionSettingsPlugin::new(names)?,
@@ -1433,7 +1418,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         }
         Err(error) => {
             startup.armed = false;
-            handle.shutdown().cancel();
+            crate::control::request_shutdown(&handle, false);
             return Err(match root.shutdown().await {
                 Ok(()) => error,
                 Err(cleanup) => error.with_cleanup(cleanup.into()),
@@ -1450,7 +1435,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         Ok(row) => row,
         Err(error) => {
             startup.armed = false;
-            handle.shutdown().cancel();
+            crate::control::request_shutdown(&handle, false);
             return Err(match root.shutdown().await {
                 Ok(()) => error,
                 Err(cleanup) => error.with_cleanup(cleanup.into()),
@@ -1615,7 +1600,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             }
         }
         startup.armed = false;
-        handle.shutdown().cancel();
+        crate::control::request_shutdown(&handle, false);
         let cleanup = root.shutdown().await;
         return Err(match cleanup {
             Ok(()) => error,
@@ -1628,7 +1613,15 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     }
     let addresses = root
         .get::<ListenAddresses>()
-        .ok_or_else(|| ServerError::Configuration("listener addresses missing".into()))?;
+        .ok_or_else(|| ServerError::Configuration("listener addresses missing".into()))?
+        .read()
+        .map_err(|error| ServerError::Configuration(error.to_string()))?;
+    let websocket_address = match &addresses.websocket_address {
+        Some(address) => Some(address.parse().map_err(|error| {
+            ServerError::Configuration(format!("bound websocket address: {error}"))
+        })?),
+        None => None,
+    };
     #[cfg(feature = "testing")]
     if let Some(hold) = &config.publication_hold {
         hold.wait().await;
@@ -1636,13 +1629,13 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     if let Some(assembly_progress) = &assembly_progress {
         assembly_progress.finish();
     }
-    handle.open();
+    crate::control::open(&handle);
     let task = tokio::spawn(coordinate(root.clone(), handle.clone()));
     startup.armed = false;
     Ok(RunningServer {
-        unix_path: addresses.unix_path.clone(),
-        pipe_name: addresses.pipe_name.clone(),
-        websocket_address: addresses.websocket_address,
+        unix_path: addresses.unix_path.map(PathBuf::from),
+        pipe_name: addresses.pipe_name,
+        websocket_address,
         root,
         config,
         processes,
@@ -1655,36 +1648,31 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
 /// the names its process parts share across languages. Registering them again
 /// does nothing, so each installer applies them.
 pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
-    use dim_agent_capabilities::host::SelectableModelsHost;
     use dim_agent_runtime::{SESSION_GROUP, names::register};
-    register::<ServerControl>(catalog, None);
     register::<ProcessActivity>(catalog, None);
     register::<storage::SqliteStorage>(catalog, None);
     catalog.register_shared("sqliteStorage");
     register::<storage::SessionStore>(catalog, None);
-    register::<storage::Store>(catalog, None);
     catalog.register_shared("store");
     register::<worktrees::ManagedWorktrees>(catalog, None);
     register::<AgentIndex>(catalog, None);
+    register::<Sessions>(catalog, None);
     register::<rutis_loader::Loader>(catalog, None);
-    catalog.register_shared(dim_agent_runtime::names::name_of::<
-        collaboration::CollaborationDirectory,
-    >());
     register::<ConnectionHub>(catalog, None);
     catalog.register_shared(dim_agent_runtime::names::name_of::<ListenAddresses>());
     register::<ui_host::UiHost>(catalog, None);
     register::<ui_extensions::UiExtensions>(catalog, None);
+    catalog.register_shared(dim_agent_runtime::names::name_of::<
+        ui_extensions::UiExtensions,
+    >());
     register::<ui_extensions::UiResources>(catalog, Some(SESSION_GROUP));
-    register::<settings::SettingsService>(catalog, None);
     register::<settings::Settings>(catalog, None);
-    register::<storage::SessionMetadataService>(catalog, None);
-    register::<managed_provider::ManagedSearch>(catalog, None);
     register::<dyn managed_provider::ManagedProvider>(catalog, None);
     register::<codex_oauth::OpenAICodexOAuthService>(catalog, None);
     register::<grok_oauth::GrokOAuthService>(catalog, None);
+    register::<account::DimAccount>(catalog, None);
+    catalog.register_shared("dimAccount");
     register::<provider::ProviderSecretHost>(catalog, None);
-    register::<provider::ProviderService>(catalog, None);
-    catalog.register_shared(dim_agent_runtime::names::name_of::<SelectableModelsHost>());
     catalog.register_shared("mcpService");
     register::<hooks_settings::HooksService>(catalog, None);
     catalog.register_shared("hooksService");
@@ -1693,18 +1681,18 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
         methods::ManagementMethods,
     >());
     register::<runtime_manager::RuntimeService>(catalog, None);
+    register::<collaboration::CollaborationSession>(catalog, Some(SESSION_GROUP));
     catalog.register_shared_instance("collaborationSession", SESSION_GROUP);
     register::<mcp::McpSession>(catalog, Some(SESSION_GROUP));
+    register::<plugin_files::PluginFiles>(catalog, None);
     for name in [
         "callChannel",
         "pluginFiles",
         "processActivity",
         "sessions",
-        "sessionMetadata",
         "sessionFiles",
-        "managedSearch",
-        "auxiliaryModel",
         "settings",
+        "executionSettings",
         "ocrHelper",
     ] {
         catalog.register_shared(name);
@@ -1715,16 +1703,24 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
 pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
     for (name, reason) in [
         ("promptSourcesBranch", "hot-path"),
+        // The prompt, execution and command-rule ports are Rust traits the App
+        // Server resolves in-process; the data faces are `promptSettings`,
+        // `executionSettings`, `promptSuggestionSettings` and `permissionRules`.
+        ("basePromptSettings", "owner-api"),
+        ("skillsInstructionsSettings", "owner-api"),
+        ("summaryPromptSettings", "owner-api"),
+        ("promptSuggestionSettingsRead", "owner-api"),
+        ("readCommandRules", "owner-api"),
         ("agentIndex", "owner-api"),
         ("compactionStrategyHost", "hot-path"),
         ("configurationPublisher", "hot-path"),
         ("configureControl", "hot-path"),
+        ("collaborationConfig", "control"),
         ("connectionHub", "control"),
         ("contextModelHost", "hot-path"),
         ("contextPreparationOwner", "owner-api"),
         ("contextUsage", "hot-path"),
         ("fileReads", "hot-path"),
-        ("fileStorage", "object"),
         ("grokOAuthService", "secret"),
         ("historyRenderer", "hot-path"),
         ("loader", "owner-api"),
@@ -1737,14 +1733,10 @@ pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
         ("prepareContextHost", "hot-path"),
         ("prepareModelHost", "hot-path"),
         ("providerConnectionResolver", "host-resource"),
-        ("providerService", "secret"),
-        ("serverControl", "control"),
         ("sessionStore", "owner-api"),
-        ("settingsService", "owner-api"),
         ("timelineFactory", "control"),
         ("toolBinding", "hot-path"),
         ("toolExecutor", "hot-path"),
-        ("uiExtensions", "control"),
         ("uiHost", "control"),
     ] {
         builder.internal_name(name, reason);
@@ -1774,19 +1766,27 @@ fn create_private_directory(path: &Path) -> std::io::Result<()> {
 
 /// Graceful shutdown: stop admission, settle Agent work, drain commands,
 /// close connections, then release the process tree.
-async fn coordinate(root: Ctx, control: Arc<ServerControl>) -> Result<ShutdownReason> {
-    control.shutdown().cancelled().await;
+async fn coordinate(root: Ctx, control: Arc<ProcessActivity>) -> Result<ShutdownReason> {
+    crate::control::shutdown_requested(&control).await;
     let hub = root.get::<ConnectionHub>();
     let rpc = hub.as_ref().and_then(|hub| hub.take_rpc());
+    // Shutdown commands are joined before the graceful/forced decision, so an
+    // admitted force request is never lost to the race. The reply writers they
+    // left behind wait for the settlement below and are joined after it.
+    let replies = hub.as_ref().map(|hub| hub.replies.clone());
     if let Some(hub) = &hub {
         hub.shutdown_requests.close();
         hub.shutdown_requests.wait().await;
     }
-    if control.forced() {
+    if crate::control::forced(&control) {
         if let Some(hub) = hub {
             hub.close().await;
         }
-        control.complete_shutdown(false).await;
+        crate::control::settle_shutdown(&control, false);
+        if let Some(replies) = replies {
+            replies.close();
+            replies.wait().await;
+        }
         return Ok(ShutdownReason::Forced);
     }
     let mut errors = vec![];
@@ -1810,7 +1810,11 @@ async fn coordinate(root: Ctx, control: Arc<ServerControl>) -> Result<ShutdownRe
         errors.push(error.into());
     }
     let cleanup = AgentError::aggregate(errors);
-    let result = if let Some(fault) = control.take_fault() {
+    let result = if let Some(fault) = crate::control::take_fault(&control) {
+        let fault = match fault.code.as_str() {
+            "io" => ServerError::Io(std::io::Error::other(fault.message)),
+            _ => ServerError::Runtime(AgentError::Build(fault.message)),
+        };
         Err(match cleanup {
             Ok(()) => fault,
             Err(cleanup) => ServerError::Cleanup {
@@ -1823,6 +1827,10 @@ async fn coordinate(root: Ctx, control: Arc<ServerControl>) -> Result<ShutdownRe
             .map(|()| ShutdownReason::Graceful)
             .map_err(ServerError::from)
     };
-    control.complete_shutdown(result.is_ok()).await;
+    crate::control::settle_shutdown(&control, result.is_ok());
+    if let Some(replies) = replies {
+        replies.close();
+        replies.wait().await;
+    }
     result
 }

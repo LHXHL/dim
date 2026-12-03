@@ -3,6 +3,12 @@ use dim_agent_capabilities::{
     defaults,
     history::HistoryRenderer,
     host::*,
+    provider_service::{
+        CredentialReply, CredentialRequest, InvokeReply, InvokeRequest, MediaRouteReply,
+        MediaRouteRequest, PreferencesRequest, PrepareStartupReply, PrepareStartupRequest,
+        ProviderOperations, ProviderService, ReleaseStartupRequest, ResolveRequest,
+        RetainStartupRequest, SelectableReply, SelectableRequest, cancelled_by,
+    },
     tool_registry::{ToolContribution, ToolRegistry, definition},
 };
 use dim_agent_runtime::{BranchLifecycle, testing::branch_events, *};
@@ -233,7 +239,10 @@ impl DynPlugin for CaptureHistory {
         Box::pin(async move {
             let identity = ctx.require_at(&self.identity)?;
             self.histories.lock().unwrap().insert(
-                (identity.session_id().clone(), identity.branch_id().clone()),
+                (
+                    identity.identity().session_id.clone(),
+                    identity.identity().branch_id.clone(),
+                ),
                 ctx.require_at(&self.timeline)?,
             );
             Ok(Effect::Done)
@@ -276,26 +285,116 @@ impl DynPlugin for ObserveSelection {
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
-            let selection = ctx.require::<ModelSelectionHost>()?;
-            let script = self.script.clone();
-            let observed = ModelSelectionHost::new(Arc::new(move |explicit, cwd, cancel| {
-                let selection = selection.clone();
-                let script = script.clone();
-                Box::pin(async move {
-                    let request = ModelSelectionRequest::at(explicit, cwd.as_deref())
-                        .expect("the owner's request has a UTF-8 directory");
-                    let result = selection.resolve(request, cancel).await;
-                    script.selections.fetch_add(1, Ordering::SeqCst);
-                    result.map_err(|error| HostError::failed(error.to_string()))
-                })
+            let inner = ctx.require::<ProviderService>()?;
+            let observed = ProviderService::new(Arc::new(Observed {
+                inner,
+                script: self.script.clone(),
             }));
-            let ctx = ctx.isolate(
-                TypeKey::of::<ModelSelectionHost>(),
-                "fixture-image-selection",
-            );
+            let ctx = ctx.isolate(TypeKey::of::<ProviderService>(), "fixture-image-selection");
             ctx.provide(observed)?;
             self.modality.apply(&ctx).await
         })
+    }
+}
+
+struct Observed {
+    inner: Arc<ProviderService>,
+    script: Arc<Script>,
+}
+
+fn unobserved(operation: &str) -> HostError {
+    HostError::failed(format!("the image test does not observe {operation}"))
+}
+
+impl ProviderOperations for Observed {
+    fn resolve(
+        &self,
+        request: ResolveRequest,
+        _cancel: CancellationToken,
+    ) -> HostFuture<'_, ModelSelection> {
+        let inner = self.inner.clone();
+        let script = self.script.clone();
+        Box::pin(async move {
+            let result = inner.resolve(request).await;
+            script.selections.fetch_add(1, Ordering::SeqCst);
+            result.map_err(|error| HostError::failed(error.to_string()))
+        })
+    }
+
+    fn preferences(
+        &self,
+        _request: PreferencesRequest,
+        _cancel: CancellationToken,
+    ) -> HostFuture<'_, ModelSelection> {
+        Box::pin(async { Err(unobserved("preferences")) })
+    }
+
+    fn selectable(
+        &self,
+        request: SelectableRequest,
+        _cancel: CancellationToken,
+    ) -> HostFuture<'_, SelectableReply> {
+        let inner = self.inner.clone();
+        Box::pin(async move {
+            inner
+                .selectable(request)
+                .await
+                .map_err(|error| HostError::failed(error.to_string()))
+        })
+    }
+
+    fn invoke(
+        &self,
+        request: InvokeRequest,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, InvokeReply> {
+        let inner = self.inner.clone();
+        Box::pin(async move {
+            inner
+                .invoke(request, cancelled_by(cancel))
+                .await
+                .map_err(|error| HostError::failed(error.to_string()))
+        })
+    }
+
+    fn prepare_startup(
+        &self,
+        _request: PrepareStartupRequest,
+        _cancel: CancellationToken,
+    ) -> HostFuture<'_, PrepareStartupReply> {
+        Box::pin(async { Err(unobserved("prepareStartup")) })
+    }
+
+    fn retain_startup(
+        &self,
+        _request: RetainStartupRequest,
+        _cancel: CancellationToken,
+    ) -> HostFuture<'_, ()> {
+        Box::pin(async { Err(unobserved("retainStartup")) })
+    }
+
+    fn release_startup(
+        &self,
+        _request: ReleaseStartupRequest,
+        _cancel: CancellationToken,
+    ) -> HostFuture<'_, ()> {
+        Box::pin(async { Err(unobserved("releaseStartup")) })
+    }
+
+    fn media_route(
+        &self,
+        _request: MediaRouteRequest,
+        _cancel: CancellationToken,
+    ) -> HostFuture<'_, MediaRouteReply> {
+        Box::pin(async { Err(unobserved("mediaRoute")) })
+    }
+
+    fn credential(
+        &self,
+        _request: CredentialRequest,
+        _cancel: CancellationToken,
+    ) -> HostFuture<'_, CredentialReply> {
+        Box::pin(async { Err(unobserved("credential")) })
     }
 }
 
@@ -341,6 +440,10 @@ impl Fixture {
         );
         defaults::tool_host(&mut builder, Arc::new(ReadImage));
         names::register::<dim_modality::ModalityAdapterService>(builder.catalog_mut(), None);
+        dim_agent_runtime::names::register::<dim_modality::ModalityTargets>(
+            builder.catalog_mut(),
+            None,
+        );
         builder.catalog_mut().register_shared("modalityTargets");
         let observed = script.clone();
         builder.optional_plugin(move |names| {
@@ -418,9 +521,7 @@ impl Fixture {
         self.server
             .service::<ManagementMethods>()
             .unwrap()
-            .provider(name)
-            .unwrap()
-            .accept(name.into(), params, None, CancellationToken::new(), |_| {})
+            .call(name.into(), params, None, CancellationToken::new(), |_| {})
             .unwrap()
             .reply
             .await
@@ -623,7 +724,7 @@ async fn attach_image(
     use base64::Engine;
     let stored = fixture
         .server
-        .service::<SessionFiles>()
+        .service::<SessionFilesHost>()
         .unwrap()
         .0
         .put(
@@ -1158,7 +1259,7 @@ async fn an_empty_file_image_is_a_placeholder_for_a_vision_model() {
     configure_model(&session, "main", "alpha", true).await;
     let stored = fixture
         .server
-        .service::<SessionFiles>()
+        .service::<SessionFilesHost>()
         .unwrap()
         .0
         .put(

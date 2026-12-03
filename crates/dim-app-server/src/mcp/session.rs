@@ -190,7 +190,7 @@ fn usable(state: McpServerState) -> bool {
 
 /// Management view, without credentials, transport handles or registry access.
 pub struct McpSession {
-    files: Option<Arc<dim_agent_capabilities::host::SessionFiles>>,
+    files: Option<Arc<dim_agent_capabilities::host::SessionFilesHost>>,
     session_id: String,
     connections: super::McpOwner,
     entries: Mutex<BTreeMap<String, Published>>,
@@ -434,7 +434,7 @@ impl ToolProvider for Sources {
 }
 
 pub struct McpSessionPlugin {
-    files: Key<dim_agent_capabilities::host::SessionFiles>,
+    files: Key<dim_agent_capabilities::host::SessionFilesHost>,
     identity: Key<dim_agent_runtime::SessionScope>,
     session: InstanceId,
     mcp: Key<McpSession>,
@@ -487,7 +487,8 @@ impl DynPlugin for McpSessionPlugin {
             let loader = ctx.require_at(&self.loader)?;
             let session = ctx.require_at(&self.lifecycle)?;
             let tools = ctx.require_at(&self.tools)?;
-            let project = directory.settings.project_root(Path::new(&config.cwd));
+            let project =
+                crate::settings::project_root(&directory.settings, Path::new(&config.cwd));
             let settings = super::config::settings_changes(ctx)?;
             let applied = directory.publication.applied();
             let stopped = ctx.cancellation_token();
@@ -498,7 +499,7 @@ impl DynPlugin for McpSessionPlugin {
                     ctx.clone(),
                     loader,
                     self.session,
-                    (*session).clone(),
+                    ctx.require_at(&self.identity)?,
                 ),
                 entries: Mutex::default(),
                 names: Mutex::default(),
@@ -1012,7 +1013,7 @@ pub(super) fn contribution(
     tool: &McpTool,
     connection: Arc<McpConnection>,
     stopped: CancellationToken,
-    files: Option<Arc<dim_agent_capabilities::host::SessionFiles>>,
+    files: Option<Arc<dim_agent_capabilities::host::SessionFilesHost>>,
     session_id: String,
 ) -> Arc<ToolContribution> {
     let mut hash = Sha256::new();
@@ -1052,7 +1053,7 @@ pub(super) fn contribution(
 }
 
 struct McpToolHandler {
-    files: Option<Arc<dim_agent_capabilities::host::SessionFiles>>,
+    files: Option<Arc<dim_agent_capabilities::host::SessionFilesHost>>,
     session_id: String,
     server: String,
     connection: Arc<McpConnection>,

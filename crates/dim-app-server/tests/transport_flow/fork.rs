@@ -1797,7 +1797,8 @@ async fn a_fork_of_a_branch_awaiting_prompt_migration_answers_its_instruction() 
     let prompt = agent
         .get_session(&sid)
         .unwrap()
-        .service::<Prompt>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<Prompt>())
         .unwrap();
     let scope = PromptScope::Branch {
         timeline: "main".into(),

@@ -451,7 +451,7 @@ async fn accumulated_user_and_read_images_follow_model_routing() {
 /// Captures what WorkspaceTools registers, as SessionStore's `sessionFiles`
 /// service would receive it.
 struct RecordedOutputs(Arc<Mutex<Vec<PathBuf>>>);
-impl SessionFilesService for RecordedOutputs {
+impl SessionFileHost for RecordedOutputs {
     fn put(
         &self,
         _: String,
@@ -514,7 +514,9 @@ async fn an_offloaded_read_result_registers_its_output_path() {
         .with_home(home.clone()),
     );
     let registered = Arc::new(Mutex::new(Vec::new()));
-    let owner = Arc::new(SessionFiles(Arc::new(RecordedOutputs(registered.clone()))));
+    let owner = Arc::new(SessionFilesHost::new(Arc::new(RecordedOutputs(
+        registered.clone(),
+    ))));
     let mut builder = AgentBuilder::new(AgentConfig::default());
     defaults::install(&mut builder);
     defaults::mock_model_hosts(&mut builder);
@@ -527,7 +529,7 @@ async fn an_offloaded_read_result_registers_its_output_path() {
     );
     let agent = MinimalHost::start_with(&builder, move |root, _| {
         root.provide_as::<HostPlatform>(Arc::new(platform))?;
-        root.provide_as::<SessionFiles>(owner)?;
+        root.provide_as::<SessionFilesHost>(owner)?;
         Ok(())
     })
     .await

@@ -62,7 +62,7 @@ unreleased.
 
 ### 1.1 Why it is this small
 
-- **Not AuxiliaryModel.** S4's `auxiliaryModel.complete` returns text only. Compaction needs the
+- **Not `providerService.invoke`.** The `once` invocation returns text only. Compaction needs the
   window facts of the model whose context it compacts
   ([auxiliary-model §1.1](https://github.com/arcships/dim/blob/roadmap/s4-provider-purpose-policy-and-auxiliarymod/docs/design/appserver/auxiliary-model.md)).
 - **Not inside Provider.** The capability snapshot travels on the `ModelRequest`. Credentials are
@@ -1312,7 +1312,7 @@ A `failed` fact carries the same cost diagnostics as a completed one whenever th
 | `HistoryRenderer` | Render-time projections that run on every request without a record are not compaction. An example is truncating old tool output by a fixed rule. They belong to the existing injectable `HistoryRenderer`, not to a strategy |
 | ModelProvider | Unchanged code. `validate` now enforces the window estimate in the product profile |
 | Provider, ProductResolver, Aimux | Unchanged; the summary strategy uses `ProviderConnectionResolver` and `ModelHost` |
-| AuxiliaryModel (S4) | Not used. Shares `invoke_with_recovery`; whichever lands first extracts it |
+| `providerService.invoke` (S4) | Not used. Shares `invoke_with_recovery`; whichever lands first extracts it |
 | `sessionMethods` (C1) | Required for the two methods. The host values and the strategy do not need C1 |
 | Rpc `ProductEvent` (`tree_protocol.rs`) | Makes `context/compact`, `context/compaction-start` and `context/compaction` visible to v3 connections |
 | Turn consumers (clients, future Goal, Hooks) | Unaffected. A manual compaction outside a turn writes no `turn/*` |

@@ -4,7 +4,6 @@
 
 use dim_agent_capabilities::compaction_settings::CompactionSettingsCell;
 use dim_agent_capabilities::file_storage::FileStoragePlugin;
-use dim_agent_capabilities::methods::Owner as MethodOwner;
 use dim_agent_runtime::Names;
 use dim_agent_runtime::wait_active;
 use dim_agent_types::compaction_settings::{
@@ -16,9 +15,7 @@ use dim_app_server::grok_oauth::GrokOAuthPlugin;
 use dim_app_server::managed_provider::ManagedProvidersPlugin;
 use dim_app_server::methods::{ManagementMethods, ManagementMethodsPlugin};
 use dim_app_server::provider::{ModelPreferences, ProviderPlugin, ProviderService};
-use dim_app_server::settings::{
-    SettingsError, SettingsPlugin, SettingsScope, SettingsService, Writer,
-};
+use dim_app_server::settings::{Settings, SettingsError, SettingsPlugin, SettingsScope};
 use dim_app_server::settings_methods::SettingsMethodsPlugin;
 use dim_app_server::storage::SqliteStoragePlugin;
 use rutis::Ctx;
@@ -57,11 +54,10 @@ async fn the_compaction_source_validates_writes_and_serves_typed_reads() {
         wait_active(&root, &views, Duration::from_secs(5), &cancel)
             .await
             .unwrap();
-        let settings = root.get::<SettingsService>().unwrap();
+        let settings = root.get::<Settings>().unwrap();
 
         // defaults before any write: auto, no per-model entries
-        let initial = settings
-            .read_declared(COMPACTION_SOURCE, SettingsScope::User, &cancel)
+        let initial = dim_app_server::settings::read_user(&settings, COMPACTION_SOURCE, SettingsScope::User, &cancel)
             .await
             .unwrap();
         assert_eq!(
@@ -72,14 +68,12 @@ async fn the_compaction_source_validates_writes_and_serves_typed_reads() {
 
         // the write boundary accepts every valid shape
         let document = json!({"default": "40%", "models": {"p/m": 400000, "m": "128k", "bare/auto": "auto", "wide/m": "100%", "tiny/m": "0.05%", "exact/m": "100.0%", "cap/k": "900719925474k", "cap/plain": "999999999999999", "cap/m": "999999999m"}});
-        let saved = settings
-            .update_declared(
+        let saved = dim_app_server::settings::replace_user(&settings,
                 COMPACTION_SOURCE,
                 SettingsScope::User,
                 &initial.revision,
                 document.clone(),
-                Writer::Client,
-                &cancel,
+                                &cancel,
             )
             .await
             .unwrap();
@@ -133,14 +127,12 @@ async fn the_compaction_source_validates_writes_and_serves_typed_reads() {
             json!({"models": {"p/m": "9999999999m"}}),
             json!({"unexpected": "auto"}),
         ] {
-            let attempt = settings
-                .update_declared(
+            let attempt = dim_app_server::settings::replace_user(&settings,
                     COMPACTION_SOURCE,
                     SettingsScope::User,
                     &saved.revision,
                     invalid.clone(),
-                    Writer::Client,
-                    &cancel,
+                                        &cancel,
                 )
                 .await;
             assert!(
@@ -153,8 +145,7 @@ async fn the_compaction_source_validates_writes_and_serves_typed_reads() {
         // integer decode rejects 400000.0, so no write the model stacks
         // cannot read can be accepted (E2's choice: reject).
         // nothing of the invalid writes landed
-        let current = settings
-            .read_declared(COMPACTION_SOURCE, SettingsScope::User, &cancel)
+        let current = dim_app_server::settings::read_user(&settings, COMPACTION_SOURCE, SettingsScope::User, &cancel)
             .await
             .unwrap();
         assert_eq!(current.document, document);
@@ -163,14 +154,12 @@ async fn the_compaction_source_validates_writes_and_serves_typed_reads() {
         // a CAS conflict is reported, not retried
         assert!(
             matches!(
-                settings
-                    .update_declared(
+                dim_app_server::settings::replace_user(&settings,
                         COMPACTION_SOURCE,
                         SettingsScope::User,
                         &initial.revision,
                         json!({"default": "auto"}),
-                        Writer::Client,
-                        &cancel,
+                                                &cancel,
                     )
                     .await,
                 Err(SettingsError::Conflict)
@@ -223,19 +212,15 @@ async fn the_compaction_source_is_listed_in_settings_sources() {
             .unwrap();
 
         let table = root.get::<ManagementMethods>().unwrap();
-        let provider = match table.owner("settings.sources") {
-            MethodOwner::Active(provider) => provider,
-            _ => panic!("settings.sources has no active provider"),
-        };
-        let listed = provider
-            .accept(
+        let listed = table
+            .call(
                 "settings.sources".to_owned(),
                 json!({}),
                 None,
                 CancellationToken::new(),
                 |_| {},
             )
-            .unwrap()
+            .unwrap_or_else(|error| panic!("settings.sources: {error:?}"))
             .reply
             .await
             .unwrap()

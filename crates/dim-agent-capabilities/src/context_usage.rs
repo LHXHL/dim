@@ -1258,34 +1258,19 @@ impl ContextUsage {
     }
 
     async fn delivery(&self, sequence: u64) -> Result<()> {
-        let mut delivered = self.dispatcher.watch();
-        loop {
-            let progress = delivered.borrow_and_update().clone();
-            if let Some(error) = progress.failure {
-                return Err(error);
-            }
-            if progress.sequence >= sequence {
-                return Ok(());
-            }
-            tokio::select! {
-                changed = delivered.changed() => changed.map_err(|_| fault("usage delivery closed"))?,
-                _ = self.cancel.cancelled() => return Err(AgentError::Closed("ContextUsage".into())),
-                _ = self.branch.closing() => return Err(AgentError::Closed("ContextUsage".into())),
-            }
+        tokio::select! {
+            result = self.dispatcher.reached(sequence) => result.map_err(AgentError::from)?,
+            _ = self.cancel.cancelled() => return Err(AgentError::Closed("ContextUsage".into())),
+            _ = self.branch.closing() => return Err(AgentError::Closed("ContextUsage".into())),
         }
+        Ok(())
     }
 
     async fn publication(&self, sequence: u64) -> Result<()> {
-        let mut published = self.timeline.watch();
-        while published.borrow_and_update().0 < sequence {
-            if let Some(error) = self.timeline.failure() {
-                return Err(error);
-            }
-            tokio::select! {
-                changed = published.changed() => changed.map_err(|_| fault("publication channel closed"))?,
-                _ = self.cancel.cancelled() => return Err(AgentError::Closed("ContextUsage".into())),
-                _ = self.branch.closing() => return Err(AgentError::Closed("ContextUsage".into())),
-            }
+        tokio::select! {
+            result = self.timeline.published(sequence) => result.map_err(AgentError::from)?,
+            _ = self.cancel.cancelled() => return Err(AgentError::Closed("ContextUsage".into())),
+            _ = self.branch.closing() => return Err(AgentError::Closed("ContextUsage".into())),
         }
         Ok(())
     }
@@ -1438,21 +1423,21 @@ impl DynPlugin for ContextUsagePlugin {
             if owner.resolver.0.is_some() {
                 let initial = owner.timeline.sequence();
                 let notify = owner.clone();
-                owner.dispatcher.subscribe(
+                owner.dispatcher.listen(
                     ctx,
-                    "ContextUsage",
-                    &[
-                        "context/configured",
-                        "input/consumed",
-                        "step/model-output-end",
-                        "step/tool-result",
-                        "context/compaction",
-                        "model/usage",
-                        "context/prepare",
-                        "model/call",
-                        "turn/end",
+                    "ContextUsage".to_owned(),
+                    vec![
+                        "context/configured".to_owned(),
+                        "input/consumed".to_owned(),
+                        "step/model-output-end".to_owned(),
+                        "step/tool-result".to_owned(),
+                        "context/compaction".to_owned(),
+                        "model/usage".to_owned(),
+                        "context/prepare".to_owned(),
+                        "model/call".to_owned(),
+                        "turn/end".to_owned(),
                     ],
-                    move |event| {
+                    Arc::new(move |event| {
                         let owner = notify.clone();
                         Box::pin(async move {
                             owner.associate(&event);
@@ -1463,7 +1448,7 @@ impl DynPlugin for ContextUsagePlugin {
                             owner.wake.notify_one();
                             Ok(())
                         })
-                    },
+                    }),
                 )?;
                 let task = owner.clone();
                 owner.tasks.spawn(async move {
@@ -1491,7 +1476,7 @@ impl DynPlugin for ContextUsagePlugin {
                         task.errors.lock().unwrap().push(error.clone());
                         task.progress
                             .send_modify(|progress| progress.error = Some(error.clone()));
-                        task.dispatcher.fail(error);
+                        task.dispatcher.fail(error.into());
                     }
                 });
             }

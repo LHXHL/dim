@@ -1,6 +1,6 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use dim_agent_capabilities::{
-    file_storage::{FileReader, FileStorage, FileStorageError},
+    file_storage::{FileError, FileStorage, PathRequest, ReadRequest, StatKind},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply},
 };
 use dim_agent_runtime::{Names, PublicService, SessionLifecycle, SessionPhase, SessionScope};
@@ -68,7 +68,9 @@ impl Reads {
 }
 
 pub(crate) struct Read {
-    pub file: FileReader,
+    pub files: Arc<FileStorage>,
+    pub path: String,
+    pub total: u64,
     pub stop: CancellationToken,
     pub token: TaskTrackerToken,
     pub media_type: String,
@@ -87,9 +89,9 @@ pub(crate) const MAX_PAGE: usize = 4 * 1024 * 1024;
 /// resource is immutable and `total` is fixed: a client is done when
 /// `offset + bytes == total` and never needs an empty page to learn the end.
 /// A page can be empty only when the caller asks for `offset == total`.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct Page {
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Page {
     pub offset: u64,
     pub bytes: usize,
     pub total: u64,
@@ -112,7 +114,7 @@ pub(crate) async fn read_page(
     if limit == 0 {
         return Err(ResourceError::invalid("limit must be positive"));
     }
-    let total = read.file.len();
+    let total = read.total;
     let offset = offset.unwrap_or(0);
     if offset > total {
         return Err(ResourceError::invalid("offset is beyond the resource"));
@@ -122,13 +124,22 @@ pub(crate) async fn read_page(
     let stop = read.stop.child_token();
     while offset + (data.len() as u64) < end {
         let at = offset + data.len() as u64;
-        let chunk = tokio::select! {
+        let want = (end - at).min(dim_agent_capabilities::file_storage::PAGE_LIMIT);
+        let reply = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(gone()),
             _ = stop.cancelled() => return Err(gone()),
-            chunk = read.file.read_at(at, (end - at) as usize, &stop) => chunk,
+            reply = read.files.read(ReadRequest {
+                path: read.path.clone(),
+                offset: Some(at),
+                length: Some(want),
+            }) => reply,
         }
         .map_err(page_error)?;
+        let Some(bytes) = reply.data else {
+            return Err(gone());
+        };
+        let chunk = bytes.decode().map_err(file_error)?;
         if chunk.is_empty() {
             break;
         }
@@ -143,9 +154,9 @@ pub(crate) async fn read_page(
     })
 }
 
-fn page_error(error: FileStorageError) -> ResourceError {
+fn page_error(error: FileError) -> ResourceError {
     match error {
-        FileStorageError::Cancelled | FileStorageError::Closed => gone(),
+        FileError::Cancelled { .. } | FileError::Closed { .. } => gone(),
         other => file_error(other),
     }
 }
@@ -158,12 +169,40 @@ impl ResourceError {
     }
 }
 
+/// The id a stat or read names.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ResourceRequest {
+    pub id: String,
+}
+
+/// One resource's size and media type, read before paging.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResourceStat {
+    pub total: u64,
+    pub media_type: String,
+    /// Whether the owner serves it as a download (`Content-Disposition`).
+    pub attachment: bool,
+}
+
+/// One page request: the resource, where the page starts and its limit.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ResourcePageRequest {
+    pub id: String,
+    #[serde(default)]
+    pub offset: Option<u64>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
 /// The `session.ui.resources.read` request. Rpc routes the call on
 /// `sessionId`, which the handler does not need, but the request declares it
 /// so a mistyped member is `invalid_params` rather than silently ignored.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ResourcePageRequest {
+struct ResourceWireRequest {
     #[serde(rename = "sessionId")]
     _session_id: String,
     id: String,
@@ -173,7 +212,8 @@ struct ResourcePageRequest {
 
 struct Published {
     owner: InstanceId,
-    file: Mutex<Option<FileReader>>,
+    path: String,
+    total: u64,
     reads: Reads,
     media_type: String,
     attachment: bool,
@@ -181,7 +221,6 @@ struct Published {
 impl Published {
     async fn close(&self) {
         self.reads.close().await;
-        self.file.lock().unwrap().take();
     }
 }
 
@@ -206,6 +245,7 @@ struct Registration {
 
 pub struct UiResources {
     session_id: String,
+    scope: Arc<SessionScope>,
     lifecycle: Arc<SessionLifecycle>,
     files: Arc<FileStorage>,
     resources: Arc<Mutex<HashMap<String, Registration>>>,
@@ -229,20 +269,23 @@ impl UiResources {
             ));
         }
         let _operation = self.reads.enter()?;
-        if self.lifecycle.phase() >= SessionPhase::Closing {
+        if self.scope.phase() >= SessionPhase::Closing {
             return Err(gone());
         }
-        let path = self
-            .files
-            .resolve(Path::new(&request.path))
-            .map_err(file_error)?;
         let cancel = caller.cancellation_token().child_token();
         let _cancel = cancel.clone().drop_guard();
-        let file = tokio::select! {
+        let stat = tokio::select! {
             _ = self.reads.stop.cancelled() => return Err(gone()),
             _ = self.lifecycle.closing() => return Err(gone()),
-            file = self.files.open_read(&path, &cancel) => file.map_err(file_error)?,
+            stat = self.files.stat(PathRequest {
+                path: request.path.clone(),
+            }) => stat.map_err(file_error)?,
         };
+        if stat.kind != StatKind::File {
+            return Err(ResourceError::invalid(
+                "Expected a finalized regular file inside an authorized root",
+            ));
+        }
         let inline = matches!(
             request.media_type.as_str(),
             "image/png"
@@ -263,7 +306,8 @@ impl UiResources {
         );
         let published = Arc::new(Published {
             owner: caller.instance(),
-            file: Mutex::new(Some(file)),
+            path: request.path,
+            total: stat.size,
             reads: Reads::new(self.reads.stop.child_token()),
             media_type: if inline {
                 request.media_type
@@ -278,7 +322,7 @@ impl UiResources {
         let key = id.clone();
         let mut entries = self.resources.lock().unwrap();
         if self.reads.stop.is_cancelled()
-            || self.lifecycle.phase() >= SessionPhase::Closing
+            || self.scope.phase() >= SessionPhase::Closing
             || caller.cancellation_token().is_cancelled()
         {
             return Err(gone());
@@ -331,18 +375,48 @@ impl UiResources {
         }
         Ok(())
     }
+
+    /// One resource's size and media type. The value is fixed once published:
+    /// the resource is immutable and paging never pins a reader.
+    pub fn stat(&self, request: ResourceRequest) -> Result<ResourceStat, ResourceError> {
+        if self.scope.phase() != SessionPhase::Active {
+            return Err(gone());
+        }
+        let entries = self.resources.lock().unwrap();
+        let entry = &entries.get(&request.id).ok_or_else(gone)?.resource;
+        Ok(ResourceStat {
+            total: entry.total,
+            media_type: entry.media_type.clone(),
+            attachment: entry.attachment,
+        })
+    }
+
+    /// One page of a published resource. A read pins no reader id: the page
+    /// names its offset, and the reply's `total` and `bytes` tell the caller
+    /// where to continue.
+    pub async fn read(&self, request: ResourcePageRequest) -> Result<Page, ResourceError> {
+        let read = self.open(&request.id)?;
+        read_page(
+            read,
+            request.offset,
+            request.limit,
+            self.reads.stop.child_token(),
+        )
+        .await
+    }
 }
 impl UiResources {
-    pub(crate) fn read(&self, id: &str) -> Result<Read, ResourceError> {
-        if self.lifecycle.phase() != SessionPhase::Active {
+    fn open(&self, id: &str) -> Result<Read, ResourceError> {
+        if self.scope.phase() != SessionPhase::Active {
             return Err(gone());
         }
         let entries = self.resources.lock().unwrap();
         let entry = &entries.get(id).ok_or_else(gone)?.resource;
         let token = entry.reads.enter()?;
-        let file = entry.file.lock().unwrap().clone().ok_or_else(gone)?;
         Ok(Read {
-            file,
+            files: self.files.clone(),
+            path: entry.path.clone(),
+            total: entry.total,
             stop: entry.reads.stop.clone(),
             token,
             media_type: entry.media_type.clone(),
@@ -401,8 +475,10 @@ impl DynPlugin for UiResourcesPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let lifecycle = ctx.require_at(&self.lifecycle)?;
+            let scope = ctx.require_at(&self.identity)?;
             let service = Arc::new(UiResources {
-                session_id: ctx.require_at(&self.identity)?.session_id().clone(),
+                session_id: scope.session_id(),
+                scope,
                 lifecycle: lifecycle.clone(),
                 files: ctx.require_at(&self.files)?,
                 resources: Arc::default(),
@@ -446,8 +522,8 @@ impl DynPlugin for UiResourcesPlugin {
                     Box::pin(async move {
                         match method.as_str() {
                             "session.ui.resources.read" => {
-                                let request: ResourcePageRequest = params(value)?;
-                                let read = reader.read(&request.id).map_err(ResourceError::wire)?;
+                                let request: ResourceWireRequest = params(value)?;
+                                let read = reader.open(&request.id).map_err(ResourceError::wire)?;
                                 reply(
                                     read_page(read, request.offset, request.limit, stop)
                                         .await

@@ -3,7 +3,7 @@
 //! results alike. A vision-capable model receives a sendable image as it is
 //! when the destination takes its format. The adopted input and the history
 //! are never changed.
-use crate::host::{HostError, SessionFiles};
+use crate::host::{HostError, SessionFilesHost};
 use crate::images::{ImageDestination, RequestImageBudget};
 use crate::images::{
     REQUEST_IMAGE_FORMATS, image_reference, image_reference_or_placeholder, takes_image_format,
@@ -28,7 +28,7 @@ enum Routed {
 /// Fits the newest user input first, followed by newer history, within the destination's limits.
 pub(super) async fn adapt(
     request: &Arc<ModelRequest>,
-    files: Option<&SessionFiles>,
+    files: Option<&SessionFilesHost>,
     destination: ImageDestination<'_>,
     cancel: &CancellationToken,
 ) -> Result<Arc<ModelRequest>, HostError> {
@@ -64,7 +64,7 @@ pub(super) async fn without_history_pixels(
 
 struct ImageRoute<'a> {
     request: &'a Arc<ModelRequest>,
-    files: Option<&'a SessionFiles>,
+    files: Option<&'a SessionFilesHost>,
     destination: ImageDestination<'a>,
     cancel: &'a CancellationToken,
 }
@@ -260,7 +260,7 @@ fn sendable(source: &ImageSource) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::{SessionFileError, SessionFilesService, StoredSessionFile};
+    use crate::host::{SessionFileError, SessionFileHost, StoredSessionFile};
     use std::path::PathBuf;
     use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -269,7 +269,7 @@ mod tests {
         opened: AtomicUsize,
     }
 
-    impl SessionFilesService for Files {
+    impl SessionFileHost for Files {
         fn read(
             &self,
             _: String,
@@ -340,7 +340,7 @@ mod tests {
         let opened = Arc::new(Files {
             opened: AtomicUsize::new(0),
         });
-        let files = SessionFiles(opened.clone());
+        let files = SessionFilesHost::new(opened.clone());
         let mut request = ModelRequest::new(
             "provider",
             "model",

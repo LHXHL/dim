@@ -1,6 +1,6 @@
 //! Session-scoped paths the user allowed for this Session, and the
 //! `session.grants.*` methods that manage them.
-use crate::storage::Store;
+use crate::storage::SessionStore;
 use dim_agent_capabilities::{
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply},
     session_grants::{ReadSessionGrants, SessionGrantsHost, resolve_grant_path},
@@ -22,7 +22,7 @@ pub fn install(builder: &mut AgentBuilder) {
 }
 
 struct StoreGrants {
-    store: Arc<Store>,
+    store: Arc<SessionStore>,
     session_id: String,
 }
 impl ReadSessionGrants for StoreGrants {
@@ -41,7 +41,7 @@ impl ReadSessionGrants for StoreGrants {
 
 struct SessionGrantsPlugin {
     host: Key<SessionGrantsHost>,
-    store: Key<Store>,
+    store: Key<SessionStore>,
     identity: Key<SessionScope>,
     config: Key<SessionScope>,
     methods: Key<SessionMethods>,

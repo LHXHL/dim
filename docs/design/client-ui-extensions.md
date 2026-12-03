@@ -205,7 +205,7 @@ UiResources 提供通用的**已完成文件发布**：受信任的后端 Sessio
 
 读取按传输背压拉取有界字节块，内存不随文件大小增长；客户端关闭连接、取消、Session closing 或资源撤下均停止文件读取。头部发出前失败返回结构化资源错误；发出后失败终止流，不能在媒体 body 后追加 JSON。
 
-没有字节流入口的宿主通过 Session 方法 `session.ui.resources.read` 分页读取已发布资源：请求 `{sessionId, id, offset?, limit?}`，返回与 §6.1 相同的页形状和边界（标准 base64、1 MiB 默认、4 MiB 上限、`offset + bytes == total` 结束、`offset > total` 为 `invalid_params`）。它是普通 Session 方法：由 UiResources part 注册，经 `session.methods` 发现，并按 Session 方法的规则服务到各入口。按 ADR 021 D3，客户端读取要求活动 Session：资源 id 只在发布它的那个 Session 实例内有效，Session 卸载或 daemon 重启后，之前的每个 id 都回答 `resource_gone`；读取随 Session 路由进入，不为回答旧 id 跳过 Session。撤下与在途页竞争时，客户端收到整页或 `resource_gone`，绝不会收到半页；Session closing 与发布者卸载同样停止新读取并取消在途读取。
+没有字节流入口的宿主通过 Session 方法 `session.ui.resources.read` 分页读取已发布资源；读取先以 `stat` 取 `{total, mediaType}`，再按 `offset` 取页，不固定 reader：请求 `{sessionId, id, offset?, limit?}`，返回与 §6.1 相同的页形状和边界（标准 base64、1 MiB 默认、4 MiB 上限、`offset + bytes == total` 结束、`offset > total` 为 `invalid_params`）。它是普通 Session 方法：由 UiResources part 注册，经 `session.methods` 发现，并按 Session 方法的规则服务到各入口。按 ADR 021 D3，客户端读取要求活动 Session：资源 id 只在发布它的那个 Session 实例内有效，Session 卸载或 daemon 重启后，之前的每个 id 都回答 `resource_gone`；读取随 Session 路由进入，不为回答旧 id 跳过 Session。撤下与在途页竞争时，客户端收到整页或 `resource_gone`，绝不会收到半页；Session closing 与发布者卸载同样停止新读取并取消在途读取。
 
 Rust 和 TypeScript Session part 均可使用此服务。路径由已持有文件位置的业务 owner 提供，例如后端插件使用 Node 文件 I/O 在已授权工作目录生成文件，或由现有业务服务返回绝对路径。`pluginFiles` 只提供相对文本文件接口，不提供绝对路径，因此它的相对路径不能直接传给发布服务，也不能通过猜测产品 home 拼接。
 
@@ -430,7 +430,7 @@ type PreviewMethods = {
 
 | 名称 | 范围 | 输入与结果 |
 | --- | --- | --- |
-| `uiExtensions` | process，后端命名服务 | 接受 PluginManager 的已验证内容注册/撤下；提供目录快照及变化观察，不供页面发布内容 |
+| `uiExtensions` | process，数据面 | 操作：`plugins()`、`refusal({plugin})`、`register({plugin, name, package?})`、`withdraw({plugin})` 与 `directory()`。变化以 `uiExtensions/changed {revision}` 进程事实发出，连接收到后重读 `directory()`；不供页面发布内容 |
 | `uiResources` | Session，后端命名服务 | `publishFile({path, mediaType}) -> ResourceRef`；`withdraw(ref)` 等到读取结束；注册自动归调用者生命周期，调用者不能撤下其他注册 |
 | `ui.extensions.list` | 已授权客户端的精确只读方法 | `{}` → `{revision, extensions, errors}`；extension 包含插件名、generation 和面板声明，不含 URL；errors 仅含 UiExtensions 自己产生的内容错误且不含绝对路径 |
 | `ui.extensions.read` | 已授权客户端的精确只读方法（local） | `{generation, path, offset?, limit?}` → `{offset, bytes, total, mediaType, data}`；`data` 为标准 base64；默认 1 MiB、上限 4 MiB；不在 `WEB_MANAGEMENT_METHODS` |

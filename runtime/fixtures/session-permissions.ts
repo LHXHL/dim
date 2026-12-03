@@ -20,8 +20,9 @@ export default definePlugin({
           const at = call.params as unknown as SessionRef
           if (call.method === 'permissions.legacy') return { kind: 'value', value: JSON.stringify(await sessions.call({ sessionId: at.sessionId, lineId: at.branchId, service: 'timelineContext', method: 'idle', args: [] })) }
           if (call.method === 'permissions.defaults') {
-            const policy = await permissions.permissionDefaults({})
-            return { kind: 'value', value: { generation: applied, policy: JSON.stringify(policy) } }
+            const reply = await sessions.permissionDefaults({})
+            if (!reply.ok) throw reply.error
+            return { kind: 'value', value: { generation: applied, policy: JSON.stringify(reply.value) } }
           }
           const state = await permissions.permission(at)
           return { kind: 'value', value: { generation: applied, version: state.version.toString(), policy: JSON.stringify(state.policy) } }

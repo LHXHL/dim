@@ -6,7 +6,7 @@
 
 状态：已在 S2 实现（[#98](https://github.com/arcships/dim/pull/98)）；`sessions.delete`（§6.8）在 S5c（[#97](https://github.com/arcships/dim/pull/97)）合入后加入。依据 spike 结论（§2）；实现过程中的设计变更见 §17。路线图工作项 S2（[#62](https://github.com/arcships/dim/issues/62)），在 C2（[#48](https://github.com/arcships/dim/issues/48)，已合入）与 S1（[#58](https://github.com/arcships/dim/issues/58)，已在 [#94](https://github.com/arcships/dim/pull/94) 合入）之后。合同：[Session 访问 A.1](../contracts/session-access.md#a1-sessions-服务)。总览：[附录 B.2](../overview.md#b2-app-server-进程插件) Agents 行。作用域：[ADR 002](../../adr/002-plugin-scope.md) 的进程作用域，放在现有的 Agents 插件内。使用方：[Scheduler](../plugins/Scheduler.md)（P6）与 [Workflow](../plugins/Workflow.md)（P7），都用 TypeScript。
 
-Agents 的稳定目录还提供生成的只读服务 `sessionPermissions`：`permission({sessionId, branchId})` 返回当前分发后的 `PermissionState`，`permissionDefaults({})` 返回宿主当前权限上限。这些调用直接返回值或抛出生成的 `RustError`；`sessions` 保留现有回复信封。见[原生访问 §2](../../../design/p6-p7-bindings.md#2-read-only-permission-access)。
+`sessions.permissionDefaults({})` 返回宿主当前权限上限（[#2020](https://github.com/arcships/dim/issues/2020)：`sessions` 现在是类型化的 `#[rutis::service]`）。生成的只读服务 `sessionPermissions` 仍提供 `permission({sessionId, branchId})`，返回当前分发后的 `PermissionState`，直接返回值或抛出生成的 `RustError`。见[原生访问 §2](../../../design/p6-p7-bindings.md#2-read-only-permission-access)。
 
 §5、§6.2 与 §8.3–8.4 的输入所有权沿用已接受的[原生访问合同](../../../design/p6-p7-bindings.md#4-native-report-settlement)：已准入输入等待自身追加/发布结果，分支对每个 `submissionId` 只接受一次，因此回复丢失的调用方重新提交，而不等待旧写入者。
 
@@ -30,7 +30,7 @@ S2 是 L 级工作项，因此先做 spike（[路线图 §5.4](../../../design/r
 
 | # | 问题 | 检查方式 | 结论 | 对设计的影响 |
 | --- | --- | --- | --- | --- |
-| 1 | 启动方的当前策略在哪里？ | 测试：以 full access 创建启动方，再用 `Permission::update` 收窄 | `Session::config().permission_policy` 仍是 full access：它是创建时的初始值。`Session::get::<PermissionState>(branch)` 读到已分发的 workspace-write 策略。以收窄后的 `SessionConfig.permission_policy` 创建的 Session，读回的 `PermissionState` 就是它，版本为 0 | 上限从 `PermissionState` 读取，在创建时施加；运行时不变 |
+| 1 | 启动方的当前策略在哪里？ | 测试：以 full access 创建启动方，再用 `Permission::update` 收窄 | `Session::config().permission_policy` 仍是 full access：它是创建时的初始值。`Session::line(branch)?.get::<PermissionState>()` 读到已分发的 workspace-write 策略。以收窄后的 `SessionConfig.permission_policy` 创建的 Session，读回的 `PermissionState` 就是它，版本为 0 | 上限从 `PermissionState` 读取，在创建时施加；运行时不变 |
 | 2 | 两个策略能取上限吗？ | `PermissionPreset` 没有顺序，也没有求两个策略交集的操作。用 Permission 自己的 `decide` 对 §6.1 的规则做临时穷举检查：3 × 3 个预设、16 种列表归属、2 个工具名、7 种风险，共 2016 种情况 | 取上限后的策略从不比任一输入更宽。2006 种情况等于逐点取最小。其余 10 种是某工具只出现在预设较低一方的 `allowedTools` 中：逐点最小会询问或允许，上限规则拒绝 | 采用 §6.1 的上限规则，有意保守 |
 | 3 | 刚写入的输入还没运行时，`idle` 会返回吗？ | 代码：`BranchRuntime::idle` 等待 Loop `Idle`、没有待发布事件、分发追到尾部。InputQueue 采纳输入、Loop 启动 turn，都发生在前一个事件的分发过程中。测试，运行 40 次：三条 Queue 输入后调用 `idle` | 不会。每条输入都在截止点或之前被消费，随后有 `turn/end`。分支空闲时调用 `idle` 立即返回同一个截止点。Append 输入在截止点已被采纳但未被消费 | `idle` 就是门面调用，只与关闭和重载竞争（§6.4） |
 | 4 | 待处理的审批对 `idle` 有什么影响？ | 测试：非交互的 workspace-write Session，模型调用 `exec` | 写入了 `approval/request`，500 ms 后 `idle` 仍未返回。`stop` 结束 turn 后 `idle` 返回；`exec` 从未运行。没有任何部件为审批读取 `interactive` | 审批让 `idle` 保持等待；调用方用 `stop` 给运行设上限（§6.4） |
@@ -489,7 +489,7 @@ S1 的撤回合同（A.4）、输入约定（A.2）与 `interactive`（A.3）不
 | §4 第 4 条（核心不带业务含义） | Agents 从不解释标记、`submissionId` 或 `reason`；上限是通用规则 |
 | §4 第 5 条（批次） | 每次 `input` 是一个事件；`sessions` 不写自己的批次 |
 | §4 第 6 条（模型上下文） | 没有新的上下文路径；只有已消费的输入进入模型 |
-| §4 第 7 条（公开事件与服务） | 只使用 Session 门面（包括 `Session::get::<PermissionState>`，即 Permission 公开的只读状态）、S1 的公开服务，以及 `delete` 所用的 Agents 自己的 `AgentIndex::delete`（S5c） |
+| §4 第 7 条（公开事件与服务） | 只使用 Session 门面（包括 `Session::line(branch)?.get::<PermissionState>()`，即 Permission 公开的只读状态）、S1 的公开服务，以及 `delete` 所用的 Agents 自己的 `AgentIndex::delete`（S5c） |
 | §4 第 8 条（基础设施不变） | 不改 Timeline、Dispatcher、事件格式、rutis、装配或 Session 门面。所需能力在 §14 提给 S1（一个能力）与 C4（#4 桥接）；不向 rutis 提需求 |
 | §4 第 9 条（Timeline 只放决定用的事实） | 没有新事件。租约、调用方进度与启动来源都不进 Timeline。`submissionId` 是必需事件 `input/message` 的字段；分支对每个标识只接受一次，调用方重新提交或经 `lookup` 恢复（§6.2、§6.3，#32） |
 | §1（App Server 边界） | Agents 只提供访问；调度与工作流逻辑留在各自的插件中 |
@@ -510,7 +510,7 @@ S1 的撤回合同（A.4）、输入约定（A.2）与 `interactive`（A.3）不
 | --- | --- |
 | 被什么挡住 | 由 #2027-A 解决：进程调用方通过 `sessions.call` 调 `inputQueue.withdraw`；`sessions.withdraw` 转发已 retired（退役） |
 | 考虑过的现有机制 | 由 Agents 写入 `input/withdraw`：Agents 就得等待并解释 InputQueue 的结果（§4 第 1、7 条）。经 `sessionMethods` 的 `session.input.withdraw`：它是客户端方法，进程插件没有连接就用不到 |
-| 需要的通用能力 | 一个分支作用域的公开服务（名字注册在分支组中的 `PublicService`），可在分支外经 `Session::service` 取得，方法为 `withdraw(input_id, reason: Option<String>) -> Result<WithdrawOutcome, AgentError>`。它追加 `input/withdraw`，只以 InputQueue 对这条指令的决定作答：`input/deleted` 分发后为 `Deleted { sequence }`，或不写任何内容的 `NotHeld`。失败为 `Closed`、`UnknownBranch`、`Reloading`（追加后 InputQueue 重载；后继实例按历史决定）或 `InvalidInput`（它自己的检查，包括 `reason` 长度上限，与事件一起只定义一次）。在恢复的 Session 上，它按从历史重建的持有集合正确决定 |
+| 需要的通用能力 | 一个分支作用域的公开服务（名字注册在分支组中的 `PublicService`），可在分支外经 `Session::line(id)?.service::<T>()` 取得，方法为 `withdraw(input_id, reason: Option<String>) -> Result<WithdrawOutcome, AgentError>`。它追加 `input/withdraw`，只以 InputQueue 对这条指令的决定作答：`input/deleted` 分发后为 `Deleted { sequence }`，或不写任何内容的 `NotHeld`。失败为 `Closed`、`UnknownBranch`、`Reloading`（追加后 InputQueue 重载；后继实例按历史决定）或 `InvalidInput`（它自己的检查，包括 `reason` 长度上限，与事件一起只定义一次）。在恢复的 Session 上，它按从历史重建的持有集合正确决定 |
 | 对序号、批次、中断、重载的影响 | 不超出 A.4：一条指令事件，按序号顺序决定 |
 | 负责方与 issue | S1，[#58](https://github.com/arcships/dim/issues/58)。`input/withdraw`/`input/deleted` 的格式决定归 S1；S2 不需要格式决定 |
 

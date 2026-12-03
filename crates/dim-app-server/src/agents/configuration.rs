@@ -2,9 +2,9 @@ use super::{AgentIndex, SESSION_NAMESPACE};
 use crate::connection::{configuration_outcome, port_error};
 use crate::protocol::BranchCursor;
 use dim_agent_capabilities::{
-    host::ModelSelectionRequest,
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply},
     prompt_sources,
+    provider_service::ResolveRequest,
     timeline_tree::TimelineTree,
 };
 use dim_agent_runtime::{
@@ -272,12 +272,12 @@ async fn adopt_profile(
     let model = match profile.model {
         Some(target) if index.selects_models() => Some(
             index
-                .model_selection()
+                .provider_service()
                 .ok_or_else(RpcError::reloading)?
-                .resolve(
-                    ModelSelectionRequest::at(Some(target), None).map_err(port_error)?,
-                    cancel.clone(),
-                )
+                .resolve(ResolveRequest {
+                    explicit: Some(target),
+                    cwd: None,
+                })
                 .await
                 .map_err(port_error)?,
         ),

@@ -101,8 +101,8 @@ Dim service names follow the identity and shape rules in [rutis usage §3](rutis
 
 | Name | Scope | Provider | Crosses languages today | Notes |
 | --- | --- | --- | --- | --- |
-| `sessions` | process | Agents | yes | Start or drive another Session |
-| `sessionPermissions` | process | Agents | yes | Marked `#[rutis::service]` |
+| `sessions` | process | Agents | yes | Typed `#[rutis::service]`: start or drive another Session |
+| `sessionPermissions` | process | Agents | yes | Marked `#[rutis::service]`; `permissionDefaults` moved to `sessions` |
 | `sessionMetadata` | process | SessionStore | yes | SessionTitle is the title's one writer |
 | `settings` | process | Settings | yes | Business configuration |
 | `auxiliaryModel` | process | the profile's model-selection owner | yes | Auxiliary model requests |
@@ -115,7 +115,7 @@ Dim service names follow the identity and shape rules in [rutis usage §3](rutis
 | `sessionLifecycle` | `session` | SessionScope | yes | `activated`, `closing`, `unloading`, `hold`, `release`: `unloading()` says the Session is leaving by idle release rather than a business close; a hold is an id the calling row owns, ended by `release(id)` or that row's unload. `reportFault` reports a fault, `failure` reads it and `observeFault` subscribes. The calling row releases its subscription with `release(id)` or on unload. |
 | `timeline` | `branch` | BranchScope | yes, except `before` | `append`, the published sequence and the event query (§5.4); the query reaches other languages with its declaration |
 | `dispatcher` | `branch` | BranchScope | yes, `consume`, `listen` and reads; their Rust forms are the same `consume` and `subscribe`, which is Rust-only | Ordered consumption (§5.2) |
-| `branchLifecycle` | `branch` | BranchScope | yes | `activated`, `closing`; the branch's `session_id`/`branch_id` are Rust-only reads. `timelineContext.identity()` is the cross-language read of the same ids. Opening receipts are Rust-only: the branch-private `BranchOpening` key is not a service name. |
+| `branchLifecycle` | `branch` | BranchScope | yes | `activated`, `closing`, `phase`, and `identity()`, the branch's `session_id`/`branch_id` as one value; `timelineContext.identity()` serves the same ids once the line's row exists. Opening receipts are Rust-only: the branch-private `BranchOpening` key is not a service name. |
 
 Rust host ports and registries get names and scopes in phase 2. Their public contract follows
 [service faces §2](service-faces.md), including opening receipts and state observations.

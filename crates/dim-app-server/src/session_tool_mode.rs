@@ -2,7 +2,7 @@
 //! (agent tool modes §5). The live value belongs to ToolRegistry; the durable
 //! copy is the Session's config record. An update writes the record, then
 //! replaces the live value.
-use crate::storage::Store;
+use crate::storage::SessionStore;
 use dim_agent_capabilities::{
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params},
     tool_registry::ToolRegistry,
@@ -22,7 +22,7 @@ pub(crate) struct SessionToolModePlugin {
     tools: Key<ToolRegistry>,
     methods: Key<SessionMethods>,
     /// Native storage, when the assembly has it: the record carries the value.
-    store: Option<Key<Store>>,
+    store: Option<Key<SessionStore>>,
 }
 impl SessionToolModePlugin {
     pub(crate) fn new(names: &Names<'_>, stored: bool) -> Result<Self, Error> {
@@ -97,7 +97,7 @@ fn value(tools: &ToolRegistry) -> Value {
 /// follows it.
 async fn change(
     tools: &ToolRegistry,
-    store: Option<&Store>,
+    store: Option<&SessionStore>,
     input: Value,
 ) -> Result<Value, RpcError> {
     #[derive(Deserialize)]

@@ -1,7 +1,7 @@
 use dim_agent_capabilities::defaults;
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::{AgentBuilder, AgentConfig};
-use dim_agent_scheduler::{Loops, ScheduleJobs};
+use dim_agent_scheduler::{JobRequest, JobWriteRequest, Loops, ScheduleJobs};
 use dim_app_server::{RunningServer, ServerConfig, serve};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, TypeKey};
@@ -20,9 +20,7 @@ impl DynPlugin for Probe {
         vec![
             host_key("sessions").erase(),
             host_key("scheduleJobs").erase(),
-            host_key("loops").erase(),
             TypeKey::of::<ScheduleJobs>(),
-            TypeKey::of::<Loops>(),
             TypeKey::of::<dim_app_server::plugin_files::PluginFiles>(),
         ]
     }
@@ -51,7 +49,6 @@ struct Rig {
     ctx: Ctx,
     host: Connection,
     client: Connection,
-    holds: Arc<dim_agent_scheduler::testing::Holds>,
 }
 
 impl Rig {
@@ -66,12 +63,11 @@ impl Rig {
         let mut builder = AgentBuilder::new(AgentConfig::default());
         defaults::install(&mut builder);
         defaults::mock_hosts(&mut builder);
-        let holds = Arc::new(dim_agent_scheduler::testing::Holds::default());
         dim_agent_scheduler::install_with_testing(
             &mut builder,
             dim_agent_scheduler::SchedulerTexts::default(),
             dim_agent_scheduler::testing::TestingOptions {
-                holds: holds.clone(),
+                holds: Arc::new(dim_agent_scheduler::testing::Holds::default()),
                 clock: dim_agent_scheduler::testing::clock(home.path()),
                 signals: dim_agent_scheduler::testing::signals(home.path()),
             },
@@ -116,7 +112,6 @@ impl Rig {
             ctx,
             host,
             client,
-            holds,
         }
     }
 
@@ -139,6 +134,27 @@ impl Rig {
         .unwrap()
     }
 
+    /// One owner refusal's code, as the binding reports it.
+    async fn failure(&self, face: &str, method: &str, request: serde_json::Value) -> String {
+        let error = tokio::time::timeout(
+            Duration::from_secs(30),
+            self.client
+                .invoke_settled(face, method, Value::List(vec![request.into()]))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .expect_err("the operation is refused");
+        error
+            .code()
+            .expect("the owner's code crosses the bridge")
+            .to_owned()
+    }
+
+    fn require_jobs(&self) -> Arc<ScheduleJobs> {
+        self.ctx.require::<ScheduleJobs>().unwrap()
+    }
+
     async fn close(self) {
         self.client.close(rutis_bridge::session::Error::Transport(
             "test complete".into(),
@@ -147,400 +163,119 @@ impl Rig {
         self.server.shutdown();
         self.server.join().await.unwrap();
     }
-
-    async fn hold_loops_file(&self) -> (std::sync::mpsc::Sender<()>, tokio::task::JoinHandle<()>) {
-        let files = self
-            .ctx
-            .require::<dim_app_server::plugin_files::PluginFiles>()
-            .unwrap()
-            .open(&self.ctx)
-            .unwrap();
-        let (release, held) = std::sync::mpsc::channel();
-        let (entered, entered_rx) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(async move {
-            files
-                .with_lock("scheduler/loops.json", move |_| {
-                    entered.send(()).unwrap();
-                    held.recv_timeout(Duration::from_secs(30)).unwrap();
-                    (None, ())
-                })
-                .await
-                .unwrap();
-        });
-        entered_rx.await.unwrap();
-        (release, task)
-    }
 }
 
+/// The `scheduleJobs` face answers the same records and errors as the native
+/// operations across a bridge: the eight job operations, one call each.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn scheduler_faces_match_the_native_operations_over_a_bridge() {
+async fn the_schedule_jobs_face_answers_the_native_operations_over_a_bridge() {
     let rig = Rig::start().await;
     assert!(
         rig.ctx
             .get_at::<dyn HostDispatch>(&host_key("wakeups"))
-            .is_none()
+            .is_none(),
+        "the wakeups face is gone"
     );
-    let caller = json!({"sessionId":"saved-session", "branchId":"other", "cwd":rig._home.path()});
-    let created = rig.call("scheduleJobs", "call", json!({"action":"create", "caller":caller,
-        "job":{"name":"bridge job", "schedule":{"at":"2030-01-01T00:00:00Z"}, "prompt":"check it"}})).await;
-    let id = created["records"]["job"]["id"].as_str().unwrap();
-    let get = json!({"action":"get", "job_id":id});
-    let wire = rig
+    assert!(
+        rig.ctx
+            .get_at::<dyn HostDispatch>(&host_key("loops"))
+            .is_none(),
+        "the loops face is gone"
+    );
+    let caller = json!({"sessionId":"saved-session", "branchId":"other"});
+    let created = rig
         .call(
             "scheduleJobs",
-            "call",
-            json!({"action":"get", "job_id":id, "caller":caller}),
+            "create",
+            json!({"caller":caller, "name":"bridge job",
+                "schedule":{"at":"2030-01-01T00:00:00Z"}, "prompt":"check it"}),
         )
         .await;
+    let id = created["job"]["id"].as_str().unwrap().to_owned();
+
+    let wire = rig.call("scheduleJobs", "get", json!({"jobId":id})).await;
     let native = rig
         .ctx
         .require::<ScheduleJobs>()
         .unwrap()
-        .call(
-            serde_json::from_value(get).unwrap(),
-            serde_json::from_value(caller.clone()).unwrap(),
-        )
+        .get(JobRequest { job_id: id.clone() })
         .await
         .unwrap();
-    assert_eq!(
-        wire,
-        json!({"content":native.content,"records":native.records})
-    );
-    let missing = rig
+    assert_eq!(wire, native);
+    assert_eq!(wire["job"]["target"]["session_id"], "saved-session");
+
+    let listed = rig.call("scheduleJobs", "list", json!({})).await;
+    assert_eq!(listed["jobs"].as_array().unwrap().len(), 1, "{listed}");
+
+    let disabled = rig
         .call(
             "scheduleJobs",
-            "call",
-            json!({"action":"get","job_id":"missing","caller":caller}),
+            "setEnabled",
+            json!({"jobId":id, "enabled":false}),
+        )
+        .await;
+    assert_eq!(disabled["job"]["enabled"], json!(false), "{disabled}");
+
+    let run = rig
+        .call("scheduleJobs", "runNow", json!({"jobId":id}))
+        .await;
+    assert!(run["run_id"].is_string(), "{run}");
+
+    let history = rig
+        .call("scheduleJobs", "history", json!({"jobId":id}))
+        .await;
+    assert_eq!(history["runs"].as_array().unwrap().len(), 1, "{history}");
+
+    let removed = rig
+        .call("scheduleJobs", "delete", json!({"jobId":id}))
+        .await;
+    assert_eq!(removed["job_id"], json!(id), "{removed}");
+
+    let refused = rig
+        .failure(
+            "scheduleJobs",
+            "update",
+            json!({"jobId":"missing", "name":"gone"}),
         )
         .await;
     let native = rig
-        .ctx
-        .require::<ScheduleJobs>()
-        .unwrap()
-        .call(
-            serde_json::from_value(json!({"action":"get","job_id":"missing"})).unwrap(),
-            serde_json::from_value(caller).unwrap(),
-        )
+        .require_jobs()
+        .update(JobWriteRequest {
+            caller: None,
+            job_id: Some("missing".into()),
+            revision: None,
+            name: Some("gone".into()),
+            schedule: None,
+            prompt: None,
+            input_mode: None,
+            target: None,
+            enabled: None,
+        })
         .await
         .err()
         .unwrap();
     assert_eq!(
-        missing,
-        json!({"code":native.code,"message":native.message})
-    );
-
-    assert_eq!(
-        rig.call("scheduleJobs", "call", json!({"action":"unknown"}))
-            .await["code"],
-        "schedule_invalid"
+        refused, native.code,
+        "a failed call answers the owner's code"
     );
     rig.close().await;
 }
 
-/// The `loops` face answers the same records and errors as the native binding
-/// across a bridge: `start`, `list`, `next` and `stop` over one loop, and a
-/// missing target as the owner's code.
+/// The loop records have no catalog name: only this feature's Session part
+/// calls them, and `session.loop.*` is the client transport (design §12.6).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn loops_face_matches_the_native_operations_over_a_bridge() {
+async fn the_loops_have_no_face_of_their_own() {
     let rig = Rig::start().await;
-    let created = rig
-        .call(
-            "loops",
-            "start",
-            json!({"sessionId":"saved-session","branchId":"other","prompt":"check it"}),
-        )
-        .await;
-    let loop_id = created["loopId"].as_str().unwrap().to_owned();
-    assert_eq!(created["state"], "running");
-
-    let listed = rig
-        .call(
-            "loops",
-            "list",
-            json!({"sessionId":"saved-session","branchId":"other"}),
-        )
-        .await;
-    let records = listed["loops"].as_array().unwrap();
-    assert_eq!(records.len(), 1, "{listed}");
-    let record = &records[0];
-    assert_eq!(record["loopId"], json!(loop_id));
-    assert_eq!(record["branchId"], "other");
-    assert_eq!(record["state"], "running");
-    assert_eq!(record["round"], json!(1));
-    assert!(record["expiresAt"].is_string(), "{record}");
-
-    let armed = rig
-        .call(
-            "loops",
-            "next",
-            json!({"sessionId":"saved-session","loopId":loop_id,"delaySeconds":600}),
-        )
-        .await;
-    assert_eq!(armed["state"], "running", "next: {armed}");
-    assert!(armed["nextAt"].is_string(), "{armed}");
-
-    let stopped = rig
-        .call(
-            "loops",
-            "stop",
-            json!({"sessionId":"saved-session","loopId":loop_id}),
-        )
-        .await;
-    assert_eq!(stopped["state"], "stopped");
-    assert!(stopped["settledAt"].is_string(), "{stopped}");
-    let again = rig
-        .call(
-            "loops",
-            "stop",
-            json!({"sessionId":"saved-session","loopId":loop_id}),
-        )
-        .await;
-    assert_eq!(again["settled"], json!(false), "{again}");
-
-    let missing = rig
-        .call(
-            "loops",
-            "stop",
-            json!({"sessionId":"saved-session","loopId":"missing"}),
-        )
-        .await;
-    let native = rig
-        .ctx
-        .require::<Loops>()
-        .unwrap()
-        .stop("saved-session", "missing")
-        .await
-        .err()
-        .unwrap();
-    assert_eq!(
-        missing,
-        json!({"code":native.code,"message":native.message})
-    );
-    rig.close().await;
-}
-
-/// Every `loops` reply carries the whole prompt, including one longer than a
-/// client's display bound: truncation belongs to the reader.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_loops_face_carries_the_whole_prompt() {
-    let rig = Rig::start().await;
-    let prompt = format!("first line\n{}", "p".repeat(8_000));
-    let created = rig
-        .call(
-            "loops",
-            "start",
-            json!({
-                "sessionId":"saved-session",
-                "branchId":"other",
-                "prompt":prompt
-            }),
-        )
-        .await;
-    let loop_id = created["loopId"].as_str().unwrap().to_owned();
-    assert_eq!(created["prompt"], json!(prompt), "{created}");
-
-    let listed = rig
-        .call(
-            "loops",
-            "list",
-            json!({"sessionId":"saved-session","branchId":"other"}),
-        )
-        .await;
-    assert_eq!(listed["loops"][0]["prompt"], json!(prompt), "{listed}");
-
-    let armed = rig
-        .call(
-            "loops",
-            "next",
-            json!({"sessionId":"saved-session","loopId":loop_id,"delaySeconds":600}),
-        )
-        .await;
-    assert_eq!(armed["prompt"], json!(prompt), "{armed}");
-
-    let stopped = rig
-        .call(
-            "loops",
-            "stop",
-            json!({"sessionId":"saved-session","loopId":loop_id}),
-        )
-        .await;
-    assert_eq!(stopped["prompt"], json!(prompt), "{stopped}");
-    rig.close().await;
-}
-
-/// The face's malformed requests answer `invalid_params`, the code the
-/// `session.loop.*` handler gives the same requests, because one parse serves
-/// both.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn malformed_loop_face_calls_return_the_documented_data_errors() {
-    let rig = Rig::start().await;
-    let valid = json!({"sessionId":"s","branchId":"main","prompt":"poll"});
-    for (field, value) in [
-        ("sessionId", json!("")),
-        ("branchId", json!("")),
-        ("prompt", json!("")),
-        ("prompt", json!("字".repeat(10923))),
-        ("extra", json!(true)),
-    ] {
-        let mut request = valid.clone();
-        request[field] = value;
-        assert_eq!(
-            rig.call("loops", "start", request).await["code"],
-            "invalid_params",
-            "{field}"
-        );
-    }
-    for (method, request) in [
-        ("start", json!({})),
-        ("list", json!({"sessionId":""})),
-        ("list", json!({"sessionId":"s","branchId":""})),
-        ("stop", json!({"sessionId":"s","loopId":""})),
-        ("next", json!({"sessionId":"s","loopId":""})),
-    ] {
-        assert_eq!(
-            rig.call("loops", method, request).await["code"],
-            "invalid_params",
-            "{method}"
-        );
-    }
-    for args in [
-        Value::List(vec![]),
-        Value::List(vec![valid.clone().into(), json!(1).into()]),
-        Value::List(vec![valid.clone().into(), Value::Signal, json!(1).into()]),
-    ] {
-        let result = rig
-            .client
-            .invoke_settled("loops", "start", args)
-            .unwrap()
-            .await
-            .unwrap()
-            .json()
-            .unwrap();
-        assert_eq!(result["code"], "invalid_params");
-    }
-    rig.close().await;
-}
-
-/// A cancelled or dropped `loops` read stops its wait, and an accepted `start`
-/// settles in the owner's task tracker so a caller that leaves cannot abandon
-/// it: cancellation before handover returns `cancelled` and writes nothing.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn loop_face_cancellation_stops_reads_and_keeps_committed_starts() {
-    let rig = Rig::start().await;
-    let args = Value::List(vec![
-        json!({"sessionId":"s","branchId":"main"}).into(),
-        Value::Signal,
-    ]);
-    let reply = rig
-        .client
-        .invoke_settled("loops", "list", args)
-        .unwrap()
-        .await
-        .unwrap()
-        .json()
-        .unwrap();
-    assert_eq!(reply, json!({"loops":[]}));
-
-    let (release, held) = rig.hold_loops_file().await;
-    let cancel = tokio_util::sync::CancellationToken::new();
-    let signal = cancel.clone();
-    let cancelled = Value::future(async move {
-        signal.cancelled().await;
-        Ok(json!(null).into())
-    });
-    let args = Value::List(vec![
-        json!({"sessionId":"s","branchId":"main"}).into(),
-        cancelled,
-    ]);
-    let mut call = Box::pin(rig.client.invoke_settled("loops", "list", args).unwrap());
     assert!(
-        tokio::time::timeout(Duration::from_millis(50), &mut call)
-            .await
-            .is_err()
+        rig.ctx
+            .get_at::<dyn HostDispatch>(&host_key("loops"))
+            .is_none(),
+        "no loops dispatcher is provided"
     );
-    cancel.cancel();
-    let reply = tokio::time::timeout(Duration::from_secs(5), call)
-        .await
-        .unwrap()
-        .unwrap()
-        .json()
-        .unwrap();
-    assert_eq!(reply["code"], "cancelled");
-    release.send(()).unwrap();
-    held.await.unwrap();
-
-    let (release, held) = rig.hold_loops_file().await;
-    let request = json!({"sessionId":"s","branchId":"main","prompt":"keep committed"});
-    let mut call = Box::pin(
-        rig.client
-            .invoke_settled(
-                "loops",
-                "start",
-                Value::List(vec![request.into(), Value::Signal]),
-            )
-            .unwrap(),
-    );
-    tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::select! {
-            _ = rig.holds.loop_start.notified() => (),
-            result = &mut call => panic!("the held write must stay pending: {result:?}"),
-        }
-    })
-    .await
-    .unwrap();
-    drop(call);
-    release.send(()).unwrap();
-    held.await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let listed = rig
-                .call("loops", "list", json!({"sessionId":"s","branchId":"main"}))
-                .await;
-            if !listed["loops"].as_array().unwrap().is_empty() {
-                assert_eq!(listed["loops"][0]["round"], json!(1));
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-
-    let (release, held) = rig.hold_loops_file().await;
-    let cancel = tokio_util::sync::CancellationToken::new();
-    let signal = cancel.clone();
-    let args = Value::List(vec![
-        json!({"sessionId":"s","branchId":"main","prompt":"finish accepted"}).into(),
-        Value::future(async move {
-            signal.cancelled().await;
-            Ok(json!(null).into())
-        }),
-    ]);
-    let mut call = Box::pin(rig.client.invoke_settled("loops", "start", args).unwrap());
-    tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::select! {
-            _ = rig.holds.loop_start.notified() => (),
-            result = &mut call => panic!("the held write must stay pending: {result:?}"),
-        }
-    })
-    .await
-    .unwrap();
-    cancel.cancel();
     assert!(
-        tokio::time::timeout(Duration::from_millis(50), &mut call)
-            .await
-            .is_err(),
-        "an accepted write settles before replying"
+        rig.server.service::<Loops>().is_some(),
+        "the owner's Rust operations stay reachable in process"
     );
-    release.send(()).unwrap();
-    held.await.unwrap();
-    let reply = tokio::time::timeout(Duration::from_secs(5), call)
-        .await
-        .unwrap()
-        .unwrap()
-        .json()
-        .unwrap();
-    assert!(reply["loopId"].is_string(), "{reply}");
     rig.close().await;
 }
 

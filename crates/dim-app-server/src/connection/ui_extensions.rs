@@ -1,52 +1,44 @@
 use super::*;
-use crate::ui_extensions::UiExtensions;
+use crate::ui_extensions::{ExtensionsChanged, UiExtensions};
 use rutis::host::FiberStatusChanged;
 use tokio::sync::watch;
 
 impl Connection {
+    /// Notifies this connection when the UI content directory changes: the
+    /// owner emits a revision fact, and the connection reads the directory it
+    /// now serves. A row reload also wakes the read, so a replaced owner is
+    /// read from the new generation.
     pub(crate) fn follow_ui_extensions(self: &Arc<Self>, ctx: &Ctx) -> rutis::Result<()> {
-        let (changed, mut availability) = watch::channel(());
+        let (wake, mut availability) = watch::channel(());
+        let mut changes = wake.subscribe();
+        let availability_wake = wake.clone();
         let listener = ctx.on::<FiberStatusChanged>(move |_event, _call| {
-            changed.send_replace(());
+            availability_wake.send_replace(());
             async { Ok(None) }
         })?;
-        let mut owner = ctx.get::<UiExtensions>();
-        let mut revisions = owner.as_ref().map(|owner| owner.subscribe());
+        let changes_wake = wake.clone();
+        let revision_listener = ctx.on::<ExtensionsChanged>(move |_event, _call| {
+            changes_wake.send_replace(());
+            async { Ok(None) }
+        })?;
         let connection = self.clone();
         let ctx = ctx.clone();
-        let mut last = revisions
-            .as_mut()
-            .map(|revisions| *revisions.borrow_and_update())
+        let mut last = ctx
+            .get::<UiExtensions>()
+            .map(|owner| owner.directory().revision)
             .unwrap_or(0);
         self.hub.tasks.spawn(async move {
             loop {
                 tokio::select! {
                     _ = connection.closed.cancelled() => break,
                     result = availability.changed() => if result.is_err() { break; },
-                    _ = async {
-                        match &mut revisions {
-                            Some(revisions) => {
-                                let _ = revisions.changed().await;
-                            }
-                            None => std::future::pending().await,
-                        }
-                    } => {},
+                    result = changes.changed() => if result.is_err() { break; },
                 }
-                let current = ctx.get::<UiExtensions>();
-                let replaced = match (&owner, &current) {
-                    (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
-                    (None, None) => false,
-                    _ => true,
-                };
-                if replaced {
-                    revisions = current.as_ref().map(|owner| owner.subscribe());
-                    owner = current;
-                }
-                let revision = match &mut revisions {
-                    Some(revisions) => *revisions.borrow_and_update(),
-                    None => 0,
-                };
-                if !replaced && revision == last {
+                let revision = ctx
+                    .get::<UiExtensions>()
+                    .map(|owner| owner.directory().revision)
+                    .unwrap_or(0);
+                if revision == last {
                     continue;
                 }
                 last = revision;
@@ -59,6 +51,7 @@ impl Connection {
                 }
             }
             let _ = listener.dispose().await;
+            let _ = revision_listener.dispose().await;
         });
         Ok(())
     }

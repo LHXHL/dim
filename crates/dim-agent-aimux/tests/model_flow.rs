@@ -7,6 +7,7 @@ use axum::{
     routing::{any, post},
 };
 use dim_agent_aimux::{AimuxModels, AimuxPlugin, ConfiguredModelsPlugin, config::ModelConfigFile};
+use dim_agent_capabilities::provider_service::{ProviderService, SelectableRequest};
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::{adapters::MockTools, defaults, history::HistoryRenderer, host::*};
 use dim_agent_runtime::testing::chain_events;
@@ -296,13 +297,13 @@ async fn model_agent(models: Arc<AimuxModels>, custom: Option<AgentBuilder>) -> 
 async fn the_configured_profile_resolves_no_modality_connection() {
     let server = TestServer::start().await;
     let host = model_agent(server.models(), None).await;
-    let selectable = host.root().get::<SelectableModelsHost>().unwrap();
+    let selectable = host.root().get::<ProviderService>().unwrap();
     assert!(
         selectable
-            .selectable_for_modality(CancellationToken::new())
+            .selectable(SelectableRequest {})
             .await
             .unwrap()
-            .models
+            .modality
             .is_empty()
     );
     let modality = host.root().get::<ModalityConnectionHost>().unwrap();
@@ -754,7 +755,7 @@ async fn interrupt_releases_native_request_and_keeps_other_branches_usable() {
         let session = agent.create_session(session_config(), Default::default()).await.unwrap();
         session.submit("wait".into(), InputMode::Queue, "main").await.unwrap();
         // Streaming text is progress until its block ends (agent-029).
-        while !session.get::<dim_agent_runtime::ModelProgress>("main").unwrap().is_some_and(|progress| !progress.text.is_empty()) {
+        while !session.line("main").map(|owner| owner.get::<dim_agent_runtime::ModelProgress>()).unwrap().is_some_and(|progress| !progress.text.is_empty()) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         let branch = session.branch("main".into(), 0, BranchOptions { prompt: "text".into(), source: BranchSource::Host { operation_id: "branch".into() } }).await.unwrap();

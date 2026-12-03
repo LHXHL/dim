@@ -47,6 +47,60 @@ pub enum Package {
     Rejected { message: String },
 }
 
+/// The registered package as a data face carries it: the root is a UTF-8
+/// host path ([service faces §1](../../../../docs/design/service-faces.md#1-规则)).
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", tag = "kind", deny_unknown_fields)]
+pub enum PackageData {
+    Supported {
+        root: String,
+        #[serde(default)]
+        panels: Vec<Panel>,
+    },
+    Unsupported {
+        version: u64,
+    },
+    Rejected {
+        message: String,
+    },
+}
+
+impl From<&Package> for PackageData {
+    fn from(package: &Package) -> Self {
+        match package {
+            Package::Supported { root, panels } => Self::Supported {
+                root: root.to_string_lossy().into_owned(),
+                panels: panels.clone(),
+            },
+            Package::Unsupported { version } => Self::Unsupported { version: *version },
+            Package::Rejected { message } => Self::Rejected {
+                message: message.clone(),
+            },
+        }
+    }
+}
+
+impl PackageData {
+    /// The owner's package: a relative or non-UTF-8 root is the caller's
+    /// error, because the registered root is a host path the owner prepared.
+    pub fn into_package(self) -> Result<Package, String> {
+        Ok(match self {
+            Self::Supported { root, panels } => {
+                let root = Path::new(&root);
+                if !root.is_absolute() {
+                    return Err("UI package root must be an absolute path".into());
+                }
+                Package::Supported {
+                    root: root.to_owned(),
+                    panels,
+                }
+            }
+            Self::Unsupported { version } => Package::Unsupported { version },
+            Self::Rejected { message } => Package::Rejected { message },
+        })
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {

@@ -85,7 +85,8 @@ async fn refresh(env: &Env, session: &Session, cwd: &Path, body: Option<&str>) {
 
 fn listed_skills(session: &Session) -> Vec<dim_agent_capabilities::skills::SkillSummary> {
     session
-        .service::<SkillsBranch>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<SkillsBranch>())
         .unwrap()
         .list()
         .unwrap()
@@ -293,7 +294,8 @@ async fn load_returns_the_body_as_a_plain_tool_result() {
     assert!(text.contains("BODY-B-1") && !text.contains("skill:b"));
     assert!(
         session
-            .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>("main")
+            .line("main")
+            .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())
             .unwrap()
             .unwrap()
             .entries
@@ -638,7 +640,10 @@ async fn invocation_flags_narrow_who_may_load_a_skill() {
         );
     }
 
-    let model = session.service::<SkillsBranch>("main").unwrap();
+    let model = session
+        .line("main")
+        .and_then(|owner| owner.service::<SkillsBranch>())
+        .unwrap();
     let summaries = model.list().unwrap();
     let invocable = |name: &str| {
         summaries
@@ -957,7 +962,10 @@ async fn unavailable_settings_isolate_skills_and_refresh_recovers_existing_sessi
         Err(SkillsError::SettingsRead(reason)) if reason.contains("injected")
     ));
     let session = env.session(&layout.cwd, "").await.unwrap();
-    let skills = session.service::<SkillsBranch>("main").unwrap();
+    let skills = session
+        .line("main")
+        .and_then(|owner| owner.service::<SkillsBranch>())
+        .unwrap();
     let native_error = skills.list().unwrap_err();
     assert!(matches!(native_error, SkillsError::SettingsRead(_)));
     let wire_error = rutis_bridge::session::HostDispatch::invoke(

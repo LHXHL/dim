@@ -155,9 +155,8 @@ fn build(
         &mut builder,
         dim_agent_capabilities::model_provider::ModelProviderPlugin::new,
     );
-    builder.session_data_value(Arc::new(dim_agent_capabilities::permission::CommandRules(
-        Arc::new(dim_agent_capabilities::permission::NoCommandRules),
-    )));
+    builder.session_value(Arc::new(dim_agent_capabilities::permission::NoCommandRules)
+        as Arc<dyn dim_agent_capabilities::permission::ReadCommandRules>);
     defaults::mock_model_hosts_with_model(&mut builder, HistoryRenderer::default(), model);
     dim_agent_capabilities::defaults::tool_host(&mut builder, Arc::new(MockTools));
     dim_app_server::collaboration::install(&mut builder);
@@ -291,7 +290,8 @@ fn block(name: &str, description: &str, body: &str, file: &std::path::Path) -> S
 
 fn listed_skills(session: &dim_agent_runtime::Session) -> Vec<skills::SkillSummary> {
     session
-        .service::<skills::SkillsBranch>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<skills::SkillsBranch>())
         .unwrap()
         .list()
         .unwrap()

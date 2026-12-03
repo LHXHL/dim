@@ -2,7 +2,7 @@
 //! Session attachment methods import files through SessionStore and return
 //! durable references. Reads verify the calling Session owns the file.
 use dim_agent_capabilities::{
-    host::{SessionFileError, SessionFileErrorCode, SessionFiles},
+    host::{SessionFileError, SessionFileErrorCode, SessionFilesHost},
     methods::{self, Interruption, MethodCall, MethodDecl, RpcError, SessionMethods},
 };
 use dim_agent_runtime::{AgentBuilder, Names, SessionScope};
@@ -115,7 +115,7 @@ fn prepare_image(path: String) -> Result<(tempfile::NamedTempFile, &'static str)
 
 pub struct AttachmentsPlugin {
     identity: Key<SessionScope>,
-    files: Key<SessionFiles>,
+    files: Key<SessionFilesHost>,
     methods: Key<SessionMethods>,
 }
 impl AttachmentsPlugin {
@@ -167,7 +167,6 @@ impl DynPlugin for AttachmentsPlugin {
                                 return Err(RpcError::invalid("Session identity mismatch"));
                             }
                             let bytes = files
-                                .0
                                 .read(session_id, input.file_id, input.offset, cancel)
                                 .await
                                 .map_err(put_error)?;
@@ -201,7 +200,6 @@ impl DynPlugin for AttachmentsPlugin {
                                 .map(|(file, _)| file.path().to_string_lossy().into_owned())
                                 .unwrap_or(input.path);
                             let stored = files
-                                .0
                                 .import(session_id.clone(), name, path, cancel.clone())
                                 .await
                                 .map_err(put_error)?;
@@ -238,7 +236,6 @@ impl DynPlugin for AttachmentsPlugin {
                             ));
                         }
                         let stored = files
-                            .0
                             .put(
                                 session_id,
                                 name.unwrap_or_else(|| "paste.txt".into()),

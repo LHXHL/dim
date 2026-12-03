@@ -9,8 +9,8 @@ use dim_agent_capabilities::{
     adapters::MockTools,
     defaults,
     file_storage::FileStoragePlugin,
-    host::SessionFiles,
-    methods::{MethodProvider, RpcError, SessionMethods},
+    host::SessionFilesHost,
+    methods::{RpcError, SessionMethods},
     workspace_tools::{self, WorkspaceToolsConfig},
 };
 use dim_agent_runtime::{AgentBuilder, AgentConfig, SessionConfig, testing::MinimalHost};
@@ -421,21 +421,17 @@ impl Contract {
         defaults::install(&mut builder);
         defaults::mock_hosts(&mut builder);
         dim_agent_attachments::install(&mut builder);
-        builder.process_value(root.get::<SessionFiles>().unwrap());
+        builder.process_value(root.get::<SessionFilesHost>().unwrap());
         let agent = MinimalHost::start(&builder).await.unwrap();
         Self { root, store, agent }
     }
-    async fn session(&self) -> (String, Arc<MethodProvider>) {
+    async fn session(&self) -> (String, Arc<SessionMethods>) {
         let session = self
             .agent
             .create_session(SessionConfig::default(), Default::default())
             .await
             .unwrap();
-        let methods = session
-            .session_service::<SessionMethods>()
-            .unwrap()
-            .provider("attachment.put")
-            .unwrap();
+        let methods = session.session_service::<SessionMethods>().unwrap();
         (session.id().to_owned(), methods)
     }
     async fn close(self) {
@@ -445,12 +441,12 @@ impl Contract {
 }
 /// One `attachment.put` admitted under the calling load's token `stopping`.
 async fn put(
-    methods: &Arc<MethodProvider>,
+    methods: &Arc<SessionMethods>,
     session: &str,
     stopping: CancellationToken,
 ) -> Result<Value, RpcError> {
     methods
-        .accept(
+        .call(
             "attachment.put".into(),
             json!({"sessionId": session, "text": "pasted"}),
             None,
@@ -532,7 +528,7 @@ async fn an_inactive_node_storage_answers_node_unavailable() {
             .get_session(&sid)
             .unwrap()
             .session_service::<SessionMethods>()
-            .is_ok_and(|methods| methods.provider("attachment.put").is_some())
+            .is_ok_and(|methods| methods.holds("attachment.put"))
     );
     contract.close().await;
 }

@@ -22,11 +22,11 @@ async fn wire<T: serde::de::DeserializeOwned + serde::Serialize>(
 #[tokio::test]
 async fn the_bound_addresses_answer_the_same_through_the_binding_and_the_face() {
     let root = Ctx::root().unwrap();
-    root.provide(ListenAddresses {
-        unix_path: Some(PathBuf::from("/tmp/dim.sock")),
-        pipe_name: Some("dim-pipe".into()),
-        websocket_address: Some("127.0.0.1:4100".parse().unwrap()),
-    })
+    root.provide(ListenAddresses::for_test(
+        Some(PathBuf::from("/tmp/dim.sock")),
+        Some("dim-pipe".into()),
+        Some("127.0.0.1:4100".parse().unwrap()),
+    ))
     .unwrap();
     let binding = root.get::<ListenAddresses>().unwrap().read().unwrap();
     let face: BoundAddresses = wire(&root, "listenAddresses", "read", ()).await;

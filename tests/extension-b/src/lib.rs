@@ -43,16 +43,21 @@ impl DynPlugin for Consumer {
             };
             let state = StateCell::new(Snapshot::default());
             ctx.provide_at(self.state.clone(), Arc::new(state.clone()))?;
-            dispatcher.subscribe(ctx, "ExternalConsumer", &["input/message"], move |_| {
-                let counter = counter.clone();
-                let state = state.clone();
-                Box::pin(async move {
-                    state.set(Snapshot {
-                        inputs: counter.increment(),
-                    });
-                    Ok(())
-                })
-            })?;
+            dispatcher.listen(
+                ctx,
+                "ExternalConsumer".to_owned(),
+                vec!["input/message".to_owned()],
+                Arc::new(move |_| {
+                    let counter = counter.clone();
+                    let state = state.clone();
+                    Box::pin(async move {
+                        state.set(Snapshot {
+                            inputs: counter.increment(),
+                        });
+                        Ok(())
+                    })
+                }),
+            )?;
             Ok(Effect::Done)
         })
     }

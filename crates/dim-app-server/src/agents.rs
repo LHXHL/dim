@@ -1,15 +1,14 @@
 use crate::session_tree::{default_line, ended_head};
 use crate::{
-    ProcessActivity, ProcessHold, ServerConfig,
+    ProcessActivity, ServerConfig,
     protocol::{AgentInfo, CreateWorktree, SessionAttention, SessionOrigin},
-    settings::SettingsService,
-    storage::{
-        LaunchKeyInput, LaunchKeyRecord, PreparedWorktree, SessionMetadataService, SessionStore,
-        SqliteStorage, Store,
-    },
+    settings::Settings,
+    storage::{LaunchKeyInput, LaunchKeyRecord, PreparedWorktree, SessionStore, SqliteStorage},
     worktrees::{CreatedWorktree, ManagedWorktrees, WorktreeError},
 };
-use dim_agent_capabilities::{approval::Approval, host::ModelSelectionHost, methods::RpcError};
+use dim_agent_capabilities::{
+    approval::Approval, methods::RpcError, provider_service::ProviderService,
+};
 use dim_agent_runtime::{
     AGENT_GROUP, Agent, AgentBuilder, AgentError, CollaborationRole, CreateSessionOptions, InUse,
     Modules, Names, NoConfig, QueryFilter, QueryOperand, QueryOutput, QueryPage, QueryPick,
@@ -23,7 +22,6 @@ use rutis::host::{
     BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, FiberState, FiberView, Key, TypeKey,
 };
 use rutis::{Ctx, Error, Event, Plugin};
-use rutis_bridge::session::{HostDispatch, host_key};
 use rutis_loader::Loader;
 use rutis_loader::edit::{Instance, InstanceResult};
 use rutis_loader::resolve::Build;
@@ -46,7 +44,7 @@ mod fork;
 pub(crate) const SESSION_NAMESPACE: &str = "session.agent";
 
 mod sessions;
-pub use sessions::{SessionPermissions, SessionRef, SessionsError};
+pub use sessions::{SessionPermissions, SessionRef, Sessions, SessionsError};
 
 pub(crate) enum CreateSessionError {
     Agent(AgentError),
@@ -205,7 +203,7 @@ pub(crate) struct SessionUse {
     pub host: Arc<AgentHost>,
     pub session: Session,
     slot: Arc<SessionSlot>,
-    activity: Arc<ProcessHold>,
+    activity: Arc<crate::control::Admission>,
 }
 impl SessionUse {
     pub(crate) async fn admission(&self) -> tokio::sync::OwnedMutexGuard<()> {
@@ -395,10 +393,13 @@ pub(crate) struct AgentDirectory {
     /// The Settings of the newest generation that provided one. An ownership
     /// can settle after that generation reloaded, so the directory keeps the
     /// weak reference rather than the service.
-    settings: Mutex<Weak<SettingsService>>,
+    settings: Mutex<Weak<Settings>>,
     /// The first generation that loads a store removes unfinished delegations;
     /// later generations may run while a creation is in flight.
     finished: AtomicBool,
+    /// The Session guards an idle shutdown froze; they end with this
+    /// directory, which owns them.
+    pub(crate) paused: Mutex<Vec<dim_agent_runtime::SessionPause>>,
     default_agent_id: OnceLock<String>,
     /// The protocol instance: it stays while the Agents and their Sessions
     /// do, so clients of an `Agents` reload keep their Sessions.
@@ -475,7 +476,7 @@ impl AgentDirectory {
         };
         let settings = self.settings.lock().unwrap().upgrade();
         if let Some(settings) = settings {
-            settings.release_project(Path::new(&cwd));
+            crate::settings::release_project(&settings, Path::new(&cwd));
         }
     }
     /// Ends every ownership `agent` registered. An Agent close settles the
@@ -502,12 +503,12 @@ impl AgentDirectory {
             return;
         };
         for cwd in released {
-            settings.release_project(Path::new(&cwd));
+            crate::settings::release_project(&settings, Path::new(&cwd));
         }
     }
     /// Records the Settings of the newest generation that provides one. An
     /// ownership that settles after a reload releases through it.
-    fn set_settings(&self, settings: Option<&Arc<SettingsService>>) {
+    fn set_settings(&self, settings: Option<&Arc<Settings>>) {
         *self.settings.lock().unwrap() = settings.map(Arc::downgrade).unwrap_or_default();
     }
 }
@@ -558,14 +559,12 @@ impl Plugin for AgentDirectoryPlugin {
             inner: Mutex::new(Inner::default()),
             settings: Mutex::new(Weak::new()),
             finished: AtomicBool::new(false),
+            paused: Mutex::new(Vec::new()),
             default_agent_id: OnceLock::new(),
             server_instance_id: uuid::Uuid::new_v4().to_string(),
         }))?;
-        ctx.provide_at::<dyn HostDispatch>(
-            host_key("sessions"),
-            Arc::new(sessions::SessionsService(ctx.clone())),
-        )?;
-        ctx.provide_as::<SessionPermissions>(Arc::new(SessionPermissions(ctx.clone())))?;
+        ctx.provide_as::<Sessions>(Arc::new(Sessions::new(ctx.clone())))?;
+        ctx.provide_as::<SessionPermissions>(Arc::new(SessionPermissions::new(ctx.clone())))?;
         Ok(())
     }
 }
@@ -578,7 +577,7 @@ pub struct AgentIndex {
     activity: Arc<ProcessActivity>,
     builder: AgentBuilder,
     session_defaults: SessionConfig,
-    /// Protected profiles resolve Session models through a `ModelSelectionHost`.
+    /// Protected profiles resolve Session models through `providerService`.
     selects_models: bool,
     /// Loading context of `AgentsPlugin`.
     ctx: OnceLock<Ctx>,
@@ -587,9 +586,8 @@ pub struct AgentIndex {
     loader: OnceLock<(Loader, Ctx)>,
     startup_timeout: Duration,
     records: Option<Arc<SqliteStorage>>,
-    session_store: Option<Arc<Store>>,
-    session_metadata: Option<Arc<SessionMetadataService>>,
-    settings: Option<Arc<SettingsService>>,
+    session_store: Option<Arc<SessionStore>>,
+    settings: Option<Arc<Settings>>,
     stopping: CancellationToken,
     /// Notified once an `idle` call on this generation is admitted and
     /// waiting on its branch. Feature `testing` only.
@@ -794,9 +792,9 @@ impl AgentIndex {
     /// the product profile Provider supplies it, and an inactive or reloading
     /// management owner must not keep Agents, and so Rpc, from loading
     /// (methods contract §3.2). `None` while its provider is not active.
-    pub(crate) fn model_selection(&self) -> Option<Arc<ModelSelectionHost>> {
+    pub(crate) fn provider_service(&self) -> Option<Arc<ProviderService>> {
         self.selects_models
-            .then(|| self.ctx.get()?.get::<ModelSelectionHost>())
+            .then(|| self.ctx.get()?.get::<ProviderService>())
             .flatten()
     }
     /// How many `input/message` facts a session summary's preview scan keeps.
@@ -1046,12 +1044,21 @@ impl AgentIndex {
             .count()
     }
 
-    pub(crate) fn pause_sessions(&self) -> Option<Vec<dim_agent_runtime::SessionPause>> {
-        self.hosts()
+    /// Pauses every loaded Session that is idle for an idle shutdown, keeping
+    /// their guards with this owner. A Session that is not quiescent is not
+    /// paused and no longer changes the committed decision.
+    pub(crate) fn quiesce(&self) {
+        let paused: Vec<_> = self
+            .hosts()
             .iter()
             .flat_map(|host| host.agent.sessions())
-            .map(|session| session.pause_if_idle())
-            .collect()
+            .filter_map(|session| session.pause_if_idle())
+            .collect();
+        self.directory
+            .paused
+            .lock()
+            .expect("paused sessions")
+            .extend(paused);
     }
 
     /// The public directory: the default Agent and the Agents
@@ -1256,10 +1263,18 @@ impl AgentIndex {
         id: &str,
         expected_cwd: Option<&std::path::Path>,
     ) -> dim_agent_runtime::Result<SessionUse> {
-        let activity = self
-            .activity
-            .take_hold()
+        let activity = crate::control::Admission::take(&self.activity)
             .ok_or_else(|| AgentError::Reloading("process admission".into()))?;
+        self.acquire_held(id, expected_cwd, Arc::new(activity))
+            .await
+    }
+
+    async fn acquire_held(
+        &self,
+        id: &str,
+        expected_cwd: Option<&std::path::Path>,
+        activity: Arc<crate::control::Admission>,
+    ) -> dim_agent_runtime::Result<SessionUse> {
         if let Some(reason) = self.unavailable_session(id) {
             return Err(AgentError::Storage(reason));
         }
@@ -1334,12 +1349,15 @@ impl AgentIndex {
                         ));
                     }
                     if let Some(settings) = &self.settings {
-                        settings
-                            .authorize_project(config.cwd.clone().into(), &self.stopping)
-                            .await
-                            .map_err(|error| {
-                                AgentError::fault("project authorization", error.to_string())
-                            })?;
+                        crate::settings::authorize_project(
+                            settings,
+                            config.cwd.clone().into(),
+                            &self.stopping,
+                        )
+                        .await
+                        .map_err(|error| {
+                            AgentError::fault("project authorization", error.to_string())
+                        })?;
                         ownership = Some(self.directory.own(id, &host.agent_id, &config.cwd));
                     }
                 }
@@ -1398,7 +1416,7 @@ impl AgentIndex {
             host,
             session,
             slot: slot.clone(),
-            activity: Arc::new(activity),
+            activity,
         })
     }
     /// One pass of idle unload ([§6.1](../../../docs/design/appserver/idle-unload.md#61-the-pass)).
@@ -1408,9 +1426,14 @@ impl AgentIndex {
     /// gate, which the pass never waits for. The pass then drops the slots
     /// that nothing holds any more.
     async fn unload_idle(&self, marks: &mut HashMap<String, (Arc<SessionSlot>, u64)>) {
-        let Some(_activity) = self.activity.take_hold() else {
+        let Some(hold) = self.activity.hold() else {
             return;
         };
+        self.unload_idle_pass(marks).await;
+        self.activity.release(hold);
+    }
+
+    async fn unload_idle_pass(&self, marks: &mut HashMap<String, (Arc<SessionSlot>, u64)>) {
         let mut next = HashMap::new();
         for host in self.hosts() {
             for session in host.agent.sessions() {
@@ -1597,9 +1620,9 @@ impl AgentIndex {
         session: &Session,
         version: u32,
     ) -> dim_agent_runtime::Result<crate::protocol::SessionRecord> {
-        let title = match (&self.session_metadata, version >= 3) {
+        let title = match (&self.session_store, version >= 3) {
             (_, false) => None,
-            (Some(store), true) => Some(match store.read(session.id()).await {
+            (Some(store), true) => Some(match store.title(session.id()).await {
                 Ok(metadata) => metadata.into(),
                 Err(_) => crate::storage::TitleFields::default(),
             }),
@@ -1945,8 +1968,7 @@ impl AgentIndex {
         let options = CreateSessionOptions::default().prepare(id.clone(), move |id: String| {
             Box::pin(async move {
                 if let Some(settings) = settings {
-                    settings
-                        .authorize_project(cwd.into(), &stopping)
+                    crate::settings::authorize_project(&settings, cwd.into(), &stopping)
                         .await
                         .map_err(|error| {
                             AgentError::fault("project authorization", error.to_string())
@@ -2144,10 +2166,31 @@ impl AgentIndex {
         worktree: Option<PreparedWorktree>,
         launch: Option<LaunchKeyInput>,
     ) -> dim_agent_runtime::Result<Session> {
-        let _activity = self
+        let hold = self
             .activity
-            .take_hold()
+            .hold()
             .ok_or_else(|| AgentError::Reloading("process admission".into()))?;
+        let result = self
+            .create_held(host, config, version, leader, origin, worktree, launch)
+            .await;
+        self.activity.release(hold);
+        result
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the owner signature mirrors the fields the Session is created with"
+    )]
+    async fn create_held(
+        &self,
+        host: &AgentHost,
+        config: SessionConfig,
+        version: u32,
+        leader: Option<&str>,
+        origin: SessionOrigin,
+        worktree: Option<PreparedWorktree>,
+        launch: Option<LaunchKeyInput>,
+    ) -> dim_agent_runtime::Result<Session> {
         let mut config = config;
         config.exclude_codemode_below(version);
         match self
@@ -2185,10 +2228,25 @@ impl AgentIndex {
         creation: impl Future<Output = dim_agent_runtime::Result<Session>>,
         ownership: Option<ProjectOwnership>,
     ) -> dim_agent_runtime::Result<Session> {
-        let _activity = self
+        let hold = self
             .activity
-            .take_hold()
+            .hold()
             .ok_or_else(|| AgentError::Reloading("process admission".into()))?;
+        let result = self
+            .admit_held(id, agent_id, version, creation, ownership)
+            .await;
+        self.activity.release(hold);
+        result
+    }
+
+    async fn admit_held(
+        &self,
+        id: &str,
+        agent_id: &str,
+        version: u32,
+        creation: impl Future<Output = dim_agent_runtime::Result<Session>>,
+        ownership: Option<ProjectOwnership>,
+    ) -> dim_agent_runtime::Result<Session> {
         let slot = self.slot(id);
         let gate = slot.gate.lock().await;
         let created = creation.await;
@@ -2296,10 +2354,16 @@ impl AgentIndex {
     /// Session in use is closed and removed as before;
     /// [`Self::delete_if_inactive`] is the delete that refuses it.
     pub(crate) async fn delete(&self, id: &str) -> dim_agent_runtime::Result<bool> {
-        let _activity = self
+        let hold = self
             .activity
-            .take_hold()
+            .hold()
             .ok_or_else(|| AgentError::Reloading("process admission".into()))?;
+        let result = self.delete_held(id).await;
+        self.activity.release(hold);
+        result
+    }
+
+    async fn delete_held(&self, id: &str) -> dim_agent_runtime::Result<bool> {
         dim_agent_runtime::check_session_id(id)?;
         let slot = self.slot(id);
         let gate = slot.gate.lock().await;
@@ -2790,11 +2854,22 @@ impl AgentIndex {
         profile: AgentProfile,
         owner: Option<String>,
     ) -> Result<Arc<AgentHost>, AgentOpError> {
-        let activity = Arc::new(
-            self.activity
-                .take_hold()
-                .ok_or_else(|| AgentError::Reloading("process admission".into()))?,
-        );
+        let hold = self
+            .activity
+            .hold()
+            .ok_or_else(|| AgentError::Reloading("process admission".into()))?;
+        let result = self.load_held(agent_id, default, profile, owner).await;
+        self.activity.release(hold);
+        result
+    }
+
+    async fn load_held(
+        &self,
+        agent_id: String,
+        default: bool,
+        profile: AgentProfile,
+        owner: Option<String>,
+    ) -> Result<Arc<AgentHost>, AgentOpError> {
         let (loader, root) = self
             .loader
             .get()
@@ -2807,12 +2882,10 @@ impl AgentIndex {
             profile,
             owner,
         };
-        let creating = activity.clone();
         let deadline = tokio::time::Instant::now() + self.startup_timeout;
         let timed_out = || AgentError::Build(format!("agent {agent_id} initialization timed out"));
         let creating_loader = loader.clone();
         let mut creation = tokio::spawn(async move {
-            let _activity = creating;
             #[cfg(test)]
             tests::creation_held(&spec.agent_id, &root).await;
             creating_loader
@@ -2835,10 +2908,14 @@ impl AgentIndex {
             }
             Err(_) => {
                 self.forget(&agent_id);
+                let activity = self.activity.clone();
+                let orphan = activity.hold();
                 tokio::spawn(async move {
-                    let _activity = activity;
                     if let Ok(Ok(instance)) = creation.await {
                         let _ = instance.view.shutdown().await;
+                    }
+                    if let Some(orphan) = orphan {
+                        activity.release(orphan);
                     }
                 });
                 return Err(timed_out().into());
@@ -2912,12 +2989,7 @@ impl AgentIndex {
     }
 }
 
-type StoredKeys = (
-    Key<Store>,
-    Key<SessionStore>,
-    Key<SqliteStorage>,
-    Key<SessionMetadataService>,
-);
+type StoredKeys = (Key<SessionStore>, Key<SqliteStorage>);
 
 /// Owns every Agent subtree: the process assembly entry.
 pub(crate) struct AgentsPlugin {
@@ -2928,7 +3000,7 @@ pub(crate) struct AgentsPlugin {
     /// Native storage only with a database.
     stored: Option<StoredKeys>,
     /// Settings only with local execution.
-    settings: Option<Key<SettingsService>>,
+    settings: Option<Key<Settings>>,
     loader: Key<Loader>,
     directory: Key<AgentDirectory>,
     activity: Key<ProcessActivity>,
@@ -2945,11 +3017,11 @@ impl AgentsPlugin {
             stored: config
                 .database_path
                 .is_some()
-                .then(|| Ok::<_, Error>((names.key()?, names.key()?, names.key()?, names.key()?)))
+                .then(|| Ok::<_, Error>((names.key()?, names.key()?)))
                 .transpose()?,
             settings: config
                 .local_execution()
-                .then(|| names.key::<SettingsService>())
+                .then(|| names.key::<Settings>())
                 .transpose()?,
             loader: names.key()?,
             directory: Key::of(),
@@ -2967,11 +3039,9 @@ impl DynPlugin for AgentsPlugin {
     }
     fn injects(&self) -> Vec<TypeKey> {
         let mut injects = Vec::new();
-        if let Some((store, native, storage, metadata)) = &self.stored {
+        if let Some((store, storage)) = &self.stored {
             injects.push(store.erase());
-            injects.push(native.erase());
             injects.push(storage.erase());
-            injects.push(metadata.erase());
         }
         if let Some(settings) = &self.settings {
             injects.push(settings.erase());
@@ -2985,12 +3055,7 @@ impl DynPlugin for AgentsPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let stored = match &self.stored {
-                Some((store, native, storage, metadata)) => Some((
-                    ctx.require_at(store)?,
-                    ctx.require_at(native)?,
-                    ctx.require_at(storage)?,
-                    ctx.require_at(metadata)?,
-                )),
+                Some((store, storage)) => Some((ctx.require_at(store)?, ctx.require_at(storage)?)),
                 None => None,
             };
             let settings = match &self.settings {
@@ -3040,12 +3105,12 @@ impl DynPlugin for AgentsPlugin {
                 },
             )?;
             let mut builder = self.builder.clone();
-            let (records, session_store, session_metadata) = match stored {
-                Some((store, native, storage, metadata)) => {
-                    builder.timeline_store(native.timeline_store());
-                    (Some(storage), Some(store), Some(metadata))
+            let (records, session_store) = match stored {
+                Some((store, records)) => {
+                    builder.timeline_store(store.timeline_store());
+                    (Some(records), Some(store))
                 }
-                None => (None, None, None),
+                None => (None, None),
             };
             let default_id = match &records {
                 Some(records) => records
@@ -3068,7 +3133,6 @@ impl DynPlugin for AgentsPlugin {
                 startup_timeout: self.config.startup_timeout,
                 records,
                 session_store,
-                session_metadata,
                 settings,
                 selects_models: self.config.protected_profile(),
                 stopping: CancellationToken::new(),
@@ -3202,7 +3266,7 @@ impl Plugin for AgentScopePlugin {
     async fn apply(&self, ctx: &Ctx, (directory, loader): Self::Deps) -> rutis::Result {
         let spec = &self.0;
         let slot = Arc::new(Mutex::new(None));
-        let sessions = ctx.plugin(Sessions(slot.clone()));
+        let sessions = ctx.plugin(SessionHost(slot.clone()));
         (&sessions).await.map_err(|error| {
             rutis::Error::from(ErrorKind::PluginFailed(
                 format!("Session host failed: {error}").into(),
@@ -3241,8 +3305,8 @@ impl Plugin for AgentScopePlugin {
 /// Host of the listeners on one Agent's Sessions. A child of the Agent
 /// plugin registered before its settlement, it unloads after the Sessions
 /// closed.
-struct Sessions(Arc<Mutex<Option<Ctx>>>);
-impl Plugin for Sessions {
+struct SessionHost(Arc<Mutex<Option<Ctx>>>);
+impl Plugin for SessionHost {
     type Deps = ();
     fn name(&self) -> &str {
         "Sessions"

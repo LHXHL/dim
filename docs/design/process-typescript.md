@@ -358,7 +358,7 @@ The process dependencies specified by [Scheduler §1](plugins/Scheduler.md#1-str
 dependencies still propagate. The owner rows must keep this stable dependency
 boundary: adding a frequently reloading dependency needs a new availability
 decision. If an owner also injects a reloading service such
-as Provider's `auxiliaryModel`, every Provider reload would retire that owner and
+as Provider's `providerService`, every Provider reload would retire that owner and
 its dependent Session tool rows, bringing the availability cost below to every
 existing Session.
 
@@ -434,66 +434,63 @@ a product home or `--home` ([PluginManager §2.1](plugins/PluginManager.md#21-th
 so the plugin files root and the plugin manager never disagree. A host started
 with only a database file therefore runs no PluginManager either.
 
-This changes only native composition: `pluginFiles.open`, S10 outer v1,
-FileStorage authority and provider lifetime are unchanged, and the scope and
-lease offer the operations below. No row field, dependency registry, optional
-lookup or rutis/core mechanism is added. The managed plugin keeps its existing
-binding; public rows use their own ordinary runtime and declarations, without a
-managed-plugin slot. The provider depends only on FileStorage, preserving §5.1's
-stable boundary. Session and branch parts resolve this same shared service
-through the existing catalog; a Session-only configuration must not require a
-dummy process row.
+This changes only native composition: `pluginFiles` is a data face on
+`PluginFiles`, S10 outer v1, FileStorage authority and provider lifetime are
+unchanged. No row field, dependency registry, optional lookup or rutis/core
+mechanism is added. The managed plugin keeps its existing binding; public rows
+use their own ordinary runtime and declarations, without a managed-plugin slot.
+The provider depends only on FileStorage, preserving §5.1's stable boundary.
+Session and branch parts resolve this same shared service through the existing
+catalog; a Session-only configuration must not require a dummy process row.
 
-The scope offers `withLock`, `list(prefix)`, `remove(name)`, `directory(name)`,
-`openRead(name)` and `writeStream(name, next)`. The lease offers
-`read`, `replace`, `backup`, `readBytes` and `replaceBytes`. `list` returns one
-level of a directory prefix, sorted, each entry its name relative to the
+The face offers `withLock(name, work)`, `read(name, offset, length)`,
+`readBytes(name)`, `replaceBytes(name, bytes)`, `write(name, next)`,
+`createDirectory(name)`, `list(prefix)` and `remove(name)`; there is no scope,
+lease or reader object ([PluginFiles](plugins/PluginFiles.md)). `list` returns
+one level of a directory prefix, sorted, each entry its name relative to the
 authorized root and its kind, and never enters a directory entry; a returned
 name is the resolved components joined by `/`, so it can be passed straight to
 another operation, and on Unix a backslash is part of a name while on Windows
-it separates. `remove` takes a file or a directory tree and reports `locked`
-while a lease holds it or a file beneath it. Text and binary are separate operations on the same names:
-`read` and `replace` use the v1 text envelope, `readBytes` and `replaceBytes`
-carry raw bytes. A text read of a raw file fails `invalid_data` and leaves it
-untouched, and a binary read of a text file returns its envelope bytes. The byte
-operations are whole-buffer and capped at 8 MiB, which bounds one allocation.
-A text `replace` is admitted when its serialized record fits the runtime's 16 MiB
-frame; a larger one fails that call with a `BindingError` coded `bad-value`
-before the file changes, while the row and the file store stay up. Since rutis
-0.23 chunks a larger frame, the `pluginFiles` boundary makes this refusal itself;
-a rejected write leaves the previous contents intact. A call argument that no Dim
-face limits is no longer refused by the runtime at the 16 MiB boundary.
-`scope.directory(name)` creates missing parents and returns the node-local work path.
-`scope.openRead(name)` returns a pinned reader ID and size, or null for a missing file.
-Use `fsHost.readAt` to read. The reader remains valid across `scope.close()` until
-`fsHost.closeRead` or unload of the opening row.
-`scope.writeStream(name, next)` consumes byte chunks until null and replaces the file atomically.
-Source failure or cancellation discards the partial replacement.
+it separates. `remove` takes a file or a directory tree, waits for a writer's
+key until cancellation, and answers `cancelled` when the wait ends. Text and
+binary are separate operations on the same names: `withLock` uses the v1 text
+envelope, `readBytes` and `replaceBytes` carry raw bytes. A text read of a raw
+file fails `invalid_data` and leaves it untouched, and a binary read of a text
+file returns its envelope bytes. The byte operations are whole-buffer and
+capped at 8 MiB, which bounds one allocation. A text replacement is admitted
+when its serialized record fits the runtime's 16 MiB frame; a larger one fails
+that call before the file changes.
 
-All trusted consumers use that same host-authorized root. A FileScope owns
+`createDirectory(name)` creates missing parents and returns the node-local work
+path. `read(name, offset, length)` returns one 64 KiB page, its file size and
+whether it reached the end; an absent file answers `data: null`, and there is
+no reader id to release. `write(name, next)` consumes byte chunks until null
+and replaces the file atomically; source failure or cancellation discards the
+partial replacement.
+
+All trusted consumers use that same host-authorized root. The service owns
 operations and cleanup; it is not a per-package directory sandbox. Consumers
 use their declared relative paths, under their own id directory. PluginManager
 creates `<root>/<id>/` when it turns a plugin with code on
 ([PluginManager §2.1](plugins/PluginManager.md#21-the-plugin-directory-and-its-manifest));
 an embedding host that supplies rows itself provisions the consumer directories
 at installation. Scheduler uses `scheduler/` and Workflow uses `workflow/`.
-Only `scope.directory` creates missing parents. For an absent parent,
-`writeStream` returns `io`, `openRead` returns null, and `withLock` returns `io`
-before invoking its callback. The consumer surfaces that storage failure and
-starts no run effect; it does not create a Session or submit input without the
-required durable transition.
+Only `createDirectory` creates missing parents. For an absent parent,
+`write` returns `missing_parent`, `read` returns `data: null`, and `withLock`
+returns `invalid` before invoking its callback. The consumer surfaces that
+storage failure and starts no run effect; it does not create a Session or
+submit input without the required durable transition.
 
 The actual Node acceptance uses isolated product homes. Public process and
-Session-only configurations open a scope and replace/read versioned text without
-a managed plugin. Closing a scope rejects new acquisitions and waits for a held
-transaction to persist. An unprovisioned parent returns `io`, creates no directory
-and does not enter the callback; invalid stored bytes return `invalid_data` and
-remain unchanged. Without a product root the process row stays Pending while
-native Sessions remain usable. Managed and public rows share one provider.
-The Session-only flow also holds a transaction across `session.close`: closure
-waits for its write to settle, and the next Session reads the persisted value.
-The starting method has returned before close; only the file scope owns and
-joins that transaction, rather than the admitted method's drain.
+Session-only configurations read and replace versioned text without a managed
+plugin. Closing the provider rejects new operations and waits for held
+transactions to settle. An unprovisioned parent returns `missing_parent`,
+creates no directory and does not enter the callback; invalid stored bytes
+return `invalid_data` and remain unchanged. Without a product root the process
+row stays Pending while native Sessions remain usable. Managed and public rows
+share one provider. The Session-only flow also holds a transaction across
+`session.close`: closure waits for its write to settle, and the next Session
+reads the persisted value.
 
 Workflow's persisted-attempt, failed-replacement and host-restart acceptance must
 also run under this public binding. Readiness and report-specific evidence follow

@@ -4,7 +4,7 @@ mod web;
 
 use crate::native::Native;
 use crate::{Error, Migration, ObjectResult, Outcome, Result, TaskState, source::Source};
-use dim_agent_capabilities::file_storage::FileStorageError;
+use dim_agent_capabilities::file_storage::{Bytes, Permissions, ReadRequest, WriteRequest};
 use serde_json::{Map, Value, json};
 
 async fn record(
@@ -97,26 +97,36 @@ async fn file_fill(
         .map(|value| serde_json::from_value(value.clone()).map_err(crate::native::failure))
         .transpose()?
         .unwrap_or_default();
-    let path = owner.ledger.files.path(0, name)?;
-    let mut lease = owner.ledger.files.lock(&path, &owner.stopping).await?;
-    let mut current: Value = match lease.read(&owner.stopping).await {
-        Ok(bytes) => match serde_json::from_slice(&bytes) {
-            Ok(document) => document,
-            Err(_) => {
-                return record(
-                    owner,
-                    task,
-                    name.into(),
-                    Outcome::Conflict,
-                    Some("Invalid target configuration is preserved".into()),
-                )
-                .await;
+    let path = target.at(name);
+    let mut current: Value = match target
+        .files
+        .read(ReadRequest {
+            path: path.clone(),
+            offset: None,
+            length: None,
+        })
+        .await?
+        .data
+    {
+        None => json!({}),
+        Some(data) => {
+            let bytes = data
+                .decode()
+                .map_err(|error| Error::Source(error.to_string()))?;
+            match serde_json::from_slice(&bytes) {
+                Ok(document) => document,
+                Err(_) => {
+                    return record(
+                        owner,
+                        task,
+                        name.into(),
+                        Outcome::Conflict,
+                        Some("Invalid target configuration is preserved".into()),
+                    )
+                    .await;
+                }
             }
-        },
-        Err(FileStorageError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-            json!({})
         }
-        Err(error) => return Err(error.into()),
     };
     let Some(members) = current.as_object_mut() else {
         return record(
@@ -159,21 +169,24 @@ async fn file_fill(
     if changed {
         let bytes = serde_json::to_vec_pretty(&current)
             .map_err(|_| Error::Target("Cannot encode client settings".into()))?;
-        #[cfg(unix)]
-        let permissions = Some(std::os::unix::fs::PermissionsExt::from_mode(0o600));
-        #[cfg(not(unix))]
-        let permissions = None;
         crate::engine::check(owner, &task.id).await?;
         Native::save_document(
             &target.db.lock().unwrap(),
             &key,
             &json!({"fields":configured,"complete":false}),
         )?;
-        lease
-            .replace(
-                bytes,
-                permissions,
-                &tokio_util::sync::CancellationToken::new(),
+        let bytes = std::sync::Arc::new(std::sync::Mutex::new(Some(bytes)));
+        target
+            .files
+            .write(
+                WriteRequest {
+                    path,
+                    permissions: Permissions::Private,
+                },
+                move || {
+                    let bytes = bytes.clone();
+                    Box::pin(async move { Ok(bytes.lock().unwrap().take().map(Bytes::new)) })
+                },
             )
             .await?;
     }

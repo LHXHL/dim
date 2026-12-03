@@ -1,6 +1,10 @@
 //! The Session part: the guide entry for the markers EventHub writes and the
 //! `events` tool (design A.4, A.6).
-use crate::{subscriptions::EventSubscriptions, text::EventHubTexts};
+use crate::{
+    face::EventHub,
+    model::{ListRequest, Origin, SubscribeRequest, SubscribeTarget, UnsubscribeRequest},
+    text::EventHubTexts,
+};
 use dim_agent_capabilities::{
     host::{HostFuture, ToolExecutionContext},
     prompt_guide::{GuideEntries, GuideEntry, GuideScope},
@@ -128,9 +132,9 @@ pub struct EventHubSession {
     guide: Key<GuideEntries>,
     tools: Key<ToolRegistry>,
     identity: Key<SessionScope>,
-    /// The process part's subscription core: injecting it means the tool
-    /// exists exactly while that part is active (design §1, §6).
-    subscriptions: Key<EventSubscriptions>,
+    /// The process part's face: injecting it means the tool exists exactly
+    /// while that part is active (design §1, §6).
+    hub: Key<EventHub>,
     /// The texts the row's factory configuration carries, the product's
     /// [`ENTRY`](crate::text::ENTRY) and `TOOL` by default (design A.4, A.6).
     texts: Arc<EventHubTexts>,
@@ -142,7 +146,7 @@ impl EventHubSession {
             guide: names.key()?,
             tools: names.key()?,
             identity: names.key()?,
-            subscriptions: names.key()?,
+            hub: names.key()?,
             texts,
         })
     }
@@ -157,7 +161,7 @@ impl DynPlugin for EventHubSession {
             self.guide.erase(),
             self.tools.erase(),
             self.identity.erase(),
-            self.subscriptions.erase(),
+            self.hub.erase(),
         ]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
@@ -177,7 +181,7 @@ impl DynPlugin for EventHubSession {
                 ToolContribution {
                     definition: declaration(&self.texts.tool),
                     handler: Arc::new(EventsTool {
-                        subscriptions: ctx.require_at(&self.subscriptions)?,
+                        hub: ctx.require_at(&self.hub)?,
                         session_id: identity.session_id().clone(),
                         closing: ctx.cancellation_token(),
                     }),
@@ -189,7 +193,7 @@ impl DynPlugin for EventHubSession {
 }
 
 struct EventsTool {
-    subscriptions: Arc<EventSubscriptions>,
+    hub: Arc<EventHub>,
     /// The caller's own Session (design A.4): the target never names another.
     session_id: String,
     /// Cancelled when this generation starts to unload.
@@ -197,49 +201,60 @@ struct EventsTool {
 }
 
 impl EventsTool {
-    fn sources(&self, args: &EventsArgs) -> Result<Value, crate::EventHubError> {
+    fn sources(&self, args: &EventsArgs) -> Result<String, crate::EventHubError> {
         args.only(&[])?;
-        Ok(self.subscriptions.sources())
+        Ok(render(&self.hub.sources()))
     }
 
     async fn subscribe(
         &self,
         args: &EventsArgs,
         branch_id: &str,
-    ) -> Result<Value, crate::EventHubError> {
+    ) -> Result<String, crate::EventHubError> {
         args.only(&["types", "match", "mode", "branchId"])?;
-        self.subscriptions
-            .subscribe(crate::SubscriptionCall {
-                session_id: self.session_id.clone(),
+        let reply = self
+            .hub
+            .subscribe(SubscribeRequest {
+                origin: Origin::Tool,
                 types: args.types.clone().unwrap_or_default(),
                 matches: args.matches.clone(),
+                target: SubscribeTarget {
+                    session_id: self.session_id.clone(),
+                    branch_id: Some(branch_id.to_owned()),
+                },
                 mode: args.mode,
-                branch_id: Some(branch_id.to_owned()),
             })
-            .await
+            .await?;
+        Ok(render(&reply))
     }
 
-    async fn unsubscribe(&self, args: &EventsArgs) -> Result<Value, crate::EventHubError> {
+    async fn unsubscribe(&self, args: &EventsArgs) -> Result<String, crate::EventHubError> {
         args.only(&["subscriptionId"])?;
         let Some(subscription_id) = args.subscription_id.as_deref() else {
             return Err(crate::EventHubError::invalid_params(
                 "unsubscribe needs a subscriptionId",
             ));
         };
-        self.subscriptions
-            .unsubscribe(crate::UnsubscribeCall {
+        self.hub
+            .unsubscribe(UnsubscribeRequest {
                 session_id: self.session_id.clone(),
                 subscription_id: subscription_id.to_owned(),
             })
-            .await
+            .await?;
+        Ok("{}".into())
     }
 
-    fn list(&self, args: &EventsArgs) -> Result<Value, crate::EventHubError> {
+    fn list(&self, args: &EventsArgs) -> Result<String, crate::EventHubError> {
         args.only(&[])?;
-        Ok(self.subscriptions.list(crate::ListCall {
-            session_id: self.session_id.clone(),
-        }))
+        Ok(render(&self.hub.list(ListRequest {
+            session_id: Some(self.session_id.clone()),
+        })))
     }
+}
+
+/// A reply as the model reads it: the face's own JSON.
+fn render(reply: &impl serde::Serialize) -> String {
+    serde_json::to_string(reply).expect("an eventHub reply serializes")
 }
 
 impl ToolHandler for EventsTool {
@@ -299,7 +314,7 @@ impl ToolHandler for EventsTool {
                 return Ok(ToolResult::error(UNLOADING_AFTER_CALL));
             }
             Ok(match outcome {
-                Ok(reply) => ToolResult::text(reply.to_string()),
+                Ok(reply) => ToolResult::text(reply),
                 Err(error) => refusal(error),
             })
         })

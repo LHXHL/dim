@@ -243,16 +243,21 @@ impl DynPlugin for Hold {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             *self.gate.timeline.lock().unwrap() = Some((*timeline).clone());
             let gate = self.gate.clone();
-            dispatcher.subscribe(ctx, "test.questions-hold", &[self.event], move |_| {
-                let gate = gate.clone();
-                Box::pin(async move {
-                    if !gate.once.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                        gate.entered.notify_one();
-                        gate.release.notified().await;
-                    }
-                    Ok(())
-                })
-            })?;
+            dispatcher.listen(
+                ctx,
+                "test.questions-hold".to_owned(),
+                vec![self.event.to_owned()],
+                Arc::new(move |_| {
+                    let gate = gate.clone();
+                    Box::pin(async move {
+                        if !gate.once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                            gate.entered.notify_one();
+                            gate.release.notified().await;
+                        }
+                        Ok(())
+                    })
+                }),
+            )?;
             Ok(Effect::Done)
         })
     }
@@ -361,12 +366,7 @@ fn today() -> Value {
 
 /// Calls `session.question.respond` as Rpc does, through the Session.
 async fn respond(session: &Session, params: Value) -> Result<Value, RpcError> {
-    let methods = session
-        .session_service::<SessionMethods>()
-        .unwrap()
-        .provider("session.question.respond")
-        .unwrap();
-    let accepted = methods.accept(
+    let accepted = session.session_service::<SessionMethods>().unwrap().call(
         "session.question.respond".into(),
         params,
         None,
@@ -399,14 +399,10 @@ async fn pending_questions_are_selected_at_a_fixed_cut_without_unrelated_tool_ar
             .await
             .unwrap();
     }
-    let provider = session
-        .session_service::<SessionMethods>()
-        .unwrap()
-        .provider("session.question.pending")
-        .unwrap();
+    let methods = session.session_service::<SessionMethods>().unwrap();
     let read = |through: Option<u64>| {
-        provider
-            .accept(
+        methods
+            .call(
                 "session.question.pending".into(),
                 json!({"sessionId":session.id(),"branchId":"main","through":through}),
                 None,

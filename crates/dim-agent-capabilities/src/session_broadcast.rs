@@ -205,17 +205,22 @@ impl DynPlugin for SessionBroadcastPlugin {
         Box::pin(async move {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let lifecycle = ctx.require_at(&self.lifecycle)?;
-            let session_id = lifecycle.session_id();
-            let branch_id = lifecycle.branch_id().clone();
+            let session_id = lifecycle.identity().session_id;
+            let branch_id = lifecycle.identity().branch_id;
             let emitter = ctx.clone();
-            dispatcher.subscribe_all(ctx, "SessionBroadcast", move |event| {
-                let record = SessionBroadcastEvent::Event {
-                    branch_id: branch_id.clone(),
-                    event,
-                };
-                let _ = emitter.emit(SessionBroadcast::new(&session_id, record));
-                Box::pin(async { Ok(()) })
-            })?;
+            dispatcher.listen(
+                ctx,
+                "SessionBroadcast".to_owned(),
+                vec!["*".to_owned()],
+                Arc::new(move |event| {
+                    let record = SessionBroadcastEvent::Event {
+                        branch_id: branch_id.clone(),
+                        event,
+                    };
+                    let _ = emitter.emit(SessionBroadcast::new(&session_id, record));
+                    Box::pin(async { Ok(()) })
+                }),
+            )?;
             Ok(Effect::Done)
         })
     }

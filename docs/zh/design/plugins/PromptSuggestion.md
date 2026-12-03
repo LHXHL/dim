@@ -12,14 +12,14 @@ PromptSuggestion 提示用户接下来可能发送的消息。当一个看到某
 
 | 部件 | 作用域 | 它拥有的状态 | 依赖 | 提供 |
 | --- | --- | --- | --- | --- |
-| `PromptSuggestionSettings` | 进程（App Server） | `prompt-suggestion` Settings 来源 | `P:Settings` | `P:PromptSuggestionSettingsHost` |
-| `PromptSuggestion` | Session | 最近完成轮次的请求与内容、在途请求、正在显示的提示、未采用计数 | `S:SessionIdentity`、`S:SessionConfig`、`S:SessionLifecycle`、`S:SessionMethods`、`S:TimelineTree`、`P:ModelHost`、产品 process 模型模式下的 `P:ProviderConnectionResolver`，以及装配绑定时的 `P:PromptSuggestionSettingsHost` | 通过 `sessionMethods` 提供 `session.suggestion` |
+| `PromptSuggestionSettings` | 进程（App Server） | `prompt-suggestion` Settings 来源 | `P:Settings` | 线上是 `promptSuggestionSettings`，Rust 消费方用 `PromptSuggestionSettingsRead` 端口 |
+| `PromptSuggestion` | Session | 最近完成轮次的请求与内容、在途请求、正在显示的提示、未采用计数 | `S:SessionIdentity`、`S:SessionConfig`、`S:SessionLifecycle`、`S:SessionMethods`、`S:TimelineTree`、`P:ModelHost`、产品 process 模型模式下的 `P:ProviderConnectionResolver`，以及装配绑定时的 `PromptSuggestionSettingsRead` 端口 | 通过 `sessionMethods` 提供 `session.suggestion` |
 
-进程部件在本 daemon 其他业务来源所在的位置声明该来源，与 `ExecutionSettings`、`ModelLog` 并列；该来源是各 Session 共用的进程状态，所以不是 Session 部件（[ADR 002 D1](../../adr/002-plugin-scope.md)）。Session 部件在每次决策时通过宿主端口读取该来源（[ADR 002 D4](../../adr/002-plugin-scope.md)）：修改 `enabled` 或 `maxChars` 从不重载任何部件。
+进程部件在本 daemon 其他业务来源所在的位置声明该来源，与 `ExecutionSettings`、`ModelLog` 并列；该来源是各 Session 共用的进程状态，所以不是 Session 部件（[ADR 002 D1](../../adr/002-plugin-scope.md)）。Session 部件在每次决策时通过 owner 的 `promptSuggestionSettings` 读取该来源（[ADR 002 D4](../../adr/002-plugin-scope.md)）：修改 `enabled` 或 `maxChars` 从不重载任何部件。
 
 部件装载在连接方式已知的位置，从不推断。`prompt_suggestion::install` 要求 process 的 `ProviderConnectionResolver`；产品根在 `install_compaction` 旁调用它（[`crates/dim-app-server/src/cli.rs`](../../../crates/dim-app-server/src/cli.rs)），其他模型由 process 解析的装配也一样。模型为本地时，装配改调 `prompt_suggestion::install_local`，由它像 `ModelProviderPlugin::new` 一样发送 `ModelConnection::Local`；进程内传输测试夹具与架构图属于这类装配。`defaults::install_local_execution` 不装载该部件，因此忘记调用的根没有建议，而不是把建议发到一条从未解析的连接上。设置在关闭时它保持空闲：不发起请求，也不调用模型。
 
-没有绑定 `PromptSuggestionSettingsHost` 的装配（评测、架构图）该功能为关闭。
+没有绑定 `PromptSuggestionSettingsRead` 端口的装配（评测、架构图）该功能为关闭。
 
 ## 2. 结构
 

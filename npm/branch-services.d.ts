@@ -119,12 +119,12 @@ export type SessionPresencesReply = {
 }
 
 /**
- * The `sessionClientsHost` face: the connections attached to each Session,
+ * The `connection` face: the connections attached to each Session,
  * as data. The App Server binds its connection and UI registries; a Rust
  * reader calls [`Self::presences`] directly and a part of another language
  * calls the same operation by name.
  */
-export interface SessionClientsHost {
+export interface Connection {
   /** The connections attached to `request.session_id` now. */
   presences(request: SessionPresenceRequest): Promise<SessionPresencesReply>
 }
@@ -157,6 +157,199 @@ export interface WorktreeAssociations {
    * @throws {WorktreeAssociationErrorThrown}
    */
   associate(request: WorktreeAssociation): Promise<void>
+}
+
+export type AddRoot = {
+  path: string
+}
+
+export type AddedRoot = {
+  root: number | bigint
+}
+
+/**
+ * The eight failure kinds of the face. `Rejected` carries the code the
+ * failing callback threw.
+ */
+export type FileError =
+  | { code: "invalid"; message: string }
+  | { code: "missing_parent"; message: string }
+  | { code: "too_large"; message: string }
+  | { code: "rejected"; reason: string; message: string }
+  | { code: "io"; message: string }
+  | { code: "unsynced"; message: string }
+  | { code: "cancelled"; message: string }
+  | { code: "closed"; message: string }
+
+export type RootRef = {
+  root: number | bigint
+}
+
+export type RootPathReply = {
+  path: string
+}
+
+export type PathRequest = {
+  path: string
+}
+
+export type StatKind = "file" | "directory" | "other" | "missing"
+
+/** What `stat` answers. */
+export type Stat = {
+  kind: StatKind
+  /** The file's size; zero for every other kind. */
+  size: number | bigint
+}
+
+export type ReadRequest = {
+  path: string
+  offset?: number | bigint | null
+  length?: number | bigint | null
+}
+
+/**
+ * Base64-encoded bytes on the wire. A JSON array would grow every byte into
+ * its decimal digits; the contract keeps binary data one string.
+ */
+export type Bytes = string
+
+export type ReadReply = {
+  /** `None` when nothing exists at the path. */
+  data?: Bytes | null
+  size: number | bigint
+  eof: boolean
+}
+
+/** Replacements preserve an existing file's mode unless asked otherwise. */
+export type Permissions = "preserve" | "private" | "privateReadOnly"
+
+export type WriteRequest = {
+  path: string
+  permissions?: Permissions
+}
+
+export type Written = {
+  size: number | bigint
+}
+
+export type ImportRequest = {
+  path: string
+  source: string
+  maxBytes: number | bigint
+  permissions?: Permissions
+}
+
+export type UpdateRequest = {
+  path: string
+  claimId?: string | null
+}
+
+export type Updated = {
+  applied: boolean
+}
+
+/** What a directory entry is, without following links. */
+export type EntryKind =
+  | "file"
+  | "directory"
+  | /** A symbolic link, reparse point or special file. Storage operations never follow it. */ "other"
+
+/** One entry of a listing. */
+export type Entry = {
+  name: import('./plugin.js').FsEntryName
+  kind: EntryKind
+}
+
+export type Listing = {
+  entries: Entry[]
+}
+
+export type RemoveTarget = { path: string } | { parent: string; name: import('./plugin.js').FsEntryName }
+
+export type ClaimRequest = {
+  path: string
+}
+
+export type Claimed = {
+  claimId: string
+}
+
+export type ReleaseRequest = {
+  claimId: string
+}
+
+export interface FileStorage {
+  /**
+   * Registers the host's absolute directory as a root and answers its
+   * append-only index.
+   * @throws {FileErrorThrown}
+   */
+  addRoot(request: AddRoot): Promise<AddedRoot>
+  /**
+   * The absolute path of an authorized root.
+   * @throws {FileErrorThrown}
+   */
+  rootPath(request: RootRef): Promise<RootPathReply>
+  /**
+   * What exists at `path`, without following links.
+   * @throws {FileErrorThrown}
+   */
+  stat(request: PathRequest): Promise<Stat>
+  /**
+   * Reads a whole document, capped at 8 MiB, or one 64 KiB page when
+   * `offset` and `length` are both given. `offset == size` is an empty
+   * last page; `offset > size` is `invalid`.
+   * @throws {FileErrorThrown}
+   */
+  read(request: ReadRequest): Promise<ReadReply>
+  /**
+   * Replaces `path` with the chunks `source` yields, one chunk at a time,
+   * under the file's key. A failing or cancelled source leaves the target
+   * as it was and removes the temporary file.
+   * @throws {FileErrorThrown}
+   */
+  write(request: WriteRequest, source: () => Bytes | null | Promise<Bytes | null>): Promise<Written>
+  /**
+   * Copies a host regular file into `path`, atomically.
+   * @throws {FileErrorThrown}
+   */
+  import(request: ImportRequest): Promise<Written>
+  /**
+   * Reads the current content under the file's key, lets `change` decide
+   * the next content, and writes it back atomically. `change` returning
+   * `None` writes nothing. With `claim_id`, the call runs under that claim
+   * without taking the marker again.
+   * @throws {FileErrorThrown}
+   */
+  update(request: UpdateRequest, change: (arg0: Bytes | null) => Bytes | null | Promise<Bytes | null>): Promise<Updated>
+  /**
+   * Creates `path` and every missing parent beneath its root.
+   * @throws {FileErrorThrown}
+   */
+  createDirectory(request: PathRequest): Promise<void>
+  /**
+   * Lists a directory, sorted by name, without this module's resources.
+   * @throws {FileErrorThrown}
+   */
+  list(request: PathRequest): Promise<Listing>
+  /**
+   * Removes one entry, a tree for a directory. Waits for a writer's key;
+   * cancellation ends the wait with `cancelled`. An absent entry counts as
+   * removed.
+   * @throws {FileErrorThrown}
+   */
+  remove(request: RemoveTarget): Promise<void>
+  /**
+   * Holds the published `auth.json.lock` marker for the calling row.
+   * @throws {FileErrorThrown}
+   */
+  claim(request: ClaimRequest): Promise<Claimed>
+  /**
+   * Releases this row's claim.
+   * @throws {FileErrorThrown}
+   */
+  release(request: ReleaseRequest): Promise<void>
 }
 
 /** The `variables` reply: the names only, never a credential value. */
@@ -1168,6 +1361,428 @@ export interface SessionLanguage {
   get(): Promise<SessionLanguageReply>
 }
 
+/**
+ * The `resolve` request: the model the caller names, if any, and the
+ * directory a project's configuration is read from.
+ */
+export type ResolveRequest = {
+  explicit?: ModelId | null
+  cwd?: string | null
+}
+
+/**
+ * What a process model port fails with: `{code, message}`. The owner's
+ * [`HostError`] becomes one of these codes where the face is served, so a
+ * caller of any language reads the same vocabulary.
+ */
+export type ModelPortError =
+  | /** The caller's request is not one the owner admits. */ { code: "invalid_request"; message: string }
+  | /** The model named is not one the owner serves for this use. */ { code: "model_unavailable"; message: string }
+  | /** The caller ended the call. */ { code: "cancelled"; message: string }
+  | /** The owner is unloading; the call can succeed once it reloads. */ { code: "owner_closed"; message: string }
+  | /** The owner's read failed. */ { code: "failed"; message: string }
+
+export type SchemaType = "object" | "array" | "string" | "number" | "integer" | "boolean" | "null"
+
+/**
+ * A tool input schema.
+ *
+ * Deserialization accepts the JSON Schema forms an MCP server may send and
+ * stores the canonical shape the v22 format defines: a `type` array of one
+ * name becomes that name, two or more names become `anyOf` branches (under
+ * `allOf` when the node already has an `anyOf`), and a boolean subschema
+ * becomes `{}` or `{"not": {}}`. Keywords the struct does not type, such as
+ * `anyOf` branches or `$defs`, stay verbatim in `extensions` and are never
+ * walked. A rejected node's error names its path under `inputSchema`.
+ */
+export type JsonSchema = {
+  type?: SchemaType | null
+  properties?: Record<string, JsonSchema> | null
+  items?: JsonSchema | null
+  required?: string[] | null
+  enum?: import('./plugin.js').BridgeJsonValue[] | null
+  description?: string | null
+} & import('./plugin.js').BridgeJsonObject
+
+export type ToolSource = "static" | "builtin" | "extension" | "dynamic"
+
+export type ToolMetadata = {
+  version?: string | null
+  author?: string | null
+  docsUrl?: string | null
+  sourcePluginId?: string | null
+  mcpServerId?: string | null
+  mcpOriginalToolName?: string | null
+} & import('./plugin.js').BridgeJsonObject
+
+export type ToolFilePathSelector = "path" | "affectedPaths"
+
+export type ToolPreExecutePaths = {
+  selector: ToolFilePathSelector
+}
+
+export type ToolFileChangeDeclaration = {
+  preExecutePaths?: ToolPreExecutePaths | null
+  postExecutePaths?: ToolFilePathSelector | null
+}
+
+export type ToolDefinition = {
+  name: string
+  description: string
+  inputSchema: JsonSchema
+  source: ToolSource
+  risk?: string | null
+  metadata?: ToolMetadata | null
+  fileChanges?: ToolFileChangeDeclaration | null
+}
+
+export type ToolSourceVersion = {
+  key: string
+  version: string
+}
+
+export type ModelConfiguration = {
+  providerId: string
+  modelId: string
+  capabilitySnapshot?: ModelCapabilitySnapshot | null
+  tools?: ToolDefinition[] | null
+  toolSources?: ToolSourceVersion[]
+  config?: import('./plugin.js').ModelConfig | null
+  metadata?: RequestMetadata | null
+}
+
+export type ClearAction = "clear"
+
+export type ClearPreference = {
+  action: ClearAction
+}
+
+/**
+ * One field of a Session preference update: a value sets it and
+ * `{action:"clear"}` removes the Session's value.
+ */
+export type PreferenceUpdate = string | ClearPreference
+
+/** A per-field request to set a preference or use its model-declared value. */
+export type ModelPreferenceUpdate = {
+  reasoningEffort?: PreferenceUpdate | null
+  serviceTier?: PreferenceUpdate | null
+}
+
+/**
+ * The `preferences` request: the adopted configuration and the per-field
+ * patch a client asked for. A cleared field takes the model's declared value.
+ */
+export type PreferencesRequest = {
+  current: ModelConfiguration
+  update: ModelPreferenceUpdate
+}
+
+/** The `selectable` request; it names no target. */
+export type SelectableRequest = {
+}
+
+/**
+ * One model Provider would select for a non-conversational use, with the
+ * `<category>.<operation>` ids its catalog entry declares (Modality §9.2).
+ * It carries no limits: such a use does not run a chat request. `protocol`
+ * is the model's route: the adapter row a provider resolves to is read from
+ * it when its catalog id names no row (Modality A.2).
+ */
+export type ModalityModelSnapshot = {
+  target: ModelId
+  /** The declared operation ids, in the catalog's order. */
+  operations: string[]
+  protocol: ModelProtocol
+}
+
+/**
+ * The `selectable` reply: one snapshot of what execution would accept, the
+ * target it resolves to when the caller names none, and the models a
+ * non-conversational use could select.
+ */
+export type SelectableReply = {
+  models: ModelCapabilitySnapshot[]
+  default?: ModelId | null
+  modality?: ModalityModelSnapshot[]
+}
+
+export type Role = "user" | "assistant" | "tool_result"
+
+/** Native continuation facts preserved at the model boundary. */
+export type ContentMetadata =
+  | { protocol: "bedrock"; signature?: string | null }
+  | { protocol: "bedrock-redacted"; data: string }
+  | { protocol: "anthropic"; signature: string }
+  | { protocol: "anthropic-redacted"; data: string }
+  | { protocol: "gemini"; thoughtSignature: string }
+  | { protocol: "xai-responses"; itemId: string; encryptedContent?: string | null }
+  | { protocol: "openai-responses"; itemId: string; encryptedContent?: string | null; summaryIndex?: number | null; phase?: string | null }
+
+export type ToolContent = string | ContentBlock[]
+
+export type MessagePart =
+  | { type: "text"; providerMetadata?: ContentMetadata | null; text: string; startTime?: string | null; endTime?: string | null }
+  | { type: "image"; source: ImageSource }
+  | { type: "tool_use"; providerMetadata?: ContentMetadata | null; id: string; name: string; input: import('./plugin.js').BridgeJsonObject; startTime?: string | null }
+  | { type: "tool_result"; tool_use_id: string; content: ToolContent; structuredContent?: import('./plugin.js').BridgeJsonObject | null; is_error?: boolean | null }
+  | { type: "thinking"; providerMetadata?: ContentMetadata | null; thinking: string; startTime?: string | null; endTime?: string | null }
+
+export type MessageContent = string | MessagePart[]
+
+export type Message = {
+  role: Role
+  content: MessageContent
+}
+
+export type CacheControl = { type: "ephemeral" }
+
+export type SystemPromptPart = { type: "text"; text: string; cache_control?: CacheControl | null }
+
+export type SystemPrompt = string | SystemPromptPart[]
+
+export type ModelRequest = {
+  providerId: string
+  modelId: string
+  capabilitySnapshot?: ModelCapabilitySnapshot | null
+  messages: Message[]
+  tools?: ToolDefinition[] | null
+  system?: SystemPrompt | null
+  config?: import('./plugin.js').ModelConfig | null
+  metadata?: RequestMetadata | null
+}
+
+/**
+ * How one invocation treats retries and model replacement (`report` needs a
+ * single paid request; a dialogue retries under the product policy).
+ */
+export type InvokeMode =
+  | /** One request, no retry, no replacement model; a rejected credential is still recovered once with the same request. */ "once"
+  | /** The product retry and credential-recovery policy. */ "dialogue"
+
+/** The `invoke` request: a complete model request and the mode it runs in. */
+export type InvokeRequest = {
+  request: ModelRequest
+  mode: InvokeMode
+}
+
+export type ModelStopReason = "end_turn" | "tool_use" | "stop_sequence" | "max_tokens"
+
+/** The `invoke` reply: the collected text, its stop reason and usage. */
+export type InvokeReply = {
+  text: string
+  stopReason: ModelStopReason
+  usage?: import('./plugin.js').ProviderUsage | null
+}
+
+/**
+ * The target a startup admission names; both absent means the stored
+ * selection or the first candidate.
+ */
+export type StartupTarget = {
+  provider?: string | null
+  modelId?: string | null
+}
+
+/**
+ * The preferences an adoption applies on top of a model's base configuration,
+ * in the spelling a client requests them. Derived from an adopted
+ * configuration and its protocol when a client reads them back; absent when
+ * there are none.
+ */
+export type ModelPreferences = {
+  reasoningEffort?: string | null
+  serviceTier?: string | null
+}
+
+/**
+ * A direct startup connection. Its credential fields are redacted from
+ * `Debug` and validated by the owner that admits it.
+ */
+export type StartupConnectionInput = {
+  apiFormat: ModelProtocol
+  baseUrl: string
+  apiKey?: string | null
+  authToken?: string | null
+  headers?: Record<string, string>
+}
+
+export type AutoWindow = "auto"
+
+/** A startup's auto-compaction window, as the caller wrote it. */
+export type AutoCompactWindow = AutoWindow | string | number | bigint
+
+/** The startup declarations a Session may carry on top of its model. */
+export type StartupInput = {
+  connection?: StartupConnectionInput | null
+  contextWindow?: number | bigint | null
+  maxOutputTokens?: number | bigint | null
+  autoCompactWindow?: AutoCompactWindow | null
+}
+
+/**
+ * The `prepareStartup` request: a startup model, its declarations and the
+ * configuration a resumed Session already carries.
+ */
+export type PrepareStartupRequest = {
+  target: StartupTarget
+  cwd: string
+  preferences?: ModelPreferences
+  input?: StartupInput
+  current?: ModelConfiguration | null
+  selectionScope?: string | null
+}
+
+/**
+ * The shaping floor's effect on a startup's auto-compaction window: the
+ * parameter as it was requested and the tokens in force after the floor.
+ */
+export type AutoCompactWindowElevation = {
+  requested: AutoCompactWindow
+  effectiveTokens: number | bigint
+}
+
+/**
+ * The `prepareStartup` reply: the model to adopt and the admission a Session
+ * must retain (or release) once creation settles.
+ */
+export type PrepareStartupReply = {
+  model: ModelSelection
+  admissionId?: string | null
+  autoCompactWindowElevation?: AutoCompactWindowElevation | null
+}
+
+/**
+ * The `retainStartup` request: the generation that adopted `model` keeps the
+ * startup connection until the caller releases it or the Session ends.
+ */
+export type RetainStartupRequest = {
+  sessionId: string
+  generation?: string | null
+  model: ModelSelection
+  admissionId?: string | null
+}
+
+/**
+ * The `releaseStartup` request: give up an admission the caller did not
+ * retain (a failed Session creation or an unloaded caller).
+ */
+export type ReleaseStartupRequest = {
+  admissionId: string
+}
+
+/**
+ * The `mediaRoute` request: the target and the `<category>.<operation>` a
+ * non-conversational use serves.
+ */
+export type MediaRouteRequest = {
+  target: ModelId
+  operation: string
+}
+
+/**
+ * The realtime transport a catalog model declares in its entry's
+ * `metadata.raw.realtime`: the protocol the adapter speaks and the path under
+ * the connection's base URL. The path is declared, never derived from the
+ * base URL.
+ */
+export type RealtimeDeclaration = {
+  protocol: string
+  path: string
+}
+
+/** The route facts a media adapter needs; it carries no credential value. */
+export type MediaRouteReply = {
+  protocol: ModelProtocol
+  /** The model id the route sends to the provider. */
+  model: string
+  realtime?: RealtimeDeclaration | null
+  /** The owner that answers this route's `credential` operation. */
+  credentialOwner: string
+}
+
+/**
+ * The `credential` request: the same target and operation a media route was
+ * resolved for.
+ */
+export type CredentialRequest = {
+  target: ModelId
+  operation: string
+}
+
+/**
+ * A route's credential value with its generation. The value is an answer,
+ * not a handle: the caller releases nothing, and a rejected generation never
+ * signs out its successor.
+ */
+export type CredentialReply = {
+  generation: string
+  protocol?: ModelProtocol | null
+  baseUrl?: string | null
+  headers?: Record<string, string>
+  bearer?: string | null
+  apiKey?: string | null
+}
+
+/**
+ * The `providerService` face: one owner's operations behind the name every
+ * profile serves.
+ */
+export interface ProviderService {
+  /**
+   * The model one request resolves to, with the model's declared
+   * defaults: a consumer never inherits a person's chat preference.
+   * @throws {ModelPortErrorThrown}
+   */
+  resolve(request: ResolveRequest): Promise<ModelSelection>
+  /**
+   * Applies a preference patch to the adopted model without reselecting
+   * defaults.
+   * @throws {ModelPortErrorThrown}
+   */
+  preferences(request: PreferencesRequest): Promise<ModelSelection>
+  /**
+   * One snapshot of the candidates, the target a request with no explicit
+   * model resolves to, and the models a non-conversational use could
+   * select.
+   * @throws {ModelPortErrorThrown}
+   */
+  selectable(request: SelectableRequest): Promise<SelectableReply>
+  /**
+   * Runs one complete model request under the mode's retry policy. The
+   * caller's `cancelled` completes when it stops waiting; the owner then
+   * cancels and settles the call.
+   * @throws {ModelPortErrorThrown}
+   */
+  invoke(request: InvokeRequest, cancelled: () => void | Promise<void>): Promise<InvokeReply>
+  /**
+   * Resolves a startup model and admits its Session-only declarations,
+   * returning the admission the caller retains or releases.
+   * @throws {ModelPortErrorThrown}
+   */
+  prepareStartup(request: PrepareStartupRequest): Promise<PrepareStartupReply>
+  /**
+   * Keeps a startup admission for the Session generation that adopted it.
+   * @throws {ModelPortErrorThrown}
+   */
+  retainStartup(request: RetainStartupRequest): Promise<void>
+  /**
+   * Gives up a startup admission the caller did not retain.
+   * @throws {ModelPortErrorThrown}
+   */
+  releaseStartup(request: ReleaseStartupRequest): Promise<void>
+  /**
+   * The route a non-conversational call uses, without its credential.
+   * @throws {ModelPortErrorThrown}
+   */
+  mediaRoute(request: MediaRouteRequest): Promise<MediaRouteReply>
+  /**
+   * The route's credential value and generation.
+   * @throws {ModelPortErrorThrown}
+   */
+  credential(request: CredentialRequest): Promise<CredentialReply>
+}
+
 /** Identifies the call an event belongs to. */
 export type CallContext = {
   turnId: string
@@ -1412,75 +2027,6 @@ export type DirectoryDisplay = {
   /** The first line of the creation prompt its parent recorded. */
   purpose?: string | null
   end?: BranchEndData | null
-}
-
-export type SchemaType = "object" | "array" | "string" | "number" | "integer" | "boolean" | "null"
-
-/**
- * A tool input schema.
- *
- * Deserialization accepts the JSON Schema forms an MCP server may send and
- * stores the canonical shape the v22 format defines: a `type` array of one
- * name becomes that name, two or more names become `anyOf` branches (under
- * `allOf` when the node already has an `anyOf`), and a boolean subschema
- * becomes `{}` or `{"not": {}}`. Keywords the struct does not type, such as
- * `anyOf` branches or `$defs`, stay verbatim in `extensions` and are never
- * walked. A rejected node's error names its path under `inputSchema`.
- */
-export type JsonSchema = {
-  type?: SchemaType | null
-  properties?: Record<string, JsonSchema> | null
-  items?: JsonSchema | null
-  required?: string[] | null
-  enum?: import('./plugin.js').BridgeJsonValue[] | null
-  description?: string | null
-} & import('./plugin.js').BridgeJsonObject
-
-export type ToolSource = "static" | "builtin" | "extension" | "dynamic"
-
-export type ToolMetadata = {
-  version?: string | null
-  author?: string | null
-  docsUrl?: string | null
-  sourcePluginId?: string | null
-  mcpServerId?: string | null
-  mcpOriginalToolName?: string | null
-} & import('./plugin.js').BridgeJsonObject
-
-export type ToolFilePathSelector = "path" | "affectedPaths"
-
-export type ToolPreExecutePaths = {
-  selector: ToolFilePathSelector
-}
-
-export type ToolFileChangeDeclaration = {
-  preExecutePaths?: ToolPreExecutePaths | null
-  postExecutePaths?: ToolFilePathSelector | null
-}
-
-export type ToolDefinition = {
-  name: string
-  description: string
-  inputSchema: JsonSchema
-  source: ToolSource
-  risk?: string | null
-  metadata?: ToolMetadata | null
-  fileChanges?: ToolFileChangeDeclaration | null
-}
-
-export type ToolSourceVersion = {
-  key: string
-  version: string
-}
-
-export type ModelConfiguration = {
-  providerId: string
-  modelId: string
-  capabilitySnapshot?: ModelCapabilitySnapshot | null
-  tools?: ToolDefinition[] | null
-  toolSources?: ToolSourceVersion[]
-  config?: import('./plugin.js').ModelConfig | null
-  metadata?: RequestMetadata | null
 }
 
 /** The configuration a line adopted, and the cutoff it was read at. */
@@ -1777,6 +2323,13 @@ export interface Questions {
   pendingByBranch(): Promise<Record<string, PendingRequestSummary>>
 }
 
+/** Phase of one branch's lifecycle. */
+export type BranchPhase =
+  | /** Its capabilities are loading; it may still fail and never start. */ "loading"
+  | /** Fully started and published: background work may begin. */ "active"
+  | "closing"
+  | "closed"
+
 /**
  * Lifecycle of one branch: provided by its scope, advanced only by the
  * branch's [`crate::TimelineContext`]. Capabilities that spawn background
@@ -1787,6 +2340,17 @@ export interface BranchLifecycle {
   endedCommitted(): Promise<number | bigint | null>
   /** Whether `branch/end` committed. */
   isEnded(): Promise<boolean>
+  /**
+   * This branch's identity as data: the Session it belongs to and its own
+   * id, which is its line id. A branch part reads it while assembling,
+   * before the line's [`crate::TimelineContext`] row serves the same value.
+   */
+  identity(): Promise<import('./plugin.js').SessionRef>
+  /**
+   * Where this branch is in its lifecycle. The waits are [`Self::activated`]
+   * and [`Self::closing`].
+   */
+  phase(): Promise<BranchPhase>
   /**
    * Waits until the branch leaves `Loading`: true when it became Active,
    * false when it closes without ever starting.
@@ -1843,15 +2407,8 @@ export type FaultQuery = {
  * work when [`Self::closing`] returns. A Session whose assembly fails never
  * activates, and readiness of its assembly never depends on that work.
  *
- * Its Agent publishes it (`Active`) and the runtime records `Closed` after
- * close or failed assembly. Closing follows the Session's close admission:
- * the phase is `Closing` from the moment its closing token is cancelled, by
- * `Session::close`, by `Agent::close` or during assembly, so no observer sees
- * a closing Session as active.
- *
- * Owners of accepted detached work take a [`SessionHold`] with
- * [`Self::take_hold`], which keeps an idle release from ending that work;
- * parts in other languages use [`Self::hold`].
+ * It reads the Session's [`SessionActivity`]: the phase, the faults and the
+ * holds belong to the Session, and this face serves the waits and the report.
  */
 export interface SessionLifecycle {
   /**
@@ -1872,12 +2429,11 @@ export interface SessionLifecycle {
    */
   closing(): Promise<void>
   /**
-   * An activity hold for parts in other languages, as [`Self::take_hold`]
-   * takes one: the id of a hold the calling row owns. It lasts until
-   * [`Self::release`] releases it or the calling row unloads, which
-   * releases every hold the row still has. No hold (`None`, `null` in
-   * TypeScript) once the Session is closing or its idle release is
-   * decided.
+   * An activity hold for parts in other languages: the id of a hold the
+   * calling row owns. It lasts until [`Self::release`] releases it or the
+   * calling row unloads, which releases every hold the row still has. No
+   * hold (`None`, `null` in TypeScript) once the Session is closing or its
+   * idle release is decided.
    */
   hold(): Promise<number | bigint | null>
   /**
@@ -1890,6 +2446,15 @@ export interface SessionLifecycle {
    * @throws {AgentErrorThrown}
    */
   release(id: number | bigint): Promise<boolean>
+}
+
+/**
+ * How far one line's dispatch reached and the failure that stopped it, as a
+ * read answers it in any language.
+ */
+export type DispatchSnapshot = {
+  sequence: number | bigint
+  failure?: SessionFault | null
 }
 
 /** Delivers one branch's committed events on that branch's private channel. */
@@ -1921,9 +2486,32 @@ export interface Dispatcher {
    * rebuild's read reaches, and the position live delivery continues from.
    */
   committed(): Promise<number | bigint>
-  notify(): Promise<void>
   sequence(): Promise<number | bigint>
-  changed(): Promise<void>
+  /**
+   * Records the failure that stopped dispatch: a part reports through this
+   * operation in any language, and the first report wins.
+   */
+  fail(fault: SessionFault): Promise<void>
+  /** Wakes every observer of this line's dispatch progress. */
+  notify(): Promise<void>
+  /** How far dispatch reached and the failure that stopped it. */
+  dispatch(): Promise<DispatchSnapshot>
+  /**
+   * Waits until dispatch reached `sequence`: every fact up to it is
+   * delivered. It answers the failure that stopped dispatch, and `Closed`
+   * once the branch's dispatch is gone.
+   * @throws {SessionFaultThrown}
+   */
+  reached(sequence: number | bigint): Promise<void>
+}
+
+/**
+ * How far a Timeline's facts are durable, as a read answers it in any
+ * language.
+ */
+export type PublicationState = {
+  published: number | bigint
+  closed: boolean
 }
 
 export interface Timeline {
@@ -1935,6 +2523,13 @@ export interface Timeline {
    * @throws {AgentErrorThrown}
    */
   append(original: { type: string; name: string; data: unknown; tags?: string[]; context_render?: boolean; context_state?: boolean }): Promise<import('./plugin.js').BranchEvent>
+  /**
+   * Appends one event stamped with the producer's `create_at`: the fact it
+   * records began before the producer could commit it, as a thinking block
+   * does with its first delta.
+   * @throws {AgentErrorThrown}
+   */
+  appendWithCreateAt(original: { type: string; name: string; data: unknown; tags?: string[]; context_render?: boolean; context_state?: boolean }, createAt: number | bigint): Promise<import('./plugin.js').BranchEvent>
   /**
    * Published sequence: what is durable and visible to the Dispatcher
    * and to readers outside the branch.
@@ -1948,11 +2543,58 @@ export interface Timeline {
   /** Pending events participate in idle/close accounting before publication. */
   hasPending(): Promise<boolean>
   /**
+   * The failure that stopped this Timeline, as data; a storage fault of the
+   * branch is its own.
+   */
+  failure(): Promise<SessionFault | null>
+  /**
+   * The last sequence a read may take: `through`, which may not pass the
+   * sequence this branch has assigned.
+   * @throws {AgentErrorThrown}
+   */
+  bound(through: number | bigint): Promise<number | bigint>
+  /**
    * Computes properties over one fixed branch or ancestry scope.
    * The optional start must name a position inside that scope.
    * @throws {AgentErrorThrown}
    */
   query(query: TimelineQuery): Promise<TimelineQueryReply>
+  /**
+   * Checks that `sequence` ends an atomic batch: a stored row's structure,
+   * not event content, so the store answers it and it is not a query
+   * (ADR 020 D4). The check stays out of the service surface because no
+   * other language reads batch structure.
+   * @throws {AgentErrorThrown}
+   */
+  batchEnd(sequence: number | bigint): Promise<void>
+  /**
+   * Returns the containing batch's end, including the branch's committed tail.
+   * @throws {AgentErrorThrown}
+   */
+  batchEndAt(sequence: number | bigint): Promise<number | bigint>
+  /**
+   * The branch chain the context covers, root first: each ancestor to its
+   * fixed cut and the local branch to `through`.
+   * @throws {AgentErrorThrown}
+   */
+  segments(through: number | bigint): Promise<[string, number | bigint][]>
+  /**
+   * This Timeline's publication progress: the published tail and whether it
+   * closed.
+   */
+  publicationState(): Promise<PublicationState>
+  /**
+   * Waits for the next publication change and answers the state after it;
+   * a Timeline whose channel ended answers its last state.
+   */
+  nextPublication(): Promise<PublicationState>
+  /**
+   * Waits until this Timeline published through `sequence`: every fact up to
+   * it is durable. It answers the failure that stopped the Timeline, and
+   * `Closed` once it closed before reaching the position.
+   * @throws {SessionFaultThrown}
+   */
+  published(sequence: number | bigint): Promise<void>
 }
 
 /** The scope a part is registered for. */
@@ -1976,6 +2618,13 @@ export interface PartRegistry {
    */
   registerDefinition(scope: PartScope, name: string, definition: import('@arcships/rutis').Plugin | ((ctx: any, config: any) => unknown) | { apply(ctx: any, config: any): unknown }): Promise<void>
 }
+
+/** Phase of one Session's lifecycle, ordered like [`BranchPhase`]. */
+export type SessionPhase =
+  | /** Its capabilities are loading; it may still fail and never be published. */ "loading"
+  | /** Built and published by its Agent: background work may begin. */ "active"
+  | "closing"
+  | "closed"
 
 export type AgentConfig = {
   name: string
@@ -2021,6 +2670,33 @@ export type RouteError =
 export interface SessionScope {
   /** This Session's id. */
   sessionId(): Promise<string>
+  /**
+   * This Session's phase: `Loading` until its Agent publishes it, `Active`
+   * while it runs, `Closing` from the moment its close starts, and `Closed`
+   * once the runtime settled it. A Session whose instance is gone reads
+   * `Closed`.
+   */
+  phase(): Promise<SessionPhase>
+  /**
+   * Reports a failure of this Session's own work. The Session's supervisor
+   * closes it afterwards; a report that arrives once it closed changes
+   * nothing.
+   */
+  reportFault(fault: SessionFault): Promise<void>
+  /**
+   * An activity hold for accepted detached work: while any hold exists, an
+   * idle release refuses. `hold` belongs to the calling row, so it lasts
+   * until [`Self::release`] releases it or the row unloads; `None` once the
+   * Session is closing or its idle release is decided. A hold reports and
+   * cancels nothing, and never delays or refuses a close.
+   */
+  hold(): Promise<number | bigint | null>
+  /**
+   * Releases a hold [`Self::hold`] returned to this row. A hold another row
+   * took answers `invalid`, an id already gone answers `false`.
+   * @throws {AgentErrorThrown}
+   */
+  release(id: number | bigint): Promise<boolean>
   /**
    * This Session as its own scope describes it: identity, whether it was
    * restored, the configuration it was created with, and the Agent that owns
@@ -2160,6 +2836,446 @@ export interface TimelineContext {
   waitPublished(sequence: number | bigint): Promise<void>
 }
 
+export type TraceStep = {
+  handler: string
+  result?: { type: string; name: string; data: unknown; tags?: string[]; context_render?: boolean; context_state?: boolean } | null
+}
+
+export type TimelineTrace = {
+  event_id: string
+  original: { type: string; name: string; data: unknown; tags?: string[]; context_render?: boolean; context_state?: boolean }
+  steps: TraceStep[]
+}
+
+/** One stored event and its atomic publication boundary. */
+export type StoredEvent = {
+  event: import('./plugin.js').BranchEvent
+  trace?: TimelineTrace | null
+  batchEnd: number | bigint
+}
+
+export type TimelineAppend = {
+  sessionId: string
+  branchId: string
+  batchId: string
+  events: StoredEvent[]
+}
+
+/**
+ * A store failure as data: the variant a caller matches and the message the
+ * owner wrote.
+ */
+export type StoreFault = { invalid: string } | { closed: string } | { cancelled: string } | { storage: string }
+
+export type TimelineSessionRequest = {
+  sessionId: string
+}
+
+/** One commit outcome as the face reports it. */
+export type CommitNotice = {
+  subscriptionId: string
+  batchId: string
+  branchId: string
+  through: number | bigint
+  failure?: StoreFault | null
+}
+
+/** One `timelineStore` subscription. */
+export type CommitSubscription = {
+  subscriptionId: string
+}
+
+export type CloseCommits = {
+  subscriptionId: string
+}
+
+export type TimelineCreateRequest = {
+  sessionId: string
+  config: import('./plugin.js').SessionConfig
+}
+
+export type BranchRecord = {
+  id: string
+  parent?: string | null
+  branch_point?: number | bigint | null
+  create_anchor?: number | bigint | null
+}
+
+export type StoredBranch = {
+  info: BranchRecord
+  sequence: number | bigint
+}
+
+/** Storage address of one Timeline inside an Agent's shared store. */
+export type TimelineKey = {
+  sessionId: string
+  branchId: string
+}
+
+export type Page = {
+  sessionId: string
+  branchId: string
+  after: number | bigint
+  limit: number | bigint
+  through: number | bigint
+}
+
+export type Segment = {
+  branchId: string
+  from: number | bigint
+  through: number | bigint
+}
+
+export type Segments = {
+  sessionId: string
+  segments: Segment[]
+}
+
+/**
+ * One inclusive branch interval. Stored events stop at `stored_through`;
+ * the tail supplies the remaining committed events without overlap.
+ */
+export type TimelineReadSegment = {
+  branchId: string
+  from: number | bigint
+  through: number | bigint
+  storedThrough: number | bigint
+  tail: import('./plugin.js').BranchEvent[]
+}
+
+/** A complete logical scope, captured by the Timeline before storage I/O. */
+export type TimelineReadScope = {
+  key: TimelineKey
+  through: number | bigint
+  segments: TimelineReadSegment[]
+}
+
+export type Query = {
+  scope: TimelineReadScope
+  query: QuerySpec
+  page?: QueryPage | null
+}
+
+export type QueryResult = {
+  result: QueryOutput
+  next?: QueryCursor | null
+}
+
+export type TimelinePositionRequest = {
+  sessionId: string
+  branchId: string
+  sequence: number | bigint
+}
+
+export type Snapshot = {
+  sessionId: string
+  branchId: string
+  through: number | bigint
+  interpreter: string
+}
+
+/**
+ * The `timelineStore` data face: every store operation as typed data, served
+ * by the binding that owns the backend.
+ */
+export interface TimelineStoreFace {
+  /**
+   * Commits a batch that another language already validated.
+   * @throws {StoreFaultThrown}
+   */
+  append(request: TimelineAppend): Promise<void>
+  /**
+   * Subscribes the calling row to the commit completions of one Session: the
+   * subscription ends when the row unloads or the caller closes it.
+   * @throws {StoreFaultThrown}
+   */
+  commits(request: TimelineSessionRequest, listener: (arg0: CommitNotice) => void | Promise<void>): Promise<CommitSubscription>
+  /**
+   * Ends one commit subscription early.
+   * @throws {StoreFaultThrown}
+   */
+  closeCommits(request: CloseCommits): Promise<void>
+  /** @throws {StoreFaultThrown} */
+  createSession(request: TimelineCreateRequest): Promise<void>
+  /** @throws {StoreFaultThrown} */
+  releaseSession(request: TimelineSessionRequest): Promise<void>
+  /** @throws {StoreFaultThrown} */
+  rollbackSession(request: TimelineSessionRequest): Promise<void>
+  /** @throws {StoreFaultThrown} */
+  sessionConfig(request: TimelineSessionRequest): Promise<import('./plugin.js').SessionConfig | null>
+  /** @throws {StoreFaultThrown} */
+  branches(request: TimelineSessionRequest): Promise<StoredBranch[]>
+  /** @throws {StoreFaultThrown} */
+  head(request: TimelineKey): Promise<number | bigint>
+  /** @throws {StoreFaultThrown} */
+  readPage(request: Page): Promise<StoredEvent[]>
+  /** @throws {StoreFaultThrown} */
+  readSegments(request: Segments): Promise<StoredEvent[][]>
+  /** @throws {StoreFaultThrown} */
+  query(request: Query): Promise<QueryResult>
+  /** @throws {StoreFaultThrown} */
+  trace(request: TimelinePositionRequest): Promise<TimelineTrace | null>
+  /** @throws {StoreFaultThrown} */
+  batchEnd(request: TimelinePositionRequest): Promise<void>
+  /** @throws {StoreFaultThrown} */
+  batchEndAt(request: TimelinePositionRequest): Promise<number | bigint>
+}
+
+export type AvailabilityReply = {
+  available: boolean
+}
+
+/** An account operation's failure: the code a caller acts on and its message. */
+export type AccountError = {
+  code: string
+  message: string
+}
+
+export type AccountView = {
+  issuer: string
+  subject: string
+  /**
+   * The issuer's canonical account identifier, when it reports one.
+   * Identity checks keep comparing `issuer` and `subject`.
+   */
+  uid?: string | null
+  email?: string | null
+  name?: string | null
+  grantedScopes: string[]
+}
+
+export type AccountSnapshot = {
+  credentialEpoch: string
+  generation: number | bigint
+  account?: AccountView | null
+}
+
+export type ModelStatus = "active" | "beta" | "deprecated" | "unavailable"
+
+/**
+ * The capabilities of a catalog entry. It has the same fields as
+ * [`ModelCapabilities`], but either limit is absent until a source declares
+ * it (the provider descriptor, a bundled-catalog match, or a user override).
+ */
+export type CatalogCapabilities = {
+  inputLimits?: ModelInputLimits | null
+  modalities: string[]
+  toolCalling: boolean
+  streaming: boolean
+  structuredOutput: boolean
+  vision: boolean
+  audio: boolean
+  reasoning: boolean
+  contextWindow?: number | bigint | null
+  maxOutputTokens?: number | bigint | null
+  providerState?: import('./plugin.js').BridgeJsonObject | null
+}
+
+export type ModelPricing = {
+  inputTokenPrice?: number | null
+  outputTokenPrice?: number | null
+  currency?: string | null
+}
+
+export type RateLimit = {
+  requestsPerMinute?: number | bigint | null
+  tokensPerMinute?: number | bigint | null
+}
+
+/** One row an ambiguity named. */
+export type CandidateId = {
+  providerId: string
+  modelId: string
+}
+
+/**
+ * A limit an entry did not declare, the entry that supplied it and how that
+ * entry was identified, so a filled value never reads as a declaration.
+ */
+export type FilledLimit = {
+  /** `contextWindow` or `maxOutputTokens`. */
+  field: string
+  value: number | bigint
+  providerId: string
+  modelId: string
+  /** How the supplying entry was identified. */
+  rule: string
+}
+
+/** The one model an id named, and the numbers something else supplied. */
+export type ModelIdentification = {
+  /** The step that named the row, as `Rule`'s own word. */
+  rule: string
+  /** Step 3's display name settled several canonical hits. */
+  narrowedByDisplayName: boolean
+  /** The rows a step still disagreed on, when it reported an ambiguity. */
+  candidates?: CandidateId[]
+  /** The limits this entry did not declare and something else supplied. */
+  filled?: FilledLimit[]
+}
+
+export type ModelMetadata = {
+  description?: string | null
+  releaseDate?: string | null
+  pricing?: ModelPricing | null
+  rateLimit?: RateLimit | null
+  reasoning?: ModelReasoning | null
+  serviceTier?: ModelServiceTier | null
+  metadataSource?: string | null
+  matchedProviderId?: string | null
+  matchedModelId?: string | null
+  matchStrategy?: string | null
+  matchScore?: number | null
+  metadataMatchReason?: string | null
+  /**
+   * How this entry was identified, and what supplied a limit it does not
+   * declare. Absent when nothing named the model.
+   */
+  identification?: ModelIdentification | null
+  capabilityOverrideFields?: string[]
+  raw?: import('./plugin.js').BridgeJsonObject
+}
+
+export type ModelEntry = {
+  modelId: string
+  displayName: string
+  status: ModelStatus
+  capabilities: CatalogCapabilities
+  modelGuidePrompt?: string | null
+  metadata?: ModelMetadata | null
+  /**
+   * Set on a stored descriptor override whose pin set is complete (#2189):
+   * every capability the user edited is named in the metadata's
+   * `capability_override_fields`, so neither a read nor a row-replacing
+   * write may infer further edits from it. Absent on a clone written
+   * before this normalization existed, which the inference treats as a
+   * legacy clone. Only overrides carry it; catalog rows and user models
+   * never do — it is the server's own normalization record, so the inputs
+   * that adopt a client descriptor clear it at the boundary instead of
+   * storing or echoing what the client wrote. The flag sits beside the
+   * descriptor rather than inside the metadata, which the stored record
+   * validates field by field: a record an older release reads back ignores
+   * the flag and the clone it marks reads as a legacy one, so a downgrade
+   * degrades to the conservative inference instead of refusing the record.
+   */
+  normalizedOverride?: boolean
+}
+
+export type ManagedModel = {
+  entry: ModelEntry
+  protocol: ModelProtocol
+  unavailableReason?: string | null
+  zdr: boolean
+}
+
+export type CatalogReply = {
+  account: AccountSnapshot
+  models: ManagedModel[]
+}
+
+export type CredentialRequest2 = {
+  providerId: string
+  modelId: string
+}
+
+/**
+ * A route's credential value and its generation. `ticket` is the value a
+ * rejection names; the caller holds nothing it must release.
+ */
+export type CredentialReply2 = {
+  generation: string
+  ticket: string
+  protocol: ModelProtocol
+  baseUrl: string
+  headers: Record<string, string>
+  bearer: string
+  account: AccountSnapshot
+}
+
+export type RejectedRequest = {
+  generation: string
+  ticket: string
+}
+
+export type WebSearchRequest = {
+  query: string
+  count: number
+}
+
+export type WebSearchHit = {
+  title: string
+  url: string
+  snippet: string
+  publishedAt?: string | null
+}
+
+export type WebSearchResponse = {
+  results: WebSearchHit[]
+}
+
+export type TitleRequest = {
+  providerId: string
+  text: string
+}
+
+export type TitleUnavailableReason =
+  | "unsupported_provider"
+  | "account_unavailable"
+  | "disabled"
+  | "not_entitled"
+  | "quota_exhausted"
+  | "service_reloading"
+
+export type TitleReply =
+  | { kind: "generated"; title: string }
+  | { kind: "unavailable"; reason: TitleUnavailableReason }
+  | { kind: "failed" }
+  | { kind: "cancelled" }
+
+/**
+ * The Dim account face. Its `search` and `title` operations are the former
+ * `managedSearch` and `sessionTitleGenerator` bindings; the rest are the
+ * account operations shared with the other account owners.
+ */
+export interface DimAccount {
+  /**
+   * Whether the owner currently stores a signed-in account.
+   * @throws {AccountErrorThrown}
+   */
+  availability(): Promise<AvailabilityReply>
+  /**
+   * Resolves on the owner's next account availability change.
+   * @throws {AccountErrorThrown}
+   */
+  subscribe(cancelled: () => void | Promise<void>): Promise<AvailabilityReply>
+  /**
+   * The account's relay model catalog.
+   * @throws {AccountErrorThrown}
+   */
+  catalog(cancelled: () => void | Promise<void>): Promise<CatalogReply>
+  /**
+   * One route's credential value and generation.
+   * @throws {AccountErrorThrown}
+   */
+  credential(request: CredentialRequest2, cancelled: () => void | Promise<void>): Promise<CredentialReply2>
+  /**
+   * Settles a rejection of `request.ticket`. A stale generation is a
+   * no-op, so rejecting it never signs out its successor.
+   * @throws {AccountErrorThrown}
+   */
+  rejected(request: RejectedRequest, cancelled: () => void | Promise<void>): Promise<void>
+  /**
+   * Searches with the signed-in account.
+   * @throws {AccountErrorThrown}
+   */
+  search(request: WebSearchRequest, cancelled: () => void | Promise<void>): Promise<WebSearchResponse>
+  /**
+   * One title generation for the signed-in account.
+   * @throws {AccountErrorThrown}
+   */
+  title(request: TitleRequest, cancelled: () => void | Promise<void>): Promise<TitleReply>
+}
+
 /** A branch of a Session. */
 export type SessionRef = {
   sessionId: string
@@ -2198,9 +3314,6 @@ export type SessionsError =
   | { code: "publication_unknown"; message: string }
   | { code: "failed"; message: string }
 
-export type Empty2 = {
-}
-
 /** Read-only policy access through the stable Agents directory. */
 export interface SessionPermissions {
   /**
@@ -2208,53 +3321,304 @@ export interface SessionPermissions {
    * @throws {SessionsErrorThrown}
    */
   permission(request: SessionRef): Promise<PermissionState>
+}
+
+/**
+ * The creation origins a `sessions.launch` caller may declare: work a saved
+ * configuration runs with no person present. A closed enum, so a caller
+ * names a purpose the App Server owns rather than a free-form visibility.
+ */
+export type LaunchOrigin = "automation"
+
+/**
+ * The optional managed-worktree request for `session.create` and `sessions.launch`:
+ * `cwd` is the source workspace, and the reply names the worktree and the Session's
+ * starting directory. Sent only when `hello.features` carries the entry's
+ * `session.create.worktree` or `sessions.launch.worktree` feature.
+ */
+export type CreateWorktree = {
+  base?: string | null
+  /** Create-only: an existing branch is refused, never attached. */
+  branch?: string | null
+}
+
+export type LaunchRequest = {
+  /** Stable caller key for a retryable launch; absent: create every time. */
+  launchId?: string | null
+  /** Agent id; absent: the default Agent. */
+  agent?: string | null
+  cwd: string
+  /** Replaces the Agent profile's model. */
+  model?: ModelId | null
+  /** Capped by the bound; absent: the starter's policy, else read-only. */
+  policy?: import('./plugin.js').PermissionPolicy | null
   /**
-   * Reads the current host bound without creating or choosing a Session.
-   * @throws {SessionsErrorThrown}
+   * The branch whose current policy bounds the launch; absent: the host's
+   * Session defaults.
    */
-  permissionDefaults(request: Empty2): Promise<import('./plugin.js').PermissionPolicy>
+  starter?: SessionRef | null
+  /**
+   * The class of work the launch runs; absent: the caller's own work, which
+   * makes the Session `internal`.
+   */
+  origin?: LaunchOrigin | null
+  /**
+   * The title the caller knows for the Session before its first input
+   * (#1421). Agents only checks that it is a string; SessionTitle applies
+   * its text rules and writes it as the first manual title.
+   */
+  title?: string | null
+  /**
+   * The workspace to create; requires the `sessions.launch.worktree` feature.
+   * See [managed worktrees §3](https://github.com/arcships/dim/blob/main/docs/design/worktree-management.md#3-创建).
+   */
+  worktree?: CreateWorktree | null
 }
 
 /**
- * The `get` reply: each description text the assembly configured, or `null`
- * for the built-in one.
+ * One failed call: the owner's code and message, and whether the caller may
+ * retry exactly this call.
  */
-export type CollaborationConfigReply = {
-  leaderDescription?: string | null
-  memberDescription?: string | null
+export type SessionsFailure = {
+  retryable: boolean
+} & SessionsError
+
+/**
+ * The reply of one `sessions` call: the operation's value, or its failure
+ * with the code, the message and whether the caller may retry.
+ */
+export type SessionsReply<T> = {
+  ok: boolean
+  value?: T | null
+  error?: SessionsFailure | null
 }
 
 /**
- * Collaboration's factory configuration: the two `agent` descriptions, each
- * a whole text in place of its built-in one (Collaboration §3).
+ * The managed-worktree reply of `session.create` and `sessions.launch`: the
+ * task id, the management root, and the directory the Session starts in.
  */
-export interface CollaborationConfig {
-  /** The two `agent` descriptions the assembly configured, as data. */
-  get(): Promise<CollaborationConfigReply>
+export type CreatedWorktreeReply = {
+  taskId: string
+  root: string
+  cwd: string
+  repository: string
+  /**
+   * The canonical source workspace this creation started from, as the
+   * creation records it.
+   */
+  sourceCwd?: string | null
+  base: string
+  branch: string
 }
 
-/** One member relation as `collaborationDirectory.relations` answers it. */
-export type CollaborationRelation = {
+export type LaunchReply = {
+  sessionId: string
+  /** The effective policy the Session was created with. */
+  policy: import('./plugin.js').PermissionPolicy
+  /**
+   * The created workspace for `sessions.launch.worktree`; omitted if not requested.
+   * See [managed worktrees §3](https://github.com/arcships/dim/blob/main/docs/design/worktree-management.md#3-创建).
+   */
+  worktree?: CreatedWorktreeReply | null
+}
+
+/**
+ * One Session named by its id: `exists` (§6.9) and `defaultBranchId`
+ * (§6.10).
+ */
+export type SessionRequest = {
+  sessionId: string
+}
+
+export type ExistsReply = {
+  exists: boolean
+}
+
+export type Empty2 = {
+}
+
+/** The line the Session's conversation is on (§6.10). */
+export type DefaultBranchReply = {
+  defaultBranchId: string
+}
+
+export type HistoryRequest = {
+  sessionId: string
+  branchId: string
+  /** Exclusive lower bound that ends a batch; absent: the branch start. */
+  after?: number | bigint | null
+  /** At most the published head; absent: the head. */
+  through?: number | bigint | null
+  /**
+   * A fixed-prefix read: `through` is the published head, which must
+   * reach this sequence.
+   */
+  atLeast?: number | bigint | null
+  /**
+   * Events per page before the page runs to the end of its batch;
+   * 1 to 256, absent: 256.
+   */
+  limit?: number | bigint | null
+}
+
+/** The branch's own events in `(after, through]`, ending on a batch boundary. */
+export type HistoryPage = {
+  through: number | bigint
+  events: import('./plugin.js').BranchEvent[]
+}
+
+/** A call by id to a data face of a Session, or of one of its lines. */
+export type CallRequest = {
+  sessionId: string
+  /** The line whose faces this call reaches; absent: the Session's own. */
+  lineId?: string | null
+  service: string
+  method: string
+  /** The method's arguments, in order. */
+  args?: import('./plugin.js').BridgeJsonValue[]
+}
+
+/**
+ * The `sessions` process face: Agents' operations by id, served by name to
+ * the process plugins of every language. The face itself never reloads; each
+ * call reads the Agents generation that holds the Session now.
+ */
+export interface Sessions {
+  /**
+   * Creates a non-interactive Session whose policy is the request capped
+   * by the starter branch's current policy, or by the host's Session
+   * defaults without a starter.
+   */
+  launch(request: LaunchRequest): Promise<SessionsReply<LaunchReply>>
+  /**
+   * Answers whether Session `id` still exists: a closed Session with rows
+   * left exists, a deleted one does not.
+   */
+  exists(request: SessionRequest): Promise<SessionsReply<ExistsReply>>
+  /** Deletes Session `id` and its rows; refused while it is in use. */
+  delete(request: SessionRequest): Promise<SessionsReply<Empty2>>
+  /** The current host bound on a new Session's policy. */
+  permissionDefaults(request: Empty2): Promise<SessionsReply<import('./plugin.js').PermissionPolicy>>
+  /** The line the Session's conversation is on. */
+  defaultBranchId(request: SessionRequest): Promise<SessionsReply<DefaultBranchReply>>
+  /** Pages the branch's own events through a fixed sequence. */
+  history(request: HistoryRequest): Promise<SessionsReply<HistoryPage>>
+  /**
+   * Calls one of a Session's data faces, or one of its lines', by id. A
+   * routed call from a runtime row is admitted only while that row lives
+   * (S2 §6.2).
+   */
+  call(request: CallRequest): Promise<SessionsReply<import('./plugin.js').BridgeJsonValue>>
+}
+
+/**
+ * The `agentDescriptions` reply: each description text the assembly
+ * configured, absent for the built-in one.
+ */
+export type AgentDescriptionsReply = {
+  leader?: string | null
+  member?: string | null
+}
+
+export type DestinationRequest = {
   memberSessionId: string
-  leaderSessionId: string
-  memberAgentId: string
 }
 
-/** The `relations` reply: every member relation this process holds. */
-export type CollaborationRelationsReply = {
-  relations: CollaborationRelation[]
-}
-
-/** Process-lifetime records, independent of reloadable AgentIndex logic. */
-export interface CollaborationDirectory {
-  /** Every member relation this process holds, by member Session id. */
-  relations(): Promise<CollaborationRelationsReply>
+/** The active delegation destination and its immutable approval capability flags. */
+export type ApprovalDestination = {
+  branchId: string
+  delegationId: string
+  agentId: string
+  interactive: boolean
+  approvalTools: boolean
 }
 
 /**
- * Admission for process-owned work, including work accepted before a Session
- * exists. A hold starts before acceptance and ends after the last owned effect.
- * It also observes the host's initial publication.
+ * Per-Session collaboration: operations this Session starts and the
+ * collaboration facts of its Timeline.
+ */
+export interface CollaborationSession {
+  /**
+   * The two `agent` descriptions the assembly configured, each in place of
+   * its built-in text; absent means the built-in one.
+   */
+  agentDescriptions(): Promise<AgentDescriptionsReply>
+  /**
+   * The active delegation destination and its immutable approval capability
+   * flags: the branch an approval for `memberSessionId` is written to. No
+   * destination while no delegation is requested or while it closes.
+   */
+  approvalDestination(request: DestinationRequest): Promise<ApprovalDestination | null>
+}
+
+/**
+ * One notification: the connection and call it belongs to, its name and its
+ * parameters.
+ */
+export type NotifyRequest = {
+  connectionId: string
+  callId: string
+  method: string
+  params?: import('./plugin.js').BridgeJsonObject
+}
+
+/** What `callChannel` fails with: the contract's `{code, message}`. */
+export type CallChannelError =
+  | { code: "undeclared"; message: string }
+  | { code: "gone"; message: string }
+  | { code: "too_large"; message: string }
+
+/** The connection to wait for. */
+export type ClosedRequest = {
+  connectionId: string
+}
+
+/**
+ * The process `callChannel` face (methods contract A.2): the notification
+ * a row sends to a connection that called one of its namespaces, and the
+ * wait for that connection to close. The index it serves owns the write
+ * ports and call records; the serving generation owns the declared names.
+ */
+export interface CallChannel {
+  /**
+   * Writes one notification for the calling row's call, after that call's
+   * reply.
+   * @throws {CallChannelErrorThrown}
+   */
+  notify(request: NotifyRequest): Promise<void>
+  /** Resolves once the calling row's connection closes. */
+  closed(request: ClosedRequest): Promise<void>
+}
+
+/**
+ * A shutdown request: `force` skips the graceful settlement and does not
+ * roll back accepted work.
+ */
+export type ShutdownRequest = {
+  force?: boolean
+}
+
+/** What a shutdown request settles with: whether cleanup succeeded. */
+export type ShutdownReply = {
+  success: boolean
+}
+
+/**
+ * Why a shutdown request was refused: `conflict` when one is already under
+ * way.
+ */
+export type ShutdownError = { code: "conflict"; message: string }
+
+/** The first listener fault of one process, settled with shutdown. */
+export type ProcessFault = {
+  code: string
+  message: string
+}
+
+/**
+ * The process's admission and lifecycle: the publication gate, shutdown
+ * intent and its completion, listener faults, and the holds accepted work
+ * keeps until it settles.
  */
 export interface ProcessActivity {
   /**
@@ -2265,13 +3629,58 @@ export interface ProcessActivity {
    */
   activated(): Promise<boolean>
   /**
-   * Admits work unless admission is paused. Release the returned id after
-   * settlement. A lost owner leaves admission busy until process shutdown;
-   * an unload or crash is not evidence that its accepted work settled.
+   * Resolves when closing begins; a call made after it begins resolves at
+   * once.
+   */
+  closing(): Promise<void>
+  /**
+   * Admits process-owned work unless closing has begun. Release the id
+   * after settlement. A lost owner leaves admission busy until process
+   * shutdown; an unload or crash is not evidence that its accepted work
+   * settled.
    */
   hold(): Promise<number | bigint | null>
   /** Releases a settled operation's hold. Already released holds return false. */
   release(id: number | bigint): Promise<boolean>
+  /** The accepted work this process still holds. */
+  holds(): Promise<number | bigint>
+  /**
+   * Requests shutdown and resolves once the host has settled it. A second
+   * request is `conflict`; the first reply reports whether cleanup
+   * succeeded.
+   * @throws {ShutdownErrorThrown}
+   */
+  shutdown(request: ShutdownRequest): Promise<ShutdownReply>
+  /**
+   * A listener exit is a process failure; the first one is kept and
+   * settles with shutdown.
+   */
+  fault(fault: ProcessFault): Promise<void>
+}
+
+/**
+ * The switches the host applies at process start: the `execution` settings
+ * document, and the `read` reply of `executionSettings`.
+ */
+export type Switches = {
+  sandbox: boolean
+  network: boolean
+}
+
+/** What `executionSettings` fails with: `{code, message}`. */
+export type ExecutionSettingsError = { code: "failed"; message: string }
+
+/**
+ * The owner of the `execution` source: the switches on the wire and through
+ * the port are the same read.
+ */
+export interface ExecutionSettingsOwner {
+  /**
+   * The switches in force now; a read that cannot produce the document
+   * fails process preparation rather than running unsandboxed.
+   * @throws {ExecutionSettingsErrorThrown}
+   */
+  read(cancelled: () => void | Promise<void>): Promise<Switches>
 }
 
 export type McpSourceState =
@@ -2303,8 +3712,6 @@ export type McpWidgetResult = {
   blob?: string | null
   app?: import('./plugin.js').BridgeJsonObject | null
 }
-
-export type ToolContent = string | ContentBlock[]
 
 /**
  * A view's tool result (MCP Apps §4.2), `_meta` included. It is the reply to
@@ -2350,6 +3757,397 @@ export interface McpSession {
   call(server: string, tool: string, arguments: import('./plugin.js').BridgeJsonObject): Promise<McpAppCallResult>
 }
 
+export type CommandMatch = "exact" | "prefix"
+
+export type CommandRuleDecision = "allow" | "deny"
+
+/**
+ * A user's rule for commands of process-starting tool calls; `command` is
+ * compared word by word.
+ */
+export type CommandRule = {
+  command: string
+  match: CommandMatch
+  decision: CommandRuleDecision
+}
+
+/**
+ * The `permissionRules` value: the user's command rules as the Permission
+ * decision and a session part read them.
+ */
+export type Rules = {
+  rules: CommandRule[]
+}
+
+/** What `permissionRules` fails with: `{code, message}`. */
+export type PermissionRulesError = { code: "failed"; message: string } | { code: "cancelled"; message: string }
+
+/** Reads the user source on each call; nothing is cached. */
+export interface SettingsRules {
+  /**
+   * The user's command rules in force now.
+   * @throws {PermissionRulesErrorThrown}
+   */
+  rules(cancelled: () => void | Promise<void>): Promise<Rules>
+}
+
+export type WithLock = {
+  name: string
+}
+
+/**
+ * What one `withLock` change returns: the replacement text (`None` keeps the
+ * file as it is) and the value the operation answers.
+ */
+export type WithLockChange = {
+  text?: string | null
+  value: import('./plugin.js').BridgeJsonValue
+}
+
+export type Read = {
+  name: string
+  offset: number | bigint
+  length: number | bigint
+}
+
+export type ReadReply2 = {
+  /** `None` when the file is absent. */
+  data?: Bytes | null
+  size: number | bigint
+  eof: boolean
+}
+
+export type NameRequest = {
+  name: string
+}
+
+export type WriteRequestBytes = {
+  name: string
+  bytes: Bytes
+}
+
+export type ListRequest = {
+  prefix: string
+}
+
+/** One entry of a [`PluginFiles::list`] result. */
+export type PluginFileEntry = {
+  /**
+   * The entry's path relative to the authorized root, ready to pass to
+   * another operation.
+   */
+  name: string
+  /** What the entry is, without following links. */
+  kind: EntryKind
+}
+
+/** Plugin-owned files under the configured root. */
+export interface PluginFiles {
+  /**
+   * Runs `change` on the inner text of `name` under the file's key. A
+   * missing file passes `None`; the returned text replaces the record, and
+   * `None` keeps the file as it is. The answered value is the change's
+   * `value`.
+   * @throws {PluginFileErrorThrown}
+   */
+  withLock(request: WithLock, change: (arg0: string | null) => WithLockChange | null | Promise<WithLockChange | null>): Promise<import('./plugin.js').BridgeJsonValue>
+  /**
+   * One page of `name`: at most 64 KiB from `offset`. An absent file
+   * answers `data: null`; `offset > size` is `invalid`.
+   * @throws {PluginFileErrorThrown}
+   */
+  read(request: Read): Promise<ReadReply2>
+  /**
+   * The whole bytes of `name`, or `None` when it is absent. Over
+   * [`MAX_WHOLE_FILE_BYTES`] fails with [`PluginFileError::InvalidData`].
+   * @throws {PluginFileErrorThrown}
+   */
+  readBytes(request: NameRequest): Promise<Bytes | null>
+  /**
+   * Replaces `name` with `bytes`, at most [`MAX_WHOLE_FILE_BYTES`],
+   * atomically under the file's key.
+   * @throws {PluginFileErrorThrown}
+   */
+  replaceBytes(request: WriteRequestBytes): Promise<void>
+  /**
+   * Replaces `name` with the chunks `source` yields, one at a time, under
+   * the file's key. No text envelope is involved.
+   * @throws {PluginFileErrorThrown}
+   */
+  write(request: NameRequest, source: () => Bytes | null | Promise<Bytes | null>): Promise<void>
+  /**
+   * Makes `name` an existing directory beneath the root, creating every
+   * missing parent, and answers its absolute path.
+   * @throws {PluginFileErrorThrown}
+   */
+  createDirectory(request: NameRequest): Promise<string>
+  /**
+   * The entries directly under `prefix`, sorted by name and named relative
+   * to the root. One level; a directory entry is listed, not entered. An
+   * entry whose name is not UTF-8 is omitted, because these operations
+   * address names as strings.
+   * @throws {PluginFileErrorThrown}
+   */
+  list(request: ListRequest): Promise<PluginFileEntry[]>
+  /**
+   * Removes `name`: a file, or a directory and everything beneath it.
+   * Waits for a writer's key until cancellation; an absent entry counts as
+   * removed.
+   * @throws {PluginFileErrorThrown}
+   */
+  remove(request: NameRequest): Promise<void>
+}
+
+/**
+ * The `read` reply: the text in force, or none when the user set no
+ * override for it.
+ */
+export type PromptText = {
+  text?: string | null
+}
+
+/** What `promptSettings` fails with: `{code, message}`. */
+export type PromptSettingsError = { code: "failed"; message: string }
+
+export interface Storage {
+  /**
+   * The user's replacement of `dim/base`, when set.
+   * @throws {PromptSettingsErrorThrown}
+   */
+  base(cancelled: () => void | Promise<void>): Promise<PromptText>
+  /**
+   * The user's replacement of the compaction summary prompt, when set.
+   * @throws {PromptSettingsErrorThrown}
+   */
+  summary(cancelled: () => void | Promise<void>): Promise<PromptText>
+  /**
+   * The user's replacement of the Skills instructions, when set.
+   * @throws {PromptSettingsErrorThrown}
+   */
+  skills(cancelled: () => void | Promise<void>): Promise<PromptText>
+}
+
+/**
+ * The `prompt-suggestion` document. The Settings boundary applies the
+ * defaults and the range before the part reads it, so both members are
+ * present in every document either of them reads; a missing one is an error,
+ * never an invented value.
+ */
+export type PromptSuggestionSettings = {
+  enabled: boolean
+  maxChars: number
+}
+
+/** What `promptSuggestionSettings` fails with: `{code, message}`. */
+export type PromptSuggestionSettingsError = { code: "failed"; message: string }
+
+/**
+ * The owner of the `prompt-suggestion` source: the value on the wire and
+ * through the port are the same read.
+ */
+export interface PromptSuggestionSettingsOwner {
+  /**
+   * The feature's switch and length limit in force now.
+   * @throws {PromptSuggestionSettingsErrorThrown}
+   */
+  read(cancelled: () => void | Promise<void>): Promise<PromptSuggestionSettings>
+}
+
+/** A JSON Schema source an owner registers (§3.1). */
+export type SourceDeclaration = {
+  source: string
+  userFile: string
+  /** Present when the source also has project scope. */
+  projectFile?: string | null
+  /** JSON Schema (draft 2020-12) whose root is `type: object`. */
+  schema: import('./plugin.js').BridgeJsonValue
+  /** JSON Pointers to members reachable through `properties`. */
+  userOnly?: string[]
+}
+
+/**
+ * A registered source as its owner names it: the row that registered it and
+ * the source name. An id of another row is `invalid` to `read` and `change`.
+ */
+export type SourceId = {
+  instance: string
+  source: string
+}
+
+/**
+ * What `settings` fails with: `{code, message}` (§6). A refused change keeps
+ * the fixed code `rejected` and carries the owner's own code in `reason`.
+ */
+export type SettingsFaceError =
+  | { code: "unregistered" }
+  | { code: "invalid" }
+  | { code: "unknown_source" }
+  | { code: "invalid_scope"; message: string }
+  | { code: "invalid_document"; message: string }
+  | { code: "user_only"; pointer: string }
+  | { code: "conflict" }
+  | { code: "rejected"; reason: string; message: string }
+  | { code: "unsynced"; message: string }
+  | { code: "storage"; message: string }
+  | { code: "closed" }
+  | { code: "cancelled" }
+
+/**
+ * `"user"` or `{"project": root}`. `root` is the project root number
+ * Settings assigned in this process, never a durable identity.
+ */
+export type SettingsScope = "user" | { project: number | bigint }
+
+/** `read` request: the owner's binding and the scope it reads. */
+export type Read2 = {
+  source: SourceId
+  scope: SettingsScope
+}
+
+/** `change` request: the owner's binding and the scope it changes. */
+export type Change = {
+  source: SourceId
+  scope: SettingsScope
+}
+
+/**
+ * `read_user`, `replace_user` and `agent_read` requests: a source name, as a
+ * client names it.
+ */
+export type ReadUser = {
+  source: string
+  scope: SettingsScope
+}
+
+export type SettingsSnapshot<D> = {
+  revision: string
+  document: D
+}
+
+/**
+ * `replace_user` request: the whole document under the revision the client
+ * held when it edited it.
+ */
+export type ReplaceUser = {
+  source: string
+  scope: SettingsScope
+  expectedRevision: string
+  document: import('./plugin.js').BridgeJsonValue
+}
+
+/**
+ * The document an agent may read (§1.2): `write_only` names the pointers
+ * whose member held a value and was hidden.
+ */
+export type AgentDocument = {
+  document: import('./plugin.js').BridgeJsonValue
+  writeOnly: string[]
+}
+
+/** `agent_set` request: one member to set, by JSON Pointer. */
+export type AgentSet = {
+  source: string
+  scope: SettingsScope
+  pointer: string
+  value: import('./plugin.js').BridgeJsonValue
+}
+
+/** `declared_sources` request: one row, or every row when absent. */
+export type DeclaredSources = {
+  instance?: string | null
+}
+
+/**
+ * One declared source as its registration row sees it: the id it reads and
+ * changes by, the schema, the user-only pointers and whether any member is
+ * hidden from agents.
+ */
+export type DeclaredSource = {
+  id: SourceId
+  schema: import('./plugin.js').BridgeJsonValue
+  /** Whether the source also has project scope; never its file name. */
+  project: boolean
+  userOnly: string[]
+  writeOnlyHint: boolean
+}
+
+/** `authorize_project` request: the working directory to admit. */
+export type AuthorizeProject = {
+  cwd: string
+}
+
+/** A project directory newly authorized for project sources. */
+export type ProjectAuthorized = {
+  root: number | bigint
+  cwd: string
+}
+
+/**
+ * The `settings` face over the owner's documents (§4.2). `SettingsEngine`
+ * holds them; this type is the only way in, for this process and for every
+ * other language. Only `register` uses the caller's identity, to withdraw
+ * its sources when the calling row unloads; each source has one owner
+ * (AGENTS.md rule 11).
+ */
+export interface Settings {
+  /**
+   * Registers a declared source until the calling row unloads, and answers
+   * the id its owner reads and changes it by. A gone caller row is
+   * refused; the row's `apply` fails.
+   * @throws {SettingsFaceErrorThrown}
+   */
+  register(declaration: SourceDeclaration): Promise<SourceId>
+  /**
+   * The owner's document as it stands: no revision, because an owner
+   * states changes, not versions.
+   * @throws {SettingsFaceErrorThrown}
+   */
+  read(request: Read2): Promise<import('./plugin.js').BridgeJsonValue>
+  /**
+   * A client's draft read: the stored document and the revision it was
+   * read at. A write is accepted only at the revision the client held.
+   * @throws {SettingsFaceErrorThrown}
+   */
+  readUser(request: ReadUser): Promise<SettingsSnapshot<import('./plugin.js').BridgeJsonValue>>
+  /**
+   * A client's whole-document write at the revision it read; a stale
+   * revision is `conflict`, and a client may change user-only members.
+   * @throws {SettingsFaceErrorThrown}
+   */
+  replaceUser(request: ReplaceUser): Promise<SettingsSnapshot<import('./plugin.js').BridgeJsonValue>>
+  /**
+   * The document an agent may read: every `writeOnly` member is hidden and
+   * its pointer listed.
+   * @throws {SettingsFaceErrorThrown}
+   */
+  agentRead(request: ReadUser): Promise<AgentDocument>
+  /**
+   * Sets one member as an agent: user-only and `writeOnly` members are
+   * refused, and the answer is the document as `agent_read` returns it.
+   * @throws {SettingsFaceErrorThrown}
+   */
+  agentSet(request: AgentSet): Promise<AgentDocument>
+  /**
+   * The declared sources the row `instance` registered and still holds,
+   * each with the id it reads and changes by. Without `instance`, every
+   * declared source of this process.
+   */
+  declaredSources(request: DeclaredSources): Promise<DeclaredSource[]>
+  /**
+   * Admits `cwd` as a project root: opens the directory, records the root
+   * number and announces the authorization once. The same `cwd` answers the
+   * same number.
+   * @throws {SettingsFaceErrorThrown}
+   */
+  authorizeProject(request: AuthorizeProject): Promise<number | bigint>
+  /**
+   * The authorized projects of this process generation, each with the number
+   * its scopes carry. The table only grows; a reload rebuilds it from the
+   * admissions.
+   */
+  authorizedProjects(): Promise<ProjectAuthorized[]>
+}
+
 export type WorkflowRoot = { project: string } | { package: string }
 
 export type WorkflowReadRequest = {
@@ -2371,12 +4169,6 @@ export type WorkflowFilesError =
 export type WorkflowDirectoryRequest = {
   root: WorkflowRoot
 }
-
-/** What a directory entry is, without following links. */
-export type EntryKind =
-  | "file"
-  | "directory"
-  | /** A symbolic link, reparse point or special file. Storage operations never follow it. */ "other"
 
 export type WorkflowFileEntry = {
   name: string
@@ -2435,6 +4227,102 @@ export interface ListenAddresses {
   read(): Promise<BoundAddresses>
 }
 
+/** The registered plugin ids, refused ones included. */
+export type PluginsReply = {
+  plugins: string[]
+}
+
+/** One plugin id, as the content operations name it. */
+export type PluginRequest = {
+  plugin: string
+}
+
+/** One plugin's refusal, if its last registration was refused. */
+export type RefusalReply = {
+  message?: string | null
+}
+
+export type Title = {
+  default: string
+  translations?: Record<string, string>
+}
+
+export type MethodScope = "session" | "branch"
+
+export type Method = {
+  name: string
+  scope: MethodScope
+}
+
+export type Panel = {
+  id: string
+  title: Title
+  icon?: string | null
+  entry: string
+  placement: string
+  requires: string[]
+  methods: Method[]
+}
+
+export type Extension = {
+  pluginName: string
+  generation: string
+  panels: Panel[]
+}
+
+export type Unavailable = {
+  pluginName: string
+  message: string
+}
+
+export type Directory = {
+  revision: number | bigint
+  extensions: Extension[]
+  errors: Unavailable[]
+}
+
+/**
+ * The registered package as a data face carries it: the root is a UTF-8
+ * host path ([service faces §1](../../../../docs/design/service-faces.md#1-规则)).
+ */
+export type PackageData =
+  | { kind: "supported"; root: string; panels?: Panel[] }
+  | { kind: "unsupported"; version: number | bigint }
+  | { kind: "rejected"; message: string }
+
+/**
+ * Registers a plugin's UI content: the plugin id, its display name and the
+ * package declaration. No package withdraws it.
+ */
+export type RegisterRequest = {
+  plugin: string
+  name: string
+  package?: PackageData | null
+}
+
+/** What a content operation refuses with: `{code, message}`. */
+export type UiExtensionsError =
+  | { code: "invalid_params"; message: string }
+  | { code: "resource_unavailable"; message: string }
+
+export interface UiExtensions {
+  /** The registered plugin ids. */
+  plugins(): Promise<PluginsReply>
+  /** The refusal of `request.plugin`'s last registration. */
+  refusal(request: PluginRequest): Promise<RefusalReply>
+  /** The content directory and its revision. */
+  directory(): Promise<Directory>
+  /**
+   * Registers `request.plugin`'s declaration; a package that cannot be
+   * registered withdraws the plugin's old generation and answers the
+   * refusal.
+   * @throws {UiExtensionsErrorThrown}
+   */
+  register(request: RegisterRequest): Promise<void>
+  /** Withdraws `request.plugin`'s content. */
+  withdraw(request: PluginRequest): Promise<void>
+}
+
 export type PublishFile = {
   /** Absolute host path inside an already authorized FileStorage root. */
   path: string
@@ -2451,6 +4339,42 @@ export type ResourceError = {
   message: string
 }
 
+/** The id a stat or read names. */
+export type ResourceRequest = {
+  id: string
+}
+
+/** One resource's size and media type, read before paging. */
+export type ResourceStat = {
+  total: number | bigint
+  mediaType: string
+  /** Whether the owner serves it as a download (`Content-Disposition`). */
+  attachment: boolean
+}
+
+/** One page request: the resource, where the page starts and its limit. */
+export type ResourcePageRequest = {
+  id: string
+  offset?: number | bigint | null
+  limit?: number | bigint | null
+}
+
+/**
+ * One page of a UI resource: the reply both read methods share. `offset` is
+ * where the page starts and `data` is `bytes` bytes of the resource from
+ * there, base64 encoded, so the next page starts at `offset + bytes`. The
+ * resource is immutable and `total` is fixed: a client is done when
+ * `offset + bytes == total` and never needs an empty page to learn the end.
+ * A page can be empty only when the caller asks for `offset == total`.
+ */
+export type Page2 = {
+  offset: number | bigint
+  bytes: number | bigint
+  total: number | bigint
+  mediaType: string
+  data: string
+}
+
 export interface UiResources {
   /**
    * Publishes a finalized regular file at a canonical absolute host path
@@ -2464,13 +4388,32 @@ export interface UiResources {
    * @throws {ResourceErrorThrown}
    */
   withdraw(reference: ResourceRef): Promise<void>
+  /**
+   * One resource's size and media type. The value is fixed once published:
+   * the resource is immutable and paging never pins a reader.
+   * @throws {ResourceErrorThrown}
+   */
+  stat(request: ResourceRequest): Promise<ResourceStat>
+  /**
+   * One page of a published resource. A read pins no reader id: the page
+   * names its offset, and the reply's `total` and `bytes` tell the caller
+   * where to continue.
+   * @throws {ResourceErrorThrown}
+   */
+  read(request: ResourcePageRequest): Promise<Page2>
 }
+
+/** What a method returning `Err(AccountError)` throws. */
+export type AccountErrorThrown = RustError<"AccountError", string, AccountError>
 
 /** What a method returning `Err(AgentError)` throws. */
 export type AgentErrorThrown = RustError<"AgentError", "InvalidInput" | "Closed" | "UnknownBranch" | "InputBlocked" | "BranchEnded" | "BranchRefused" | "Storage" | "PublicationUnknown" | "Build" | "Cancelled" | "Reloading" | "AmbiguousSubmission" | "PartialSubmission" | "Fault" | "Framework" | "Multiple", undefined>
 
 /** What a method returning `Err(ApprovalRespondError)` throws. */
 export type ApprovalRespondErrorThrown = RustError<"ApprovalRespondError", "Unknown" | "Cancelled" | "Closed", undefined>
+
+/** What a method returning `Err(CallChannelError)` throws. */
+export type CallChannelErrorThrown = RustError<"CallChannelError", "undeclared" | "gone" | "too_large", CallChannelError>
 
 /** What a method returning `Err(ContextUsageError)` throws. */
 export type ContextUsageErrorThrown = RustError<"ContextUsageError", string, ContextUsageError>
@@ -2480,6 +4423,12 @@ export type ErrorThrown = RustError<"Error", string, undefined>
 
 /** What a method returning `Err(ExecShellSettingsError)` throws. */
 export type ExecShellSettingsErrorThrown = RustError<"ExecShellSettingsError", "invalid" | "conflict" | "unavailable" | "storage", ExecShellSettingsError>
+
+/** What a method returning `Err(ExecutionSettingsError)` throws. */
+export type ExecutionSettingsErrorThrown = RustError<"ExecutionSettingsError", "failed", ExecutionSettingsError>
+
+/** What a method returning `Err(FileError)` throws. */
+export type FileErrorThrown = RustError<"FileError", "invalid" | "missing_parent" | "too_large" | "rejected" | "io" | "unsynced" | "cancelled" | "closed", FileError>
 
 /** What a method returning `Err(HostError)` throws. */
 export type HostErrorThrown = RustError<"HostError", "Failed" | "Cancelled", undefined>
@@ -2496,8 +4445,23 @@ export type McpAppErrorThrown = RustError<"McpAppError", "Absent" | "Unsupported
 /** What a method returning `Err(McpError)` throws. */
 export type McpErrorThrown = RustError<"McpError", "Settings" | "InvalidId" | "UnknownServer" | "InvalidEntry" | "MoveConflict" | "MovePartial" | "CredentialsAreUserScoped" | "StaleSecretRecord" | "ImportConflict" | "ImportPartial" | "Disabled" | "Unavailable" | "Server" | "Auth" | "Closed" | "Cancelled" | "Worker", undefined>
 
+/** What a method returning `Err(ModelPortError)` throws. */
+export type ModelPortErrorThrown = RustError<"ModelPortError", "invalid_request" | "model_unavailable" | "cancelled" | "owner_closed" | "failed", ModelPortError>
+
 /** What a method returning `Err(OutputPageError)` throws. */
 export type OutputPageErrorThrown = RustError<"OutputPageError", "read" | "unknown" | "unavailable" | "closed" | "invalidLimit", OutputPageError>
+
+/** What a method returning `Err(PermissionRulesError)` throws. */
+export type PermissionRulesErrorThrown = RustError<"PermissionRulesError", "failed" | "cancelled", PermissionRulesError>
+
+/** What a method returning `Err(PluginFileError)` throws. */
+export type PluginFileErrorThrown = RustError<"PluginFileError", "Closed" | "Cancelled" | "InvalidPath" | "InvalidData" | "Rejected" | "Unsynced" | "Io", undefined>
+
+/** What a method returning `Err(PromptSettingsError)` throws. */
+export type PromptSettingsErrorThrown = RustError<"PromptSettingsError", "failed", PromptSettingsError>
+
+/** What a method returning `Err(PromptSuggestionSettingsError)` throws. */
+export type PromptSuggestionSettingsErrorThrown = RustError<"PromptSuggestionSettingsError", "failed", PromptSuggestionSettingsError>
 
 /** What a method returning `Err(ReservedMethodsError)` throws. */
 export type ReservedMethodsErrorThrown = RustError<"ReservedMethodsError", "reserved", ReservedMethodsError>
@@ -2508,20 +4472,35 @@ export type ResourceErrorThrown = RustError<"ResourceError", string, ResourceErr
 /** What a method returning `Err(RouteError)` throws. */
 export type RouteErrorThrown = RustError<"RouteError", "noSession" | "sessionClosing" | "sessionReloading" | "sessionUnavailable" | "noLine" | "lineEnded" | "noService" | "notDataFace" | "methodNotRoutable" | "wrongScope" | "owner", RouteError>
 
+/** What a method returning `Err(SessionFault)` throws. */
+export type SessionFaultThrown = RustError<"SessionFault", "invalidInput" | "inputBlocked" | "closed" | "unknownBranch" | "branchEnded" | "branchRefused" | "storage" | "publicationUnknown" | "build" | "cancelled" | "reloading" | "ambiguousSubmission" | "partialSubmission" | "fault" | "framework" | "multiple", SessionFault>
+
 /** What a method returning `Err(SessionInstanceError)` throws. */
 export type SessionInstanceErrorThrown = RustError<"SessionInstanceError", "Create" | "NotReady" | "Cleanup", undefined>
 
 /** What a method returning `Err(SessionsError)` throws. */
 export type SessionsErrorThrown = RustError<"SessionsError", "rejected" | "no_session" | "session_closing" | "session_reloading" | "session_unavailable" | "no_line" | "no_service" | "not_data_face" | "method_not_routable" | "wrong_scope" | "routed" | "agent_unknown" | "session_closed" | "branch_missing" | "branch_ended" | "reloading" | "future_sequence" | "ambiguous" | "publication_unknown" | "failed", SessionsError>
 
+/** What a method returning `Err(SettingsFaceError)` throws. */
+export type SettingsFaceErrorThrown = RustError<"SettingsFaceError", "unregistered" | "invalid" | "unknown_source" | "invalid_scope" | "invalid_document" | "user_only" | "conflict" | "rejected" | "unsynced" | "storage" | "closed" | "cancelled", SettingsFaceError>
+
 /** What a method returning `Err(ShellCommandError)` throws. */
 export type ShellCommandErrorThrown = RustError<"ShellCommandError", string, ShellCommandError>
+
+/** What a method returning `Err(ShutdownError)` throws. */
+export type ShutdownErrorThrown = RustError<"ShutdownError", "conflict", ShutdownError>
+
+/** What a method returning `Err(StoreFault)` throws. */
+export type StoreFaultThrown = RustError<"StoreFault", "invalid" | "closed" | "cancelled" | "storage", StoreFault>
 
 /** What a method returning `Err(TaskError)` throws. */
 export type TaskErrorThrown = RustError<"TaskError", "read" | "unknown" | "closed" | "running", TaskError>
 
 /** What a method returning `Err(ToolchainSourceError)` throws. */
 export type ToolchainSourceErrorThrown = RustError<"ToolchainSourceError", "failed", ToolchainSourceError>
+
+/** What a method returning `Err(UiExtensionsError)` throws. */
+export type UiExtensionsErrorThrown = RustError<"UiExtensionsError", "invalid_params" | "resource_unavailable", UiExtensionsError>
 
 /** What a method returning `Err(WaitCallError)` throws. */
 export type WaitCallErrorThrown = RustError<"WaitCallError", "AlreadyWaiting" | "Reloading", undefined>
@@ -2540,8 +4519,9 @@ export interface Services {
   agentLoop: AgentLoop
   approval: Approval
   contextPreparation: ContextPreparation
-  sessionClientsHost: SessionClientsHost
+  connection: Connection
   worktreeAssociations: WorktreeAssociations
+  fsHost: FileStorage
   credentialVariablesHost: CredentialVariablesHost
   toolHost: ToolHost
   hostPlatform: HostPlatform
@@ -2553,6 +4533,7 @@ export interface Services {
   initialPromptConfiguration: InitialPromptConfiguration
   prompt: Prompt
   sessionLanguage: SessionLanguage
+  providerService: ProviderService
   shellSession: ShellSession
   skillsConfig: SkillsConfig
   timelineTree: TimelineTree
@@ -2569,13 +4550,23 @@ export interface Services {
   sessionScope: SessionScope
   sessionLoader: SessionLoader
   timelineContext: TimelineContext
+  timelineStore: TimelineStoreFace
+  dimAccount: DimAccount
   sessionPermissions: SessionPermissions
-  collaborationConfig: CollaborationConfig
-  collaborationDirectory: CollaborationDirectory
+  sessions: Sessions
+  collaborationSession: CollaborationSession
+  callChannel: CallChannel
   processActivity: ProcessActivity
+  executionSettings: ExecutionSettingsOwner
   mcpSession: McpSession
+  permissionRules: SettingsRules
+  pluginFiles: PluginFiles
+  promptSettings: Storage
+  promptSuggestionSettings: PromptSuggestionSettingsOwner
+  settings: Settings
   workflowFiles: WorkflowFiles
   listenAddresses: ListenAddresses
+  uiExtensions: UiExtensions
   uiResources: UiResources
 }
 
@@ -2598,7 +4589,7 @@ export type LineFaces = {
 
 /** The data faces a Session reaches. */
 export type SessionFaces = {
-  collaborationConfig: CollaborationConfig
+  collaborationSession: CollaborationSession
   initialPromptConfiguration: InitialPromptConfiguration
   mcpSession: McpSession
   questions: Questions

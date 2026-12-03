@@ -1,5 +1,7 @@
 use super::*;
-use crate::ui_extensions::{Read, UiExtensions, UiResources};
+use crate::ui_extensions::{
+    Read, ResourcePageRequest, ResourceRequest, ResourceStat, UiExtensions, UiResources,
+};
 use axum::extract::Path;
 use futures_util::stream;
 
@@ -38,7 +40,7 @@ pub(super) async fn extension(
         Ok(Some(owner)) => owner,
         _ => return missing(),
     };
-    match owner.read(&generation, &path).await {
+    match crate::ui_extensions::open_content(&owner, &generation, &path).await {
         Ok(read) => response(read, method, headers, ()),
         Err(_) => missing(),
     }
@@ -72,10 +74,109 @@ pub(super) async fn session_resource(
         Ok(owner) => owner,
         Err(_) => return missing(),
     };
-    match owner.read(&id) {
-        Ok(read) => response(read, method, headers, usage),
-        Err(_) => missing(),
+    let stat = match owner.stat(ResourceRequest { id: id.clone() }) {
+        Ok(stat) => stat,
+        Err(_) => return missing(),
+    };
+    resource_response(owner, id, stat, method, headers, usage).await
+}
+
+/// One Session resource over HTTP: the same paged owner read, with HTTP
+/// Range turned into one page request per 64 KiB chunk.
+async fn resource_response<H: Send + 'static>(
+    owner: Arc<UiResources>,
+    id: String,
+    stat: ResourceStat,
+    method: Method,
+    headers: HeaderMap,
+    hold: H,
+) -> Response {
+    let total = stat.total;
+    let mut response = Response::new(Body::empty());
+    let target = response.headers_mut();
+    target.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(&stat.media_type)
+            .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
+    );
+    target.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    target.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if stat.attachment {
+        target.insert(
+            header::CONTENT_DISPOSITION,
+            HeaderValue::from_static("attachment"),
+        );
     }
+    let range = if method == Method::GET {
+        headers
+            .get(header::RANGE)
+            .and_then(|value| value.to_str().ok())
+            .map(|value| range(value, total))
+            .transpose()
+    } else {
+        Ok(None)
+    };
+    let (offset, length) = match range {
+        Ok(Some(Some((offset, length)))) => {
+            *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+            response.headers_mut().insert(
+                header::CONTENT_RANGE,
+                HeaderValue::from_str(&format!("bytes {offset}-{}/{total}", offset + length - 1))
+                    .unwrap(),
+            );
+            (offset, length)
+        }
+        Ok(_) => (0, total),
+        Err(()) => {
+            *response.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+            response.headers_mut().insert(
+                header::CONTENT_RANGE,
+                HeaderValue::from_str(&format!("bytes */{total}")).unwrap(),
+            );
+            return response;
+        }
+    };
+    response
+        .headers_mut()
+        .insert(header::CONTENT_LENGTH, HeaderValue::from(length));
+    if method == Method::HEAD || length == 0 {
+        return response;
+    }
+    let (sender, receiver) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(1);
+    tokio::spawn(async move {
+        let _hold = hold;
+        let end = offset + length;
+        let mut offset = offset;
+        while offset < end {
+            let page = owner
+                .read(ResourcePageRequest {
+                    id: id.clone(),
+                    offset: Some(offset),
+                    limit: Some((end - offset).min(65536) as usize),
+                })
+                .await;
+            let failed = page.is_err();
+            let chunk = page.ok().and_then(|page| {
+                base64::Engine::decode(&base64::engine::general_purpose::STANDARD, page.data).ok()
+            });
+            let item = chunk
+                .map(Bytes::from)
+                .ok_or_else(|| std::io::Error::other("UI resource read failed"));
+            offset += item.as_ref().map(|bytes| bytes.len() as u64).unwrap_or(0);
+            tokio::select! {
+                biased;
+                sent = sender.send(item) => if sent.is_err() || failed { break; },
+            }
+        }
+    });
+    *response.body_mut() = Body::from_stream(stream::unfold(
+        (receiver, ()),
+        |(mut receiver, hold)| async move { receiver.recv().await.map(|item| (item, (receiver, hold))) },
+    ));
+    response
 }
 
 fn missing() -> Response {
@@ -92,7 +193,7 @@ fn response<H: Send + 'static>(
     headers: HeaderMap,
     hold: H,
 ) -> Response {
-    let total = read.file.len();
+    let total = read.total;
     let mut response = Response::new(Body::empty());
     let target = response.headers_mut();
     target.insert(
@@ -181,23 +282,34 @@ fn response<H: Send + 'static>(
         let mut offset = offset;
         while offset < end {
             let result = read
-                .file
-                .read_at(offset, (end - offset).min(65536) as usize, &stop)
+                .files
+                .read(dim_agent_capabilities::file_storage::ReadRequest {
+                    path: read.path.clone(),
+                    offset: Some(offset),
+                    length: Some(
+                        (end - offset).min(dim_agent_capabilities::file_storage::PAGE_LIMIT),
+                    ),
+                })
                 .await;
             let failed = result.is_err();
             let result = result
+                .map_err(std::io::Error::other)
+                .and_then(|reply| {
+                    reply
+                        .data
+                        .ok_or_else(|| std::io::Error::other("UI resource disappeared"))
+                        .and_then(|data| data.decode().map_err(std::io::Error::other))
+                })
                 .map(|bytes| {
                     offset += bytes.len() as u64;
                     Bytes::from(bytes)
-                })
-                .map_err(std::io::Error::other);
+                });
             tokio::select! {
                 biased;
                 _ = stop.cancelled() => break,
                 sent = sender.send(result) => if sent.is_err() || failed { break; },
             }
         }
-        drop(read.file);
     });
     *response.body_mut() = Body::from_stream(stream::unfold(
         (receiver, guard),

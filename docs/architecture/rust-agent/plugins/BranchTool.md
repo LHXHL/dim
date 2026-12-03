@@ -116,8 +116,7 @@ this same operation. See [service faces](../../../design/service-faces.md).
 | --- | --- |
 | `B:Dispatcher` | Consume the line's own facts in order after the rebuild. |
 | `B:Timeline` | Fix the committed mount cutoff. |
-| `B:BranchLifecycle` | This branch\'s phase, and its `session_id`/`branch_id` for Rust-only reads.
-| `B:BranchLifecycle` | This branch\'s phase, and its `session_id`/`branch_id` for Rust-only reads.
+| `B:BranchLifecycle` | This branch's phase, and its identity as one value (`identity()` carries `session_id` and `branch_id`). |
 | `S:SessionLifecycle` | Wait for the restored child directory to be published before roster repair. |
 | `S:TimelineTree` | The Session's lines, read through the tree that owns them. |
 | `S:SessionScope` | Reach this line and its peers by id. |
