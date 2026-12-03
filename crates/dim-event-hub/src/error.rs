@@ -16,6 +16,15 @@ pub struct EventHubError {
     pub message: String,
 }
 
+/// The code a binding reports: its face serializes the error as a one-variant
+/// value named by the code, so another language reads the owner's code rather
+/// than the error type's name (service faces §1).
+impl serde::Serialize for EventHubError {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_newtype_variant("EventHubError", 0, self.code, &self.message)
+    }
+}
+
 impl EventHubError {
     pub fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
@@ -58,6 +67,26 @@ impl From<PluginFileError> for EventHubError {
         // The change did not happen and the in-memory set is unchanged
         // (Appendix C's `storage`).
         Self::storage(error.to_string())
+    }
+}
+
+/// The `&'static str` a stored refusal's reason stands for: a store
+/// transaction keeps the code its change answered, so a refusal that lost the
+/// race for the subscription file still reads as its own code and not as a
+/// write failure (design A.3, Appendix C).
+pub fn stored_code(reason: &str) -> &'static str {
+    match reason {
+        "limit_reached" => "limit_reached",
+        "subscription_unknown" => "subscription_unknown",
+        "invalid_params" => "invalid_params",
+        "invalid_event" => "invalid_event",
+        "invalid_declaration" => "invalid_declaration",
+        "unknown_source" => "unknown_source",
+        "unknown_type" => "unknown_type",
+        "duplicate_source" => "duplicate_source",
+        "too_large" => "too_large",
+        "failed" => "failed",
+        _ => "storage",
     }
 }
 

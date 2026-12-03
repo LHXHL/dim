@@ -11,7 +11,6 @@ mod loops;
 mod methods;
 mod runs;
 mod session;
-mod watch;
 
 #[cfg(feature = "testing")]
 pub mod testing;
@@ -21,7 +20,10 @@ use rutis::host::DynPlugin;
 
 pub use document::ScheduleDocument;
 pub use loops::{LOOPS_FILE, Loop, LoopState, Loops};
-pub use methods::{ScheduleJobs, SchedulerPlugin};
+pub use methods::{
+    Caller, HistoryRequest, JobRequest, JobWriteRequest, ListRequest, ScheduleJobs,
+    SchedulerPlugin, SetEnabledRequest,
+};
 pub use runs::{RUNS_FILE, SchedulerError};
 pub use session::SchedulerSession;
 
@@ -75,10 +77,11 @@ fn install_inner(
     + 'static,
 ) -> Result<(), String> {
     let texts = std::sync::Arc::new(texts);
+    // One process face, `scheduleJobs`; the loop records have no catalog
+    // name, since only this feature's Session part calls them (§12.6).
     builder
         .catalog_mut()
-        .register_shared(dim_agent_runtime::names::name_of::<ScheduleJobs>())
-        .register_shared(dim_agent_runtime::names::name_of::<Loops>());
+        .register_shared(dim_agent_runtime::names::name_of::<ScheduleJobs>());
     let deliveries = methods::DeliveryHolds::default();
     builder.optional_plugin(move |names| {
         let mut plugin = make(names, texts.clone())?;
