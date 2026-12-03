@@ -88,13 +88,20 @@ impl dim_app_server::account::AccountOperations for Generator {
     fn title(
         &self,
         request: dim_app_server::account::TitleRequest,
-        _cancel: CancellationToken,
+        cancel: CancellationToken,
     ) -> dim_app_server::account::AccountFuture<'_, dim_app_server::account::TitleReply> {
         let (release, reply) = oneshot::channel();
         self.0.send((request, release)).unwrap();
         Box::pin(async move {
-            let value = reply.await.unwrap();
-            Ok(serde_json::from_value(value).unwrap())
+            tokio::select! {
+                reply = reply => {
+                    let value = reply.unwrap();
+                    Ok(serde_json::from_value(value).unwrap())
+                }
+                _ = cancel.cancelled() => {
+                    Ok(dim_app_server::account::TitleReply::Cancelled)
+                }
+            }
         })
     }
 }
@@ -775,17 +782,13 @@ async fn optional_title_generation_routes_falls_back_and_cancels_without_gating_
         .unwrap()
         .unwrap();
     release.send(json!({"kind":"failed"})).unwrap();
-    // A whitespace answer has no text, so it is a malformed response the
-    // auxiliary model retries once (SessionTitle §3.3, model failures §4).
-    for attempt in 1..=2 {
-        let (_, release) = tokio::time::timeout(Duration::from_secs(10), requests.recv())
-            .await
-            .unwrap_or_else(|_| panic!("request {attempt} reaches the model"))
-            .unwrap();
-        release.send("   ".into()).unwrap();
-    }
-    // The helper's 10 s window, well inside the shared 30 s budget, fails this
-    // case if the excerpt waits for the deadline instead of the retry.
+    // `once` is one paid request with no retry: a whitespace answer has no
+    // text, and SessionTitle falls back to the excerpt instead of asking again.
+    let (_, release) = tokio::time::timeout(Duration::from_secs(10), requests.recv())
+        .await
+        .expect("the one fallback request reaches the model")
+        .unwrap();
+    release.send("   ".into()).unwrap();
     titled(
         &mut client,
         &whitespace,
@@ -795,7 +798,7 @@ async fn optional_title_generation_routes_falls_back_and_cancels_without_gating_
     .await;
     assert!(
         requests.try_recv().is_err(),
-        "two empty answers spend the one malformed retry"
+        "a once invocation spends exactly one request"
     );
 
     let deadline = create(&mut client, &store.0, true).await;

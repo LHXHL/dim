@@ -9771,19 +9771,34 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
     assert_eq!(max_tokens(&sent.body), Some(32));
     let face = root
         .get_at::<dyn rutis_bridge::session::HostDispatch>(&rutis_bridge::session::host_key(
-            "auxiliaryModel",
+            "providerService",
         ))
         .unwrap();
+    let model = target(AUX);
+    let mut model_request = ModelRequest::new(
+        model.provider_id,
+        model.model_id,
+        vec![Message::text(Role::User, "hello")],
+    );
+    model_request.system = Some(Arc::new(dim_agent_types::SystemPrompt::Text(
+        "Title this conversation".into(),
+    )));
+    model_request.config = Some(dim_agent_types::ModelConfig {
+        max_tokens: Some(32.),
+        ..Default::default()
+    });
+    let callback = rutis_bridge::session::Value::callback(|_| {
+        Ok(rutis_bridge::session::Value::cancellable_future(async {
+            std::future::pending::<()>().await;
+            Ok(rutis_bridge::session::Value::Undefined)
+        }))
+    });
     let wire = rutis_bridge::session::settle(
         face.invoke(
-            "complete",
+            "invoke",
             rutis_bridge::session::Value::List(vec![
-                json!({"model": target(AUX), "request": {
-                    "system": "Title this conversation",
-                    "messages": [{"role": "user", "content": "hello"}],
-                    "maxOutputTokens": 32
-                }})
-                .into(),
+                json!({"request": model_request, "mode": "once"}).into(),
+                callback,
             ]),
         )
         .unwrap(),

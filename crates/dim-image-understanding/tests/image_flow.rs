@@ -331,10 +331,16 @@ impl ProviderOperations for Observed {
 
     fn selectable(
         &self,
-        _request: SelectableRequest,
+        request: SelectableRequest,
         _cancel: CancellationToken,
     ) -> HostFuture<'_, SelectableReply> {
-        Box::pin(async { Err(unobserved("selectable")) })
+        let inner = self.inner.clone();
+        Box::pin(async move {
+            inner
+                .selectable(request)
+                .await
+                .map_err(|error| HostError::failed(error.to_string()))
+        })
     }
 
     fn invoke(

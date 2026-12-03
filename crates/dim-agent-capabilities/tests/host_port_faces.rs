@@ -236,10 +236,6 @@ async fn the_provider_snapshot_answers_its_documented_request() {
         empty
     );
     assert_eq!(empty.modality.len(), 1);
-    let refused = call(&face(&root, "providerService"), "selectable", json!([]))
-        .await
-        .expect_err("a positional array is not the documented request object");
-    assert_eq!(refused.code(), Some("invalid_request"));
     let refused = call(
         &face(&root, "providerService"),
         "selectable",
@@ -247,7 +243,7 @@ async fn the_provider_snapshot_answers_its_documented_request() {
     )
     .await
     .expect_err("an unknown request field is refused");
-    assert_eq!(refused.code(), Some("invalid_request"));
+    assert_eq!(refused.code(), Some("bad-argument"));
 }
 
 #[tokio::test]

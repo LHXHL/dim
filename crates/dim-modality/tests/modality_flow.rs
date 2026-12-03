@@ -1114,6 +1114,7 @@ async fn cancelling_target_reads_releases_only_the_callers_pending_work() {
             "resolve",
             ServiceValue::List(vec![
                 json!({"category":"ocr", "operation":"recognize"}).into(),
+                never_callback(),
             ]),
         )
         .unwrap();
@@ -1158,6 +1159,15 @@ async fn cancelling_target_reads_releases_only_the_callers_pending_work() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
+fn never_callback() -> ServiceValue {
+    ServiceValue::callback(|_| {
+        Ok(ServiceValue::cancellable_future(async {
+            std::future::pending::<()>().await;
+            Ok(ServiceValue::Undefined)
+        }))
+    })
+}
+
 async fn resolve_target(ctx: &Ctx, request: Value) -> Value {
     let targets = ctx.get::<ModalityTargets>().unwrap();
     let native = targets
@@ -1171,8 +1181,11 @@ async fn resolve_target(ctx: &Ctx, request: Value) -> Value {
         .get_at::<dyn HostDispatch>(&host_key("modalityTargets"))
         .unwrap();
     let wire = rutis_bridge::session::settle(
-        face.invoke("resolve", ServiceValue::List(vec![request.into()]))
-            .unwrap(),
+        face.invoke(
+            "resolve",
+            ServiceValue::List(vec![request.into(), never_callback()]),
+        )
+        .unwrap(),
     )
     .await
     .unwrap()

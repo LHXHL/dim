@@ -18,11 +18,12 @@ impl DimOAuth {
 
 impl AccountOperations for DimOAuth {
     fn availability(&self, _cancel: CancellationToken) -> AccountFuture<'_, AvailabilityReply> {
+        let owner = self.clone();
         let inner = self.0.clone();
         Box::pin(async move {
-            let snapshot = inner.store.status().await.map_err(AccountError::from)?;
+            let _ = ManagedProvider::observe_account(&owner, PROVIDER_ID).await;
             Ok(AvailabilityReply {
-                available: snapshot.account.is_some(),
+                available: inner.store.account().borrow().unwrap_or(false),
             })
         })
     }
@@ -32,21 +33,20 @@ impl AccountOperations for DimOAuth {
         Box::pin(async move {
             let mut account = inner.store.account();
             account.borrow_and_update();
-            loop {
-                tokio::select! {
-                    _ = cancel.cancelled() => {
-                        return Err(AccountError::new("cancelled", "Account subscription cancelled"));
-                    }
-                    changed = account.changed() => {
-                        if changed.is_err() {
-                            return Err(AccountError::new(
-                                "reloading",
-                                "The account owner is closing",
-                            ));
-                        }
-                        if let Some(available) = *account.borrow_and_update() {
-                            return Ok(AvailabilityReply { available });
-                        }
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    Err(AccountError::new("cancelled", "Account subscription cancelled"))
+                }
+                changed = account.changed() => {
+                    if changed.is_err() {
+                        Err(AccountError::new(
+                            "reloading",
+                            "The account owner is closing",
+                        ))
+                    } else {
+                        Ok(AvailabilityReply {
+                            available: account.borrow_and_update().unwrap_or(false),
+                        })
                     }
                 }
             }
@@ -162,7 +162,16 @@ impl AccountOperations for DimOAuth {
                     reason: dim_app_server::account::TitleUnavailableReason::UnsupportedProvider,
                 });
             }
-            Ok(inner.generate_title(request, cancel).await)
+            let operation = inner.stop.child_token();
+            let call = inner.generate_title(request, operation.clone());
+            tokio::pin!(call);
+            Ok(tokio::select! {
+                reply = &mut call => reply,
+                _ = cancel.cancelled() => {
+                    operation.cancel();
+                    call.await
+                }
+            })
         })
     }
 }

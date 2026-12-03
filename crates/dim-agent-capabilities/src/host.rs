@@ -816,7 +816,7 @@ impl From<HostError> for ModelPortError {
                 ..
             } => Self::InvalidRequest { message },
             HostError::Failed {
-                kind: HostErrorKind::Unsupported,
+                kind: HostErrorKind::Unsupported | HostErrorKind::NoAvailableModel,
                 ..
             } => Self::ModelUnavailable { message },
             HostError::Failed { .. } => Self::Failed { message },

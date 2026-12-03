@@ -25,8 +25,17 @@ pub(super) struct Face(pub(super) Arc<ProviderService>);
 struct OncePolicy;
 
 impl ModelFailurePolicy for OncePolicy {
-    fn forbids_retry(&self, _error: &HostError) -> bool {
-        true
+    fn forbids_retry(&self, error: &HostError) -> bool {
+        !matches!(
+            error,
+            HostError::Failed {
+                kind: HostErrorKind::Http {
+                    status: Some(401),
+                    ..
+                },
+                ..
+            }
+        )
     }
 }
 
@@ -67,23 +76,13 @@ impl ProviderOperations for Face {
         Box::pin(async move {
             let models = owner.selectable_models(&cancel).await?;
             let modality = owner.selectable_modality_models(&cancel).await?;
-            let default = match owner.selection(None, &cancel).await? {
-                Some(selection) => Some(ModelId {
+            let default = owner
+                .selection(None, &cancel)
+                .await?
+                .map(|selection| ModelId {
                     provider_id: selection.provider_id,
                     model_id: selection.model_id,
-                }),
-                None => match owner.configuration_at_defaults(None, None, &cancel).await {
-                    Ok(selection) => Some(ModelId {
-                        provider_id: selection.provider_id,
-                        model_id: selection.model_id,
-                    }),
-                    Err(HostError::Failed {
-                        kind: HostErrorKind::NoAvailableModel,
-                        ..
-                    }) => None,
-                    Err(error) => return Err(error),
-                },
-            };
+                });
             Ok(SelectableReply {
                 models,
                 default,
@@ -98,7 +97,22 @@ impl ProviderOperations for Face {
         cancel: CancellationToken,
     ) -> dim_agent_capabilities::host::HostFuture<'_, InvokeReply> {
         let owner = self.0.clone();
-        Box::pin(async move { invoke(owner, request, cancel).await })
+        Box::pin(async move {
+            let operation = owner.stop.child_token();
+            let call = invoke(owner.clone(), request, operation.clone());
+            tokio::pin!(call);
+            tokio::select! {
+                result = &mut call => result,
+                _ = cancel.cancelled() => {
+                    operation.cancel();
+                    call.await
+                }
+                _ = owner.stop.cancelled() => {
+                    operation.cancel();
+                    call.await
+                }
+            }
+        })
     }
 
     fn prepare_startup(
@@ -264,6 +278,23 @@ async fn invoke(
                 .max_tokens
                 .map_or(allowance, |max| max.min(allowance)),
         );
+    }
+    if request.messages.is_empty() {
+        return Err(HostError::classified(
+            HostErrorKind::InvalidRequest,
+            "messages must not be empty",
+        ));
+    }
+    if request
+        .config
+        .as_ref()
+        .and_then(|config| config.max_tokens)
+        .is_some_and(|max| max <= 0.0)
+    {
+        return Err(HostError::classified(
+            HostErrorKind::InvalidRequest,
+            "maxOutputTokens must be positive",
+        ));
     }
     let request = Arc::new(request);
     let images = auxiliary_model::explicit_images(&request)?;

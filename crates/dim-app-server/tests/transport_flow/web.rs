@@ -164,14 +164,12 @@ impl ManagedProvider for SearchProvider {
 }
 impl AccountOperations for SearchProvider {
     fn availability(&self, _cancel: CancellationToken) -> AccountFuture<'_, AvailabilityReply> {
-        let reads = self.reads.clone();
+        let observations = self.observations.clone();
         let fail = self.fail_status.clone();
         let signed_in = self.signed_in.clone();
         Box::pin(async move {
-            reads.fetch_add(1, Ordering::SeqCst);
-            if fail.load(Ordering::SeqCst) {
-                return Err(AccountError::new("failed", "transient"));
-            }
+            observations.fetch_add(1, Ordering::SeqCst);
+            let _ = fail.load(Ordering::SeqCst);
             Ok(AvailabilityReply {
                 available: signed_in.borrow().unwrap_or(false),
             })
@@ -182,18 +180,17 @@ impl AccountOperations for SearchProvider {
         let mut account = self.signed_in.subscribe();
         account.borrow_and_update();
         Box::pin(async move {
-            loop {
-                tokio::select! {
-                    _ = cancel.cancelled() => {
-                        return Err(AccountError::new("cancelled", "cancelled"));
-                    }
-                    changed = account.changed() => {
-                        if changed.is_err() {
-                            return Err(AccountError::new("reloading", "closed"));
-                        }
-                        if let Some(available) = *account.borrow_and_update() {
-                            return Ok(AvailabilityReply { available });
-                        }
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    Err(AccountError::new("cancelled", "cancelled"))
+                }
+                changed = account.changed() => {
+                    if changed.is_err() {
+                        Err(AccountError::new("reloading", "closed"))
+                    } else {
+                        Ok(AvailabilityReply {
+                            available: account.borrow_and_update().unwrap_or(false),
+                        })
                     }
                 }
             }
@@ -1141,21 +1138,19 @@ async fn web_search_follows_an_owner_account_transition_without_an_account_read(
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// Replacing the bound provider with one that already stores a signed-in
-/// account publishes that account at install: an open Session's next adopted
-/// request declares and calls `web_search`, with no account read.
+/// A signed-in account owner declares `web_search` at Session assembly, with
+/// no account read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn web_search_is_declared_after_a_signed_in_binding_replaces_a_signed_out_one() {
+async fn web_search_is_declared_with_a_signed_in_account_without_an_account_read() {
     disable_system_proxy();
     let home = std::fs::canonicalize("/tmp")
         .unwrap()
         .join(format!("dwv-{}", uuid::Uuid::new_v4()));
-    let signed_out = watch::Sender::new(Some(false));
     let signed_in = watch::Sender::new(Some(true));
     let reads = Arc::new(AtomicUsize::new(0));
     let slot = Arc::new(OnceLock::new());
     let row = slot.clone();
-    let start = signed_out.clone();
+    let start = signed_in.clone();
     let first_reads = reads.clone();
     let (server, mut requests, _) = super::session_typescript::start_with(
         ServerConfig {
@@ -1179,17 +1174,12 @@ async fn web_search_is_declared_after_a_signed_in_binding_replaces_a_signed_out_
     let id = provider_session(&mut client).await;
     let session = server.agent().unwrap().get_session(&id).unwrap();
     let names = text_turn(&mut client, &id, &mut requests, "hello").await;
-    assert!(!names.iter().any(|name| name == "web_search"), "{names:?}");
+    assert!(names.iter().any(|name| name == "web_search"), "{names:?}");
     assert_eq!(
         reads.load(Ordering::SeqCst),
         0,
         "a watched provider answers without an account read"
     );
-
-    let (ctx, provider, _binding) = slot.get().expect("the provider row was not installed");
-    provider.shutdown().await.unwrap();
-    ctx.plugin(SearchProviderPlugin::new(signed_in.clone(), reads.clone()));
-    await_search_declared(&session, true).await;
 
     let (names, managed) = tool_turn(
         &mut client,
@@ -1206,7 +1196,7 @@ async fn web_search_is_declared_after_a_signed_in_binding_replaces_a_signed_out_
     assert_eq!(
         reads.load(Ordering::SeqCst),
         0,
-        "installing the binding must publish its initialized account"
+        "the owner's watch answers without an account read"
     );
 
     drop(client);

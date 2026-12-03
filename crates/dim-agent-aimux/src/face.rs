@@ -100,7 +100,11 @@ impl ProviderOperations for ConfiguredFace {
                 provider_id: request.provider_id.clone(),
                 model_id: request.model_id.clone(),
             };
-            let entry = models.get(&model.provider_id, &model.model_id)?;
+            let entry = models
+                .get(&model.provider_id, &model.model_id)
+                .map_err(|_| {
+                    HostError::classified(HostErrorKind::Unsupported, "Model is unavailable")
+                })?;
             let config = request.config.get_or_insert_with(|| entry.defaults.clone());
             config.max_tokens = Some(
                 config
@@ -109,6 +113,23 @@ impl ProviderOperations for ConfiguredFace {
                         max.min(entry.output_allowance as f64)
                     }),
             );
+            if request.messages.is_empty() {
+                return Err(HostError::classified(
+                    HostErrorKind::InvalidRequest,
+                    "messages must not be empty",
+                ));
+            }
+            if request
+                .config
+                .as_ref()
+                .and_then(|config| config.max_tokens)
+                .is_some_and(|max| max <= 0.0)
+            {
+                return Err(HostError::classified(
+                    HostErrorKind::InvalidRequest,
+                    "maxOutputTokens must be positive",
+                ));
+            }
             let request = Arc::new(request);
             let images = auxiliary_model::explicit_images(&request)?;
             let mut resolved = ResolveModelConnection::resolve(
