@@ -166,8 +166,6 @@ pub struct SubmittedFile {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InputMessageData {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub files: Vec<SubmittedFile>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -190,6 +188,8 @@ pub struct InputMessageData {
         deserialize_with = "crate::optional_non_null"
     )]
     pub handover: Option<InputHandover>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<SubmittedFile>,
 }
 
 impl InputMessageData {
