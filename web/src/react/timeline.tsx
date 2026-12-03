@@ -70,6 +70,7 @@ type TimelineProps = {
   connected: boolean
   loadEarlier: () => Promise<unknown>
   actions?: MessageActions
+  showFindButton?: boolean
   /** The model retry this line is waiting for, when one is due. */
   retry?: ModelRetryProgress
   children: ReactNode
@@ -77,7 +78,7 @@ type TimelineProps = {
 
 export type TimelineHandle = { revealCitation: (target: CitationTarget) => boolean }
 
-export function Timeline({ ref, sessionId, rows, queued, active, earlier, loadingEarlier, historyError, connected, loadEarlier, actions, retry, children }: TimelineProps) {
+export function Timeline({ ref, sessionId, rows, queued, active, earlier, loadingEarlier, historyError, connected, loadEarlier, actions, showFindButton = true, retry, children }: TimelineProps) {
   const viewport = useRef<HTMLDivElement>(null)
   const historyBar = useRef<HTMLDivElement>(null)
   const [historyHeight, setHistoryHeight] = useState(0)
@@ -261,6 +262,7 @@ export function Timeline({ ref, sessionId, rows, queued, active, earlier, loadin
   const followsEnd = useRef(following)
   followsEnd.current = following && !findOpen
   const hasRows = items.length !== 0
+  const showFindTrigger = showFindButton && hasRows && !findOpen
   useLayoutEffect(() => {
     if (!active || !hasRows || !viewport.current) return
     const element = viewport.current
@@ -405,8 +407,8 @@ export function Timeline({ ref, sessionId, rows, queued, active, earlier, loadin
       {markers.length >= 2 && <TurnMinimap markers={markers} items={items} firstVisible={firstVisible}
         lastVisible={lastVisible} following={following} jump={jumpToTurn} viewport={viewport} />}
       <div className="rw-dock">
-        {(!following || hasRows) && <nav className="rw-timeline-controls" data-minimap={markers.length >= 2 || undefined} aria-label="Conversation navigation">
-          {hasRows && !findOpen && <Button ref={findTrigger} className="rw-find-trigger" size="sm" variant="tertiary" isIconOnly
+        {(!following || markers.length > 0 || showFindTrigger) && <nav className="rw-timeline-controls" data-minimap={markers.length >= 2 || undefined} aria-label="Conversation navigation">
+          {showFindTrigger && <Button ref={findTrigger} className="rw-find-trigger" size="sm" variant="tertiary" isIconOnly
             aria-label={translate("chat.findMessages")} onPress={() => setFindOpen(true)}><Search size={16} /></Button>}
           {markers.length > 0 && <Popover isOpen={outlineOpen} onOpenChange={setOutlineOpen}>
             <Button className="rw-outline-trigger" size="sm" variant="tertiary" aria-label="Conversation outline">

@@ -267,6 +267,7 @@ retry action for failed reads. Changes to another Session dismiss the menu.
 Selecting a task opens its details. An available native member conversation
 replaces the current conversation when selected from the task details.
 It shows a read-only label, a link to the leader, and no composer.
+Find remains available via Ctrl/Cmd+F, without a button in the bottom dock.
 The origin that decides this comes from the whole directory, not the sidebar's
 filtered view, which leaves members out; a Session addressed by URL alone is
 read-only from the moment that directory reports it a member.

@@ -701,7 +701,7 @@ function BranchConversation({ session, branchId, active, sessionReadOnly, connec
   }
 
   return <><Timeline ref={timeline} sessionId={session.sessionId} active={active} rows={branch?.rows ?? []} queued={branch?.queued ?? []} earlier={branch?.earlier ?? false}
-    loadingEarlier={branch?.loadingEarlier ?? false} historyError={branch?.historyError ?? ""} connected={connected} retry={branch?.retry}
+    loadingEarlier={branch?.loadingEarlier ?? false} historyError={branch?.historyError ?? ""} connected={connected} retry={branch?.retry} showFindButton={!sessionReadOnly}
     actions={{
       quote: canCompose ? (text, origin) => composer.current?.quote(text, origin) : undefined,
       branch: canBranch

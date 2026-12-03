@@ -468,6 +468,9 @@ test("a direct member link stays read-only during directory failure and retry, i
   vi.spyOn(chat, "ensureLine").mockImplementation(() => {})
   chat.views[member.sessionId] = readySession(member.sessionId)
   chat.views[leader.sessionId] = readySession(leader.sessionId)
+  const row = { kind: "assistant", key: "result", text: "Repository summary", streaming: false } as const
+  chat.views[member.sessionId]!.rows = [row]
+  chat.views[leader.sessionId]!.rows = [row]
   const initial = deferred()
   const retry = deferred()
   const readDirectory = vi.spyOn(connection.client, "call").mockImplementation(async (method, _, read) => {
@@ -480,6 +483,7 @@ test("a direct member link stays read-only during directory failure and retry, i
   const assertReadOnly = () => {
     expect(session().textContent).toContain("Read-only")
     expect(session().querySelector(".rw-prompt-editor")).toBeNull()
+    expect(session().querySelector('button[aria-label="Find in loaded messages"]')).toBeNull()
   }
   try {
     await act(async () => { void sessions.refresh(); root.render(createElement(WorkspaceApp)) })
@@ -495,10 +499,13 @@ test("a direct member link stays read-only during directory failure and retry, i
     assertReadOnly()
     expect(session().querySelector('[role="alert"]')).toBeNull()
     expect(host.querySelector("h1")?.textContent).toBe("Archived member")
+    await act(async () => window.dispatchEvent(new KeyboardEvent("keydown", { key: "f", ctrlKey: true, cancelable: true })))
+    expect(session().querySelector('[role="search"] input[type="search"]')).toBe(document.activeElement)
     const parent = session().querySelector<HTMLAnchorElement>('a[href="/chat/leader"]')!
     expect(parent.textContent).toBe("Parent · Leader")
     await act(async () => parent.click())
     expect(session().querySelector(".rw-prompt-editor")).not.toBeNull()
+    expect(session().querySelector('button[aria-label="Find in loaded messages"]')).not.toBeNull()
   } finally {
     await act(async () => root.unmount())
     host.remove()
