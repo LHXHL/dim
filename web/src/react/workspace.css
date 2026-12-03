@@ -687,8 +687,9 @@ button.rw-citation-source:hover { text-decoration: underline; }
 .rw-draft-file small { display: block; color: var(--rw-muted); }
 .rw-files li > :is(svg, button) { flex: none; }
 .rw-upload-progress { width: 100%; accent-color: var(--primary); }
-.rw-composer-chips { display: flex; flex-wrap: wrap; align-items: start; gap: .4rem; margin-block-end: .45rem; }
+.rw-composer-chips { display: flex; flex-wrap: wrap; align-items: start; gap: .4rem; margin-block: .35rem .55rem; }
 .rw-composer-chips:empty { display: none; }
+.rw-dock .rw-composer-chips .rw-dock-chip { background: transparent; }
 .rw-queue-drawer[open] { flex: 1 0 100%; }
 .rw-queue-drawer > summary::-webkit-details-marker { display: none; }
 .rw-queue-drawer[open] > summary .rw-dock-chip-caret > svg { transform: rotate(180deg); }
