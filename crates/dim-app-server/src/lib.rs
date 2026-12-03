@@ -1760,15 +1760,18 @@ async fn coordinate(root: Ctx, control: Arc<ProcessActivity>) -> Result<Shutdown
     crate::control::shutdown_requested(&control).await;
     let hub = root.get::<ConnectionHub>();
     let rpc = hub.as_ref().and_then(|hub| hub.take_rpc());
-    if let Some(hub) = &hub {
-        hub.shutdown_requests.close();
-        hub.shutdown_requests.wait().await;
-    }
+    // Shutdown handlers that write a client reply wait for the settlement
+    // below, so they are joined after it, not before the teardown they report.
+    let shutdown_requests = hub.as_ref().map(|hub| hub.shutdown_requests.clone());
     if crate::control::forced(&control) {
         if let Some(hub) = hub {
             hub.close().await;
         }
         crate::control::settle_shutdown(&control, false);
+        if let Some(requests) = shutdown_requests {
+            requests.close();
+            requests.wait().await;
+        }
         return Ok(ShutdownReason::Forced);
     }
     let mut errors = vec![];
@@ -1810,5 +1813,9 @@ async fn coordinate(root: Ctx, control: Arc<ProcessActivity>) -> Result<Shutdown
             .map_err(ServerError::from)
     };
     crate::control::settle_shutdown(&control, result.is_ok());
+    if let Some(requests) = shutdown_requests {
+        requests.close();
+        requests.wait().await;
+    }
     result
 }

@@ -100,6 +100,16 @@ pub(crate) fn take_fault(activity: &ProcessActivity) -> Option<ProcessFault> {
     activity.fault.lock().expect("process fault").take()
 }
 
+/// Resolves once the host has settled the shutdown it was asked for.
+pub(crate) async fn settled(activity: &ProcessActivity) -> bool {
+    let mut settled = activity.settled.subscribe();
+    settled
+        .wait_for(|success| success.is_some())
+        .await
+        .map(|success| success.unwrap_or(false))
+        .unwrap_or(false)
+}
+
 #[rutis::service]
 impl ProcessActivity {
     /// Resolves once the host has opened after every required process row
@@ -158,13 +168,9 @@ impl ProcessActivity {
                 message: "Shutdown already requested".into(),
             });
         }
-        let mut settled = self.settled.subscribe();
-        let success = settled
-            .wait_for(|success| success.is_some())
-            .await
-            .map(|success| success.unwrap_or(false))
-            .unwrap_or(false);
-        Ok(ShutdownReply { success })
+        Ok(ShutdownReply {
+            success: settled(self).await,
+        })
     }
 
     /// A listener exit is a process failure; the first one is kept and

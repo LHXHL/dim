@@ -3,7 +3,7 @@ mod upload;
 use crate::{
     ServerConfig,
     connection::{ClientIdentity, Connection, ConnectionHub, Entry},
-    control::{ProcessActivity, ProcessFault, ShutdownRequest},
+    control::{ProcessActivity, ProcessFault},
     outbound::MAX_FRAME_BYTES,
     protocol::*,
     storage::SqliteStorage,
@@ -898,11 +898,7 @@ async fn run_connection(
     {
         let control = hub.control.clone();
         hub.shutdown_requests.spawn(async move {
-            let success = control
-                .shutdown(ShutdownRequest { force: false })
-                .await
-                .map(|reply| reply.success)
-                .unwrap_or(false);
+            let success = crate::control::settled(&control).await;
             let result = if success {
                 Ok(Reply::empty())
             } else {

@@ -29,7 +29,9 @@ pub struct SelectionScope {
 /// register, which Rpc serves to protected local connections.
 pub struct ManagementMethods {
     table: Arc<MethodTable>,
-    loader: Loader,
+    /// The loader whose rows answer for a withdrawn namespace. A fixture that
+    /// mounts the table alone has none and answers `unknown_method`.
+    loader: Option<Loader>,
 }
 
 impl ManagementMethods {
@@ -103,18 +105,21 @@ impl ManagementMethods {
         progress: impl Fn(Value) + Send + Sync + 'static,
     ) -> Result<Accepted, RpcError> {
         let loader = &self.loader;
-        self.table
-            .call_with_withdrawn(
-                method,
-                params,
-                site,
-                entry_stopping,
-                progress,
-                |row| match row.and_then(|row| loader.get(row)) {
+        self.table.call_with_withdrawn(
+            method,
+            params,
+            site,
+            entry_stopping,
+            progress,
+            |row| match (row, loader) {
+                (Some(row), Some(loader)) => match loader.get(row) {
                     Some(row) => not_active(row.status),
                     None => Err(RpcError::unknown_method()),
                 },
-            )
+                (None, _) => Err(RpcError::unknown_method()),
+                (Some(_), None) => Err(RpcError::reloading()),
+            },
+        )
     }
 
     /// Whether a registered or withdrawn management namespace holds `name`.
@@ -148,22 +153,17 @@ impl ManagementMethodsPlugin {
         Ok(plugin)
     }
 }
-impl rutis::host::DynPlugin for ManagementMethodsPlugin {
+impl rutis::Plugin for ManagementMethodsPlugin {
+    type Deps = ();
     fn name(&self) -> &str {
         "ManagementMethods"
     }
-    fn injects(&self) -> Vec<rutis::host::TypeKey> {
-        vec![self.loader.erase()]
-    }
-    fn apply<'a>(
-        &'a self,
-        ctx: &'a Ctx,
-    ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
-        Box::pin(async move {
+    async fn apply(&self, ctx: &Ctx, (): ()) -> rutis::Result {
+        {
             let table = Arc::new(MethodTable::new(ManagementMethods::check()));
             let methods = Arc::new(ManagementMethods {
                 table: table.clone(),
-                loader: (*ctx.require_at(&self.loader)?).clone(),
+                loader: ctx.get::<Loader>().map(|loader| (*loader).clone()),
             });
             ctx.provide_at(
                 rutis_bridge::session::host_key(&dim_agent_runtime::names::name_of::<
@@ -174,8 +174,8 @@ impl rutis::host::DynPlugin for ManagementMethodsPlugin {
                 )),
             )?;
             ctx.provide_at(self.table.clone(), methods)?;
-            Ok(rutis::host::Effect::Done)
-        })
+            Ok(())
+        }
     }
 }
 
