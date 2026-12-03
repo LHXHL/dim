@@ -33,7 +33,12 @@ impl SubmissionKey {
         Ok(matches!(reply, Lookup::Accepted))
     }
 
-    pub fn params(&self, user: &UserInput, mode: &str) -> Result<serde_json::Value> {
+    pub fn params(
+        &self,
+        user: &UserInput,
+        mode: &str,
+        files: &[dim_agent_types::SubmittedFile],
+    ) -> Result<serde_json::Value> {
         #[derive(Serialize)]
         #[serde(untagged)]
         enum Body<'a> {
@@ -45,6 +50,8 @@ impl SubmissionKey {
             #[serde(flatten)]
             key: &'a SubmissionKey,
             mode: &'a str,
+            #[serde(skip_serializing_if = "<[dim_agent_types::SubmittedFile]>::is_empty")]
+            files: &'a [dim_agent_types::SubmittedFile],
             #[serde(flatten)]
             body: Body<'a>,
         }
@@ -55,6 +62,7 @@ impl SubmissionKey {
         Ok(serde_json::to_value(Submit {
             key: self,
             mode,
+            files,
             body,
         })?)
     }
@@ -88,11 +96,18 @@ pub struct PreparedDraft {
     pub parts: Vec<DraftPart>,
 }
 
-pub(crate) fn prepared_user(parts: &[DraftPart]) -> UserInput {
+pub(crate) fn prepared_user(
+    parts: &[DraftPart],
+) -> (UserInput, Vec<dim_agent_types::SubmittedFile>) {
+    let mut files = Vec::new();
     let mut content = Vec::new();
     let mut text = String::new();
     for part in parts {
         match part {
+            DraftPart::Uploaded { text: value, file } => {
+                text.push_str(value);
+                files.push(file.clone());
+            }
             DraftPart::Text(value) | DraftPart::Block(ContentBlock::Text { text: value }) => {
                 text.push_str(value)
             }
@@ -110,7 +125,7 @@ pub(crate) fn prepared_user(parts: &[DraftPart]) -> UserInput {
     if !text.is_empty() {
         content.push(ContentBlock::Text { text });
     }
-    UserInput { content }
+    (UserInput { content }, files)
 }
 
 #[derive(Debug)]

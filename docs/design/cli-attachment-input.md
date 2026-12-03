@@ -13,6 +13,8 @@ mixed attachments, marker removal and headless images. All enter through existin
 The [native CLI contract](../../crates/dim-cli/README.md) describes the executable. The current
 editor holds ordered text, paste, file-reference and image items.
 
+An uploaded ordinary file or stored paste keeps its existing text presentation. When the Session advertises `attachment.sources`, the client also submits its confirmed file reference. Local workspace mentions that only insert a path stay ordinary text. [Wire contract](plugins/Attachments.md#source-inventory)
+
 ## Ownership and entry points
 
 The CLI owns one local draft for the idle prompt. It captures local files and clipboard data

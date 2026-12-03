@@ -1,9 +1,12 @@
 //! Attachments ([design](../../../docs/design/plugins/Attachments.md)): the
 //! Session attachment methods import files through SessionStore and return
 //! durable references. Reads verify the calling Session owns the file.
+mod sources;
+
 use dim_agent_capabilities::{
     host::{SessionFileError, SessionFileErrorCode, SessionFiles},
     methods::{self, Interruption, MethodCall, MethodDecl, RpcError, SessionMethods},
+    timeline_tree::TimelineTree,
 };
 use dim_agent_runtime::{AgentBuilder, Names, SessionScope};
 use rutis::Ctx;
@@ -116,6 +119,7 @@ fn prepare_image(path: String) -> Result<(tempfile::NamedTempFile, &'static str)
 pub struct AttachmentsPlugin {
     identity: Key<SessionScope>,
     files: Key<SessionFiles>,
+    tree: Key<TimelineTree>,
     methods: Key<SessionMethods>,
 }
 impl AttachmentsPlugin {
@@ -123,6 +127,7 @@ impl AttachmentsPlugin {
         Ok(Self {
             identity: names.key()?,
             files: names.key()?,
+            tree: names.key()?,
             methods: names.key()?,
         })
     }
@@ -135,6 +140,7 @@ impl DynPlugin for AttachmentsPlugin {
         vec![
             self.identity.erase(),
             self.files.erase(),
+            self.tree.erase(),
             self.methods.erase(),
         ]
     }
@@ -142,6 +148,7 @@ impl DynPlugin for AttachmentsPlugin {
         Box::pin(async move {
             let identity = ctx.require_at(&self.identity)?;
             let files = ctx.require_at(&self.files)?;
+            let tree = ctx.require_at(&self.tree)?;
             let methods = ctx.require_at(&self.methods)?;
             let session_id = identity.session_id().clone();
             methods.register(
@@ -151,6 +158,7 @@ impl DynPlugin for AttachmentsPlugin {
                     MethodDecl::new("attachment.put", true, Interruption::Drain),
                     MethodDecl::new("attachment.import", true, Interruption::Drain),
                     MethodDecl::new("attachment.read", false, Interruption::Report),
+                    MethodDecl::new("attachment.sources", false, Interruption::Report),
                 ],
                 Arc::new(move |call, cancel, _| {
                     let MethodCall {
@@ -158,8 +166,16 @@ impl DynPlugin for AttachmentsPlugin {
                         method,
                         ..
                     } = call;
+                    let tree = tree.clone();
                     let (files, session_id) = (files.clone(), session_id.clone());
                     Box::pin(async move {
+                        if method == "attachment.sources" {
+                            return tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => Err(RpcError::interrupted()),
+                                page = sources::read(&tree, &files, &session_id, methods::params(value)?, &cancel) => page,
+                            };
+                        }
                         if method == "attachment.read" {
                             use base64::Engine;
                             let input: ReadParams = methods::params(value)?;

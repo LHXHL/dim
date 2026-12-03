@@ -12,7 +12,7 @@ pub(super) async fn receive(
     input: &mut (impl AsyncRead + Unpin),
 ) -> Result<Reply, RpcError> {
     let header: Header = params(value)?;
-    if header.name.is_empty() || header.name.len() > 1024 || header.name.contains(['/', '\0']) {
+    if !dim_agent_types::native_files::valid_upload_name(&header.name) {
         return Err(RpcError::invalid("Expected a file name"));
     }
     if header.byte_length > crate::storage::MAX_SESSION_FILE_BYTES as u64 {

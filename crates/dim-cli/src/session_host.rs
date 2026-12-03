@@ -520,17 +520,13 @@ async fn prepare_draft(
         session_id: &'a str,
         text: &'a str,
     }
-    #[derive(Deserialize)]
-    struct Stored {
-        path: String,
-    }
     let mut pastes = 0;
     for part in parts {
         match part {
-            DraftPart::Text(_) => {}
+            DraftPart::Text(_) | DraftPart::Uploaded { .. } => {}
             DraftPart::Paste(text) => {
                 pastes += 1;
-                let stored: Stored = client
+                let stored: dim_agent_types::native_files::ImportedFile = client
                     .typed(
                         "attachment.put",
                         serde_json::to_value(Put {
@@ -545,10 +541,9 @@ async fn prepare_draft(
                     stored.path,
                     text.lines().count()
                 );
-                *part = if remote {
-                    DraftPart::Block(dim_agent_types::ContentBlock::Text { text })
-                } else {
-                    DraftPart::Text(text)
+                *part = DraftPart::Uploaded {
+                    text,
+                    file: stored.submitted("paste.txt"),
                 };
             }
             DraftPart::File {
@@ -556,10 +551,15 @@ async fn prepare_draft(
                 label,
                 target_image,
             } => {
-                let block =
+                let (block, file) =
                     crate::attachments::resolve_file(client, session, path, label, *target_image)
                         .await?;
-                *part = DraftPart::Block(block);
+                *part = match (block, file) {
+                    (dim_agent_types::ContentBlock::Text { text }, Some(file)) => {
+                        DraftPart::Uploaded { text, file }
+                    }
+                    (block, _) => DraftPart::Block(block),
+                };
             }
             DraftPart::Block(block) => {
                 crate::images::import(client, session, std::slice::from_mut(block), remote)
@@ -1726,7 +1726,13 @@ impl Worker {
         parts: &[DraftPart],
         mode: &str,
     ) -> Delivery {
-        let params = match key.params(&prepared_user(parts), mode) {
+        let (user, files) = prepared_user(parts);
+        let files = if self.methods.contains("attachment.sources") {
+            files.as_slice()
+        } else {
+            &[]
+        };
+        let params = match key.params(&user, mode, files) {
             Ok(params) => params,
             Err(error) => return Delivery::Refused(error.to_string()),
         };

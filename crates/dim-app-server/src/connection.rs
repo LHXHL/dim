@@ -829,6 +829,9 @@ impl Connection {
         }
         let (session_id, branch) = match call {
             Call::Submit(p) => {
+                if !p.files.is_empty() && self.protocol_version() < 3 {
+                    return Err(RpcError::invalid("Submitted files require protocol v3"));
+                }
                 if p.submission_id.is_some() && self.protocol_version() < 3 {
                     return Err(RpcError::invalid("submissionId requires protocol v3"));
                 }

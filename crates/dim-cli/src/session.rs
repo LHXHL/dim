@@ -885,6 +885,34 @@ async fn wait_turn(
                 crate::sharing::proxy().is_some(),
             )
             .await?;
+            let mut files = draft
+                .as_deref()
+                .map(|draft| draft.submitted_files())
+                .unwrap_or_default();
+            if !files.is_empty() {
+                let supported = if client.offers("session.methods") {
+                    #[derive(serde::Serialize)]
+                    #[serde(rename_all = "camelCase")]
+                    struct Methods<'a> {
+                        session_id: &'a str,
+                    }
+                    let table: dim_client::wire::MethodTable = client
+                        .typed(
+                            "session.methods",
+                            serde_json::to_value(Methods { session_id })?,
+                        )
+                        .await?;
+                    table
+                        .methods
+                        .iter()
+                        .any(|method| method.name == "attachment.sources")
+                } else {
+                    false
+                };
+                if !supported {
+                    files.clear();
+                }
+            }
             let key = match draft.as_deref_mut() {
                 Some(draft) if crate::sharing::proxy().is_some() && draft.has_attachments() => {
                     &draft
@@ -899,7 +927,7 @@ async fn wait_turn(
                 }
                 _ => &submission::SubmissionKey::new(session_id, conversation),
             };
-            let params = key.params(&user, "queue")?;
+            let params = key.params(&user, "queue", &files)?;
             display.submitting(key.submission_id.clone());
             Some(client.send("session.submit", params).await?)
         }

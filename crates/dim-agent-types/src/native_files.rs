@@ -34,6 +34,10 @@ pub struct FileCandidate {
 pub const UPLOAD: &str = "native.uploadSessionFile";
 pub const READY: &str = "native.uploadSessionFile.ready";
 
+pub fn valid_upload_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 1024 && !name.contains(['/', '\0'])
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Header {
@@ -43,9 +47,19 @@ pub struct Header {
     pub image: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportedFile {
+    pub attachment_id: String,
     pub path: String,
     pub image: Option<ImageSource>,
+}
+
+impl ImportedFile {
+    pub fn submitted(&self, name: &str) -> crate::SubmittedFile {
+        crate::SubmittedFile {
+            file_id: self.attachment_id.clone(),
+            name: name.into(),
+        }
+    }
 }

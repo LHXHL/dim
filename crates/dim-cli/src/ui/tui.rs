@@ -4083,6 +4083,7 @@ impl App {
                         .iter()
                         .filter_map(|p| match p {
                             DraftPart::Text(text)
+                            | DraftPart::Uploaded { text, .. }
                             | DraftPart::Block(dim_agent_types::ContentBlock::Text { text }) => {
                                 Some(text.as_str())
                             }

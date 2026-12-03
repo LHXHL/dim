@@ -223,7 +223,7 @@ impl Flow {
                     retire: false,
                 }],
                 mode: Some(InputMode::Append),
-                handover: None,
+                ..Default::default()
             })
             .into(),
         )

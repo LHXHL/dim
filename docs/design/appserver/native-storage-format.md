@@ -1,5 +1,9 @@
 # Rust 会话存储格式
 
+## v58 提交附件引用
+
+`input/message.data.files` 保存已提交普通附件的文件 ID 和显示名。v57 输入解码器拒绝未知字段，因此 v58 在现有升级事务中只更换格式标记。历史行原样保留，缺少该字段表示没有记录普通附件引用。文件内容与所有权仍由 SessionStore 管理。[附件读取契约](../plugins/Attachments.md#source-inventory)
+
 ## #2417 v57：sessions.launch 幂等键
 
 v57 是格式决定 `(56, &["session_launch_keys"])`：新增 `session_launch_keys` 表，保存 `launchId`、请求指纹、Session id、生效 policy、worktree 回复、`published` 标记与 reservation 时间。创建 Session 的事务同时写入该行；用户删除 Session 会先把映射标为已发布再删除 Session 行，因此键回答 `session_closed`；回滚的创建删除未发布行。旧 v56 库原样升级，不扫描或重写业务行。

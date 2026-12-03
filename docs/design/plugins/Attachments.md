@@ -9,7 +9,7 @@ The cross-module design is [file transfer](../research/file-transfer.md).
 
 | Part | Scope | Consumes | Provides |
 | --- | --- | --- | --- |
-| Attachments | Session | Session identity; [`sessionFiles`](../appserver/session-files.md#9-interface); `sessionMethods` | `attachment.put`, `attachment.import`, `attachment.read` |
+| Attachments | Session | Session identity; [`sessionFiles`](../appserver/session-files.md#9-interface); [`timelineTree`](../../architecture/rust-agent/plugins/TimelineTree.md); `sessionMethods` | `attachment.put`, `attachment.import`, `attachment.read`, `attachment.sources` |
 
 The profile installs Attachments where SessionStore and local execution are
 available. Each method uses its own Session identity. Rpc authorizes and holds the
@@ -76,6 +76,34 @@ historical references remain in effective context.
 | `attachment.put` | yes | drain | A.2 |
 | `attachment.import` | yes | drain | File import and read |
 | `attachment.read` | no | report | File import and read |
+| `attachment.sources` | no | report | Source inventory |
+
+### Source inventory
+
+Discover `attachment.sources` in `session.methods`. Supply `{sessionId, branchId, through?, after?}`.
+The reply carries `{sessionId, branchId, through, sources, next}`. Supply the original `through` and
+the opaque `next` as `after` to continue, including after reconnect. A null `next` ends the window.
+Invalid parameters and interruption use the Session method errors. Cutoff, admission and older-daemon
+fallback follow the [thread overview contract](../appserver/thread-overview-inventories.md).
+
+A page considers up to 16 own-branch input or settled tool-result records, newest first, and examines
+at most 50 items, including text blocks and empty results. An empty page can have a continuation.
+The row carries `eventId`, `sequence`, `createdAt` (the event timestamp), `itemIndex` and `fileId`.
+The reply's Session and branch scope applies to every row. Pass the scope's Session ID and the file ID
+to `attachment.read`. Each row includes the immutable file size in `bytes`. The page reads metadata once
+per distinct candidate file. An unowned or invalid reference contributes no row.
+
+- `userAttachment` uses the zero-based index in the input's `user.content` followed by its `files`.
+  An uploaded file carries its submitted display `name`. A file-backed image
+  carries its recorded `mediaType`.
+- `generatedMedia` uses the block index in the settled tool result and carries `turnId`, `requestId`,
+  `callId`, `resultIndex` and `mediaType`. Only file-backed image blocks supply a byte-read reference.
+
+Within a branch, fold rows by event ID, result index when present, and item index. Preserve separate
+occurrences of the same file. New clients submit ordinary uploads with the optional `session.submit.files`
+array of `{fileId, name}` when this method is present. Rpc verifies Session ownership
+before committing the array on the input message. The existing text or image content determines the
+model input. A client talking to an older daemon submits the original text presentation.
 
 ## 7. Security
 

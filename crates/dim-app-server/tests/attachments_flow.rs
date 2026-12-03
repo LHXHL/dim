@@ -946,3 +946,165 @@ async fn restored_selections_use_the_stored_protocol_for_image_admission() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn source_pages_resume_inside_an_upload_after_reopen() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let home = Home::new();
+    let server = launch(&home, true).await;
+    let mut client = Client::connect(&server).await;
+    let session = client.create(&home.0.join("work")).await;
+    let other = client.create(&home.0.join("work")).await;
+    let scope = json!({"sessionId":session, "branchId":"main"});
+    let methods = client
+        .rpc("session.methods", json!({"sessionId":session}))
+        .await;
+    assert!(
+        methods["result"]["methods"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"name":"attachment.sources","mutating":false}))
+    );
+
+    let put = client
+        .rpc(
+            "attachment.put",
+            json!({"sessionId":session,"text":"hello","name":"note.txt"}),
+        )
+        .await;
+    let file = json!({"fileId":put["result"]["attachmentId"],"name":"note.txt"});
+    let foreign = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId":other,"text":"foreign","files":[file]}),
+        )
+        .await;
+    assert!(foreign["error"].is_object(), "{foreign}");
+    let path = home.0.join("work/input.png");
+    let png = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR42mP4zwAE/xkgFAAb8gP9PpddpAAAAABJRU5ErkJggg==").unwrap();
+    std::fs::write(&path, &png).unwrap();
+    let imported = client
+        .rpc(
+            "attachment.import",
+            json!({"sessionId":session,"path":path,"image":true}),
+        )
+        .await;
+    let image = &imported["result"]["image"];
+    let typed_path = format!("[note.txt]({})", put["result"]["path"].as_str().unwrap());
+    let mut content = vec![json!({"type":"text","text":typed_path}); 50];
+    content.push(json!({"type":"image","source":image}));
+    let submitted = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId":session,"user":{"content":content},"files":vec![file.clone(); 51]}),
+        )
+        .await;
+    let event = &submitted["result"]["event"];
+    assert!(event["id"].is_string(), "{submitted}");
+    let first = client.rpc("attachment.sources", scope.clone()).await;
+    let first = &first["result"];
+    assert_eq!(first["sources"], json!([]), "{first}");
+    assert!(!first["next"].is_null());
+    let through = &first["through"];
+    let at_cut = json!({"sessionId":session,"branchId":"main","through":through});
+    let resume =
+        json!({"sessionId":session,"branchId":"main","through":through,"after":first["next"]});
+    for (field, value) in [
+        ("sessionId", json!(other)),
+        ("branchId", json!("missing")),
+        ("through", json!(0)),
+    ] {
+        let mut mismatch = resume.clone();
+        mismatch[field] = value;
+        assert!(client.rpc("attachment.sources", mismatch).await["error"].is_object());
+    }
+    let mut missing_cut = resume.clone();
+    missing_cut.as_object_mut().unwrap().remove("through");
+    assert!(client.rpc("attachment.sources", missing_cut).await["error"].is_object());
+    assert!(
+        client
+            .rpc(
+                "attachment.sources",
+                json!({"sessionId":session,"branchId":"main","through":999999})
+            )
+            .await["error"]
+            .is_object()
+    );
+
+    let generated = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId":session, "text":format!("tool:read {}",json!({"path":path}))}),
+        )
+        .await;
+    assert!(generated["error"].is_null(), "{generated}");
+    assert!(client.rpc("session.idle", scope.clone()).await["error"].is_null());
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+    let server = launch(&home, true).await;
+    let mut client = Client::connect(&server).await;
+    let attached = client
+        .rpc("session.attach", json!({"sessionId":session}))
+        .await;
+    assert!(attached["error"].is_null(), "{attached}");
+    assert_eq!(
+        client.rpc("attachment.sources", at_cut).await["result"],
+        *first
+    );
+    let mut request = resume;
+    let mut rows = Vec::new();
+    loop {
+        let page = client.rpc("attachment.sources", request.clone()).await;
+        let page = &page["result"];
+        assert_eq!(page["through"], *through);
+        rows.extend_from_slice(page["sources"].as_array().unwrap());
+        if page["next"].is_null() {
+            break;
+        }
+        request["after"] = page["next"].clone();
+    }
+    assert_eq!(rows.len(), 52);
+    for (index, row) in rows.iter().enumerate() {
+        assert_eq!(row["eventId"], event["id"]);
+        assert_eq!(row["itemIndex"], index + 50);
+        assert_eq!(row["kind"], "userAttachment");
+        if index == 0 {
+            assert_eq!(row["fileId"], image["fileId"]);
+            assert_eq!(row["mediaType"], "image/png");
+        } else {
+            assert_eq!(row["fileId"], file["fileId"]);
+            assert_eq!(row["name"], "note.txt");
+            assert_eq!(row["bytes"], 5);
+        }
+    }
+    let fresh = client.rpc("attachment.sources", scope).await;
+    let output = &fresh["result"]["sources"][0];
+    assert_eq!(output["kind"], "generatedMedia", "{fresh}");
+    assert!(output["callId"].is_string() && output["turnId"].is_string());
+    assert_eq!(output["mediaType"], "image/png");
+    let bytes = client
+        .rpc(
+            "attachment.read",
+            json!({"sessionId":session,"fileId":output["fileId"],"offset":0}),
+        )
+        .await;
+    assert_eq!(
+        STANDARD
+            .decode(bytes["result"]["data"].as_str().unwrap())
+            .unwrap(),
+        png
+    );
+    assert!(
+        client
+            .rpc(
+                "attachment.read",
+                json!({"sessionId":other,"fileId":output["fileId"],"offset":0})
+            )
+            .await["error"]
+            .is_object()
+    );
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}

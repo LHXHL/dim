@@ -836,6 +836,8 @@ pub struct Attach {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Submit {
     pub session_id: String,
+    #[serde(default)]
+    pub files: Vec<dim_agent_types::SubmittedFile>,
     #[serde(default, deserialize_with = "optional_submission_id")]
     pub submission_id: Option<String>,
     #[serde(default, deserialize_with = "optional_non_null")]

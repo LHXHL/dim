@@ -85,6 +85,7 @@ impl Connection {
         });
         let mut data = InputMessageData {
             submission_id: params.submission_id,
+            files: params.files,
             user,
             mode: params.mode,
             ..InputMessageData::default()
@@ -119,6 +120,36 @@ impl Connection {
                     RpcError::reloading()
                 }
             };
+            let file_size = |file_id: String| async {
+                let files = rpc
+                    .ctx
+                    .get::<SessionFiles>()
+                    .ok_or_else(|| RpcError::invalid("Session file service is unavailable"))?;
+                files
+                    .0
+                    .size(
+                        params.session_id.clone(),
+                        file_id,
+                        rpc.unloading.child_token(),
+                    )
+                    .await
+                    .map_err(|error| match error.code {
+                        SessionFileErrorCode::Cancelled => interrupted(),
+                        SessionFileErrorCode::Storage | SessionFileErrorCode::NodeUnavailable => {
+                            RpcError::from(AgentError::Storage(error.to_string()))
+                        }
+                        _ => RpcError::invalid(error.to_string()),
+                    })
+            };
+            let mut verified = std::collections::HashSet::new();
+            for file in &data.files {
+                if !dim_agent_types::native_files::valid_upload_name(&file.name) {
+                    return Err(RpcError::invalid("Expected a file name"));
+                }
+                if verified.insert(&file.file_id) {
+                    file_size(file.file_id.clone()).await?;
+                }
+            }
             let mut images = Vec::with_capacity(count);
             for block in &user.content {
                 if let ContentBlock::Image { source } = block {
@@ -136,26 +167,7 @@ impl Connection {
                             "A file image carries only a file reference",
                         ));
                     }
-                    let files = rpc
-                        .ctx
-                        .get::<SessionFiles>()
-                        .ok_or_else(|| RpcError::invalid("Session file service is unavailable"))?;
-                    let bytes = files
-                        .0
-                        .size(
-                            params.session_id.clone(),
-                            file_id,
-                            rpc.unloading.child_token(),
-                        )
-                        .await
-                        .map_err(|error| match error.code {
-                            SessionFileErrorCode::Cancelled => interrupted(),
-                            SessionFileErrorCode::Storage
-                            | SessionFileErrorCode::NodeUnavailable => {
-                                RpcError::from(AgentError::Storage(error.to_string()))
-                            }
-                            _ => RpcError::invalid(error.to_string()),
-                        })?;
+                    let bytes = file_size(file_id).await?;
                     if vision {
                         images.push((source.media_type.as_str(), bytes));
                     }

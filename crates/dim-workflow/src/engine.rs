@@ -1003,7 +1003,7 @@ pub(crate) async fn execute(
         user: Some(UserInput {
             content: vec![ContentBlock::Text { text: prompt }],
         }),
-        handover: None,
+        ..Default::default()
     };
     let delivered_id = std::sync::Arc::new(std::sync::Mutex::new(None));
     let deliver_deadline = deadline.min(run_deadline);
@@ -2236,7 +2236,7 @@ pub async fn report(shared: &Shared, run_id: &str) {
                 retire: false,
             }],
             user: None,
-            handover: None,
+            ..Default::default()
         };
         let reply = deliver(shared, &address.session_id, &address.branch_id, input, None).await;
         let retry = match reply {

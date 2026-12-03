@@ -701,6 +701,11 @@ export interface ExecShellSettingsHost {
   update(request: UpdateExecShellSettings, cancelled: () => void | Promise<void>): Promise<ExecShellSettings>
 }
 
+export type SubmittedFile = {
+  fileId: string
+  name: string
+}
+
 export type ImageSourceType = "base64" | "url" | "file"
 
 export type ImageSource = {
@@ -735,6 +740,7 @@ export type InputHandover = {
 }
 
 export type InputMessageData = {
+  files?: SubmittedFile[]
   submission_id?: string | null
   user?: UserInput | null
   blocks?: InputBlock[]

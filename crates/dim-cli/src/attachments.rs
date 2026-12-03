@@ -29,7 +29,10 @@ pub async fn resolve_file(
     path: &Path,
     label: &str,
     target_image: bool,
-) -> crate::Result<dim_agent_types::ContentBlock> {
+) -> crate::Result<(
+    dim_agent_types::ContentBlock,
+    Option<dim_agent_types::SubmittedFile>,
+)> {
     use dim_agent_types::{
         ContentBlock,
         native_files::{Header, ImportedFile},
@@ -52,9 +55,12 @@ pub async fn resolve_file(
                 })?,
             )
             .await?;
-        return Ok(ContentBlock::Image {
-            source: stored.image.ok_or("Target did not return an image")?,
-        });
+        return Ok((
+            ContentBlock::Image {
+                source: stored.image.ok_or("Target did not return an image")?,
+            },
+            None,
+        ));
     }
     let mut opts = tokio::fs::OpenOptions::new();
     opts.read(true);
@@ -76,9 +82,12 @@ pub async fn resolve_file(
             file,
         )
         .await?;
-    Ok(ContentBlock::Text {
-        text: file_link(label, Path::new(&stored.path)),
-    })
+    Ok((
+        ContentBlock::Text {
+            text: file_link(label, Path::new(&stored.path)),
+        },
+        Some(stored.submitted(label)),
+    ))
 }
 
 /// A paste longer than this is stored as a session attachment

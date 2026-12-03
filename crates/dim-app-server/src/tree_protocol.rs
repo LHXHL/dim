@@ -135,9 +135,15 @@ const V3_EVENT_KINDS: &[&str] = &[
 
 impl ProductEvent {
     /// `version` is the connection's protocol version (2, 3 or 4).
-    pub fn new(event: Arc<AgentEvent>, version: u32) -> Option<Self> {
+    pub fn new(mut event: Arc<AgentEvent>, version: u32) -> Option<Self> {
         if event.parent_call_id.is_some() && version < 4 {
             return None;
+        }
+        if version == 2
+            && matches!(&event.kind, EventKind::InputMessage(input) if !input.files.is_empty())
+            && let EventKind::InputMessage(input) = &mut Arc::make_mut(&mut event).kind
+        {
+            input.files.clear();
         }
         let visible = PRODUCT_EVENT_KINDS.contains(&event.kind.key())
             || (version >= 3 && V3_EVENT_KINDS.contains(&event.kind.key()))

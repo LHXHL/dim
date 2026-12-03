@@ -387,9 +387,9 @@ export function readFileCandidates(value: unknown): FileCandidate[] {
   })
 }
 
-/** `attachment.put`: the stored text's path, which the message names. */
-export function readAttachmentPath(value: unknown): string {
-  return str(obj(value, "attachment.put"), "path", "attachment.put")
+export function readUploadedFile(value: unknown) {
+  const file = obj(value, "attachment.import")
+  return { path: str(file, "path", "attachment.import"), fileId: str(file, "attachmentId", "attachment.import") }
 }
 
 /** The `outcome` of a `session.model.update` that only changes preferences. */

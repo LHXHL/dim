@@ -134,6 +134,16 @@ export async function draftDelivery(tui) {
       assert.equal(attempts.length, mode === 'fullscreen' ? 3 : 1);
       if (mode === 'fullscreen') assert.deepEqual(attempts[2], expected);
       assert.equal(relevant.filter(r => r.method === 'attachment.put').length, 1);
+      assert.equal(expected.files.length, 1);
+      const [file] = expected.files;
+      assert.equal(file.name, 'paste.txt');
+      const reader = await rpc(target);
+      try {
+        const {result: page} = await reader.call('attachment.sources', {sessionId: expected.sessionId, branchId: expected.branchId});
+        assert.deepEqual(page.sources.map(row => row.fileId), [file.fileId]);
+      } finally {
+        reader.stream.destroy();
+      }
       assert.ok(expected.text.startsWith(mode + ' [Pasted text:'), expected.text);
       if (mode !== 'scrollback') {
         const mark = calls.length;
@@ -156,6 +166,7 @@ export async function draftDelivery(tui) {
         assert.equal(check.params.submissionId, first.params.submissionId);
         assert.deepEqual(retry.params, first.params);
         assert.notEqual(edited.params.submissionId, first.params.submissionId);
+        assert.deepEqual(edited.params.files, first.params.files);
         assert.equal(edited.params.text, first.params.text + ' edited after refusal');
         assert.equal(history.filter(r => r.method === 'attachment.put').length, 1);
       }

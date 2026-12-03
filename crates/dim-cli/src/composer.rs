@@ -8,7 +8,6 @@ use crate::{
     ui::i18n::{t, tf},
 };
 use dim_agent_types::{ContentBlock, ImageSourceType, UserInput};
-use serde::Deserialize;
 use serde_json::json;
 use std::{
     io::{self, Write},
@@ -26,9 +25,10 @@ enum Part {
     Paste {
         text: String,
         lines: usize,
-        path: Option<String>,
+        stored: Option<dim_agent_types::native_files::ImportedFile>,
     },
     File {
+        upload: Option<dim_agent_types::SubmittedFile>,
         origin: Option<(PathBuf, bool)>,
         label: String,
         content: ContentBlock,
@@ -71,6 +71,19 @@ impl Draft {
             [Part::Text(text)] if !text.contains(['\r', '\n']) => Some(text),
             _ => None,
         }
+    }
+
+    pub fn submitted_files(&self) -> Vec<dim_agent_types::SubmittedFile> {
+        self.parts
+            .iter()
+            .filter_map(|part| match part {
+                Part::Paste {
+                    stored: Some(file), ..
+                } => Some(file.submitted("paste.txt")),
+                Part::File { upload, .. } => upload.clone(),
+                _ => None,
+            })
+            .collect()
     }
 
     pub fn has_attachments(&self) -> bool {
@@ -359,11 +372,13 @@ impl Draft {
                 .map_err(|error| format!("{}: {error}", truncate(&escaped(&planned.label), 24)))?;
             let part = match content {
                 images::Item::Image(image) => Part::File {
+                    upload: None,
                     origin: crate::sharing::proxy().map(|_| (planned.path, false)),
                     label: image_label(&planned.label, &image),
                     content: image.block(),
                 },
                 images::Item::Text(text) => Part::File {
+                    upload: None,
                     origin: crate::sharing::proxy().map(|_| (planned.path, false)),
                     label: planned.label,
                     content: ContentBlock::Text { text },
@@ -405,7 +420,7 @@ impl Draft {
                 self.insert(Part::Paste {
                     text,
                     lines,
-                    path: None,
+                    stored: None,
                 });
             } else if !text.is_empty() {
                 self.insert(Part::Text(text));
@@ -424,6 +439,7 @@ impl Draft {
                 }
                 let label = image_label("clipboard", &image);
                 self.insert(Part::File {
+                    upload: None,
                     origin: None,
                     label,
                     content: image.block(),
@@ -564,11 +580,16 @@ impl Draft {
         }
         let mut pastes = 0;
         for part in &mut self.parts {
-            let Part::Paste { text, path, .. } = part else {
+            let Part::Paste {
+                text,
+                stored: receipt,
+                ..
+            } = part
+            else {
                 continue;
             };
             pastes += 1;
-            if text.len() <= INLINE_PASTE || path.is_some() {
+            if text.len() <= INLINE_PASTE || receipt.is_some() {
                 continue;
             }
             tokio::select! {
@@ -581,7 +602,7 @@ impl Draft {
             }
             println!("Saving text attachment...");
             let mut cancelled = false;
-            let stored: Result<String> = async {
+            let stored: Result<dim_agent_types::native_files::ImportedFile> = async {
                 let id = client
                     .send("attachment.put", json!({"sessionId":session,"text":text}))
                     .await?;
@@ -601,15 +622,11 @@ impl Draft {
                         result = &mut response => break result?,
                     }
                 };
-                #[derive(Deserialize)]
-                struct Stored {
-                    path: String,
-                }
-                Ok(serde_json::from_value::<Stored>(reply)
-                    .map_err(|_| "Attachment outcome could not be confirmed; resume the Session instead of retrying automatically")?.path)
+                Ok(serde_json::from_value(reply)
+                    .map_err(|_| "Attachment outcome could not be confirmed; resume the Session instead of retrying automatically")?)
             }.await;
             match stored {
-                Ok(stored) => *path = Some(stored),
+                Ok(stored) => *receipt = Some(stored),
                 Err(error) if error.is::<RpcError>() || error.is::<RequestTooLarge>() => {
                     *notice = Some(format!("Paste {pastes}: {error}; draft retained"));
                     return Ok(None);
@@ -629,6 +646,7 @@ impl Draft {
                 content,
                 label,
                 origin,
+                upload,
             } = part
             else {
                 continue;
@@ -655,7 +673,8 @@ impl Draft {
                         result=resolve=>result
                     };
                     match result {
-                        Ok(block) => {
+                        Ok((block, file)) => {
+                            *upload = file;
                             *content = block;
                             *origin = None;
                         }
@@ -712,9 +731,11 @@ impl Draft {
                 Part::Paste {
                     text: value,
                     lines,
-                    path,
-                } => match path {
-                    Some(path) => text.push_str(&format!("[Pasted text: {path} ({lines} lines)]")),
+                    stored,
+                } => match stored {
+                    Some(file) => {
+                        text.push_str(&format!("[Pasted text: {} ({lines} lines)]", file.path))
+                    }
                     None => text.push_str(value),
                 },
                 Part::File { content: value, .. } => {
@@ -1214,6 +1235,7 @@ pub async fn edit(
                                 } else {
                                     draft.insert(Part::File {
                                         label: format!("@{}", entry.name),
+                                        upload: None,
                                         origin: entry.image.then(|| (entry.path.clone(), true)),
                                         content: ContentBlock::Text {
                                             text: crate::attachments::file_link(

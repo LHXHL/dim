@@ -10336,42 +10336,40 @@ async fn a_format_52_store_is_refused_by_this_daemon_and_migrated_in_place() {
     );
 }
 
-/// A `FORMAT` 53 store is migrated in place by the v54 marker-only step
-/// (#2235 PR 1b): this daemon opens it and rewrites only the marker, no
-/// business row moves (design §15, §20.28).
 #[tokio::test]
-async fn a_format_53_store_is_migrated_in_place_without_touching_business_rows() {
-    let database = Database::new();
-    let connection = Connection::open(&database.0).unwrap();
-    let mut statements = schema_of(53);
-    statements.sort_by_key(|sql| {
-        !sql.starts_with("CREATE TABLE ") && !sql.starts_with("CREATE VIRTUAL TABLE ")
-    });
-    for sql in statements {
-        connection.execute_batch(&sql).unwrap();
+async fn strict_input_format_upgrades_preserve_business_rows() {
+    for version in [53, 57] {
+        let database = Database::new();
+        let connection = Connection::open(&database.0).unwrap();
+        let mut statements = schema_of(version);
+        statements.sort_by_key(|sql| {
+            !sql.starts_with("CREATE TABLE ") && !sql.starts_with("CREATE VIRTUAL TABLE ")
+        });
+        for sql in statements {
+            connection.execute_batch(&sql).unwrap();
+        }
+        connection
+            .execute("INSERT INTO agent_store_format VALUES (?1)", [version])
+            .unwrap();
+        assert_eq!(marker(&connection), [i64::from(version)]);
+        let catalog = rows(&connection, "session_catalog");
+        let branches = rows(&connection, "timeline_branches");
+        drop(connection);
+        let db = SqliteStorage::open(database.0.clone()).unwrap();
+        assert_eq!(db.upgraded_from(), Some(version), "the marker step ran");
+        db.close().await.unwrap();
+        let connection = Connection::open(&database.0).unwrap();
+        assert_eq!(marker(&connection), [i64::from(STORE_FORMAT)]);
+        assert_eq!(schema(&connection), schema_of(STORE_FORMAT));
+        assert_eq!(
+            (
+                rows(&connection, "session_catalog"),
+                rows(&connection, "timeline_branches")
+            ),
+            (catalog, branches),
+            "a marker-only step rewrites no business row"
+        );
     }
-    connection
-        .execute("INSERT INTO agent_store_format VALUES (53)", [])
-        .unwrap();
-    assert_eq!(marker(&connection), [53]);
-    let catalog = rows(&connection, "session_catalog");
-    let branches = rows(&connection, "timeline_branches");
-    drop(connection);
-    let db = SqliteStorage::open(database.0.clone()).unwrap();
-    assert_eq!(db.upgraded_from(), Some(53), "the marker step ran");
-    db.close().await.unwrap();
-    let connection = Connection::open(&database.0).unwrap();
-    assert_eq!(marker(&connection), [i64::from(STORE_FORMAT)]);
-    assert_eq!(schema(&connection), schema_of(STORE_FORMAT));
-    assert_eq!(
-        (
-            rows(&connection, "session_catalog"),
-            rows(&connection, "timeline_branches")
-        ),
-        (catalog, branches),
-        "a marker-only step rewrites no business row"
-    );
-    drop(connection);
 }
 
 /// Asserts the requested-workspace aggregate reaches `session_catalog`

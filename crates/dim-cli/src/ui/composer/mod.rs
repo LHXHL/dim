@@ -52,6 +52,7 @@ struct Token {
     /// image itself.
     file: Option<std::path::PathBuf>,
     target_image: Option<bool>,
+    uploaded: Option<dim_agent_types::SubmittedFile>,
     /// What an image's sent form changed, after its marker's index.
     details: String,
 }
@@ -297,6 +298,7 @@ impl Composer {
                         label: buffer.clone(),
                         buffer,
                         content: String::new(),
+                        uploaded: None,
                         block: Some(block),
                         file: None,
                         target_image: None,
@@ -315,7 +317,12 @@ impl Composer {
             self.area.insert_str("\n");
         }
         for part in parts {
+            let mut uploaded = None;
             let (buffer, content, block) = match part {
+                DraftPart::Uploaded { text, file } => {
+                    uploaded = Some(file);
+                    (text.clone(), text, None)
+                }
                 DraftPart::File {
                     path,
                     label,
@@ -355,6 +362,7 @@ impl Composer {
                 buffer,
                 content,
                 block,
+                uploaded,
                 file: None,
                 target_image: None,
                 details: String::new(),
@@ -411,6 +419,7 @@ impl Composer {
                         label: buffer.clone(),
                         buffer,
                         content: String::new(),
+                        uploaded: None,
                         block: Some(block),
                         file: None,
                         target_image: None,
@@ -861,6 +870,7 @@ impl Composer {
             buffer: label.clone(),
             label,
             block: None,
+            uploaded: None,
             file: Some(path),
             target_image,
             details: String::new(),
@@ -1023,6 +1033,10 @@ impl Composer {
             match self.tokens.iter().find(|t| t.id == element.id) {
                 Some(token) => {
                     let part = match (&token.block, &token.file) {
+                        _ if let Some(file) = &token.uploaded => DraftPart::Uploaded {
+                            text: token.content.clone(),
+                            file: file.clone(),
+                        },
                         (_, Some(_))
                             if token.target_image == Some(false)
                                 || (token.target_image.is_some() && !self.accepts_images) =>
@@ -1353,6 +1367,7 @@ impl Composer {
             buffer,
             content,
             block,
+            uploaded: None,
             file,
             target_image: None,
             details,
@@ -1726,7 +1741,7 @@ mod tests {
                 .iter()
                 .map(|part| match part {
                     DraftPart::File { .. } => panic!("local image was not materialized"),
-                    DraftPart::Text(text) => {
+                    DraftPart::Uploaded { text, .. } | DraftPart::Text(text) => {
                         dim_agent_types::ContentBlock::Text { text: text.clone() }
                     }
                     DraftPart::Block(block) => block.clone(),
@@ -1772,7 +1787,9 @@ mod tests {
             .iter()
             .map(|part| match part {
                 DraftPart::File { .. } => panic!("expected a prepared transcript"),
-                DraftPart::Text(text) | DraftPart::Paste(text) => {
+                DraftPart::Uploaded { text, .. }
+                | DraftPart::Text(text)
+                | DraftPart::Paste(text) => {
                     serde_json::json!({"type": "text", "text": text})
                 }
                 DraftPart::Block(block) => serde_json::to_value(block).unwrap(),

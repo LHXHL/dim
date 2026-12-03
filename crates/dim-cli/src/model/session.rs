@@ -24,6 +24,10 @@ pub const ACCOUNT_NAMESPACE: &str = "account";
 /// One piece of a draft sent with [`Command::SubmitDraft`], in order.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DraftPart {
+    Uploaded {
+        text: String,
+        file: dim_agent_types::SubmittedFile,
+    },
     File {
         path: std::path::PathBuf,
         label: String,
