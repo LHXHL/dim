@@ -92,17 +92,18 @@ impl ManagementMethods {
         progress: impl Fn(Value) + Send + Sync + 'static,
     ) -> Result<Accepted, RpcError> {
         let loader = &self.loader;
-        self.table.call(
-            method,
-            params,
-            site,
-            entry_stopping,
-            progress,
-            |row| match row.and_then(|row| loader.get(row)) {
-                Some(row) => not_active(row.status),
-                None => Err(RpcError::unknown_method()),
-            },
-        )
+        self.table
+            .call_with_withdrawn(
+                method,
+                params,
+                site,
+                entry_stopping,
+                progress,
+                |row| match row.and_then(|row| loader.get(row)) {
+                    Some(row) => not_active(row.status),
+                    None => Err(RpcError::unknown_method()),
+                },
+            )
     }
 
     /// Whether a registered or withdrawn management namespace holds `name`.
@@ -243,7 +244,7 @@ pub(crate) fn session_call(
     let instance = session.instance()?;
     table
         .0
-        .call(method, params, site, entry_stopping, progress, |row| {
+        .call_with_withdrawn(method, params, site, entry_stopping, progress, |row| {
             let copy = row.and_then(|row| {
                 loader.entries().into_iter().find(|entry| {
                     entry.id == row

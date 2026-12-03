@@ -1014,12 +1014,27 @@ impl MethodTable {
     }
 
     /// Dispatches one call of `name` through the namespace that holds it. A
-    /// registered namespace admits the call; a withdrawn one asks `withdrawn`
-    /// about the row that registered it before reading the table again, which
-    /// is where a reloading row is told apart from an unavailable one; a name
-    /// no namespace held is `unknown_method`. The lookup, the admission and
-    /// the answer for a withdrawn namespace are one operation of this table.
+    /// registered namespace admits the call; a withdrawn one answers
+    /// `unknown_method`, which is what a table without loader rows can say.
     pub fn call(
+        &self,
+        name: String,
+        params: Value,
+        site: Option<CallSite>,
+        entry_stopping: CancellationToken,
+        progress: impl Fn(Value) + Send + Sync + 'static,
+    ) -> Result<Accepted, RpcError> {
+        self.call_with_withdrawn(name, params, site, entry_stopping, progress, |_| {
+            Err(RpcError::unknown_method())
+        })
+    }
+
+    /// Dispatches one call of `name`, answering for a withdrawn namespace
+    /// from the row that registered it: `withdrawn` reads that row's status,
+    /// which is where a reloading row is told apart from an unavailable one.
+    /// The lookup, the admission and that answer are one operation of this
+    /// table.
+    pub fn call_with_withdrawn(
         &self,
         name: String,
         params: Value,
