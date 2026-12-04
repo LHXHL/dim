@@ -409,7 +409,9 @@ Settings 在边界处应用这些默认值并校验外部文档一次。非法�
 {"action":"create","job":{"name":"Check the build","schedule":{"after_minutes":180},"prompt":"Check the build."}}
 ```
 
-创建保持 `persistent_configuration`，并占创建 Session 的 16 个工具任务名额之一。一次性窗口到期后，即使宿主睡眠或停机超过 60 秒，也在恢复后按原窗口和提交标识投递至多一次。结算后禁用任务，删除才释放名额。用 `schedule.history` 查看结果。重复任务沿用 A.4 的 60 秒宽限；固定目标仍适用 D5（§12.5）。
+创建保持 `persistent_configuration`，并占创建 Session 的 16 个工具任务名额之一，删除才释放名额。符合投递条件的 `at` 窗口在睡眠或重启后可补投一次，没有迟到上限。重复窗口沿用 60 秒宽限。用 `schedule.history` 查看结果。
+
+**待定设计问题。** 手动 `run_now` 有独立投递记录。若同一任务、同一有效 Session 和分支的手动输入在定时 `at` 窗口到期时仍在排队，所有者仍需决定是将定时窗口结算为 `missed: previous_round_pending` 并禁用任务，还是保留到期窗口，待输入消费后投递（§12.5）。重启后如何识别同一个定时窗口也待确认（A.4）。
 
 ### 10.1 升级兼容性
 
@@ -496,7 +498,7 @@ Scheduler 经 `sessions.call` 使用 Loop 所有者发布的只读投影（§12.
 | 输入撤回、回合 `cancelled` 或 `failed`（含重载结算） | 建议 `stopped` 并显示原原因，即使已保存本轮 `next` | 待维护者确认；不计作模型漏调 |
 | 一个 Session 已有八个存活 loop | 新建返回 `loop_limit` | 上限统计存活记录 |
 
-**D5：固定目标任务重叠。** 定时窗口与 `schedule.run_now` 先检查未结交接（§3.1）。再取同一任务、同一有效 Session 和分支的最近已接受输入，经该目标的 `inputQueue.pending` 检查。若仍排队，将本窗口记为 `missed: previous_round_pending`，不写新输入；消费后下一个合格窗口可继续。其他任务、普通排队输入、已更换的目标和新的 `launch` Session 不匹配。读失败时不能认定上一条已离队。保留检查所需的已接受投递，即使连续跳过超过 100 次并重启也保留；不再需要该证据后恢复常规保留（A.7）。
+**D5：固定目标任务重叠。** 定时窗口与 `schedule.run_now` 先检查未结交接（§3.1）。再取同一任务、同一有效 Session 和分支的最近已接受输入，经该目标的 `inputQueue.pending` 检查。若仍排队，重复定时窗口和手动窗口记为 `missed: previous_round_pending`，不写新输入。消费后下一个合格窗口可继续。定时 `at` 窗口遇到仍在排队的手动输入时，结果仍待确认（[§10](#10-一次性提醒)）。其他任务、普通排队输入、已更换的目标和新的 `launch` Session 不匹配。读失败时不能认定上一条已离队。保留检查所需的已接受投递，即使连续跳过超过 100 次并重启也保留；不再需要该证据后恢复常规保留（A.7）。
 
 ### 12.6 接口
 
@@ -633,7 +635,7 @@ cron 字段是存储表达式按空白分隔的词元以单个空格连接，因
 | --- | --- | --- |
 | `cron` | `{cron: "m h dom mon dow", tz?: IANA}` | 五字段，支持列表、区间、步长；`tz` 缺省为控制节点时区；DST 空档时刻跳过，重复时刻只触发一次 |
 | `every` | `{every_minutes: n}` | `n` ≥ 1；窗口在 `anchor + k·n`（k ≥ 1），锚点为 `Job.enabled_at`(A.1)：首个窗口在任务保存或启用后一个间隔，因此保存时不投递任何东西，立即运行用 `schedule.run_now` |
-| `at` | `{at: RFC 3339 时刻}` | 一个窗口；停机或休眠后补投，结算后禁用（§10） |
+| `at` | `{at: RFC 3339 时刻}` | 一个定时窗口，停机或休眠后可补投。重叠结果待定，见 §10。 |
 
 保存的调度恰为上述对象的一种。`schedule` 工具另接收 `{after_minutes: n}`（正整数），在边界换算并存为 `at`；混合形式、未知字段及时间溢出均拒绝。例如：
 
@@ -647,7 +649,7 @@ cron 字段是存储表达式按空白分隔的词元以单个空格连接，因
 
 固定分钟间隔优先使用 `every_minutes`，所选时区中的日历时间使用 `cron`，特定时刻的一次投递使用 `at`。
 
-重复任务只考虑最近的到期窗口，迟到不足 60 秒时触发，达到 60 秒时记一条 `missed`；更早的重复窗口不重放。一次性 `at`（包括由 `after_minutes` 换算的窗口）在唤醒或恢复时检查原窗口的投递并应用未结交接及 D5 检查。定时窗口尚未处理则补投一次，已在途则对账，已结算（含因重叠跳过）则恢复禁用状态。`run_now` 的手动窗口独立记账，不消费或禁用该任务的定时窗口。
+重复任务只考虑最近的到期窗口，迟到不足 60 秒时触发，达到 60 秒时记一条 `missed`；更早的重复窗口不重放。已启用的一次性任务只有一个 `at` 窗口，没有迟到上限。手动 `run_now` 窗口独立记账。先前手动输入仍排队时的定时结算结果，以及重启后用于对账的定时窗口标识，仍待确认（[§10](#10-一次性提醒)）。
 
 ### A.5 Timeline 与 Capability 机制
 
@@ -707,7 +709,7 @@ Scheduler 不向任何 Session 投递运行结果、不写报告输入，也不�
 | 窗口投递进行中执行 `run_now` | — | 手动窗口记为 `missed: previous_delivery_unsettled`；不写第二次(A.6) | Scheduler |
 | 一个节拍里两个窗口到期 | — | 按各任务检查重复窗口宽限、未结交接及 D5 | Scheduler |
 | 目标分支忙 | 先前事实 < 运行输入 | 输入排队；在运行中的回合结束后被消费(A5) | InputQueue、Loop |
-| `queue` 任务的目标分支持续繁忙 | — | 同一任务、同一目标的上个输入尚在队列时，本窗口记为 `missed: previous_round_pending`（§12.5） | InputQueue、Scheduler |
+| 固定目标任务的上一个输入仍在目标队列中 | — | 重复窗口和手动窗口记为 `missed: previous_round_pending`。定时 `at` 窗口遇到排队的手动输入时，结果仍待确认（§10、§12.5）。 | InputQueue、Scheduler |
 | 目标分支等待审批 | — | 输入排在该回合之后；Scheduler 不参与 | Approval、InputQueue |
 | 用户中断或撤回已投递输入 | input < interrupt 或 withdraw | 输入被删除或随回合结束；投递保持 `delivered` | Loop、InputQueue |
 | 写入前目标 Session 被删除 | — | `failed: session_closed`，任务以该原因被禁用 | Agents、Scheduler |
@@ -761,7 +763,7 @@ Scheduler 不向任何 Session 投递运行结果、不写报告输入，也不�
 2. 到期的 `session` 任务恰好向保存分支写入一条带标记与提示词的输入，记录读作 `delivered`；不向任何其他 Session 写入，任何地方都不存在报告输入。验证默认 `queue` 以及存储的 `steer` 与 `append`。
 3. 工具 create 保存调用方的 Session 与分支，不能设置目标、模型、Agent 或策略；工具 update 保留存储的目标；第 17 条工具创建的任务为 `schedule_invalid`。
 4. 管理 `schedule.save` 设置 `launch` 目标；到期窗口用保存的 Agent 与收拢后的预设启动一个非交互 Session，向 `main` 写入一条输入，并记录带启动回复给出的停止时刻的 `delivered`。记录中不再跟随该 Session。验证 Session 在停止时刻被停止且不早于它，以及任务不存储任何被捕获的权限。
-5. 超过宽限的重复窗口记为一条 `missed`，不启动、不写输入。睡眠或重启时，对刚到期或已迟到至少 60 秒的一次性任务按 A.4 补投一次；结算后仍占名额，再次重启不重发。即使保存回复不确定，`after_minutes` 也只换算一次。验证 `run_now` 不消费定时窗口。
+5. 超过宽限的重复窗口记为一条 `missed`，不启动、不写输入。睡眠或重启时，对符合投递条件的一次性任务按 A.4 补投一次，即使已迟到至少 60 秒。结算后仍占名额，再次重启不重发。即使保存回复不确定，`after_minutes` 也只换算一次。
 6. 触发时目标已消失的投递以对应代码结算 `failed` 并禁用任务；`schedule.list` 显示原因，保存清除它，后续窗口不再触发。
 7. 丢失的投递回复由查询结算：任一次尝试回答 `accepted` → `delivered` 且无第二条输入；`unknown`、`reloading`、`ambiguous` 或传输失败保持 `delivering` 并计入上限，不写入(第 9 项)。
 8. **未结重叠。** 任务仍有 `delivering` 投递时，它的下一个到期窗口记录 `missed: previous_delivery_unsettled`，不写输入，且该记录计入保留期；同一状态下的 `schedule.run_now` 为手动窗口记录自己的 `missed` 投递并不写入。
@@ -779,6 +781,8 @@ Scheduler 不向任何 Session 投递运行结果、不写报告输入，也不�
 20. **在途写入不会被 `unknown` 结算。** 查询回答 `unknown`，记录保持 `delivering` 且该次尝试计入；之后的查询回答 `accepted`，记录结算为 `delivered`，且没有写入第二条输入。
 21. **查询预算耗尽。** 存储的 `delivering` 记录 `attempts` 已达上限，在重启后读取时结算为带 `detail: lookup_budget_exhausted` 的 `lost`；不为其发送任何查询，也不写输入。
 22. **初始发布。** 宿主未发布进程期间，Scheduler 不发送 `timelineContext.lookup`，也不持久化尝试；释放发布后执行一次真实尝试。存储的计数上限在发布后结算且不发送查询。等待期间宿主关闭或代次卸载保持记录与尝试不变，留给下次启动。恢复的过期停止定时器在发布后执行，不产生 60 秒重试。
+
+**一次性窗口的有条件验收。** 若所有者在 §10 选择推迟投递，将 `at` 设为 09:00，并在 08:59 为同一任务和有效目标接受一条 `run_now` 输入。让该输入在定时窗口到期时以及重启后仍保持排队。验证任务保持启用，原窗口保持到期，没有写入定时输入或终态 `missed` 记录。手动输入消费后，验证原 09:00 窗口恰好写入一条输入，结算后禁用任务，再次重启也不重复投递。
 
 ## 附录 E. 假设
 
