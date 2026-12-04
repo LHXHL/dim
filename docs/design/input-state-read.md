@@ -18,6 +18,7 @@ cutoff for candidate selection and applied-state lookup. The method owns no task
 request; interruption cancels it. InputQueue's write admission remains authoritative for withdraw.
 Clients install the inventory independently of transcript history and consume later facts above
 its cutoff. Applied inputs remain pending until consumed; they cannot be treated as withdrawable.
+A line that closes settles every input it did not consume with `input/deleted`, applied ones included, so an ended line's inputs are no longer pending; that settlement is not a withdrawal.
 
 ## Block-presence extension
 

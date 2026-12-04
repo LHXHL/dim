@@ -127,7 +127,7 @@ returning its receipt (A.4).
 ### Events and lifetime
 
 Consumes `input/message`, `input/consumed`, `input/withdraw`, `input/applied`,
-`input/deleted`, `turn/start`, `turn/end` and `stop/interrupt`, including result
+`input/deleted`, `branch/end`, `turn/start`, `turn/end` and `stop/interrupt`, including result
 facts needed by recovery. Its withdrawal service writes `input/withdraw`;
 its decisions produce `input/applied`, `input/deleted` and, only for an accepted
 queued-input Steer, the replacement `input/message`. It does not run a model itself.
@@ -135,6 +135,18 @@ It writes no queue recovery or node events and holds no historical event list.
 No background tasks or external resources.
 An idle append is pending until a driving input; an interrupt is not permission
 to start a new turn from previously unapplied input.
+
+Consuming `branch/end` marks the line ending: the queue releases nothing
+beyond the input its last turn end settles. When the line has no open turn
+and no input about to start one (`ending && turn.is_none() && !starting`),
+checked at the new state, it writes one atomic `input/deleted` batch for every
+entry it still holds, applied or not. That batch is the close settlement and
+lands before `branch/ended`; it is the only deletion that may follow an
+application. A `stop/interrupt` with `scope: branch` alone settles nothing:
+the Session close writes it too. Recovery folds `branch/end`, so a reload of
+an ending line writes the same batch and releases nothing; a stored line that
+restore keeps closed is settled through the same selection query without
+being opened.
 
 For an accepted queued-input Steer, the replacement `input/message` precedes
 the original input's `input/deleted` in one atomic result batch. A `notHeld`
@@ -183,3 +195,7 @@ are ignored; original facts and native member indexes remain authoritative.
 [context_flow.rs](../../../../crates/dim-agent-capabilities/tests/context_flow.rs):
 `restoring_pending_inputs_runs_each_queued_input_in_its_own_turn`,
 `a_restored_queue_writes_one_owed_deletion_for_a_handover_input`.
+[branch_flow.rs](../../../../crates/dim-agent-capabilities/tests/branch_flow.rs):
+`a_tool_end_settles_a_held_input_without_starting_a_turn`,
+`a_close_settles_an_applied_input_before_the_line_records_its_end`,
+`a_restore_settles_a_stored_ends_inputs_before_its_result`.

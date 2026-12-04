@@ -21,8 +21,8 @@ exposes loop state without itself executing model or tool effects.
 
 ## Events and lifetime
 
-Consumes `input/applied`, `input/consumed`, the `input/message` and
-`input/deleted` of handover inputs, `stop/interrupt`, turn boundaries,
+Consumes `input/applied`, `input/consumed`, `input/deleted`, `branch/end`,
+the `input/message` and `input/deleted` of handover inputs, `stop/interrupt`, turn boundaries,
 `step/model-start`, tool-use start/use, model-output-end,
 tool-start/completed/result, `context/compact` and `context/compaction`.
 Produces turn start/end, input consumption, model-start, `context/prepare`,
@@ -31,8 +31,7 @@ tool-call and recovery terminal facts. `AgentLoop::compact` writes
 boundary, or at once with no turn, and starts no request or turn while the step
 runs (ContextCompaction §5.4). An interrupt cancels a running step and settles a
 pending command; reload settles both as `cancelled`. Preparation work is tracked; handlers
-schedule it without waiting for host I/O. Cleanup cancels and joins work.
-Recovery queries current ordinary/handover input members, then applied facts for only those IDs, unsettled manual compaction
+schedule it without waiting for host I/O. Cleanup cancels and joins work., then applied facts for only those IDs, unsettled manual compaction
 commands/starts, the last interrupt and the last turn boundary at one committed
 cut. Only an open turn needs a paged read of its request control fields. Input
 selection keeps the entire branch range, including applications before that
@@ -42,6 +41,14 @@ closed in the turn-end batch, in their original start order. Orphaned requests
 are settled without repeating external effects. Reload-settled tool results
 fail the turn. An idle append alone starts no turn. Domain-specific history must
 not become a second input-adoption path.
+
+`branch/end` marks the generation ending in memory: it starts no new turn and no
+steer replacement, so a turn end cannot race the close's settlement with a
+second turn. A `stop/interrupt` with `scope: branch` only marks this generation;
+it is the Session or line close, not a durable interrupt for later generations.
+Recovery folds `branch/end` the same way, so a reloaded Loop on an ending line
+starts nothing, and for a non-tool source it marks a turn that has not opened
+interrupted. `input/deleted` clears an input like `input/consumed`.
 
 `AgentLoop::stop_turn` is the branch-local way to stop one turn: under the lock
 that opens and closes turns it checks that the named turn is the open one and

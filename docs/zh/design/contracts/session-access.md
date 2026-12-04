@@ -118,13 +118,14 @@ sequenceDiagram
   end
 ```
 
-`input/withdraw { input_id, reason? }` 是指令事件，`input/deleted { input_id }` 是 InputQueue 的结果事实。合法生产方写入该指令：客户端经 InputQueue 通过 `sessionMethods` 提供的 `session.input.withdraw`（[session-boundary](session-boundary.md#a1-方法贡献)），进程调用方经 `sessions.call` 调 `inputQueue.withdraw`。InputQueue 按序号顺序消费指令，且只依据自身的决策状态做决定（[时间总线 §4](../../../architecture/rust-agent/time-bus.md#4-写入前的复核归各状态机)）：只有当 InputQueue 仍持有该 `input/message` 且尚未应用时，指令才生效。一旦 InputQueue 为某输入写入了 `input/applied`，该输入就归 Loop 所有，无法再撤回；Loop 无需改动。对于一个输入，`input/applied` 与 `input/deleted` 至多存在其一。
+`input/withdraw { input_id, reason? }` 是指令事件，`input/deleted { input_id }` 是 InputQueue 的结果事实。合法生产方写入该指令：客户端经 InputQueue 通过 `sessionMethods` 提供的 `session.input.withdraw`（[session-boundary](session-boundary.md#a1-方法贡献)），进程调用方经 `sessions.call` 调 `inputQueue.withdraw`。InputQueue 按序号顺序消费指令，且只依据自身的决策状态做决定（[时间总线 §4](../../../architecture/rust-agent/time-bus.md#4-写入前的复核归各状态机)）：只有当 InputQueue 仍持有该 `input/message` 且尚未应用时，指令才生效。一旦 InputQueue 为某输入写入了 `input/applied`，该输入就归 Loop 所有，无法再撤回；Loop 无需改动。关闭中的线会结算它未消费的每个输入，所以它的 InputQueue 可能在那个 `input/applied` 之后写 `input/deleted`；关闭结算是一个应用之后唯一允许的删除，而同一个输入的 `input/consumed` 与 `input/deleted` 仍然互斥。
 
 ## 4. 时序与冲突
 
 | 场景 | 顺序 | 结果 | 所有者 |
 | --- | --- | --- | --- |
 | 输入在 turn 的 `stop/interrupt` 之前，未被消费 | applied < interrupt | 保持待处理；由下一个 turn 消费 | Loop |
+| 线关闭时留有未消费输入 | `branch/end` < `input/deleted` < `branch/ended` | `input/deleted`；永不被消费、不再待处理；是关闭结算，不是撤回 | InputQueue |
 | 输入在 `stop/interrupt` 之后 | interrupt < input | Queue/Steer 启动 turn，Append 等待 | InputQueue、Loop |
 | 输入被持有时撤回 | input < `input/withdraw`，无 `input/applied` | `input/deleted`；永不被应用或消费；不处于待处理 | InputQueue |
 | 输入被应用后撤回 | `input/applied` < `input/withdraw` | 无效果，不写入任何内容；回复 `notHeld`；该输入照常被消费 | InputQueue |
@@ -335,14 +336,14 @@ fork 复制源 Session 的整个 `SessionConfig`；权限预设随复制过来�
 | 项目 | 内容 |
 | --- | --- |
 | 指令 | `input/withdraw { input_id, reason?, steer? }`，一个分支指令事件。`reason` 是通用可选文本，不带业务含义，由客户端为被删除的输入显示；不带它的事件不变。可选的 `steer` 持久保存完整的已检查替代输入候选，包括提交检查添加的上下文；它本身不是已采纳的输入。生产方：撤回服务（客户端、进程调用方）。它本身从不是关于该输入的事实 |
-| 结果事实 | `input/deleted { input_id }`，只由 InputQueue 写入，且只在它消费 `input/withdraw` 时仍持有该输入、尚未应用的情况下写入 |
+| 结果事实 | `input/deleted { input_id }`，只由 InputQueue 写入：在它消费 `input/withdraw` 时仍持有该输入、尚未应用，或作为关闭中的线对未消费输入的结算 |
 | 持有 | InputQueue 从某输入的 `input/message` 起持有它，直到为其写入 `input/applied` 或 `input/deleted`。 |
 | 无效果 | 未知 id、输入已应用或已删除：InputQueue 不写入结果事实或替代输入，也没有失败事件；调用方收到的回复为 `notHeld` |
 | 客户端路径 | `session.input.withdraw {sessionId, branchId, inputId, reason?, steer?}`，由 InputQueue 经 `sessionMethods` 提供（命名空间 `session.input`；Session 级部分 `InputMethods`，S1 已实现，调用分支的撤回服务），因此 Rpc 不点名任何所属服务 → `{status: "deleted", sequence}` 或 `{status: "notHeld"}`。带 `steer`（一个 `UserInput`）时，只有 `deleted` 回复还带 `steer: {inputId, sequence}`，即已提交的替代输入，并随之带提交检查没有做的工作（Hooks A.6.2）对应的 `warnings?: [{check, message}]`，没有时缺省。这些警告描述的就是这次替代写入，并随它的回执出现：没有写入替代输入的回复两者都不带 |
 | 进程与分支部分路径 | 进程调用方通过 `sessions.call` 调 `inputQueue.withdraw`，分支部分通过 `lineCall` 调输入队列的 `inputQueue.withdraw`：按调用方写入输入时拿到的 `input_id` |
 | 写入路径 | 该服务追加 `input/withdraw`，然后以 InputQueue 对该指令的决定作答。InputQueue 的复核只使用其自身的决策状态（持有集合），从不对另一所有者的事实加锁 |
 | 撤回并作为 Steer 重新提交 | InputQueue 只有接受旧的被持有输入的撤回时，才接受替代输入。替代 Steer `input/message` 与旧输入的 `input/deleted` 在同一个原子结果批次中提交，`input/deleted` 放在最后。`notHeld` 决定不创建替代输入 |
-| 应用之后 | 已应用的输入无法撤回；Loop 照常消费它，无需改动 |
+| 应用之后 | 已应用的输入无法撤回；Loop 照常消费它，无需改动；线先关闭时由关闭结算删除它 |
 | 被拒绝的 `steer` | `steer` 按操作者送来的样子、在任何提交检查之前、撤回被决定之前校验，因此没有操作者内容的 `steer` 以 `session_invalid_input` 失败；针对队列并不持有的输入的 `steer` 回答这个错误而不是 `notHeld`，并且撤回与替代输入都不写入 |
 
 #### 条件 Steer 的顺序
@@ -398,6 +399,7 @@ InputQueue 仍是拥有决定的分支 Capability；InputMethods 仍是 Session 
 | 输入在 `stop/interrupt` 之后 | interrupt < input | Queue/Steer 启动 turn；Append 等待 | InputQueue、Loop |
 | 输入被被中断的 turn 消费 | consumed < interrupt | 随该 turn 取消；保留在历史中 | Loop |
 | 分支关闭 | close < write | `SessionClosed`/`BranchMissing` | 运行时门面 |
+| 分支关闭时留有未消费输入 | `branch/end` < `input/deleted` < `branch/ended` | `input/deleted`；已应用或仍持有都一样，永不被消费 | InputQueue |
 | 并发写入方 | Timeline 顺序 | 按序号顺序依模式应用 | InputQueue |
 | 工具批次未结算 | input < `step/tool-result` | Steer 与 Append 在批次之后；Queue 在 `turn/end` 之后 | Loop |
 | 被持有时的 `input/withdraw` | input < withdraw，无 `input/applied` | `input/deleted`；永不被应用或消费 | InputQueue |
@@ -423,7 +425,7 @@ InputQueue 仍是拥有决定的分支 Capability；InputMethods 仍是 Session 
 2. `session.create {interactive: false}` 使该 Session 的 `SessionConfig` 中 `interactive = false`；`ask_user` 照常声明，并回答当前没有可以回答的对象。缺少该字段的已存储记录装载为交互式。
 3. 在工具批次期间写入的 Queue、Steer 与 Append 按文档所述顺序被消费，标记位于用户内容之前。
 4. 带 key 的块在压缩后保留，已 retire 的 key 不保留，子分支独立继承 key。
-5. InputQueue 持有输入时的 `input/withdraw` 产生 `input/deleted`，且该输入永不被应用；在 `input/applied` 之后则不写入任何内容并回复 `notHeld`；对于一个输入，`input/applied` 与 `input/deleted` 至多存在其一。已删除输入的 raw 块与带 key 的块从不到达模型。
+5. InputQueue 持有输入时的 `input/withdraw` 产生 `input/deleted`，且该输入永不被应用；在 `input/applied` 之后则不写入任何内容并回复 `notHeld`；关闭中的线把未消费的每个输入结为 `input/deleted`，而同一个输入的 `input/consumed` 与 `input/deleted` 互斥。已删除输入的 raw 块与带 key 的块从不到达模型。
 
    排队输入 Steer 还须通过以下公开流程验收，同时检查持久化 Timeline 事实和 RPC 回复：
    - 两个独立客户端并发 Steer 同一被持有的输入，只创建一个替代输入和一个删除。失败方返回 `notHeld`，不带 `steer` 回执；调用方提供不同替代文本时也如此。

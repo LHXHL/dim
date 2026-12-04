@@ -409,7 +409,7 @@ Sequence:
 4. The close happens:
    - for a `tool` source: at the line's first turn end after `branch/end`, because the call is part of that turn, or at once if the line is idle;
    - for a `host` or `user` source, and for a line ending because of an ancestor: at once, interrupting the current turn.
-5. `Branch::close()` interrupts the line, settles its work and unloads it ([branch.rs](../../crates/dim-agent-runtime/src/branch.rs)).
+5. `Branch::close()` interrupts the line, settles its work and unloads it ([branch.rs](../../crates/dim-agent-runtime/src/branch.rs)); its InputQueue settles every input the line did not consume with one atomic `input/deleted` batch before the close finishes ([session access §3.2](contracts/session-access.md#32-withdrawal)).
 6. TimelineTree writes `branch/ended` on the parent, last.
 
 On the parent, BranchLine acts only for the tool lines it opened; plugin lines belong to their creators, and a line the user opened is on no roster and is ended by the user, so the line it was cut from writes nothing for it (§6, §7.1):
@@ -421,7 +421,7 @@ Clients show "ended itself" for a `tool` source and no `ancestor`, and otherwise
 
 **Restore.** A child is inactive when its parent has a `branch/ended` for it. The resumed parent's history read reports these (§5). This joins the existing rules: the parent is inactive, the parent has a `branch/create-failed` for the child, or the child's creation never completed.
 
-A line that has `branch/end` but whose parent has no `branch/ended` for it is not opened. Restore completes such ends deepest line first, writing each missing `branch/ended` on the parent with `source` and `ancestor` taken from `branch/end`, and a line's own result last. For a line below it, that parent is not opened either, so the record joins its stored history and its fixed head follows. A line below one of them whose own end never started gets no `branch/ended`: the parent is closed and never replays, so nothing would read it. Restore records each started descendant as ended at the head it stopped at; creation source is read only by an explicit detail request, and its history stays readable (§1, "After the end").
+A line that has `branch/end` but whose parent has no `branch/ended` for it is not opened. Restore completes such ends deepest line first, writing each missing `branch/ended` on the parent with `source` and `ancestor` taken from `branch/end`, and a line's own result last. Before it fixes a line's head, it settles every input that line left unconsumed with `input/deleted`, through the InputQueue's selection query and without opening the line. For a line below it, that parent is not opened either, so the record joins its stored history and its fixed head follows. A line below one of them whose own end never started gets no `branch/ended`: the parent is closed and never replays, so nothing would read it. Restore records each started descendant as ended at the head it stopped at, after that settlement; creation source is read only by an explicit detail request, and its history stays readable (§1, "After the end").
 
 **After the end:**
 

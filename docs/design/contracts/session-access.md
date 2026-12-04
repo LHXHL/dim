@@ -122,13 +122,14 @@ sequenceDiagram
   end
 ```
 
-`input/withdraw { input_id, reason? }` is a command event, and `input/deleted { input_id }` is InputQueue's result fact. Legitimate producers write the command: clients through `session.input.withdraw`, which InputQueue provides through `sessionMethods` ([session-boundary](session-boundary.md#a1-method-contributions)), and process callers through `sessions.call` to `inputQueue.withdraw`. InputQueue consumes commands in sequence order and decides from its own decision state only ([time bus §4](../../architecture/rust-agent/time-bus.md#4-写入前的复核归各状态机)): the command takes effect only if InputQueue still holds that `input/message` unapplied. Once InputQueue has written `input/applied` for an input, the input belongs to Loop and cannot be withdrawn; Loop needs no change. For one input, at most one of `input/applied` and `input/deleted` exists.
+`input/withdraw { input_id, reason? }` is a command event, and `input/deleted { input_id }` is InputQueue's result fact. Legitimate producers write the command: clients through `session.input.withdraw`, which InputQueue provides through `sessionMethods` ([session-boundary](session-boundary.md#a1-method-contributions)), and process callers through `sessions.call` to `inputQueue.withdraw`. InputQueue consumes commands in sequence order and decides from its own decision state only ([time bus §4](../../architecture/rust-agent/time-bus.md#4-写入前的复核归各状态机)): the command takes effect only if InputQueue still holds that `input/message` unapplied. Once InputQueue has written `input/applied` for an input, the input belongs to Loop and cannot be withdrawn; Loop needs no change. A closing line settles every input it did not consume, so its InputQueue may write `input/deleted` after that `input/applied`; that close settlement is the only deletion that may follow an application, and for one input `input/consumed` and `input/deleted` remain mutually exclusive.
 
 ## 4. Timing and conflicts
 
 | Scenario | Order | Outcome | Owner |
 | --- | --- | --- | --- |
 | Input before a turn `stop/interrupt`, not consumed | applied < interrupt | Stays pending; consumed by the next turn | Loop |
+| The line closes with an unconsumed input | `branch/end` < `input/deleted` < `branch/ended` | `input/deleted`; never consumed, never pending; a closing settlement, not a withdrawal | InputQueue |
 | Input after `stop/interrupt` | interrupt < input | Queue/Steer start a turn, Append waits | InputQueue, Loop |
 | Withdraw while the input is held | input < `input/withdraw`, no `input/applied` | `input/deleted`; never applied or consumed; not pending | InputQueue |
 | Withdraw after the input is applied | `input/applied` < `input/withdraw` | No effect, nothing written; reply `notHeld`; the input is consumed normally | InputQueue |
@@ -344,14 +345,14 @@ Not in this contract: `createdBy` (the Session's origin) and the `client` parame
 | Item | Content |
 | --- | --- |
 | Command | `input/withdraw { input_id, reason?, steer? }`, a branch command event. `reason` is generic optional text with no business meaning, which clients show for the deleted input; events written without it are unchanged. `steer` is the checked candidate input, durably carried by the command, not an adopted input or model context. Producers: the withdrawal service (clients, process callers). It is never a fact about the input by itself |
-| Result fact | `input/deleted { input_id }`, written only by InputQueue, only when it consumes an `input/withdraw` while it holds that input unapplied |
+| Result fact | `input/deleted { input_id }`, written only by InputQueue, when it consumes an `input/withdraw` while it holds that input unapplied or as a closing line's settlement of an input it did not consume |
 | Held | InputQueue holds an input from its `input/message` until it writes `input/applied` or `input/deleted` for it. |
 | No effect | Unknown id, input already applied, or already deleted: InputQueue writes no result fact or replacement input and no failure event exists; the caller's reply is `notHeld` |
 | Client path | `session.input.withdraw {sessionId, branchId, inputId, reason?, steer?}`, provided by InputQueue through `sessionMethods` (namespace `session.input`; Session-scoped part `InputMethods`, implemented in S1, that calls the branch's withdrawal service), so Rpc names no owning service → `{status: "deleted", sequence}` or `{status: "notHeld"}`. With `steer` (a `UserInput`), only a `deleted` reply also carries `steer: {inputId, sequence}` for the committed replacement, and with it `warnings?: [{check, message}]` for the submit checks' work that did not happen (Hooks A.6.2), absent when there is none. The warnings describe the replacement this call wrote, so they appear only with its receipt: a reply that wrote no replacement carries neither |
 | Process and branch-part path | `sessions.call` to `inputQueue.withdraw` for process callers, `lineCall` to the branch's `inputQueue.withdraw` for branch parts: by the `input_id` returned when the caller wrote the input |
 | Write path | The service appends `input/withdraw`, then replies with InputQueue's decision for that command. InputQueue's recheck uses only its own decision state (held set), never a lock on another owner's facts |
 | Withdraw and re-submit as Steer | InputQueue accepts the replacement only when it accepts withdrawal of the old held input. The replacement Steer `input/message` and the old input's `input/deleted` commit in one atomic result batch, with `input/deleted` last. A `notHeld` decision creates no replacement |
-| After apply | An applied input cannot be withdrawn; Loop consumes it as usual and needs no change |
+| After apply | An applied input cannot be withdrawn; Loop consumes it as usual and needs no change, unless the line closes first: the close settlement deletes it |
 | Refused `steer` | The steer is validated as the operator sent it before any submit check and before the withdrawal is decided, so a steer without operator content fails the call with `session_invalid_input`; an invalid steer for an input the queue does not hold still answers that error rather than `notHeld`, and neither the withdrawal nor the replacement is written |
 
 #### Conditional Steer ordering
@@ -468,6 +469,7 @@ while the first write is still unpublished.
 | Input after `stop/interrupt` | interrupt < input | Queue/Steer start a turn; Append waits | InputQueue, Loop |
 | Input consumed by the interrupted turn | consumed < interrupt | Cancelled with that turn; stays in history | Loop |
 | Branch close | close < write | `SessionClosed`/`BranchMissing` | Runtime facade |
+| Branch close with an unconsumed input | `branch/end` < `input/deleted` < `branch/ended` | `input/deleted`; applied or held alike, never consumed | InputQueue |
 | Concurrent writers | Timeline order | Applied by mode in sequence order | InputQueue |
 | Tool batch not settled | input < `step/tool-result` | Steer and Append after the batch; Queue after `turn/end` | Loop |
 | `input/withdraw` while held | input < withdraw, no `input/applied` | `input/deleted`; never applied or consumed | InputQueue |
@@ -493,7 +495,7 @@ while the first write is still unpublished.
 2. `session.create {interactive: false}` produces `interactive = false` in the Session's `SessionConfig`; `ask_user` is declared and answers that no one is available to answer. A stored record without the field loads as interactive.
 3. Queue, Steer and Append written during a tool batch are consumed in the documented order, with the marker before the user content.
 4. A keyed block survives compaction, a retired key does not, and a child branch inherits keys independently.
-5. `input/withdraw` while InputQueue holds the input yields `input/deleted` and the input is never applied; after `input/applied` it writes nothing and replies `notHeld`; for one input at most one of `input/applied` and `input/deleted` exists. A deleted input's raw and keyed blocks never reach the model.
+5. `input/withdraw` while InputQueue holds the input yields `input/deleted` and the input is never applied; after `input/applied` it writes nothing and replies `notHeld`; a closing line settles every input it did not consume with `input/deleted`, and for one input `input/consumed` and `input/deleted` are mutually exclusive. A deleted input's raw and keyed blocks never reach the model.
 
    Queued-input Steer acceptance also requires these public-flow cases, checking
    persisted Timeline facts as well as RPC replies:

@@ -384,7 +384,7 @@ WorkspaceTools 不变。
 4. 关闭时机：
    - `tool` 来源：在 `branch/end` 之后这条线第一次结束一轮时关闭，因为这次调用就在那一轮里；线空闲时立即关闭；
    - `host` 或 `user` 来源，以及因祖先结束而结束的线：立即关闭，中断当前这一轮。
-5. `Branch::close()` 中断这条线、结算它的工作并卸载它（[branch.rs](../../../crates/dim-agent-runtime/src/branch.rs)）。
+5. `Branch::close()` 中断这条线、结算它的工作并卸载它（[branch.rs](../../../crates/dim-agent-runtime/src/branch.rs)）；卸载前它的 InputQueue 用一个原子 `input/deleted` 批把这条线未消费的每个输入结掉（[Session access §3.2](contracts/session-access.md#32-撤回)）。
 6. TimelineTree 最后在父分支上写 `branch/ended`。
 
 在父分支上，BranchLine 只处理它开出的工具线；插件线归它们的创建者，而用户开出的线不在名册上、由用户结束，所以开出它的那条线不为它写任何东西（§6、§7.1）：
@@ -396,7 +396,7 @@ WorkspaceTools 不变。
 
 **恢复。** 父分支上有某个子分支的 `branch/ended` 时，这个子分支不活跃。恢复中的父分支读取历史时会报告这些事件（§5）。这条规则加入现有的几条：父分支不活跃、父分支上有这个子分支的 `branch/create-failed`、子分支的创建从未完成。
 
-一条线有 `branch/end`、但父分支上没有对应的 `branch/ended` 时，不打开它。恢复按最深的线优先补完这类结束：在父分支上补写每条缺失的 `branch/ended`，`source` 与 `ancestor` 取自 `branch/end`，这条线自己的结果最后写。对于它下面的线，那个父分支同样不会打开，所以记录写进它的存储历史，它的固定头部随之延长。其下自己从未开始结束的线不补写 `branch/ended`：父分支已关闭、不会再重放，写上去也没有人读。恢复把每条这样的线按它停下的头部记为已结束，`source` 取自父分支的 `branch/create`，它的历史仍可读取（§1"结束之后"）。
+一条线有 `branch/end`、但父分支上没有对应的 `branch/ended` 时，不打开它。恢复按最深的线优先补完这类结束：在父分支上补写每条缺失的 `branch/ended`，`source` 与 `ancestor` 取自 `branch/end`，这条线自己的结果最后写。在固定一条线的头部之前，它先经 InputQueue 的选择查询、不打开这条线，用 `input/deleted` 补齐这条线未消费的每个输入。对于它下面的线，那个父分支同样不会打开，所以记录写进它的存储历史，它的固定头部随之延长。其下自己从未开始结束的线不补写 `branch/ended`：父分支已关闭、不会再重放，写上去也没有人读。恢复把每条这样的线在结算之后按它停下的头部记为已结束，`source` 取自父分支的 `branch/create`，它的历史仍可读取（§1“结束之后”）。
 
 **结束之后：**
 
