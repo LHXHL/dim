@@ -451,6 +451,56 @@ test("sidebar disclosures show branches, not native delegation members", async (
   }
 })
 
+test("the sidebar marks only Sessions with a fork fact and archives child rows independently", async () => {
+  const parent = { ...summary("archive-parent"), title: "Review changes" }
+  const fork = { ...summary("archive-fork"), title: parent.title }
+  const worker = { branchId: "worker", parentBranchId: "main", branchPoint: 1, head: 2, state: "open" }
+  const branches = [{ branchId: "main", head: 2, state: "open" },
+    { ...worker, purpose: "Check parser" }, { ...worker, branchId: "docs", purpose: "Review docs" }]
+  sessions.summaries = [parent, fork]
+  vi.spyOn(sessions, "refresh").mockResolvedValue()
+  vi.spyOn(connection, "supports").mockImplementation(method => ["session.branches", "session.history.display.tail"].includes(method))
+  const call = vi.spyOn(connection.client, "call").mockImplementation(async (method, params, read) => {
+    switch (method) {
+      case "session.branches": return read(params.sessionId === parent.sessionId
+        ? { defaultBranchId: "worker", branches } : { defaultBranchId: "main", branches: [] })
+      case "session.history.display": return read({ through: 2, nextAfter: 2, done: true, items: params.sessionId === fork.sessionId
+        ? [{ id: "fork-fact", sequence: 2, create_at: 1, type: "session", name: "forked", data: {} }] : [] })
+      case "session.summaries": return read([parent, fork].map(row => ({ ...row, titleSource: "manual" })))
+      default: throw new Error(`Unexpected request: ${method}`)
+    }
+  })
+  const button = (host: HTMLElement, name: string) => host.querySelector<HTMLButtonElement>(`button[aria-label="${name}"]`)
+  try {
+    await withSettings("/chat/new", async (host) => {
+      const titles = [...host.querySelectorAll(`button[aria-label="${parent.title}"]`)]
+      expect(titles).toHaveLength(2)
+      expect(titles.map(title => title.getAttribute("aria-description"))).toEqual([null, "Forked session"])
+      expect(titles[0]!.closest("li")!.parentElement).toBe(titles[1]!.closest("li")!.parentElement)
+      expect(button(host, "Root branch")).not.toBeNull()
+      expect(button(host, "Actions for Root branch")).toBeNull()
+      await act(async () => button(host, "Actions for Check parser")!.click())
+      const items = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')]
+      expect(items.map(item => item.textContent)).toEqual(["Archive"])
+      call.mockClear()
+      await act(async () => items[0]!.click())
+      expect(call).not.toHaveBeenCalled()
+      expect(button(host, "Check parser")).toBeNull()
+      expect(button(host, "Review docs")).not.toBeNull()
+      expect(button(host, "Root branch")).not.toBeNull()
+      expect(location.pathname).toBe("/chat/new")
+      await press(host, "Archived sessions")
+      await act(async () => button(host, "Restore branch Check parser")!.click())
+      expect(button(host, "Restore branch Check parser")).toBeNull()
+      await act(async () => { history.pushState(null, "", "/chat/new"); window.dispatchEvent(new PopStateEvent("popstate")) })
+      expect(button(host, "Check parser")).not.toBeNull()
+    })
+  } finally {
+    useArchiveStore().restoreBranch(parent.sessionId, worker.branchId)
+    sessions.summaries = []
+  }
+})
+
 test("a new session is created on send and a lost first message reply can be retried", async () => {
   const create = vi.spyOn(sessions, "create").mockResolvedValue("created")
   vi.spyOn(chat, "open").mockImplementation(() => {})

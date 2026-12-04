@@ -361,7 +361,12 @@ Selecting a branch opens its transcript in the main conversation area.
 A Session title opens its current default conversation. If a child is the
 default, the Session also shows a Root branch row that opens the
 root without changing that default.
-The Session row menu offers Archive when idle; it does not create branches. A branch row's own menu offers available branch actions and keeps the end confirmation.
+The Session row menu offers Archive when idle; a child branch menu offers only
+Archive (§4.4). The root branch has no menu. Message actions still create branches.
+A fork stays at Session level. Its title has a Fork icon when the existing
+`session.history.display` tail returns the persisted `session/forked` marker.
+The sidebar checks one bounded root page after loading a visible row's branch
+directory. A marker absent from that page or never written is not inferred from the title.
 
 ```text
 Session List                        Conversation
@@ -1140,6 +1145,12 @@ Archive needs no confirmation and makes no server call. Archiving the Session th
 new-Session page, because a Session the workspace does not list should not stay on screen as if it were still there;
 history, branches and queued input are untouched. The root route treats a hidden last Session as absent and opens a new
 one.
+
+**Branch archive.** A separate browser-local list stores the Session ID, child
+branch ID and display title for restoration. Archive hides only that branch row;
+it neither ends the branch nor changes the open conversation, the Session's
+default or any other row. Settings → Archived sessions → Archived branches
+offers Restore; it does not offer server deletion.
 
 **Archived list.** Settings → Archived sessions shows the hidden ids the current daemon stores and nothing else, so the
 ordinary list is the only place a Session that is not hidden appears. The page that today lists every saved Session

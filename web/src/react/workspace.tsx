@@ -28,7 +28,7 @@ import { ProviderSettings } from "./provider-settings"
 import { chat, connection, sessions, useStoreValue } from "./stores"
 import { SessionDirectory, titleFor, type BranchDirectory } from "./sidebar"
 import { Lines } from "../lines"
-import { readBranchDetail, readBranches } from "../rpc/read"
+import { readBranchDetail, readBranches, readDisplayHistory } from "../rpc/read"
 import { SkillSettings } from "./skill-settings"
 import { ScheduledSettings, type SchedulePage } from "./scheduled-settings"
 import { Timeline, type TimelineHandle } from "./timeline"
@@ -144,7 +144,8 @@ export function WorkspaceApp() {
   const [discoveredBranches, setDiscoveredBranches] = useState<ReadonlyMap<string, BranchDirectory>>(() => new Map())
   const [branchErrors, setBranchErrors] = useState<ReadonlyMap<string, string>>(() => new Map())
   const [branchPurposes, setBranchPurposes] = useState<ReadonlyMap<string, ReadonlyMap<string, string>>>(() => new Map())
-  const [newBranch, setNewBranch] = useState<{ sessionId: string; branchId: string; cut: number }>()
+  const [forkedSessions, setForkedSessions] = useState<ReadonlySet<string>>(() => new Set())
+  const checkedForkMarkers = useRef(new Set<string>())
   const loadingBranches = useRef(new Set<string>())
   const loadingBranchPurposes = useRef(new Set<string>())
   const attachedBranches = useStoreValue(readAttachedBranches)
@@ -298,6 +299,21 @@ export function WorkspaceApp() {
     }
   }
 
+  async function loadForkMarker(sessionId: string) {
+    if (!connection.supports("session.history.display.tail") || checkedForkMarkers.current.has(sessionId)) return
+    checkedForkMarkers.current.add(sessionId)
+    try {
+      const { events } = await connection.client.call("session.history.display", {
+        sessionId, branchId: ROOT_BRANCH_ID, tail: true, limit: 64,
+      }, readDisplayHistory)
+      if (events.some(({ content }) => content.kind === "session-forked")) {
+        setForkedSessions((previous) => new Set(previous).add(sessionId))
+      }
+    } catch {
+      // The marker is optional sidebar decoration; history failures must not block navigation.
+    }
+  }
+
   function archiveSession(id: string) {
     if (!archive.archive(id)) {
       setArchiveError(translate("sidebar.archiveFailed"))
@@ -382,7 +398,7 @@ export function WorkspaceApp() {
   const newSessionButton = <button type="button" className="rw-sidebar-icon rw-new-session"
     aria-label={newSessionLabel} title={newSessionLabel} onClick={() => newSession()}><SquarePen size={15} aria-hidden="true" /></button>
   const directoryProps = {
-    workspaces, collapsedSessions, branchDirectories, branchErrors, branchPurposes, loadBranchPurpose, active, activeBranch, phase, loaded: directorySettled, error: directoryError || archiveError,
+    workspaces, collapsedSessions, branchDirectories, branchErrors, branchPurposes, loadBranchPurpose, forkedSessions, loadForkMarker, active, activeBranch, phase, loaded: directorySettled, error: directoryError || archiveError,
     query, setQuery, runningOnly, setRunningOnly, select, newSession, archiveSession, openArchive: () => openSettings("archived"),
     openSettings: () => openSettings("index"),
     settingsLabel: text("Settings", "设置"),
@@ -395,17 +411,8 @@ export function WorkspaceApp() {
     },
     loadBranches: (id: string) => { if (phase === "connected" && connection.supports("session.branches")) void discoverBranches(id) },
     openBranch,
-    createBranch: (sessionId: string, branchId: string) => {
-      if (active !== sessionId || sessionReadOnly || phase !== "connected" || !connection.supports("session.branch_create")) return undefined
-      const session = chat.views[sessionId]
-      const branch = branchId === session?.defaultBranchId ? session : session?.branches[branchId]
-      const cut = branch?.lastTurnEnd
-      if (cut === undefined || branch?.status !== "ready"
-        || (branchId !== ROOT_BRANCH_ID && branchId !== session?.defaultBranchId)) return undefined
-      return () => {
-        setDrawer(false)
-        setNewBranch({ sessionId, branchId, cut })
-      }
+    archiveBranch: (sessionId: string, branchId: string, title: string) => {
+      setArchiveError(archive.archiveBranch({ sessionId, branchId, title }) ? "" : translate("sidebar.branchArchiveFailed"))
     },
   }
   return (
@@ -529,13 +536,6 @@ export function WorkspaceApp() {
             }} />}
         </div>
       </main>
-      {newBranch && active === newBranch.sessionId && !sessionReadOnly && <ConversationActionDialog action={{ kind: "branch", cut: newBranch.cut, text: "" }}
-        close={() => setNewBranch(undefined)} run={async (action, prompt, form) => {
-          const id = await chat.createLine(newBranch.sessionId, newBranch.branchId, action.cut, prompt)
-          if (form.isConnected) openBranch(newBranch.sessionId, id)
-          setNewBranch(undefined)
-        }} />}
-
     </div>
   )
 }

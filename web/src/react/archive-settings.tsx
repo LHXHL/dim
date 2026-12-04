@@ -13,11 +13,13 @@ import { connection, sessions, useStoreValue } from "./stores"
 
 const archive = useArchiveStore()
 const readHidden = () => archive.hidden
+const readHiddenBranches = () => archive.hiddenBranches
 const readConnected = () => connection.phase === "connected"
 const readLocale = () => appLocale.value
 
 export function ArchiveSettings({ openSession }: { openSession: (id: string) => void }) {
   const hidden = useStoreValue(readHidden)
+  const hiddenBranches = useStoreValue(readHiddenBranches)
   const connected = useStoreValue(readConnected)
   const locale = useStoreValue(readLocale)
   const text = (en: string, zh: string) => locale === "zh-CN" ? zh : en
@@ -150,5 +152,17 @@ export function ArchiveSettings({ openSession }: { openSession: (id: string) => 
       onPress={() => { if (!archive.drop(missing)) setError(storageError) }}>{text("Remove markers", "移除不可用标记")}</Button></p>}
     {deletable.length > 1 && <Button size="sm" variant="danger-soft" isDisabled={busy || !canDelete}
       onPress={() => { void deleteRows(deletable) }}>{text(`Delete ${deletable.length} matching archived sessions`, `删除 ${deletable.length} 个匹配的已归档会话`)}</Button>}
+    {hiddenBranches.length > 0 && <section>
+      <h2>{text("Archived branches", "已归档分支")}</h2>
+      <ul>{hiddenBranches.map(({ sessionId, branchId, title }) => <li key={JSON.stringify([sessionId, branchId])} className="rw-archive-row">
+        <div className="rw-archive-summary">
+          <strong title={title}>{title}</strong>
+          <small>{titleFor(rows.find((row) => row.sessionId === sessionId), sessionId)}</small>
+        </div>
+        <Button size="sm" variant="secondary" aria-label={text(`Restore branch ${title}`, `恢复分支 ${title}`)} onPress={() => {
+          setError(archive.restoreBranch(sessionId, branchId) ? "" : storageError)
+        }}><ArchiveRestore size={15} /> {text("Restore", "恢复")}</Button>
+      </li>)}</ul>
+    </section>}
   </section>
 }

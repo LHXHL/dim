@@ -1,18 +1,20 @@
 import { Button, Dropdown, Popover } from "@heroui/react"
-import { Archive, ArrowDownUp, ChevronRight, Ellipsis, Folder, Plus, Search, Settings, X } from "lucide-react"
+import { Archive, ArrowDownUp, ChevronRight, Ellipsis, Folder, GitFork, Plus, Search, Settings, X } from "lucide-react"
 import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent } from "react"
 import { sortKey } from "../components/sidebar-sort"
 import { ROOT_BRANCH_ID, type SessionSummary } from "../rpc/protocol"
 import type { LineView } from "../lines"
-import { BranchActions } from "./branch-actions"
 import type { ConnectionPhase } from "../rpc/client"
+import { useArchiveStore } from "../stores/archive"
 import type { Workspace } from "../stores/sessions"
 import { useUiStore } from "../stores/ui"
 import { useStoreValue } from "./stores"
 import { translate } from "./i18n"
 
 const ui = useUiStore()
+const archive = useArchiveStore()
 const readSort = () => ui.sidebarSortBy
+const readHiddenBranches = () => archive.hiddenBranches
 
 export function titleFor(session: SessionSummary | undefined, fallback?: string): string {
   return session?.title ?? session?.preview ?? fallback ?? translate("sidebar.untitledSession")
@@ -24,12 +26,14 @@ type DirectoryBranches = {
   branchDirectories: ReadonlyMap<string, BranchDirectory>
   branchErrors: ReadonlyMap<string, string>
   branchPurposes: ReadonlyMap<string, ReadonlyMap<string, string>>
+  forkedSessions: ReadonlySet<string>
   collapsedSessions: ReadonlySet<string>
   toggleSession: (id: string) => void
   loadBranches: (id: string) => void
+  loadForkMarker: (id: string) => void
   loadBranchPurpose: (sessionId: string, branchId: string) => void
   openBranch: (sessionId: string, branchId: string) => void
-  createBranch: (sessionId: string, branchId: string) => (() => void) | undefined
+  archiveBranch: (sessionId: string, branchId: string, title: string) => void
   activeBranch: string | undefined
 }
 
@@ -55,6 +59,7 @@ type DirectoryRow = { session: SessionSummary; directory?: BranchDirectory; bran
 
 export function SessionDirectory({ workspaces, active, phase, loaded, error, query, setQuery, runningOnly, setRunningOnly, select, newSession, archiveSession, openArchive, openSettings, settingsLabel, ...branchProps }: SessionDirectoryProps) {
   const sort = useStoreValue(readSort)
+  const hiddenBranches = useStoreValue(readHiddenBranches)
   const list = useRef<HTMLElement>(null)
   const searchField = useRef<HTMLInputElement>(null)
   const search = query.trim().toLocaleLowerCase()
@@ -77,7 +82,8 @@ export function SessionDirectory({ workspaces, active, phase, loaded, error, que
       for (const line of [...lines].reverse()) {
         if (line.parentId !== null && visibleIds.has(line.id)) visibleIds.add(line.parentId)
       }
-      const branches = lines.filter(({ id }) => visibleIds.has(id))
+      const branches = lines.filter(({ id }) => visibleIds.has(id) && !hiddenBranches.some((entry) =>
+        entry.sessionId === session.sessionId && entry.branchId === id))
       return branches.length > 0 || (matchParent && (!runningOnly || session.running))
         ? [{ session, directory, branches }] : []
     })
@@ -143,7 +149,7 @@ export function SessionDirectory({ workspaces, active, phase, loaded, error, que
 const initialRows = 5
 const additionalRows = 20
 
-function SessionGroup({ workspace, rows, active, filtered, phase, collapsedSessions, toggleSession, loadBranches, loadBranchPurpose, activeBranch, openBranch, createBranch, branchErrors, select, newSession, archiveSession }: DirectoryBranches & {
+function SessionGroup({ workspace, rows, active, filtered, phase, collapsedSessions, toggleSession, loadBranches, loadForkMarker, loadBranchPurpose, activeBranch, openBranch, archiveBranch, forkedSessions, branchErrors, select, newSession, archiveSession }: DirectoryBranches & {
   workspace: Workspace
   rows: DirectoryRow[]
   active: string | undefined
@@ -164,13 +170,14 @@ function SessionGroup({ workspace, rows, active, filtered, phase, collapsedSessi
     if (!open || phase !== "connected") return
     for (const { session: { sessionId }, directory, branches } of visible) {
       if (directory === undefined && !branchErrors.has(sessionId)) loadBranches(sessionId)
+      if (directory !== undefined) loadForkMarker(sessionId)
       if (filtered || !collapsedSessions.has(sessionId)) {
         for (const { id, purpose, state } of branches) {
           if (id !== ROOT_BRANCH_ID && !purpose && state.kind !== "creation-failed") loadBranchPurpose(sessionId, id)
         }
       }
     }
-  }, [open, phase, visible, branchErrors, loadBranches, filtered, collapsedSessions, loadBranchPurpose])
+  }, [open, phase, visible, branchErrors, loadBranches, loadForkMarker, filtered, collapsedSessions, loadBranchPurpose])
   return <section className="rw-directory-group" aria-label={workspace.name}>
     <div className="rw-group-heading">
       <button className="rw-group-toggle" type="button" aria-expanded={open} aria-controls={listId} aria-disabled={filtered || undefined} title={workspace.cwd}
@@ -191,14 +198,16 @@ function SessionGroup({ workspace, rows, active, filtered, phase, collapsedSessi
         {visible.map(({ session, directory, branches }) => {
           const title = titleFor(session)
           const sessionId = session.sessionId
+          const forkLabel = forkedSessions.has(sessionId) ? translate("sidebar.forkedSession") : undefined
           const childrenOpen = filtered || !collapsedSessions.has(sessionId)
           const hasChildren = branches.length > 0
           const discoveryError = directory === undefined ? branchErrors.get(sessionId) : undefined
           const actionsLabel = translate("sidebar.sessionActions", { name: title })
           return <li key={session.sessionId}>
             <div className="rw-directory-row-main">
-              <button className="rw-directory-session" type="button" aria-label={title} aria-description={session.running ? "Running" : undefined}
+              <button className="rw-directory-session" type="button" aria-label={title} aria-description={[forkLabel, session.running ? "Running" : undefined].filter(Boolean).join(" · ") || undefined}
                 aria-current={active === sessionId && activeBranch === undefined ? "page" : undefined} onClick={() => select(sessionId)}>
+                {forkLabel && <span className="rw-session-fork" title={forkLabel} aria-hidden="true"><GitFork size={14} /></span>}
                 <span className="rw-session-copy">{title}</span>
                 {session.running && <span className="rw-live" aria-hidden="true" />}
               </button>
@@ -232,8 +241,16 @@ function SessionGroup({ workspace, rows, active, filtered, phase, collapsedSessi
                     <span className="rw-session-copy">{name}</span>
                     <span className={running ? "rw-live rw-branch-breathing" : "rw-live invisible"} aria-hidden="true" />
                   </button>
-                  {line.id !== directory.defaultBranchId && <BranchActions sessionId={sessionId} line={line} lines={directory.lines} defaultBranchId={directory.defaultBranchId}
-                    connected={phase === "connected"} useDefault={() => select(sessionId)} refresh={() => loadBranches(sessionId)} create={createBranch(sessionId, line.id)} />}
+                  {!isRoot && <Dropdown>
+                    <Dropdown.Trigger className="rw-sidebar-icon rw-row-menu" aria-label={translate("sidebar.sessionActions", { name })}>
+                      <Ellipsis size={15} aria-hidden="true" />
+                    </Dropdown.Trigger>
+                    <Dropdown.Popover placement="bottom end">
+                      <Dropdown.Menu aria-label={translate("sidebar.sessionActions", { name })}>
+                        <Dropdown.Item onAction={() => archiveBranch(sessionId, line.id, name)}>{translate("sidebar.archive")}</Dropdown.Item>
+                      </Dropdown.Menu>
+                    </Dropdown.Popover>
+                  </Dropdown>}
                 </li>
               })}
               {discoveryError && <li className="rw-branch-discovery">
