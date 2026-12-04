@@ -773,12 +773,12 @@ the run status and context usage, with the place on its right:
 
 `/loop` runs a prompt on a rhythm and reads the loops Scheduler keeps. The record, the rounds and the
 cadences belong to [Scheduler §12](plugins/Scheduler.md#12-loop); this section owns what the native
-clients do with them. The command is listed in the palette beside `/goal`.
+clients do with them. The command is listed in the palette beside `/goal`. The table and example below describe the shipped binding. The revised proposal starts both forms immediately and measures follow-up delays from the preceding round's durable end, with a 600-second default for the bare prompt. [Scheduler §12.6](plugins/Scheduler.md#126-interfaces)
 
 | Form | Call |
 | --- | --- |
 | `/loop` | none: usage, then the loops of the shown line, or that it has none |
-| `/loop PROMPT` | `session.loop.start` with the prompt. First round due now, then every ten minutes. The receipt shows the interval. |
+| `/loop PROMPT` | `session.loop.start` with the prompt. First round due now, then the loop waits for `next`. |
 | `/loop INTERVAL PROMPT` | `session.loop.start` with the interval and the prompt. First round due now, then at the rounded interval. |
 | `/loop stop` | `session.loop.stop` for the line's only live loop |
 | `/loop stop ID` | `session.loop.stop` for that loop |
@@ -793,7 +793,7 @@ prompt and, when one is armed, its next due time:
 
 ```text
 palette: loop + Enter -> /loop |          (completion only)
-/loop check the deploy + Enter -> first round now, then every 10 minutes
+/loop check the deploy + Enter -> first round now, then wait for next
 /loop stop + Enter             -> stop the line's only live loop
 
 Usage: /loop [PROMPT | INTERVAL PROMPT | stop [ID]]

@@ -440,12 +440,12 @@ Goal cleared on main.
 ## Loop
 
 `/loop` 按节奏重复一个 prompt，并读取 Scheduler 保存的 loop。记录、轮次与节奏属于
-[Scheduler §12](plugins/Scheduler.md#12-loop)；本节只规定原生客户端怎么用它。命令与 `/goal` 一起列在面板里。
+[Scheduler §12](plugins/Scheduler.md#12-loop)；本节只规定原生客户端怎么用它。命令与 `/goal` 一起列在面板里。下表与示例描述现行绑定。修订提案中的两种启动形式均立即开始首轮，后续间隔从上一轮的持久终态开始计算，省略间隔时默认 600 秒。[Scheduler §12.6](plugins/Scheduler.md#126-接口)
 
 | 形式 | 调用 |
 | --- | --- |
 | `/loop` | 无：先打印用法，随后显示所示线上的 loop，或说它没有 |
-| `/loop PROMPT` | `session.loop.start` 带 prompt。首轮立即到期，此后每十分钟一次，回执显示间隔。 |
+| `/loop PROMPT` | `session.loop.start` 带 prompt。首轮立即到期，后续等待 `next`。 |
 | `/loop INTERVAL PROMPT` | `session.loop.start` 带间隔与 prompt。首轮立即到期，此后按取整后的间隔重复。 |
 | `/loop stop` | `session.loop.stop`，作用于该线唯一存活的 loop |
 | `/loop stop ID` | `session.loop.stop`，作用于该 loop |
@@ -458,7 +458,7 @@ Goal cleared on main.
 
 ```text
 palette: loop + Enter -> /loop |          (completion only)
-/loop check the deploy + Enter -> 首轮立即到期，此后每十分钟一次
+/loop check the deploy + Enter -> 首轮立即到期，后续等待 next
 /loop stop + Enter             -> 停止该线唯一存活的 loop
 
 Usage: /loop [PROMPT | INTERVAL PROMPT | stop [ID]]

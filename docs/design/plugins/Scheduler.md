@@ -580,9 +580,11 @@ When the owning turn ends with `completed`, settle it once. With a committed `ne
 
 ### 12.6 Interfaces
 
+This section describes the revised proposal. The shipped `loops` data face is documented in [Service faces §4.7b](../service-faces.md#47b-loops).
+
 | Interface | Kind | Purpose |
 | --- | --- | --- |
-| `loop` | Tool registered with `toolRegistry` (Session), proposed risk `session` (§7) | The model starts, continues, stops and lists loops (A.2) |
+| `loop` | Tool registered with `toolRegistry` (Session), proposed risk `session` (§7) | The model starts, continues, stops and lists loops ([§5.1](#51-model-facing-texts)) |
 | `session.loop.start` | `sessionMethods` (namespace `session.loop`), mutating, `interruption: drain` | A client starts a loop |
 | `session.loop.list` | `sessionMethods`, non-mutating, `interruption: report` | A client reads the branch's loops |
 | `session.loop.stop` | `sessionMethods`, mutating, `interruption: drain` | A client stops one loop |

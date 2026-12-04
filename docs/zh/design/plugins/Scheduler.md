@@ -500,9 +500,11 @@ Scheduler 经 `sessions.call` 使用 Loop 所有者发布的只读投影（§12.
 
 ### 12.6 接口
 
+本节描述修订提案。现行 `loops` 数据面见[服务数据面 §4.7b](../../../design/service-faces.md#47b-loops)。
+
 | 接口 | 种类 | 用途 |
 | --- | --- | --- |
-| `loop` | 用 `toolRegistry` 注册的工具（Session），风险 `session` | 本分支的 `start`、`next`、`stop`、`list` |
+| `loop` | 用 `toolRegistry` 注册的工具（Session），提议风险为 `session`（§7） | 本分支的 `start`、`next`、`stop`、`list`（[§5.1](#51-面向模型的文本)） |
 | `session.loop.start` | `sessionMethods`（命名空间 `session.loop`），mutating，`interruption: drain` | 客户端开始一个 loop |
 | `session.loop.list` | `sessionMethods`，non-mutating，`interruption: report` | 客户端读本分支的 loop |
 | `session.loop.stop` | `sessionMethods`，mutating，`interruption: drain` | 客户端停止一个 loop |
