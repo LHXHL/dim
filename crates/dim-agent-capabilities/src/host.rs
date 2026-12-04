@@ -1598,7 +1598,7 @@ pub trait SessionFileHost: Send + Sync + 'static {
 /// The process service `sessionFiles`, provided by SessionStore, so that its
 /// consumers name no App Server type.
 #[derive(Clone)]
-pub struct SessionFilesHost(pub Arc<dyn SessionFileHost>);
+pub struct SessionFilesHost(Arc<dyn SessionFileHost>);
 impl SessionFilesHost {
     pub fn new(port: Arc<dyn SessionFileHost>) -> Self {
         Self(port)
@@ -1711,22 +1711,22 @@ pub struct OwnsFileRequest {
 pub struct OwnedPathsRequest {
     pub session_id: String,
 }
-#[derive(serde::Serialize)]
+#[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReadFileReply {
     pub data: String,
     pub eof: bool,
 }
-#[derive(serde::Serialize)]
+#[derive(Debug, serde::Serialize)]
 pub struct OwnsFileReply {
     pub owned: bool,
 }
-#[derive(serde::Serialize)]
+#[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OwnedPathsReply {
     pub paths: Vec<String>,
 }
-#[derive(serde::Serialize)]
+#[derive(Debug, serde::Serialize)]
 pub struct RegisterFileReply {}
 
 #[rutis::service(name = "sessionFiles")]

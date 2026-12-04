@@ -625,15 +625,11 @@ async fn attach_image(
         .server
         .service::<SessionFilesHost>()
         .unwrap()
-        .0
-        .put(
-            session.id().into(),
-            name.into(),
-            base64::engine::general_purpose::STANDARD
-                .decode(data)
-                .unwrap(),
-            CancellationToken::new(),
-        )
+        .put(dim_agent_capabilities::host::PutFileRequest {
+            session_id: session.id().into(),
+            name: name.into(),
+            content: data.into(),
+        })
         .await
         .unwrap();
     session
@@ -1160,13 +1156,11 @@ async fn an_empty_file_image_is_a_placeholder_for_a_vision_model() {
         .server
         .service::<SessionFilesHost>()
         .unwrap()
-        .0
-        .put(
-            session.id().into(),
-            "empty.png".into(),
-            Vec::new(),
-            CancellationToken::new(),
-        )
+        .put(dim_agent_capabilities::host::PutFileRequest {
+            session_id: session.id().into(),
+            name: "empty.png".into(),
+            content: String::new(),
+        })
         .await
         .unwrap();
     session

@@ -1330,15 +1330,18 @@ async fn node_session_files_reuses_native_storage_and_ownership() {
     assert_eq!(imported.bytes, bytes.len() as u64);
     assert_eq!(std::fs::read(&imported.path).unwrap(), bytes);
     let files = server.service::<SessionFilesHost>().unwrap();
-    let chunk = files
-        .0
-        .read(
-            owner.into(),
-            imported.file_id.clone(),
-            0,
-            CancellationToken::new(),
+    let chunk = STANDARD
+        .decode(
+            files
+                .read(dim_agent_capabilities::host::ReadFileRequest {
+                    session_id: owner.into(),
+                    file_id: imported.file_id.clone(),
+                    offset: 0,
+                })
+                .await
+                .unwrap()
+                .data,
         )
-        .await
         .unwrap();
     assert_eq!(chunk, bytes[..64 * 1024]);
     assert_eq!(
@@ -1367,8 +1370,11 @@ async fn node_session_files_reuses_native_storage_and_ownership() {
     assert_eq!(reply["paths"], json!({"paths":native_paths}));
     assert_eq!(reply["foreignError"], "not_found");
     let denied = files
-        .0
-        .read(other.into(), imported.file_id, 0, CancellationToken::new())
+        .read(dim_agent_capabilities::host::ReadFileRequest {
+            session_id: other.into(),
+            file_id: imported.file_id,
+            offset: 0,
+        })
         .await
         .unwrap_err();
     assert_eq!(
@@ -1690,11 +1696,13 @@ async fn node_store_preserves_repository_results_and_worktree_removal_exclusion(
         server
             .service::<dim_agent_capabilities::host::SessionFilesHost>()
             .unwrap()
-            .0
-            .owned_paths("wire-source".to_owned())
+            .owned_paths(dim_agent_capabilities::host::OwnedPathsRequest {
+                session_id: "wire-source".to_owned(),
+            })
             .await
             .unwrap()
-            .contains(&output)
+            .paths
+            .contains(&output.to_string_lossy().into_owned())
     );
     let agents = client
         .rpc(

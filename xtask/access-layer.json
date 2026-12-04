@@ -46,11 +46,6 @@
       "item": "ToolHost::0"
     },
     {
-      "kind": "rust-only-field",
-      "file": "crates/dim-agent-capabilities/src/host.rs",
-      "item": "SessionFilesHost::0"
-    },
-    {
       "kind": "rust-only-method",
       "file": "crates/dim-agent-capabilities/src/host_platform.rs",
       "item": "HostPlatform::start_shell"

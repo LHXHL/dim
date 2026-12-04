@@ -1,5 +1,6 @@
 //! SessionStore Session files through the `sessionFiles` service and the
 //! native store (session-files design §16).
+use base64::{Engine, engine::general_purpose::STANDARD};
 use dim_agent_capabilities::{
     file_storage::FileStoragePlugin,
     host::{SessionFileErrorCode, SessionFilesHost, StoredSessionFile},
@@ -129,22 +130,23 @@ impl Store {
         content: &[u8],
     ) -> Result<StoredSessionFile, SessionFileErrorCode> {
         self.files
-            .0
-            .put(
-                session.into(),
-                name.into(),
-                content.to_vec(),
-                CancellationToken::new(),
-            )
+            .put(dim_agent_capabilities::host::PutFileRequest {
+                session_id: session.into(),
+                name: name.into(),
+                content: STANDARD.encode(content),
+            })
             .await
             .map_err(|error| error.code)
     }
     async fn owns(&self, session: &str, path: &std::path::Path) -> bool {
         self.files
-            .0
-            .owns(session.into(), path.to_path_buf())
+            .owns(dim_agent_capabilities::host::OwnsFileRequest {
+                session_id: session.into(),
+                path: path.to_string_lossy().into_owned(),
+            })
             .await
             .unwrap()
+            .owned
     }
 }
 
@@ -247,8 +249,11 @@ async fn a_put_stores_an_immutable_file_its_session_owns() {
     assert_eq!(
         store
             .files
-            .0
-            .put("s1".into(), "paste.txt".into(), b"x".to_vec(), cancel)
+            .put(dim_agent_capabilities::host::PutFileRequest {
+                session_id: "s1".into(),
+                name: "paste.txt".into(),
+                content: STANDARD.encode(b"x"),
+            })
             .await
             .map_err(|error| error.code),
         Err(SessionFileErrorCode::Cancelled)
@@ -515,12 +520,10 @@ async fn path_import_is_immutable_bounded_and_session_owned() {
     assert_eq!(
         store
             .files
-            .0
-            .size(
-                "owner".into(),
-                stored.file_id.clone(),
-                CancellationToken::new()
-            )
+            .size(dim_agent_capabilities::host::SizeFileRequest {
+                session_id: "owner".into(),
+                file_id: stored.file_id.clone(),
+            })
             .await
             .unwrap(),
         stored.bytes
@@ -549,16 +552,19 @@ async fn path_import_is_immutable_bounded_and_session_owned() {
     std::fs::write(&source, b"changed source").unwrap();
     let mut received = Vec::new();
     loop {
-        let block = store
-            .files
-            .0
-            .read(
-                "owner".into(),
-                stored.file_id.clone(),
-                received.len() as u64,
-                CancellationToken::new(),
+        let block = STANDARD
+            .decode(
+                store
+                    .files
+                    .read(dim_agent_capabilities::host::ReadFileRequest {
+                        session_id: "owner".into(),
+                        file_id: stored.file_id.clone(),
+                        offset: received.len() as u64,
+                    })
+                    .await
+                    .unwrap()
+                    .data,
             )
-            .await
             .unwrap();
         assert!(
             block.len() <= 64 * 1024,
@@ -576,26 +582,22 @@ async fn path_import_is_immutable_bounded_and_session_owned() {
     assert!(
         store
             .files
-            .0
-            .read(
-                "other".into(),
-                stored.file_id.clone(),
-                0,
-                CancellationToken::new()
-            )
+            .read(dim_agent_capabilities::host::ReadFileRequest {
+                session_id: "other".into(),
+                file_id: stored.file_id.clone(),
+                offset: 0,
+            })
             .await
             .is_err()
     );
     std::fs::write(&source, vec![0; bytes.len() + 1]).unwrap();
     let failure = store
         .files
-        .0
-        .import(
-            "owner".into(),
-            "large.bin".into(),
-            source.to_str().unwrap().into(),
-            CancellationToken::new(),
-        )
+        .import(dim_agent_capabilities::host::ImportFileRequest {
+            session_id: "owner".into(),
+            name: "large.bin".into(),
+            source: source.to_str().unwrap().into(),
+        })
         .await
         .unwrap_err();
     assert_eq!(failure.code, SessionFileErrorCode::TooLarge);
@@ -614,13 +616,11 @@ async fn model_materializes_user_and_tool_images_without_mutating_history() {
     let bytes = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR42mP4zwAE/xkgFAAb8gP9PpddpAAAAABJRU5ErkJggg==").unwrap();
     let stored = store
         .files
-        .0
-        .put(
-            "owner".into(),
-            "image.png".into(),
-            bytes.clone(),
-            CancellationToken::new(),
-        )
+        .put(dim_agent_capabilities::host::PutFileRequest {
+            session_id: "owner".into(),
+            name: "image.png".into(),
+            content: STANDARD.encode(&bytes),
+        })
         .await
         .unwrap();
     let source = ImageSource {
@@ -826,11 +826,19 @@ async fn native_upgrade_externalizes_retained_images_and_preserves_shared_owners
         }
         identity = Some(file.clone());
         assert_eq!(
-            store
-                .files
-                .0
-                .read(session.into(), file, 0, CancellationToken::new())
-                .await
+            STANDARD
+                .decode(
+                    store
+                        .files
+                        .read(dim_agent_capabilities::host::ReadFileRequest {
+                            session_id: session.into(),
+                            file_id: file,
+                            offset: 0,
+                        })
+                        .await
+                        .unwrap()
+                        .data,
+                )
                 .unwrap(),
             bytes
         );
