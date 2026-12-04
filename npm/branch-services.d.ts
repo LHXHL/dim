@@ -810,6 +810,11 @@ export type PendingReply = {
  * through `turn/start`, `turn/end` and `stop/interrupt`; Loop decides how
  * to consume what is applied. Consumes `input/withdraw` in order and
  * writes `input/deleted` for an input it still holds unapplied.
+ *
+ * Consumes `branch/end` too: once the line is ending it releases no input
+ * except the one the last turn end settles, and it writes one atomic
+ * `input/deleted` batch for everything it still holds once no turn runs or
+ * is about to start. That batch is the close settlement.
  */
 export interface InputQueue {
   /**
