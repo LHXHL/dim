@@ -238,7 +238,7 @@ rutis-loader 用）。Dim 本身就是宿主，这两样都不需要。0.19 里�
     它的行就放行。
   - 不调用 `runtime(handle)`。它只是把一个 `RuntimeHandle` 列进 `Loader::status().runtimes`；RuntimeManager
     读的是连接的 `RuntimeStatus`。
-  - Dim 自己的包装改名为 `SnapshotResolver`。它继续检查每一行的 `provides` 快照、加上 `workflowFiles`，
+  - Dim 自己的包装改名为 `SnapshotResolver`。它继续检查每一行的 `provides` 快照，
     但不再分流 `py:` 名字。
   - 识别"运行时没在运行"的方式与 loader 相同：没有 schema，且 `meta.schema` 是一段文字。不匹配这段文字的内容。
 - **门槛。** 准入原来等 `RuntimeRows`，现在改为等 `SessionRows::key(name)`。删除的有：`NodeRows` 部件；
@@ -584,7 +584,7 @@ M6 先行合入，作为一个单独的 pull request，基于 0.17.1。它不改
 - `own_placement` 的装配移到最小宿主里，供测试和 `xtask` 使用，它们是唯一需要最小宿主的调用方。它在那里是一个宿主，而不是
   Agent 的一种放置方式（M6）。
 - 不在 CI 里加 `git diff --exit-code -- npm/branch-services.d.ts`：`xtask check` 已经会在这个文件过期时失败。
-- Dim 只为 rutis 不做的事保留自己的解析器包装：`provides` 快照检查和 `workflowFiles`。
+- Dim 只为 rutis 不做的事保留自己的解析器包装：`provides` 快照检查。
 - 没有兼容层，也不引入宿主应用。运行时是一个连接行，这是 rutis 为"宿主自己的连接"写明的形式，用的是
   rutis-bridge 的公开零件。唯一的运行时状态是连接插件自己的 `RuntimeStatus`。不链接 `rutis-host` crate，
   也不照抄它的 `SpawnPlugin` 和 `RuntimeStates`。`RuntimeManager` 不再挂载子插件：它只提供启动命令，由 rutis 的

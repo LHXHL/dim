@@ -674,6 +674,10 @@ pub struct SessionIds {
 pub const CATALOG_SESSION_IDS_MAX: usize = 200;
 
 impl SessionIds {
+    pub(crate) fn into_vec(self) -> Vec<String> {
+        self.ids.into_iter().collect()
+    }
+
     /// The entries the request submitted, before deduplication.
     pub fn submitted(&self) -> usize {
         self.submitted
@@ -723,6 +727,12 @@ impl<'de> Deserialize<'de> for SessionIds {
 /// workspace, a one-element list and a reordered list are one filter.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Workspaces(std::collections::BTreeSet<String>);
+
+impl Workspaces {
+    pub(crate) fn into_vec(self) -> Vec<String> {
+        self.0.into_iter().collect()
+    }
+}
 
 impl<'de> Deserialize<'de> for Workspaces {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>

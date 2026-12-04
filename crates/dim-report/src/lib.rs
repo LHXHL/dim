@@ -1,11 +1,15 @@
 //! Connection-bound reports for the App Server's product profiles.
 
+mod conversation;
 mod draft;
 mod evidence;
+pub mod redaction;
 mod render;
 
 use dim_agent_capabilities::{methods::SessionMethods, timeline_tree::TimelineTree};
-use dim_agent_runtime::{AgentBuilder, Names, PartRegistry, PartScope, SessionLifecycle};
+use dim_agent_runtime::{
+    AgentBuilder, Names, PartRegistry, PartScope, SessionLifecycle, SessionScope,
+};
 use dim_app_server::methods::ManagementMethods;
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
@@ -48,6 +52,8 @@ impl DynPlugin for Report {
 }
 
 struct ReportSession {
+    scope: Key<SessionScope>,
+    platform: Key<dim_agent_capabilities::host_platform::HostPlatform>,
     methods: Key<SessionMethods>,
     lifecycle: Key<SessionLifecycle>,
     tree: Key<TimelineTree>,
@@ -58,6 +64,8 @@ impl ReportSession {
         Ok(Self {
             methods: names.key()?,
             lifecycle: names.key()?,
+            scope: names.key()?,
+            platform: names.key()?,
             tree: names.key()?,
         })
     }
@@ -73,14 +81,23 @@ impl DynPlugin for ReportSession {
             self.methods.erase(),
             self.lifecycle.erase(),
             self.tree.erase(),
+            self.scope.erase(),
+            self.platform.erase(),
         ]
     }
 
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let methods = ctx.require_at(&self.methods)?;
+            let platform = ctx
+                .require_at(&self.platform)?
+                .info()
+                .await
+                .map_err(|error| rutis::Error::msg(error.to_string()))?;
             let session = draft::Session {
                 lifecycle: ctx.require_at(&self.lifecycle)?,
+                id: ctx.require_at(&self.scope)?.session_id(),
+                home: platform.home,
                 tree: ctx.require_at(&self.tree)?,
             };
             draft::register(ctx, &methods, "session.report", Some(session))?;

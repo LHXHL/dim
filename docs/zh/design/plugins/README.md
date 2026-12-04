@@ -27,7 +27,7 @@
 | [Hooks](Hooks.md) | App Server 中的 `HooksSettings`：来源 `hooks`（用户）、`hooks-projects` 与 `hooks-plugins`，经 FileStorage 读取的项目文件 `.dimcode/hooks.json`，`hooks.*` 方法与插件登记 | Hook 目录、执行器、向 `submitChecks` 登记供用户输入入口使用的提交检查（`UserPromptSubmit`） | 工具建议、权限请求、工具后（`PostToolUse`、`PostToolUseFailure`）、Stop 与 Session 启动 Hook | M1；#755、#756、#757、#758 |
 | [Notifications](Notifications.md) | — | Session 观察、`notify` 工具 | — | 已撤回 |
 | [Scheduler](Scheduler.md) | 触发、运行历史（任务在 Settings 中） | `schedule` 工具 | — | P2 |
-| [Workflow](Workflow.md) | 运行（定义在 Settings 或项目文件中） | `workflow` 工具 | — | P2 |
+| [Workflow](Workflow.md) | 脚本目录、运行专用快照、运行和阶段档案 | `workflow` 工具 | — | P2 |
 | [Code Mode](../../../design/plugins/CodeMode.md) | `CodeMode`：结构上限、branch runner 映射、程序信号量和部件注册（安装时） | `codemode` 工具（仅 v4 客户端） | 一次性 QuickJS 程序执行、子调用批次、effects 和取消；客户端边界见 [child tool batches](../../../design/appserver/child-tool-batches.md) | Draft P3；原生 crate `crates/dim-codemode/`；[#1276](https://github.com/arcships/dim/issues/1276) |
 | [Collaboration](Collaboration.md) | 成员关系与临时 agent | `agent` 工具（含列出新成员可选模型的 `models` 动作）、报告与消息；两个标记的指南条目 | 委派的事实、唤醒输入与结算 | #551 |
 | [ExternalAgent](ExternalAgent.md) | 工作区执行端上的外部对话，可选的 Collaboration 成员类型 `external-agent` | —（委派与决定归 Collaboration） | — | P3 |

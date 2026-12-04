@@ -5,8 +5,6 @@ use crate::{
 use dim_agent_types::{BranchCreateAt, EventKind, ROOT_BRANCH_ID, RecoverySnapshot};
 use std::{collections::BTreeMap, ops::RangeInclusive, sync::Mutex};
 
-mod query;
-
 /// In-memory storage for standalone Agents, tests and development profiles.
 #[derive(Default)]
 pub struct MemoryTimelineStore(Mutex<BTreeMap<String, MemorySession>>);
@@ -37,7 +35,19 @@ impl TimelineStore for MemoryTimelineStore {
             let session = sessions.get(&scope.key.session_id).ok_or_else(|| {
                 AgentError::Storage(format!("unknown session {}", scope.key.session_id))
             })?;
-            query::execute(session, scope, query, page)
+            let mut stored = Vec::with_capacity(scope.segments.len());
+            for segment in &scope.segments {
+                let branch = session.branches.get(&segment.branch_id).ok_or_else(|| {
+                    AgentError::Storage(format!("unknown branch {}", segment.branch_id))
+                })?;
+                if segment.stored_through.min(segment.through) > branch.events.len() as u64 {
+                    return Err(AgentError::Storage(
+                        "property read exceeds stored history".into(),
+                    ));
+                }
+                stored.push(branch.events.as_slice());
+            }
+            crate::evaluate_timeline_query(&stored, scope, query, page)
         })
     }
 

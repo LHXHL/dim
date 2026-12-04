@@ -13,6 +13,8 @@ use rutis::host::CtxHost;
 use std::path::PathBuf;
 use tokio::sync::Semaphore;
 
+mod postgres_import;
+
 /// Hooks that run once, for the named Session, right before the
 /// cancellation check that precedes txn 2.
 type Hook = Box<dyn FnOnce() + Send>;

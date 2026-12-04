@@ -76,8 +76,7 @@ const WORKFLOW: Methods = Methods {
     catalog: "workflow.list",
     manages: "workflow definitions",
     kinds: &[
-        (ActionKind::Toggle, &["settings.read", "settings.update"]),
-        (ActionKind::Edit, &["settings.read", "workflow.save"]),
+        (ActionKind::Toggle, &["workflow.enable"]),
         (ActionKind::Reload, &["workflow.list"]),
         (ActionKind::Add, &["workflow.save"]),
         (ActionKind::Run, &["workflow.start"]),
@@ -422,7 +421,7 @@ pub async fn apply(
         },
         Area::Workflow => {
             match workflow::apply(client, &request.action, named(workspace), line).await {
-                Ok(workflow::Answer::Definitions { listing, note }) => ManagementResult::View {
+                Ok(workflow::Answer::Scripts { listing, note }) => ManagementResult::View {
                     view: Box::new(workflow::view(&listing, &actions, named(workspace))),
                     note,
                 },
@@ -433,14 +432,6 @@ pub async fn apply(
                 },
                 Err(workflow::Failure::Refused(message)) => {
                     ManagementResult::Refused(ManagementRefusal::Refused(message))
-                }
-                Err(workflow::Failure::Conflict { message, listing }) => {
-                    ManagementResult::Refused(ManagementRefusal::Conflict {
-                        message,
-                        view: listing.map(|listing| {
-                            Box::new(workflow::view(&listing, &actions, named(workspace)))
-                        }),
-                    })
                 }
             }
         }

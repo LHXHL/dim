@@ -36,6 +36,7 @@ const emit = defineEmits<{
 }>()
 
 const titleText = computed(() => {
+  if (props.trace.displayTitle) return props.trace.displayTitle
   const title = props.trace.parameterTitle ?? props.trace.parameterText
   return title ? `${props.trace.labelText} ${title}` : props.trace.labelText
 })
@@ -69,7 +70,12 @@ const actionIcon = computed(() => {
       data-testid="timeline-tool-icon"
     />
     <span
-      v-if="trace.rendererId !== 'wait'"
+      v-if="trace.displayTitle"
+      class="min-w-0 truncate text-muted-foreground transition-colors group-hover/tool-call:text-foreground"
+      data-testid="timeline-tool-summary-title"
+    >{{ trace.displayTitle }}</span>
+    <span
+      v-else-if="trace.rendererId !== 'wait'"
       class="shrink-0 text-muted-foreground transition-colors group-hover/tool-call:text-foreground"
       data-testid="timeline-tool-summary-label"
     >{{ trace.labelText }}</span>
@@ -121,7 +127,7 @@ const actionIcon = computed(() => {
     </span>
     <Transition name="param-swap" mode="out-in" appear>
       <span
-        v-if="trace.parameterText"
+        v-if="trace.parameterText && !trace.displayTitle"
         :key="trace.parameterText"
         class="param-enter-anim min-w-0 truncate text-muted-foreground/70 group-hover/tool-call:text-foreground/70"
         data-testid="timeline-tool-primary-parameter"

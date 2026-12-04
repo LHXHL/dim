@@ -10,7 +10,7 @@
 use std::io::{IsTerminal, Read};
 use std::path::Path;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::Result;
 use crate::args::{McpImport, Options};
@@ -51,6 +51,9 @@ pub async fn edit(
     area: Area,
     id: Option<String>,
 ) -> Result<i32> {
+    if area == Area::Workflow {
+        return edit_workflow(client, options, id).await;
+    }
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         let set = if area.per_entry() {
             format!("{} set ID PATH", area.name())
@@ -121,6 +124,9 @@ pub async fn set(
     id: Option<String>,
     path: &Path,
 ) -> Result<i32> {
+    if area == Area::Workflow {
+        return set_workflow(client, options, id, path).await;
+    }
     // Refuse a write the daemon cannot serve before the input can hold the
     // call: the same check `edit` makes before it opens the editor.
     management::supports_kind(client, &area, ActionKind::Edit)?;
@@ -169,6 +175,9 @@ pub async fn set(
 /// `<area> add PATH`: the non-interactive twin of the add kind, from a file
 /// or from stdin.
 pub async fn add(client: &mut Client, options: &Options, area: Area, path: &Path) -> Result<i32> {
+    if area == Area::Workflow {
+        return add_workflow(client, options, path).await;
+    }
     // Refuse a create the daemon cannot serve before the input can hold the
     // call, as `set` does.
     management::supports_kind(client, &area, ActionKind::Add)?;
@@ -184,6 +193,179 @@ pub async fn add(client: &mut Client, options: &Options, area: Area, path: &Path
     }
     let kept = path.display().to_string();
     create(client, options, area, &text, &kept).await
+}
+
+/// `workflow add PATH`: saves the `.js` script at `PATH` in the user source.
+/// The script is saved under its file name; the owner checks that against the
+/// script's own metadata name.
+async fn add_workflow(client: &mut Client, options: &Options, path: &Path) -> Result<i32> {
+    management::supports_kind(client, &Area::Workflow, ActionKind::Add)?;
+    let name = path
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .filter(|name| *name != "-" && !name.is_empty())
+        .ok_or("workflow add takes a script file; its file name is the script's name")?
+        .to_owned();
+    let text = read_text(path)?;
+    let kept = path.display().to_string();
+    match workflow::write_script(
+        client,
+        options.workspace().as_str(),
+        "user",
+        &name,
+        &text,
+        false,
+    )
+    .await
+    {
+        Ok(saved) => {
+            print_report(vec![safe_line(&format!("Saved {saved}."))], Vec::new());
+            Ok(0)
+        }
+        Err(failure) => Err(format!("{failure} Your text is kept in {kept}.").into()),
+    }
+}
+
+/// `workflow set NAME PATH`: replaces the script's text from a file, or from
+/// stdin for `-`.
+async fn set_workflow(
+    client: &mut Client,
+    options: &Options,
+    id: Option<String>,
+    path: &Path,
+) -> Result<i32> {
+    management::supports_kind(client, &Area::Workflow, ActionKind::Add)?;
+    let Some(id) = id else {
+        return Err("workflow set takes a script name.".to_owned().into());
+    };
+    let text = read_text(path)?;
+    let kept = if path == Path::new("-") {
+        editor::Draft::open_text(&options.home, "workflow", "js", &text)?
+            .path()
+            .display()
+            .to_string()
+    } else {
+        path.display().to_string()
+    };
+    let listing = workflow::read(client, options.workspace().as_str())
+        .await
+        .map_err(|error| format!("{error} Your text is kept in {kept}."))?;
+    let entry = listing
+        .find(&id)
+        .ok_or_else(|| format!("No workflow script is named {id}. Your text is kept in {kept}."))?;
+    let (source, name) = (entry.source.clone(), entry.name.clone());
+    match workflow::write_script(
+        client,
+        options.workspace().as_str(),
+        &source,
+        &name,
+        &text,
+        true,
+    )
+    .await
+    {
+        Ok(saved) => {
+            print_report(vec![safe_line(&format!("Saved {saved}."))], Vec::new());
+            Ok(0)
+        }
+        Err(failure) => Err(format!("{failure} Your text is kept in {kept}.").into()),
+    }
+}
+
+/// `workflow edit NAME`: the user script's text in the external editor; the
+/// owner validates it before it replaces the stored file.
+async fn edit_workflow(client: &mut Client, options: &Options, id: Option<String>) -> Result<i32> {
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        return Err(
+            "workflow edit needs a terminal; workflow set NAME PATH writes a file, or - its input"
+                .to_owned()
+                .into(),
+        );
+    }
+    management::supports_kind(client, &Area::Workflow, ActionKind::Add)?;
+    let Some(name) = id else {
+        return Err("workflow edit takes a script name.".to_owned().into());
+    };
+    let stored = workflow::user_path(&options.home, &name);
+    let text = std::fs::read_to_string(&stored).map_err(|error| {
+        format!(
+            "{}: {error} workflow add PATH saves a new script",
+            stored.display()
+        )
+    })?;
+    let draft = editor::Draft::open_text(&options.home, "workflow", "js", &text)?;
+    let kept = draft.path().display().to_string();
+    let mut command = editor::command(draft.path());
+    let program = command.get_program().to_string_lossy().into_owned();
+    let status = match command.status() {
+        Ok(status) => status,
+        Err(error) => {
+            draft.remove();
+            return Err(format!("{program}: {error}").into());
+        }
+    };
+    if !status.success() {
+        return Err(format!(
+            "{} Nothing was written. Your text is kept in {kept}.",
+            editor::exited(status)
+        )
+        .into());
+    }
+    let text = draft
+        .text()
+        .map_err(|error| format!("{error} Your text is kept in {kept}."))?;
+    match workflow::write_script(
+        client,
+        options.workspace().as_str(),
+        "user",
+        &name,
+        &text,
+        true,
+    )
+    .await
+    {
+        Ok(saved) => {
+            draft.remove();
+            print_report(vec![safe_line(&format!("Saved {saved}."))], Vec::new());
+            Ok(0)
+        }
+        Err(failure) => Err(format!("{failure} Your text is kept in {kept}.").into()),
+    }
+}
+
+/// `workflow control RUN_ID ACTION`: pause, resume or stop one run.
+pub async fn control(client: &mut Client, run_id: &str, action: &str) -> Result<i32> {
+    if !matches!(action, "pause" | "resume" | "stop") {
+        return Err("Use workflow control RUN_ID pause|resume|stop"
+            .to_owned()
+            .into());
+    }
+    if !client.supports(&["workflow.control"]) {
+        return Err("This daemon cannot control Workflow runs."
+            .to_owned()
+            .into());
+    }
+    #[derive(serde::Deserialize)]
+    struct Controlled {
+        run_id: String,
+        state: String,
+    }
+    let run: Controlled = client
+        .typed(
+            "workflow.control",
+            json!({"run_id": run_id, "action": action}),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    print_report(
+        vec![format!(
+            "{}: {}",
+            safe_line(&run.run_id),
+            safe_line(&run.state)
+        )],
+        Vec::new(),
+    );
+    Ok(0)
 }
 
 /// `workflow start NAME [PATH]`: the definition's parameters from a file, or
@@ -674,36 +856,13 @@ async fn read(
                 .ok_or_else(|| format!("No scheduled job has that id: {id}"))?;
             Ok((job.revision.to_string(), job.document(), None))
         }
-        Area::Workflow => {
-            let Some(id) = id else {
-                return Err("workflow edit and set take a definition name."
-                    .to_owned()
-                    .into());
-            };
-            let listing = workflow::read(client, options.workspace().as_str()).await?;
-            let entry = listing
-                .find(id)
-                .ok_or_else(|| format!("No workflow definition is named {id}."))?;
-            match entry.source.as_str() {
-                "project" => {
-                    return Err(format!(
-                        "A project definition is a file; edit {}.",
-                        workflow::project_path(options.workspace().path(), &entry.name).display()
-                    )
-                    .into());
-                }
-                "user" => {}
-                _ => {
-                    return Err("A package definition is installed by its package."
-                        .to_owned()
-                        .into());
-                }
-            }
-            let (revision, document) = listing
-                .document(entry)
-                .ok_or("The user workflow source has no such definition.")?;
-            Ok((revision.to_owned(), document.clone(), None))
-        }
+        // A Workflow script is text, not a JSON document: `workflow edit`
+        // and `workflow set` read it themselves.
+        Area::Workflow => Err(
+            "A workflow script is edited with workflow edit NAME or workflow set NAME PATH."
+                .to_owned()
+                .into(),
+        ),
         Area::Permissions => Err("A command rule has no document to edit.".to_owned().into()),
     }
 }
@@ -996,16 +1155,16 @@ async fn run_workflow(
             let lines = detail.lines.iter().map(|line| safe(line)).collect();
             print_report(lines, Vec::new())
         }
-        Ok(workflow::Answer::Definitions { listing, note }) => match (&request.action, note) {
-            // The owner's own answer: the definition a create made, or a
-            // run's start.
+        Ok(workflow::Answer::Scripts { listing, note }) => match (&request.action, note) {
+            // The owner's own answer: the script a create made, or a run's
+            // start.
             (_, Some(note)) => print_report(vec![safe_line(&note)], Vec::new()),
             // A read reports what it read; an action reports its line.
             (ManagementAction::List | ManagementAction::Reload, None) => {
                 print_report(workflow_rows(&listing), workflow_notes(&listing))
             }
             (_, None) => {
-                // The definitions the adapter just re-read name the entry.
+                // The scripts the adapter just re-read name the entry.
                 let name = management::named_id(&request.action)
                     .and_then(|id| listing.find(id))
                     .map(|entry| entry.name.as_str());
@@ -1123,11 +1282,11 @@ fn workflow_rows(listing: &workflow::Listing) -> Vec<String> {
         .entries
         .iter()
         .map(|entry| {
-            let state = match (entry.enabled, entry.valid) {
-                (true, true) => "enabled",
-                (false, true) => "disabled",
-                (true, false) => "invalid",
-                (false, false) => "disabled, invalid",
+            let state = match (entry.enabled, entry.problem.is_some()) {
+                (true, false) => "enabled",
+                (false, false) => "disabled",
+                (true, true) => "invalid",
+                (false, true) => "disabled, invalid",
             };
             format!(
                 "{}\t{}\t{}\t{}",
@@ -1178,18 +1337,22 @@ fn rule_rows(rules: &permission::Rules) -> Vec<String> {
 
 fn workflow_notes(listing: &workflow::Listing) -> Vec<String> {
     let mut notes = if listing.entries.is_empty() {
-        vec!["No workflow definition is configured.".to_owned()]
+        vec!["No workflow script is saved.".to_owned()]
     } else {
         vec!["Columns: name, source, state, description.".to_owned()]
     };
-    if listing.truncated {
-        notes.push(
-            t("The list reached its size limit; later definitions are not shown.").to_owned(),
-        );
-    }
-    for entry in listing.entries.iter().filter(|entry| !entry.valid) {
-        for issue in &entry.issues {
-            notes.push(format!("{}: {}", safe(&entry.name), safe(issue)));
+    for entry in listing
+        .entries
+        .iter()
+        .filter(|entry| entry.problem.is_some())
+    {
+        if let Some(problem) = &entry.problem {
+            notes.push(format!(
+                "{}: {}: {}",
+                safe(&entry.name),
+                problem.code,
+                safe(&problem.message)
+            ));
         }
     }
     notes

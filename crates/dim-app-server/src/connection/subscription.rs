@@ -495,7 +495,7 @@ impl Connection {
             .index
             .session_record(&host, &session, version)
             .await
-            .map_err(RpcError::from)?;
+            .map_err(RpcError::from_session_read)?;
         // The transition lock keeps one attach, detach or finish in flight per
         // connection. When this attach replaces an existing attachment, the new
         // one is in place before the previous retires, so every event committed
@@ -517,13 +517,15 @@ impl Connection {
                 session.config(),
                 &record.default_branch,
                 expected,
+                RpcError::from_session_read,
             )
             .await?;
         }
         let mut scoped_admission = None;
         if let Some(provider) = rpc.ctx.get::<crate::provider::ProviderService>() {
             let current = session
-                .get::<PromptSnapshot>(ROOT_BRANCH_ID)?
+                .get::<PromptSnapshot>(ROOT_BRANCH_ID)
+                .map_err(RpcError::from_session_read)?
                 .and_then(|snapshot| snapshot.configuration);
             let model = current.map_or_else(
                 || session.config().model.clone(),

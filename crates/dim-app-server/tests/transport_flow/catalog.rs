@@ -1775,3 +1775,139 @@ async fn the_session_id_filter_seeks_the_named_set_instead_of_scanning_the_catal
         "the control: the activity index scans the catalog for a named set: {lines:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires DIM_TEST_POSTGRES_URL_FILE for a disposable PostgreSQL database"]
+async fn postgres_catalog_and_revisioned_titles_survive_restart() {
+    use dim_app_server::storage::{MetadataError, SessionMetadataService, Title, TitleSource};
+    let store = Store::new();
+    let config = || ServerConfig {
+        session_postgres_url_file: Some(
+            std::env::var_os("DIM_TEST_POSTGRES_URL_FILE")
+                .unwrap()
+                .into(),
+        ),
+        ..store.config()
+    };
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let mut ids = Vec::new();
+    let mut cwds = Vec::new();
+    for child in ["first", "second"] {
+        let cwd = store.0.join(child);
+        std::fs::create_dir(&cwd).unwrap();
+        let mut params = create(json!([]));
+        params["cwd"] = json!(cwd);
+        params["systemPrompt"] = json!("Context\0boundary");
+        let reply = client.rpc("session.create", params).await;
+        assert_ok(&reply);
+        let id = reply["result"]["sessionId"].as_str().unwrap().to_owned();
+        ids.push(id);
+        cwds.push(cwd);
+    }
+    let created = client
+        .rpc("session.catalog", json!({"sessionIds":ids}))
+        .await;
+    assert_ok(&created);
+    let initial = created["result"]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["sessionId"] == ids[0])
+        .unwrap();
+    let preview = "Opening\0Ä preview";
+    super::deletion::turn(&mut client, &ids[0], preview).await;
+    let title = Title {
+        text: "İΟΣ\0%_".into(),
+        source: TitleSource::Manual,
+    };
+    let metadata = server.service::<SessionMetadataService>().unwrap();
+    assert_eq!(metadata.read(&ids[0]).await.unwrap().revision, 0);
+    assert_eq!(
+        metadata
+            .set_title(&ids[0], 0, Some(title.clone()))
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(matches!(
+        metadata.set_title(&ids[0], 0, None).await,
+        Err(MetadataError::Conflict)
+    ));
+    for query in ["i\u{307}ος\0%_", "opening\0ä", "%_"] {
+        let reply = client
+            .rpc(
+                "session.catalog",
+                json!({"sessionIds":ids,"query":query,"withPreview":true}),
+            )
+            .await;
+        assert_ok(&reply);
+        let rows = reply["result"]["sessions"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{reply}");
+        assert_eq!(rows[0]["sessionId"], ids[0]);
+        assert_eq!(rows[0]["preview"], preview);
+        assert_eq!(rows[0]["title"], title.text);
+        assert!(rows[0]["updatedAt"].as_u64().unwrap() > initial["updatedAt"].as_u64().unwrap());
+    }
+    for (method, mut query, entries, field) in [
+        (
+            "session.catalog",
+            json!({"sessionIds":ids, "limit":1}),
+            "sessions",
+            "sessionId",
+        ),
+        (
+            "session.workspace.summaries",
+            json!({"cwds":cwds, "limit":1}),
+            "workspaces",
+            "cwd",
+        ),
+    ] {
+        let first = client.rpc(method, query.clone()).await;
+        assert_ok(&first);
+        assert_eq!(first["result"][entries].as_array().unwrap().len(), 1);
+        query["cursor"] = json!(first["result"]["nextCursor"].as_str().unwrap());
+        let second = client.rpc(method, query).await;
+        assert_ok(&second);
+        assert_eq!(second["result"][entries].as_array().unwrap().len(), 1);
+        assert_ne!(
+            first["result"][entries][0][field],
+            second["result"][entries][0][field]
+        );
+        assert!(second["result"]["nextCursor"].is_null());
+    }
+    drop((metadata, client, agent));
+    server.shutdown();
+    server.join().await.unwrap();
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let metadata = server.service::<SessionMetadataService>().unwrap();
+    let restored = metadata.read(&ids[0]).await.unwrap();
+    assert_eq!(restored.revision, 1);
+    assert_eq!(restored.title, Some(title));
+    let restored = client
+        .rpc(
+            "session.catalog",
+            json!({"sessionIds":ids,"withPreview":true}),
+        )
+        .await;
+    assert_ok(&restored);
+    assert_eq!(restored["result"]["sessions"][0]["preview"], preview);
+    assert_eq!(metadata.set_title(&ids[0], 1, None).await.unwrap(), 2);
+    assert_eq!(metadata.read(&ids[0]).await.unwrap().title, None);
+    for id in &ids {
+        assert_ok(&client.rpc("session.delete", json!({"sessionId":id})).await);
+        assert!(matches!(
+            metadata.read(id).await,
+            Err(MetadataError::NotFound)
+        ));
+    }
+    let empty = client
+        .rpc("session.catalog", json!({"sessionIds":ids}))
+        .await;
+    assert_ok(&empty);
+    assert!(empty["result"]["sessions"].as_array().unwrap().is_empty());
+    drop((metadata, client, agent));
+    server.shutdown();
+    server.join().await.unwrap();
+}

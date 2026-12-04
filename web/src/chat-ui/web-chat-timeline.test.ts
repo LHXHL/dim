@@ -160,6 +160,28 @@ describe("WebChatTimeline", () => {
     expect(openLine).toHaveBeenCalledWith("b-7c0ffee1")
   })
 
+  it("leads a titled command card and its hover text with the title", async () => {
+    const events = [
+      event(1, { kind: "input", text: "run the cli tests", content: [{ type: "text", text: "run the cli tests" }], blocks: [] }),
+      event(2, { kind: "tool-use", requestId: "r1", callId: "call-1", name: "exec", input: { command: "cargo test -p dim-cli --lib", title: "Run CLI tests" } }),
+      event(3, { kind: "tool-completed", requestId: "r1", callId: "call-1", result: { text: "ok", isError: false } }),
+      event(4, { kind: "turn-end", outcome: "completed" }),
+    ]
+    const root = mount(project(events).rows, vi.fn())
+    await settle()
+
+    root.querySelector<HTMLButtonElement>("[data-testid='timeline-work-summary'] button")?.click()
+    await settle()
+    const tool = root.querySelector<HTMLElement>("[data-testid='timeline-tool-block']")!
+    const summary = tool.querySelector<HTMLElement>("[data-testid='timeline-tool-summary']")!
+    expect(summary.textContent?.trim()).toBe("Run CLI tests")
+    expect(summary.getAttribute("title")).toBe("Run CLI tests")
+
+    tool.querySelector<HTMLElement>("[role='button'], button")!.click()
+    await settle()
+    expect(tool.textContent).toContain("cargo test -p dim-cli --lib")
+  })
+
   it("renders a saved wakeup call, result and delivered reminder after retirement", async () => {
     const marker = '<dim-scheduler kind="wakeup">w1</dim-scheduler>'
     const page = readHistory({ through: 3, nextAfter: 3, done: true, events: [

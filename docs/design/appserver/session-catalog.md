@@ -298,7 +298,11 @@ returns `cancelled`; a result already completed remains completed.
 
 Closing a connection also cancels its reads. SessionStore checks cancellation before executing a queued read and
 interrupts an executing SQLite catalog query. It removes the query's cancellation hook before releasing the shared
-connection, so cancellation cannot interrupt a later write. RPC ownership lasts until the SQL operation settles.
+connection, so cancellation cannot interrupt a later write. PostgreSQL sends a driver cancellation request over the
+configured transport, retires the connection from its pool and waits for the outstanding read to settle. RPC ownership
+lasts until the SQL operation settles.
+
+The PostgreSQL catalog is verified on PostgreSQL 17 with a UTF-8 database and the ICU `pg_catalog.unicode` collation. It uses ICU root-locale lowercase for literal search and the `C` collation for bytewise cursor tie-breaks. Title and preview columns store UTF-8 bytes to preserve embedded U+0000. The catalog folds each NUL-delimited segment before matching the query bytes. The catalog projection, its indexes and revisioned titles belong to the same PostgreSQL database as the Session records.
 
 ### 3.7 `session.workspace.summaries`
 

@@ -1,5 +1,6 @@
 mod arrays;
 mod backup;
+mod binding;
 mod catalog;
 mod codec;
 mod export;
@@ -10,6 +11,8 @@ mod identities;
 mod image_upgrade;
 mod members;
 mod metadata;
+pub mod postgres;
+pub use postgres::{PostgresStorage, PostgresTimelineStore};
 mod prompt_migration;
 mod query;
 mod reclaim;

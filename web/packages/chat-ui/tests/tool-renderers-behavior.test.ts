@@ -66,6 +66,40 @@ describe('command renderer', () => {
     }))).toEqual({ kind: 'text', text: 'pnpm' })
   })
 
+  it('shows a command title on the card and keeps the full command in the details', () => {
+    const titled = block({
+      toolName: 'exec',
+      toolParams: { command: 'pnpm build --filter app', title: 'Build the app' },
+      toolResult: { output: 'building\nbuilt' },
+    })
+    expect(commandRenderer.getPrimaryParameter(titled)).toEqual({ kind: 'text', text: 'Build the app', title: 'Build the app' })
+    expect(commandRenderer.getDetailSections(titled).map(section => [section.id, section.lines])).toEqual([
+      ['command', ['pnpm build --filter app']],
+      ['preview', ['building', 'built']],
+    ])
+  })
+
+  it('shows only the first line of a multi-line title', () => {
+    expect(commandRenderer.getPrimaryParameter(block({
+      toolName: 'exec',
+      toolParams: { command: 'pnpm build', title: 'Build the app\nwith every filter' },
+    }))).toEqual({ kind: 'text', text: 'Build the app', title: 'Build the app' })
+  })
+
+  it('keeps the original title case', () => {
+    expect(commandRenderer.getPrimaryParameter(block({
+      toolName: 'exec',
+      toolParams: { command: 'cargo check', title: 'check CLI' },
+    }))).toEqual({ kind: 'text', text: 'check CLI', title: 'check CLI' })
+  })
+
+  it('keeps the first command token when the title is blank', () => {
+    expect(commandRenderer.getPrimaryParameter(block({
+      toolName: 'exec',
+      toolParams: { command: 'pnpm build', title: ' \n\t ' },
+    }))).toEqual({ kind: 'text', text: 'pnpm' })
+  })
+
   it('labels a background command and keeps the command + output sections', () => {
     expect(commandRenderer.getLabelKey('exec', { runInBackground: true }))
       .toBe('toolDisplay.runCommandBackground')

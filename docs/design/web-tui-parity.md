@@ -21,7 +21,7 @@ The TUI registers 36 commands and several interaction flows that the web workspa
 | P2 | Show the model a new Session will use | Home model preview | `Default model` unless the workspace has a saved selection | `session.model.preview` | Implemented: the new-Session composer shows creation's resolved model and keeps following defaults and a this-session choice apart ([Web workspace](web-workspace.md#46-new-session-model)) |
 | — | Fast: service tier | `/fast` | Not offered | — | Dropped: no model advertises a service tier yet |
 | P3 | Background task output and stop | `/tasks` | Not offered | `session.exec.output`, `session.exec.stop` | Planned |
-| P3 | Workflow status and stop | Workflow view | Not offered | `workflow.status`, `workflow.stop` | Planned |
+| P3 | Workflow status and stop | Workflow view | Not offered | `workflow.status`, `workflow.control` | Planned |
 | P3 | Session agent switch | `/agent` | Default agent in Settings only | `agent.list`, `session.agent.update` | Planned |
 | P3 | Session permission controls | `/permissions` | Permission preset picker, with process isolation linked to its existing settings; see [Web workspace §4](web-workspace.md#4-frontend) | `session.permission.get`, `session.permission.update`, `permission/changed` | Implemented |
 | P3 | Hooks settings | `/hooks` | No page | `hooks.catalog`, `hooks.save`, `hooks.set_enabled` | Needs a Settings allowlist change |

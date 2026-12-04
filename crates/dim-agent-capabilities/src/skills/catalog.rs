@@ -243,10 +243,29 @@ impl SkillsCatalog {
         enabled: bool,
         cwd: Option<&Path>,
     ) -> Result<(CatalogEntry, CatalogVersion), SkillsError> {
-        let view = self.query(cwd).await?;
+        self.set_enabled_if(id, enabled, cwd, None).await
+    }
+
+    /// A conditional toggle keeps the installation lock through the settings commit and readback.
+    pub async fn set_enabled_if(
+        &self,
+        id: &str,
+        enabled: bool,
+        cwd: Option<&Path>,
+        expected_instance_id: Option<&str>,
+    ) -> Result<(CatalogEntry, CatalogVersion), SkillsError> {
+        self.check_open()?;
+        let operating = self.operating.lock().await;
+        let view = self.view(cwd).await?;
         if !view.entries.iter().any(|entry| entry.definition.id == id) {
-            return Err(SkillsError::UnknownSkill(id.into()));
+            return Err(if expected_instance_id.is_some() {
+                SkillsError::StaleInstallation(id.into())
+            } else {
+                SkillsError::UnknownSkill(id.into())
+            });
         }
+        // Ordinary toggles can overlap while awaiting their settings write responses.
+        let operating = expected_instance_id.map(|_| operating);
         let settings_error = |error: SkillSettingsError| match error {
             SkillSettingsError::Conflict => SkillsError::SettingsConflict,
             SkillSettingsError::Closed | SkillSettingsError::Cancelled => SkillsError::Closed,
@@ -254,15 +273,27 @@ impl SkillsCatalog {
         };
         let cancel = self.closed.child_token();
         self.reload_settings().await?;
-        let current = self
-            .state
-            .lock()
-            .await
-            .settings
-            .as_ref()
-            .map_err(Clone::clone)?
-            .version
-            .clone();
+        let current = {
+            let state = self.state.lock().await;
+            let settings = state.settings.as_ref().map_err(Clone::clone)?;
+            if let Some(expected) = expected_instance_id {
+                let (installation, path) = id
+                    .strip_prefix("user:")
+                    .and_then(|relative| relative.split_once('/'))
+                    .ok_or_else(|| SkillsError::StaleInstallation(id.into()))?;
+                if !settings
+                    .installations
+                    .get(installation)
+                    .is_some_and(|record| {
+                        record.instance_id.to_string() == expected
+                            && record.skills.iter().any(|selected| selected == path)
+                    })
+                {
+                    return Err(SkillsError::StaleInstallation(id.into()));
+                }
+            }
+            settings.version.clone()
+        };
         self.settings
             .clone()
             .update_skills(current, id.into(), enabled, cancel)
@@ -271,7 +302,12 @@ impl SkillsCatalog {
         self.reload_settings()
             .await
             .map_err(|error| SkillsError::SettingsSync(error.to_string()))?;
-        let view = self.query(cwd).await?;
+        let _operating = match operating {
+            Some(guard) => guard,
+            None => self.operating.lock().await,
+        };
+        self.check_open()?;
+        let view = self.view(cwd).await?;
         let entry = view
             .entries
             .into_iter()

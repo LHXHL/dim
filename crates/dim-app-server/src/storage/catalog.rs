@@ -1,7 +1,8 @@
 use super::{
     SessionStore, metadata,
+    postgres::catalog::Visibility,
     sqlite::error,
-    timeline::{Row, read_sequence, stored_origin},
+    timeline::{Row, SessionBackend, read_sequence, stored_origin},
 };
 use crate::protocol::{
     Catalog, CatalogResult, SessionInfo, SessionSummary, WorkspaceSummaries,
@@ -52,6 +53,21 @@ pub(super) fn create(connection: &Connection, session: &str) -> Result<()> {
 pub fn initialize_session_catalog(connection: &Connection, session: &str) -> Result<()> {
     create(connection, session)?;
     refresh(connection, session, ROOT_BRANCH_ID)
+}
+
+pub(super) fn input_preview(input: &InputMessageData) -> Option<String> {
+    let user = input.user.as_ref()?;
+    let text = user
+        .content
+        .iter()
+        .enumerate()
+        .filter_map(|(index, block)| match block {
+            ContentBlock::Text { text } if !runtime_context(index, text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    (!text.is_empty()).then(|| truncate_preview(&text, 120))
 }
 
 pub(crate) fn truncate_preview(value: &str, limit: usize) -> String {
@@ -256,20 +272,8 @@ pub(super) fn refresh_preview(connection: &Connection, session: &str) -> Result<
         };
         let input: InputMessageData =
             serde_json::from_value(record.event["data"].clone()).map_err(error)?;
-        if let Some(user) = input.user {
-            let text = user
-                .content
-                .iter()
-                .enumerate()
-                .filter_map(|(index, block)| match block {
-                    ContentBlock::Text { text } if !runtime_context(index, text) => {
-                        Some(text.as_str())
-                    }
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            let preview = (!text.is_empty()).then(|| truncate_preview(&text, 120));
+        if input.user.is_some() {
+            let preview = input_preview(&input);
             connection
                 .execute(
                     "UPDATE session_catalog SET preview=?2 WHERE session_id=?1",
@@ -314,8 +318,14 @@ impl SessionStore {
     /// exists. One indexed read; the active picker uses it as the Session's
     /// sort time beside the catalog's Recent rows.
     pub(crate) async fn catalog_updated_at(&self, session: &str) -> Result<Option<u64>> {
+        let timeline = match &self.backend {
+            SessionBackend::Sqlite(timeline) => timeline,
+            SessionBackend::Postgres(timeline) => {
+                return timeline.db.catalog_updated_at(session).await;
+            }
+        };
         let session = session.to_owned();
-        self.timeline
+        timeline
             .db
             .run_read(move |connection| {
                 connection
@@ -371,7 +381,23 @@ impl SessionStore {
                 Ok((time, id))
             })
             .transpose()?;
-        self.timeline.db.run_read_cancellable(cancel, move |connection| {
+        let limit = request.limit;
+        let timeline = match &self.backend {
+            SessionBackend::Sqlite(timeline) => timeline,
+            SessionBackend::Postgres(timeline) => {
+                let visibility = Visibility {
+                    version,
+                    hosts: &hosts,
+                    closed: &closed,
+                };
+                let page = timeline
+                    .db
+                    .catalog(request, agent, visibility, cursor, cancel)
+                    .await?;
+                return page.finish(limit, &digest);
+            }
+        };
+        let page = timeline.db.run_read_cancellable(cancel, move |connection| {
             let acp_history = request.with_acp_sessions && request.with_acp_history;
             // A named set is sought by the catalog's primary key and only its rows are sorted, so the
             // read costs the set and the page rather than the catalog (#2246). Every other read walks
@@ -476,36 +502,9 @@ impl SessionStore {
                     }
                 }
             }
-            // `fetched` counts the raw window (`limit + 1`), not the readable page: a skipped row
-            // must not end the listing. When the page is full, the cursor follows its last shown
-            // row; when the window is full but the page is not, it follows the last fetched row so
-            // the next page starts past it.
-            let next_cursor = match request.limit.filter(|limit| fetched > *limit) {
-                Some(limit) => {
-                    let cursor = if sessions.len() > limit {
-                        sessions.truncate(limit);
-                        sessions.last().map(|last| {
-                            (last.updated_at, last.session.session_id.clone())
-                        })
-                    } else {
-                        last.or_else(|| {
-                            sessions.last().map(|summary| {
-                                (summary.updated_at, summary.session.session_id.clone())
-                            })
-                        })
-                    };
-                    match cursor {
-                        Some((time, id)) => Some(
-                            URL_SAFE_NO_PAD
-                                .encode(serde_json::to_vec(&(time, &id, &digest)).map_err(error)?),
-                        ),
-                        None => None,
-                    }
-                }
-                None => None,
-            };
-            Ok(CatalogResult { sessions, next_cursor })
-        }).await
+            Ok(CatalogWindow { sessions, fetched, last })
+        }).await?;
+        page.finish(limit, &digest)
     }
 
     /// One page of the workspace aggregate (session catalog §3.7): per
@@ -539,7 +538,13 @@ impl SessionStore {
             })
             .transpose()?;
         let limit = request.limit.unwrap_or(50);
-        self.timeline.db.run_read_cancellable(cancel, move |connection| {
+        let mut workspaces = match &self.backend {
+            SessionBackend::Postgres(timeline) => {
+                let visibility = Visibility { version, hosts: &hosts, closed: &closed };
+                timeline.db.workspace_summaries(request.cwds, visibility, cancel).await?
+            },
+            SessionBackend::Sqlite(timeline) => {
+                timeline.db.run_read_cancellable(cancel, move |connection| {
             let mut sql = String::from(
                 "SELECT cwd, session_count, non_acp_session_count, created_at, latest_updated_at FROM (\
                  SELECT c.cwd AS cwd, COUNT(*) AS session_count, \
@@ -579,47 +584,86 @@ impl SessionStore {
                     latest_updated_at: read_sequence(row, 4).map_err(error)?,
                 });
             }
-            let ordering = ordering_digest(&workspaces);
-            if let Some((_, _, stored)) = &cursor
-                && *stored != ordering
-            {
-                return Err(AgentError::InvalidInput(
-                    "workspace cursor is stale; restart from the first page".into(),
-                ));
+            Ok(workspaces)
+        }).await?
             }
-            let start = match &cursor {
-                Some((time, cwd, _)) => workspaces
-                    .iter()
-                    .position(|workspace| {
-                        workspace.latest_updated_at < *time
-                            || (workspace.latest_updated_at == *time && workspace.cwd > *cwd)
-                    })
-                    .unwrap_or(workspaces.len()),
-                None => 0,
-            };
-            let end = (start + limit).min(workspaces.len());
-            let next_cursor = if workspaces.len() > end {
-                let last = &workspaces[end - 1];
-                Some(URL_SAFE_NO_PAD.encode(
-                    serde_json::to_vec(&(
-                        last.latest_updated_at,
-                        &last.cwd,
-                        &digest,
-                        ordering,
-                    ))
-                    .map_err(error)?,
-                ))
-            } else {
-                None
-            };
-            workspaces.truncate(end);
-            workspaces.drain(..start);
-            Ok(WorkspaceSummariesResult {
-                workspaces,
-                next_cursor,
-            })
+        };
+        let ordering = ordering_digest(&workspaces);
+        if let Some((_, _, stored)) = &cursor
+            && *stored != ordering
+        {
+            return Err(AgentError::InvalidInput(
+                "workspace cursor is stale; restart from the first page".into(),
+            ));
+        }
+        let start = match &cursor {
+            Some((time, cwd, _)) => workspaces
+                .iter()
+                .position(|workspace| {
+                    workspace.latest_updated_at < *time
+                        || (workspace.latest_updated_at == *time && workspace.cwd > *cwd)
+                })
+                .unwrap_or(workspaces.len()),
+            None => 0,
+        };
+        let end = (start + limit).min(workspaces.len());
+        let next_cursor = if workspaces.len() > end {
+            let last = &workspaces[end - 1];
+            Some(
+                URL_SAFE_NO_PAD.encode(
+                    serde_json::to_vec(&(last.latest_updated_at, &last.cwd, &digest, ordering))
+                        .map_err(error)?,
+                ),
+            )
+        } else {
+            None
+        };
+        workspaces.truncate(end);
+        workspaces.drain(..start);
+        Ok(WorkspaceSummariesResult {
+            workspaces,
+            next_cursor,
         })
-        .await
+    }
+}
+
+pub(super) struct CatalogWindow {
+    pub sessions: Vec<SessionSummary>,
+    pub fetched: usize,
+    pub last: Option<(u64, String)>,
+}
+
+impl CatalogWindow {
+    /// A malformed row still occupies a slot in the SQL window. Continue past
+    /// the last fetched row if skipping it left room on the page.
+    fn finish(self, limit: Option<usize>, digest: &str) -> Result<CatalogResult> {
+        let Self {
+            mut sessions,
+            fetched,
+            last,
+        } = self;
+        let mut next_cursor = None;
+        if let Some(limit) = limit.filter(|limit| fetched > *limit) {
+            let boundary = if sessions.len() > limit {
+                sessions.truncate(limit);
+                None
+            } else {
+                last
+            };
+            if let Some((time, id)) = boundary.or_else(|| {
+                sessions
+                    .last()
+                    .map(|s| (s.updated_at, s.session.session_id.clone()))
+            }) {
+                next_cursor = Some(
+                    URL_SAFE_NO_PAD.encode(serde_json::to_vec(&(time, id, digest)).map_err(error)?),
+                );
+            }
+        }
+        Ok(CatalogResult {
+            sessions,
+            next_cursor,
+        })
     }
 }
 

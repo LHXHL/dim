@@ -5,7 +5,7 @@
 
 use crate::model::view::{
     MemberConversationState, MemberTarget, RowKind, TaskKind, TaskOutcome, TaskOutputState,
-    TaskTarget, TaskView, ViewSnapshot, WorkflowInventory, WorkflowView,
+    TaskTarget, TaskView, ViewSnapshot, WorkflowAction, WorkflowInventory, WorkflowView,
 };
 use crate::sanitize::safe;
 use crate::ui::i18n::t;
@@ -20,7 +20,7 @@ use crate::ui::theme::Palette;
 use crate::ui::theme::ansi::fg;
 use crate::ui::transcript::block::{opens_group, project_row};
 use crate::ui::transcript::tool_group::Detail as ToolDetail;
-use crate::wire::{StageState, WorkflowReport, WorkflowState};
+use crate::wire::{ActivityState, ReportState, WorkflowState};
 use dim_agent_types::ROOT_BRANCH_ID;
 use std::cell::Cell;
 
@@ -31,7 +31,7 @@ pub struct TasksPanel {
     pub projection_id: u64,
     history_incomplete: bool,
     workflow_incomplete: bool,
-    workflow_stop: bool,
+    workflow_control: bool,
     /// The opened Workflow detail left the inventory.
     gone: bool,
     updated_second: u64,
@@ -65,13 +65,13 @@ enum DetailBody {
 }
 
 impl TasksPanel {
-    pub fn new(snapshot: &ViewSnapshot) -> Self {
+    pub fn new(snapshot: &ViewSnapshot, preselect: Option<&str>) -> Self {
         let mut panel = Self {
             session_id: snapshot.session_id.clone(),
             projection_id: snapshot.projection_id,
             history_incomplete: false,
             workflow_incomplete: false,
-            workflow_stop: false,
+            workflow_control: false,
             gone: false,
             updated_second: 0,
             list: ListPanel::new(
@@ -86,20 +86,21 @@ impl TasksPanel {
             detail: None,
             from_card: false,
         };
-        panel.set_tasks(snapshot);
+        panel.update_tasks(snapshot, preselect);
         panel
     }
 
     pub fn set_tasks(&mut self, snapshot: &ViewSnapshot) {
         let selected = self.list.selected_id();
+        self.update_tasks(snapshot, selected.as_deref());
+    }
+
+    fn update_tasks(&mut self, snapshot: &ViewSnapshot, preselect: Option<&str>) {
         self.tasks = snapshot.tasks.clone();
         self.history_incomplete =
             snapshot.task_history_loading != 0 || !snapshot.task_history_errors.is_empty();
-        self.workflow_incomplete = matches!(
-            snapshot.workflow,
-            WorkflowInventory::Loading | WorkflowInventory::Failed { .. }
-        );
-        self.workflow_stop = snapshot.workflow_stop;
+        self.workflow_incomplete = matches!(snapshot.workflow, WorkflowInventory::Failed { .. });
+        self.workflow_control = snapshot.workflow_control;
         let mut items = Vec::new();
         if snapshot.task_history_loading != 0 {
             let mut item = Item::heading(t("Loading branch history... Stop-all unavailable"));
@@ -117,9 +118,6 @@ impl TasksPanel {
         }
         let workflow = match &snapshot.workflow {
             WorkflowInventory::Absent | WorkflowInventory::Ready => None,
-            WorkflowInventory::Loading => {
-                Some(t("Loading Workflow runs... Stop-all unavailable").to_owned())
-            }
             WorkflowInventory::Failed {
                 error,
                 observed: true,
@@ -162,9 +160,10 @@ impl TasksPanel {
                 .map_or_else(
                     || match &task.kind {
                         TaskKind::Member(MemberTarget::Starting) => t("Starting"),
-                        TaskKind::Workflow(view) if view.run.state == WorkflowState::Stopping => {
-                            t("Stopping")
-                        }
+                        TaskKind::Workflow(view) => match view.pending {
+                            Some(action) => t(action.pending()),
+                            None => t(workflow_state(view.run.state)),
+                        },
                         _ => t("Running"),
                     },
                     |finish| t(finish.status),
@@ -196,7 +195,7 @@ impl TasksPanel {
                 format!("{kind}{agent} · {status} · {elapsed}s{exit}"),
             )
         }));
-        self.list.set_items(Ok(items), selected.as_deref());
+        self.list.set_items(Ok(items), preselect);
         if let Some(detail) = &self.detail
             && matches!(detail.body, DetailBody::Workflow)
             && !self
@@ -263,27 +262,66 @@ impl TasksPanel {
             TaskKind::Member(MemberTarget::Provider) => Effect::Notice(
                 t("Provider members are controlled by the leader; no stop here").into(),
             ),
-            TaskKind::Workflow(view) => match self.workflow_stoppable(view) {
-                Ok(()) => Effect::StopWorkflow {
-                    session_id: self.session_id.clone(),
-                    projection_id: self.projection_id,
-                    run_id: view.run.run_id.clone(),
-                },
-                Err(Some(notice)) => Effect::Notice(notice.into()),
-                Err(None) => Effect::None,
-            },
+            TaskKind::Workflow(view) => {
+                match self.workflow_controllable(view, WorkflowAction::Stop) {
+                    Ok(()) => Effect::WorkflowControl {
+                        session_id: self.session_id.clone(),
+                        projection_id: self.projection_id,
+                        run_id: view.run.run_id.clone(),
+                        action: WorkflowAction::Stop,
+                    },
+                    Err(Some(notice)) => Effect::Notice(notice.into()),
+                    Err(None) => Effect::None,
+                }
+            }
         }
     }
 
-    /// Only a running run without a pending stop can be stopped again.
-    fn workflow_stoppable(&self, view: &WorkflowView) -> Result<(), Option<&'static str>> {
-        if !self.workflow_stop {
-            Err(Some(t("Workflow stop unavailable")))
-        } else if view.run.state == WorkflowState::Running && !view.stop_pending {
+    /// Whether `action` may be requested for this run now.
+    fn workflow_controllable(
+        &self,
+        view: &WorkflowView,
+        action: WorkflowAction,
+    ) -> Result<(), Option<&'static str>> {
+        if !self.workflow_control {
+            return Err(Some(t("Workflow stop unavailable")));
+        }
+        let allows = match action {
+            WorkflowAction::Pause => view.run.state == WorkflowState::Running,
+            WorkflowAction::Resume => view.run.state == WorkflowState::Paused,
+            WorkflowAction::Stop => view.run.state.unfinished(),
+        };
+        if allows && view.pending.is_none() {
             Ok(())
         } else {
             Err(None)
         }
+    }
+
+    /// The control a run's key requests now, if any.
+    fn workflow_key(&self, task: &TaskView, key: KeyEvent) -> Option<Effect> {
+        let TaskKind::Workflow(view) = &task.kind else {
+            return None;
+        };
+        if key.mods != Modifiers::NONE {
+            return None;
+        }
+        let action = match key.code {
+            KeyCode::Char('p') => WorkflowAction::Pause,
+            KeyCode::Char('r') => WorkflowAction::Resume,
+            KeyCode::Char('x') => WorkflowAction::Stop,
+            _ => return None,
+        };
+        Some(match self.workflow_controllable(view, action) {
+            Ok(()) => Effect::WorkflowControl {
+                session_id: self.session_id.clone(),
+                projection_id: self.projection_id,
+                run_id: view.run.run_id.clone(),
+                action,
+            },
+            Err(Some(notice)) => Effect::Notice(notice.into()),
+            Err(None) => Effect::None,
+        })
     }
 
     /// A paste edits the visible list filter.
@@ -296,6 +334,12 @@ impl TasksPanel {
     pub fn handle_key(&mut self, key: KeyEvent) -> Effect {
         self.gone = false;
         if let Some(detail) = &self.detail {
+            let task = detail.task.clone();
+            if matches!(task.kind, TaskKind::Workflow(_))
+                && let Some(effect) = self.workflow_key(&task, key)
+            {
+                return effect;
+            }
             if key.code == KeyCode::Char('x') && key.mods == Modifiers::NONE {
                 if matches!(
                     &detail.body,
@@ -303,11 +347,11 @@ impl TasksPanel {
                         state: MemberConversationState::Closed,
                         ..
                     }
-                ) || detail.task.finished.is_some()
+                ) || task.finished.is_some()
                 {
                     return Effect::None;
                 }
-                return self.stop(&detail.task);
+                return self.stop(&task);
             }
             match key.code {
                 KeyCode::Esc if self.from_card => return Effect::Close,
@@ -338,13 +382,20 @@ impl TasksPanel {
                 }
             };
         }
-        if key.code == KeyCode::Char('x')
-            && key.mods == Modifiers::NONE
+        if matches!(
+            key.code,
+            KeyCode::Char('x') | KeyCode::Char('p') | KeyCode::Char('r')
+        ) && key.mods == Modifiers::NONE
             && self.list.filter_is_empty()
             && let Some(id) = self.list.selected_id()
             && let Some(task) = self.tasks.iter().find(|task| task.id == id)
         {
-            return self.stop(task);
+            if let Some(effect) = self.workflow_key(task, key) {
+                return effect;
+            }
+            if key.code == KeyCode::Char('x') {
+                return self.stop(task);
+            }
         }
         match self.list.handle_key(key) {
             Event::None | Event::Refresh => Effect::None,
@@ -662,16 +713,13 @@ impl TasksPanel {
                     unreachable!("workflow detail has a run")
                 };
                 title = format!("{title} - {}", t("workflow"));
+                let state = view.pending.map_or_else(
+                    || t(workflow_state(view.run.state)),
+                    |action| t(action.pending()),
+                );
                 content.extend(
                     wrap_cells(
-                        &format!(
-                            "{}: {} · {}: {} · {}",
-                            t("Run"),
-                            safe(&view.run.run_id),
-                            t("Source"),
-                            safe(&view.run.source),
-                            t(workflow_state(view.run.state)),
-                        ),
+                        &format!("{}: {} · {}", t("Run"), safe(&view.run.run_id), state,),
                         inner,
                     )
                     .into_iter()
@@ -684,9 +732,23 @@ impl TasksPanel {
                     ));
                 }
                 lines.extend(workflow_lines(view, inner, p));
-                if self.workflow_stoppable(view).is_ok() {
-                    hint = back("x stop workflow · Esc back", "x stop workflow · Esc close");
-                }
+                let pause = self
+                    .workflow_controllable(view, WorkflowAction::Pause)
+                    .is_ok();
+                let resume = self
+                    .workflow_controllable(view, WorkflowAction::Resume)
+                    .is_ok();
+                let stop = self
+                    .workflow_controllable(view, WorkflowAction::Stop)
+                    .is_ok();
+                hint = if pause || resume || stop {
+                    back(
+                        "p pause · r resume · x stop workflow · Esc back",
+                        "p pause · r resume · x stop workflow · Esc close",
+                    )
+                } else {
+                    back("Esc back", "Esc close")
+                };
             }
             DetailBody::Result => {
                 let finish = detail
@@ -724,6 +786,10 @@ impl TasksPanel {
 }
 
 impl TasksPanel {
+    pub fn shows_list(&self) -> bool {
+        self.detail.is_none()
+    }
+
     /// Whether the panel shows a member's conversation.
     pub fn shows_member(&self) -> bool {
         matches!(
@@ -807,67 +873,121 @@ impl TasksPanel {
 fn workflow_state(state: WorkflowState) -> &'static str {
     match state {
         WorkflowState::Running => "Running",
+        WorkflowState::Paused => "Paused",
         WorkflowState::Stopping => "Stopping",
-        WorkflowState::Completed => "Completed",
-        WorkflowState::Failed => "Failed",
         WorkflowState::Stopped => "Stopped",
-        WorkflowState::Interrupted => "Interrupted",
+        WorkflowState::Failed => "Failed",
+        WorkflowState::Completed => "Completed",
     }
 }
 
-fn stage_state(state: StageState) -> &'static str {
+fn activity_state(state: ActivityState) -> &'static str {
     match state {
-        StageState::Waiting => "waiting",
-        StageState::Launching => "launching",
-        StageState::Running => "running",
-        StageState::Completed => "completed",
-        StageState::Failed => "failed",
-        StageState::Stopped => "stopped",
-        StageState::Skipped => "skipped",
-        StageState::Lost => "lost",
+        ActivityState::Queued => "queued",
+        ActivityState::Running => "running",
+        ActivityState::Completed => "completed",
+        ActivityState::Failed => "failed",
+        ActivityState::Cancelled => "cancelled",
+        ActivityState::Lost => "lost",
     }
 }
 
-/// The stored stages, their results, the log and the report settlement.
+fn report_state(state: ReportState) -> &'static str {
+    match state {
+        ReportState::None => "none",
+        ReportState::Pending => "pending",
+        ReportState::Delivered => "delivered",
+        ReportState::Undeliverable => "undeliverable",
+    }
+}
+
+/// The run's activities, each call's stored output, the final result and the
+/// report settlement.
 fn workflow_lines(view: &WorkflowView, width: usize, p: &Palette) -> Vec<String> {
-    let run = &view.run;
     let text = |text: &str| {
         wrap_cells(&safe(text), width)
             .into_iter()
             .map(|line| fg(&line, &p.text))
     };
-    let mut lines = vec![fg(t("Stages"), &p.muted)];
-    for stage in &run.stages {
+    let mut lines = vec![fg(
+        &truncate_cells(
+            &format!(
+                "{} {}/{}",
+                t("Activities"),
+                view.activities.len(),
+                view.activities_total
+            ),
+            width,
+        ),
+        &p.muted,
+    )];
+    for activity in &view.activities {
+        let label = activity
+            .label
+            .as_deref()
+            .or(activity.phase.as_deref())
+            .unwrap_or("-");
         lines.extend(text(&format!(
-            "{}  {}  {}  {}",
-            stage.step + 1,
-            stage.id,
-            t(stage_state(stage.state)),
-            stage.session_id.as_deref().unwrap_or("-"),
+            "{}  {}  {}  {}  {}",
+            activity.call_index,
+            activity.attempt,
+            label,
+            t(activity_state(activity.state)),
+            activity.session_id.as_deref().unwrap_or("-"),
         )));
     }
-    for stage in &run.stages {
-        if let Some(result) = stage.result_text.as_ref().or(stage.reason.as_ref()) {
-            lines.push(String::new());
-            lines.push(fg(
-                &truncate_cells(&format!("{} {}", safe(&stage.id), t("result")), width),
-                &p.muted,
-            ));
-            lines.extend(text(result));
+    if view.activities_truncated {
+        lines.push(fg(
+            &truncate_cells(t("Only the first page of activities is shown"), width),
+            &p.muted,
+        ));
+    }
+    for activity in &view.activities {
+        if activity.output_preview.is_empty() && activity.error.is_none() {
+            continue;
+        }
+        let label = activity
+            .label
+            .as_deref()
+            .or(activity.phase.as_deref())
+            .map_or_else(|| activity.call_index.to_string(), str::to_owned);
+        lines.push(String::new());
+        lines.push(fg(
+            &truncate_cells(&format!("{} {}", safe(&label), t("result")), width),
+            &p.muted,
+        ));
+        if !activity.output_preview.is_empty() {
+            lines.extend(text(&activity.output_preview));
+        }
+        if let Some(error) = &activity.error {
+            lines.extend(text(&format!("{}: {}", error.code, error.message)));
         }
     }
     lines.push(String::new());
-    lines.push(fg(t("Log"), &p.muted));
-    lines.extend(run.log.iter().flat_map(|entry| text(&entry.message)));
-    lines.push(String::new());
-    let report = match &run.report {
-        WorkflowReport::None {} => t("none").to_owned(),
-        WorkflowReport::Pending {} => t("pending").to_owned(),
-        WorkflowReport::Delivered {} => t("delivered").to_owned(),
-        WorkflowReport::Undeliverable { reason } => {
-            format!("{}: {reason}", t("undeliverable"))
+    lines.push(fg(t("Final result"), &p.muted));
+    match &view.run.result {
+        Some(result) => {
+            lines.extend(text(&result.preview));
+            if result.truncated {
+                lines.push(fg(
+                    &truncate_cells(
+                        t("The preview is cut; the run archive holds the whole result"),
+                        width,
+                    ),
+                    &p.muted,
+                ));
+            }
         }
-    };
-    lines.extend(text(&format!("{}: {report}", t("Report"))));
+        None => lines.push(fg(t("No result yet"), &p.muted)),
+    }
+    lines.push(String::new());
+    lines.extend(text(&format!(
+        "{}: {}",
+        t("Report"),
+        t(report_state(view.run.report.state))
+    )));
+    if let Some(error) = &view.run.error {
+        lines.extend(text(&format!("{}: {}", error.code, error.message)));
+    }
     lines
 }

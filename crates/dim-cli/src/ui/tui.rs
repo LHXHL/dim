@@ -24,8 +24,8 @@ use crate::model::session::{
 use crate::model::shell::Outcome as ShellOutcome;
 use crate::model::shell::ShellRun;
 use crate::model::view::{
-    CompactionState, Earlier, LineState, LineView, RowKind, SideLine, TaskOutcome, TaskTarget,
-    ViewRow, ViewSnapshot,
+    CompactionState, Earlier, LineState, LineView, LoopCount, RowKind, SideLine, TaskKind,
+    TaskOutcome, TaskTarget, ViewRow, ViewSnapshot,
 };
 use crate::ui::Env;
 use crate::ui::Initial;
@@ -48,8 +48,10 @@ use crate::ui::providers_panel::ProvidersPanel;
 use crate::ui::queue_panel::QueuePanel;
 use crate::ui::render::fullscreen::Document;
 use crate::ui::render::fullscreen::MouseOutcome;
-use crate::ui::render::markdown::MarkdownRenderer;
+use crate::ui::render::markdown::FenceMachine;
+use crate::ui::render::markdown::{MarkdownRenderer, OpenFenceRows};
 use crate::ui::render::panel::{clip, wrap, wrap_words};
+use crate::ui::render::screen::ActivityChip;
 use crate::ui::render::{Frame, FullScreen, Overlay, Screen};
 use crate::ui::report_panel;
 use crate::ui::runtime_panel::RuntimePanel;
@@ -71,7 +73,7 @@ use crate::ui::title::WindowTitle;
 use crate::ui::transcript::block::{Block, Tone, group_rows, opens_group, project_row};
 use crate::ui::transcript::blocks::{
     SHELL_PREVIEW_LINES, boundary_line, gutter_text, live_thinking, render_block, render_shell,
-    streamed_thinking, thinking_prefix, width_of,
+    thinking_body_rows, thinking_elapsed_rows, thinking_open_rows, thinking_tail_rows, width_of,
 };
 #[cfg(test)]
 use crate::ui::transcript::blocks::{THINKING_ROWS, settled_thinking};
@@ -114,8 +116,6 @@ const SESSION_POLL: Duration = Duration::from_millis(40);
 const GIT_BRANCH_POLL: Duration = Duration::from_secs(10);
 /// One blank column of margin before every document row (L's content pad).
 const MARGIN: usize = 1;
-/// Revision of the transcript the planner is tracking; a session switch bumps it.
-const SESSION_REVISION: u64 = 1;
 /// How long a Ctrl+C keeps the exit window armed.
 const EXIT_ARM: Duration = Duration::from_millis(2500);
 /// Where a committed transcript batch goes in the history.
@@ -127,8 +127,14 @@ enum Placement {
     Continue,
     Thought {
         id: String,
-        stream: ThoughtStream,
         finished: bool,
+        /// Rows of the thought's rendering this frame counts as written; the
+        /// entry's watermark moves only when the commit carrying them goes out.
+        written: usize,
+        /// Where the rows going out end in the stream's text: `Some` extends
+        /// the history block in place to it from the rolling input, `None`
+        /// replaces the block with the frame's transit source whole.
+        committed_end: Option<usize>,
     },
 }
 
@@ -721,7 +727,7 @@ fn run_terminal(
                     MouseOutcome::Redraw => dirty = true,
                     MouseOutcome::Earlier => {
                         if app.keyboard_free() && !app.shows_member() {
-                            app.show_earlier();
+                            app.show_earlier(false);
                         }
                         dirty = true;
                     }
@@ -745,8 +751,17 @@ fn run_terminal(
                         app.set_notice(t("Copied to clipboard"));
                         dirty = true;
                     }
-                    MouseOutcome::Task(task) => {
-                        app.open_task(&task);
+                    MouseOutcome::Activity(chip) => {
+                        if app.prompt.is_none() && !app.composer.palette_open() {
+                            match chip {
+                                ActivityChip::Tasks | ActivityChip::Subagents => {
+                                    app.open_tasks(Some(chip));
+                                }
+                                ActivityChip::Loops => {
+                                    app.run_command("loop", "");
+                                }
+                            }
+                        }
                         dirty = true;
                     }
                     MouseOutcome::Models => {
@@ -896,7 +911,7 @@ fn run_terminal(
             {
                 if let Some(full) = &mut full {
                     if key.code == KeyCode::PageUp && full.at_top() && !app.shows_member() {
-                        app.show_earlier();
+                        app.show_earlier(false);
                     } else {
                         match key.code {
                             KeyCode::Home => full.scroll_to_top(),
@@ -1221,17 +1236,169 @@ impl ModelLabel {
     }
 }
 
-#[derive(Default, Clone, Copy)]
+/// How far one thought block went into scrollback: the Markdown rows the
+/// stream planner already wrote (plus the one blank before the first batch),
+/// the source text they came from, and where the block sits in history.
+// A placeholder planner until `thought_frames` replaces it with the
+// renderer-wired one.
+#[derive(Default)]
 struct ThoughtStream {
+    planner: StreamPlanner,
     written: usize,
     block: Option<usize>,
+    /// The rolling input of the planner: the sanitized text from `base` on.
+    /// Only the uncommitted tail lives here — the committed prefix lives in
+    /// the scrollback history block alone, extended there as rows go out.
+    input: String,
+    /// Absolute position of `input[0]` in the stream's sanitized text.
+    base: usize,
+    /// The sanitizer and the raw length already fed through it: appends pass
+    /// only the new raw suffix, with the escape state carried across them.
+    sanitizer: crate::sanitize::Sanitizer,
+    raw_fed: usize,
+    /// The planner revision this input state belongs to. A bump restarts
+    /// both together, or positions of the old stream would index the new.
+    seed: u64,
+    /// How much of the sanitized text the history block already carries:
+    /// the assembly watermark input trimming never passes.
+    assembled: usize,
+    /// The text revision of the row last fed through the sanitizer: a bump
+    /// means the projection rewrote the text in place — the settlement
+    /// retracting progress the written text never carried, for one — and the
+    /// input rebuilds from the new text instead of trusting its tail.
+    seen_revision: u64,
+    /// The input was restarted wholesale — a planner seed bump, or a release
+    /// build recovering a shrink the row's revision never signaled — so the
+    /// next assembly of the history block starts from position zero instead
+    /// of extending what the old input state accumulated.
+    restart: bool,
+}
+
+impl ThoughtStream {
+    /// Drops every position of the current input: the next feed re-sanitizes
+    /// the whole text, the planner starts over from zero, and the next
+    /// assembly of the history block rebuilds it whole. Rows of the stream
+    /// already in scrollback stay — terminal history is append-only — so a
+    /// text the restart re-commits may surface there twice; that is the
+    /// cheaper half of a choice no correct answer exists for. A rewrite
+    /// reaching into committed rows restarts wholesale only when it leaves
+    /// no shared closed boundary to resume at — a divergence inside the
+    /// first block — everything past one goes through the planner's
+    /// `restart_from` instead, and the debug build rejects a producer whose
+    /// violations no resume answers at all.
+    fn restart_input(&mut self) {
+        self.input.clear();
+        self.base = 0;
+        self.sanitizer = crate::sanitize::Sanitizer::default();
+        self.raw_fed = 0;
+        self.planner.reset();
+        self.restart = true;
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Bytes the thought assembly copied into history blocks in this thread:
+    /// the per-frame work tests count them. Extension copies exactly the rows
+    /// going out, so this must grow with what a frame commits, never with
+    /// what is already in scrollback.
+    static THOUGHT_ASSEMBLY_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn take_thought_assembly_bytes() -> usize {
+    THOUGHT_ASSEMBLY_BYTES.with(|cell| cell.replace(0))
+}
+
+/// The fence machine factory of a thought planner: rows are the thinking
+/// rows the batch path commits (the `│` rail in front), so committed and live
+/// rows share one shape.
+fn thought_fence_factory(
+    markdown: MarkdownRenderer,
+    palette: crate::ui::theme::Palette,
+) -> Box<crate::ui::render::markdown::FenceFactory> {
+    Box::new(move |opener: &str, width: usize| {
+        let content = width
+            .saturating_sub(crate::ui::text::gutter_width(width))
+            .max(1);
+        let machine = OpenFenceRows::new(&markdown, opener, content)?;
+        Some(Box::new(ThoughtRows {
+            inner: machine,
+            width,
+            palette: palette.clone(),
+        }) as Box<dyn FenceMachine>)
+    })
+}
+
+/// A fence machine whose rows carry the thinking gutter bar, wrapping the
+/// plain machine the way the batch render closure does.
+struct ThoughtRows {
+    inner: OpenFenceRows,
+    width: usize,
+    palette: crate::ui::theme::Palette,
+}
+
+impl FenceMachine for ThoughtRows {
+    fn feed_line(&mut self, line: &str) {
+        self.inner.feed_line(line);
+    }
+
+    fn rewind(&mut self) {
+        self.inner.rewind();
+    }
+
+    fn resized(&mut self, width: usize) {
+        self.width = width;
+        let content = width
+            .saturating_sub(crate::ui::text::gutter_width(width))
+            .max(1);
+        self.inner.resized(content);
+    }
+
+    fn drain_committed(&mut self) -> (Vec<String>, usize) {
+        let (rows, lines) = self.inner.drain_committed();
+        (
+            rows.iter()
+                .map(|row| {
+                    crate::ui::transcript::blocks::thinking_markdown_row(
+                        row,
+                        self.width,
+                        &self.palette,
+                    )
+                })
+                .collect(),
+            lines,
+        )
+    }
+
+    fn tail(&mut self, partial: &str) -> Vec<String> {
+        let rows = self.inner.tail(partial);
+        rows.iter()
+            .map(|row| {
+                crate::ui::transcript::blocks::thinking_markdown_row(row, self.width, &self.palette)
+            })
+            .collect()
+    }
+
+    fn finish(&mut self, remainder: &str) -> Vec<String> {
+        let rows = self.inner.finish(remainder);
+        rows.iter()
+            .map(|row| {
+                crate::ui::transcript::blocks::thinking_markdown_row(row, self.width, &self.palette)
+            })
+            .collect()
+    }
 }
 
 struct ThoughtFrame {
-    stream: ThoughtStream,
+    written: usize,
     commit: String,
     source: Block,
     tail: Vec<String>,
+    /// Where the rows this frame commits end in the stream's text. `Some`:
+    /// the history block extends in place to it; `None`: the frame's source
+    /// replaces the block whole (the collapsed and pre-settlement shapes).
+    committed_end: Option<usize>,
 }
 
 struct DisplayedExcerpt {
@@ -1336,6 +1503,9 @@ struct App {
     thoughts: HashMap<String, ThoughtStream>,
     excerpts: HashMap<(String, String, String), DisplayedExcerpt>,
     commits: CommitState,
+    /// The revision the planners stream against: it starts over when the
+    /// snapshot signals that shown rows stopped being append-only.
+    stream_seed: u64,
     markdown: MarkdownRenderer,
     palette: Palette,
     /// The modal prompt on top of the composer, if any.
@@ -1385,12 +1555,6 @@ struct App {
     message_blocks: Vec<usize>,
     /// The second their running time was last drawn for.
     card_second: u64,
-    /// The second the task line was last laid out for: its elapsed times
-    /// follow this, and it repaints the row so an ended task leaves on time.
-    task_second: u64,
-    /// Whether the task line was drawn in the frame the pulse last asked for:
-    /// the frame that erases it is the one where it stopped being drawn.
-    task_row: bool,
     session_id: String,
     /// The invocation's first message, submitted once the first frame is
     /// drawn.
@@ -1720,8 +1884,8 @@ const OVERLAY_MAX_ROWS: usize = 30;
 /// Least rows inside the fullscreen composer box.
 const FULLSCREEN_COMPOSER_ROWS: usize = 3;
 
-/// The rows the live region leaves a scrollback panel: below the composer,
-/// the blank row above the panel and the status line, never more than 18.
+/// The rows the live region leaves a scrollback panel after the composer,
+/// spacer and status line take their space, never more than 18.
 fn live_panel_rows(live_budget: usize, composer_rows: usize, status_rows: usize) -> usize {
     live_budget
         .saturating_sub(composer_rows + 1 + status_rows)
@@ -1885,6 +2049,7 @@ impl App {
             thoughts: HashMap::new(),
             excerpts: HashMap::new(),
             commits: CommitState::default(),
+            stream_seed: 0,
             markdown,
             palette,
             prompt: None,
@@ -1909,8 +2074,6 @@ impl App {
             card_blocks: Vec::new(),
             message_blocks: Vec::new(),
             card_second: 0,
-            task_second: 0,
-            task_row: false,
             session_id: String::new(),
             initial: None,
             unsent: None,
@@ -2672,19 +2835,6 @@ impl App {
             self.refresh_cards();
             changed = true;
         }
-        // The task row names a running task's elapsed time and drops an ended
-        // one after TASK_FADE, so it needs a frame on every new second while
-        // it is drawn, and one more once it is not: the pulse of a running
-        // turn is not enough, and a task that ends while the turn is idle
-        // would otherwise stay on screen.
-        if second != self.task_second {
-            let shown = self.task_line_shown();
-            if shown || self.task_row {
-                self.task_second = second;
-                self.task_row = shown;
-                changed = true;
-            }
-        }
         if self.composer.mention_tick() {
             changed = true;
         }
@@ -2814,6 +2964,34 @@ impl App {
             } else {
                 self.composer.restore_draft(pending.original);
             }
+        }
+    }
+
+    fn report_reply(
+        &mut self,
+        panel: u64,
+        reply: crate::report::Reply,
+        open: impl FnOnce(&str) -> bool,
+    ) {
+        let action = if let Some(Prompt::Report(report)) = &mut self.prompt
+            && report.id == panel
+        {
+            report.reply(reply, std::path::Path::new(&self.cwd_key), open)
+        } else if let crate::report::Reply::Prepared(session, prepared) = reply {
+            Some(crate::report::Action::Cancel {
+                draft: crate::report::Draft {
+                    session,
+                    report_id: prepared.report_id,
+                    plan_id: prepared.plan.plan_id,
+                },
+                generation: false,
+            })
+        } else {
+            None
+        };
+        if let Some(action) = action {
+            self.host
+                .send(Command::Report(crate::report::Request { panel, action }));
         }
     }
 
@@ -3012,6 +3190,16 @@ impl App {
                     }
                 }
                 self.runs.observe(&snapshot);
+                // Rows the planners consumed stop being append-only when a
+                // history page prepends older text or the projection itself
+                // changes: the revision they plan against starts over, and
+                // the committed prefix is validated again instead of trusted.
+                if self.snapshot.as_ref().is_none_or(|shown| {
+                    shown.projection_id != snapshot.projection_id
+                        || shown.stream_revision != snapshot.stream_revision
+                }) {
+                    self.stream_seed += 1;
+                }
                 let earlier = snapshot.earlier;
                 let previous = self.snapshot.replace(*snapshot);
                 self.restore_retained_upload();
@@ -3155,26 +3343,7 @@ impl App {
                 }
             }
             Update::ReportReply { panel, reply } => {
-                if let Some(Prompt::Report(report)) = &mut self.prompt
-                    && report.id == panel
-                {
-                    if let Some(action) = report.reply(reply) {
-                        self.host
-                            .send(Command::Report(crate::report::Request { panel, action }));
-                    }
-                } else if let crate::report::Reply::Prepared(session, prepared) = reply {
-                    self.host.send(Command::Report(crate::report::Request {
-                        panel,
-                        action: crate::report::Action::Cancel {
-                            draft: crate::report::Draft {
-                                session,
-                                report_id: prepared.report_id,
-                                plan_id: prepared.plan.plan_id,
-                            },
-                            generation: false,
-                        },
-                    }));
-                }
+                self.report_reply(panel, reply, crate::browser::open)
             }
             Update::Report { text, warning } => self.reports.push(Block::Status {
                 text,
@@ -4027,7 +4196,7 @@ impl App {
 
     /// Gives back the draft Ctrl+O replaced once command entry has ended.
     fn restore_stashed_draft(&mut self) {
-        if self.prompt.is_none()
+        if (self.prompt.is_none() || self.decision_allows_commands())
             && !self.composer.palette_open()
             && self.palette_return.is_none()
             && self.pending_menu_return.is_none()
@@ -4428,7 +4597,11 @@ impl App {
                 return Outcome::Continue;
             }
             KeyCode::Enter
-                if key.mods.0 == 0 && self.composer.is_empty() && self.task_line_shown() =>
+                if key.mods.0 == 0
+                    && self.composer.is_empty()
+                    && self.snapshot.as_ref().is_some_and(|snapshot| {
+                        snapshot.tasks.iter().any(|task| task.finished.is_none())
+                    }) =>
             {
                 self.run_command("tasks", "");
                 return Outcome::Continue;
@@ -5260,14 +5433,16 @@ impl App {
                 session_id,
                 projection_id,
             }),
-            Effect::StopWorkflow {
+            Effect::WorkflowControl {
                 session_id,
                 projection_id,
                 run_id,
-            } => self.host.send(Command::StopWorkflow {
+                action,
+            } => self.host.send(Command::WorkflowControl {
                 session_id,
                 projection_id,
                 run_id,
+                action,
             }),
             Effect::LanguagePreview(locale) => {
                 i18n::set(locale.unwrap_or_else(i18n::system_locale));
@@ -6663,7 +6838,7 @@ impl App {
                 Outcome::Continue
             }
             "earlier" => {
-                self.show_earlier();
+                self.show_earlier(true);
                 Outcome::Continue
             }
             "export" => {
@@ -6845,12 +7020,7 @@ impl App {
                 Outcome::Continue
             }
             "tasks" => {
-                if let Some(snapshot) = &self.snapshot {
-                    let panel = TasksPanel::new(snapshot);
-                    let projection_id = snapshot.projection_id;
-                    self.open_prompt(Prompt::Tasks(panel));
-                    self.host.send(Command::TaskHistory { projection_id });
-                }
+                self.open_tasks(None);
                 Outcome::Continue
             }
             "theme" => {
@@ -7087,19 +7257,19 @@ impl App {
                 Placement::Continue => self.rewrite_stream_block(source),
                 Placement::Thought {
                     id,
-                    mut stream,
                     finished,
+                    written,
+                    committed_end,
                 } => {
-                    if let Some(index) = stream.block.and_then(|id| id.checked_sub(self.dropped)) {
-                        self.history[index] = source;
-                    } else {
-                        stream.block = Some(self.dropped + self.history.len());
-                        self.record(source);
+                    // The rows counted this frame went out with this commit;
+                    // before they do (an answer ahead still revealing holds
+                    // the whole tail), the watermark stays where it was.
+                    if let Some(stream) = self.thoughts.get_mut(&id) {
+                        stream.written = written;
                     }
+                    self.assemble_thought_source(&id, &source, committed_end);
                     if finished {
                         self.thoughts.remove(&id);
-                    } else {
-                        self.thoughts.insert(id, stream);
                     }
                 }
             }
@@ -7368,30 +7538,6 @@ impl App {
                 .collect();
             live.extend(panel.live.into_iter().map(|row| format!("{margin}{row}")));
         }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let task_start = live.len();
-        if matches!(self.prompt, None | Some(Prompt::Tasks(_)))
-            && let Some(snapshot) = &self.snapshot
-        {
-            let tasks = shown_tasks(&snapshot.tasks, now);
-            if !(self.fullscreen && self.composer.palette_open()) {
-                let first_task_row = live.len() + 1;
-                frame.task_rows = tasks
-                    .iter()
-                    .enumerate()
-                    .map(|(row, (task, _))| (first_task_row + row, task.id.clone()))
-                    .collect();
-            }
-            live.extend(
-                task_lines(tasks, now, width, &self.palette)
-                    .into_iter()
-                    .map(|line| format!("{}{line}", " ".repeat(MARGIN))),
-            );
-        }
-        let task_strip = live.len() - task_start;
         frame.anchor = live.len();
         let live_budget = crate::ui::render::live_row_budget(
             size.1 as usize,
@@ -7402,11 +7548,9 @@ impl App {
             },
         );
         let status_rows = 1;
-        let task_rows = task_strip.saturating_sub(1);
         let input_budget = live_budget
             .saturating_sub(
                 3 + status_rows
-                    + task_rows
                     + if !self.fullscreen && self.composer.palette_open() {
                         3
                     } else {
@@ -7414,7 +7558,7 @@ impl App {
                     },
             )
             .max(1);
-        live.push(String::new());
+        live.push(self.activity_row(cols, &mut frame));
         // The run status as (full, essential): the full text carries the
         // retry reason, and the essential one keeps only the phase, so the
         // border can drop the reason before it cuts the slot.
@@ -7684,11 +7828,7 @@ impl App {
             let budget = if native_selection {
                 size.1 as usize
             } else {
-                let strip = match self.prompt {
-                    Some(Prompt::Tasks(_)) => task_strip,
-                    _ => 0,
-                };
-                overlay_panel_rows(size.1 as usize, composer_rows + strip)
+                overlay_panel_rows(size.1 as usize, composer_rows)
             };
             let list_width = if native_selection {
                 cols
@@ -7801,9 +7941,15 @@ impl App {
                 .or_else(|| self.composer.mention_panel(outer, p))
                 .or(side_below),
         };
-        let panel_top = live.len();
+        let mut panel_top = live.len();
         if let Some(panel) = panel {
-            live.extend(panel.into_iter().map(|row| format!("{margin}{row}")));
+            let panel = panel.into_iter().map(|row| format!("{margin}{row}"));
+            if !self.fullscreen && matches!(self.prompt, Some(Prompt::Tasks(_))) && !command_entry {
+                panel_top = box_top;
+                live.splice(panel_top..panel_top, panel);
+            } else {
+                live.extend(panel);
+            }
         }
         live.extend(notice_rows);
         live.push(self.status_line(cols));
@@ -8053,7 +8199,56 @@ impl App {
         true
     }
 
-    fn thought_frames(&mut self, width: usize) -> HashMap<String, ThoughtFrame> {
+    /// The frames of the thoughts the stream planner serves: reasoning
+    /// commits as whole Markdown blocks (a fence line by line while it stays
+    /// open), and the live tail is only what is not committed yet, so a row
+    /// never changes shape when it moves into scrollback. The title row, the
+    /// blank row under it and the elapsed line are chrome around the body;
+    /// they ride in the commit stream with the first batch (or the elapsed
+    /// rows with the settlement) but never come from the planner, whose
+    /// batches are body rows only.
+    /// `hold_floor` is the index of the first row a still-revealing answer
+    /// ahead holds back; rows at or past it are not written this frame, so
+    /// the planner and the watermark must not see them either.
+    /// The scan index the reveal hold starts at: rows at or past it publish
+    /// nothing while the answer ahead of them is still revealing. Mirrors
+    /// the scan in `transcript`, which commits this frame; the reflow pass
+    /// needs the same floor before that frame exists.
+    fn reveal_hold_floor(&self) -> usize {
+        let Some(snapshot) = &self.snapshot else {
+            return 0;
+        };
+        for (index, row) in snapshot.rows.iter().enumerate().skip(self.window_floor) {
+            if row.kind == RowKind::AssistantMessage
+                && let Some(&(_, shown)) = self.revealed.get(&row.row_id)
+                && shown < row.text.len()
+            {
+                return index + 1;
+            }
+        }
+        usize::MAX
+    }
+
+    /// Whether the settlement of this row is still unpublished: the entry a
+    /// streamed thought keeps is retired by the frame that publishes the
+    /// settlement batch, so a settled row still carrying one has its footer
+    /// and closing rows ahead of it, not in scrollback. A reflow must not
+    /// run that settlement itself: the planner emits its closing batch once,
+    /// and rows the rewrite published ahead of the frame would go out twice.
+    fn settlement_unpublished(&self, row: &ViewRow) -> bool {
+        !row.streaming && self.thoughts.contains_key(&row.row_id)
+    }
+
+    fn thought_frames(&mut self, width: usize, hold_floor: usize) -> HashMap<String, ThoughtFrame> {
+        self.thought_frames_mode(width, hold_floor, false)
+    }
+
+    fn thought_frames_mode(
+        &mut self,
+        width: usize,
+        hold_floor: usize,
+        reflow: bool,
+    ) -> HashMap<String, ThoughtFrame> {
         let mut frames = HashMap::new();
         let Some(snapshot) = &self.snapshot else {
             return frames;
@@ -8062,8 +8257,20 @@ impl App {
             return frames;
         }
         let expanded = self.thinking_detail == Detail::Expanded;
-        for row in snapshot.rows.iter().skip(self.window_floor) {
-            if row.kind != RowKind::Thinking || row.text.trim().is_empty() {
+        let markdown = &self.markdown;
+        let p = &self.palette;
+        let render = |source: &str, width: usize| thinking_body_rows(source, width, p, markdown);
+        for (index, row) in snapshot.rows.iter().enumerate().skip(self.window_floor) {
+            if index >= hold_floor {
+                break;
+            }
+            if row.kind != RowKind::Thinking
+                || (row.text.trim().is_empty()
+                    && self
+                        .thoughts
+                        .get(&row.row_id)
+                        .is_none_or(|stream| stream.written == 0))
+            {
                 continue;
             }
             if let Some(previous) = &row.provisional_id
@@ -8077,57 +8284,386 @@ impl App {
             if row.streaming && !expanded {
                 continue;
             }
-            let mut stream = *self.thoughts.entry(row.row_id.clone()).or_default();
-            let text = crate::sanitize::safe(&row.text).replace("**", "");
-            let source_text = if row.streaming {
-                thinking_prefix(&text, width)
-            } else {
-                text.clone()
-            };
             let elapsed_ms = if row.streaming { None } else { row.elapsed_ms };
+            if !expanded {
+                // A settled thought whose detail is collapsed commits in the
+                // collapsed shape: the summary row is the whole rendering, so
+                // a thought that already wrote expanded rows has nothing new,
+                // and the rewrite that follows the collapse replaces them.
+                // The entry retires with this frame; re-expanding re-renders
+                // the full text from the history block instead.
+                let stream =
+                    self.thoughts
+                        .entry(row.row_id.clone())
+                        .or_insert_with(|| ThoughtStream {
+                            planner: StreamPlanner::with_fence_factory(thought_fence_factory(
+                                markdown.clone(),
+                                p.clone(),
+                            ))
+                            .without_batch_sources(),
+                            ..ThoughtStream::default()
+                        });
+                let source = Block::Thinking {
+                    source_id: row.row_id.clone(),
+                    text: crate::sanitize::safe(&row.text),
+                    excerpt: row.display.clone().unwrap_or_default(),
+                    elapsed_ms,
+                    expanded: false,
+                    streamed: true,
+                };
+                let rows = render_block(&source, width, p, markdown, false);
+                let stable = rows.len();
+                let new = &rows[stream.written.min(stable)..stable];
+                let commit = if new.is_empty() {
+                    String::new()
+                } else if stream.written > 0 {
+                    pad_block(new)
+                } else {
+                    chunk(new)
+                };
+                // The rows this thought owns in scrollback, including the
+                // blank row `chunk` leads the first commit with.
+                let written = stable + usize::from(stream.written == 0 && !new.is_empty());
+                frames.insert(
+                    row.row_id.clone(),
+                    ThoughtFrame {
+                        written,
+                        commit,
+                        source,
+                        tail: Vec::new(),
+                        committed_end: None,
+                    },
+                );
+                continue;
+            }
+            if reflow && self.settlement_unpublished(row) {
+                // The frame this reflow prepares owns the settlement publish:
+                // planning the settled row here would consume its one closing
+                // batch and write rows into scrollback ahead of it, so the
+                // rewrite shows the thought as its history block stands and
+                // the settlement commits after the rewritten rows.
+                let block_index = self.thoughts[&row.row_id]
+                    .block
+                    .and_then(|id| id.checked_sub(self.dropped));
+                let source = block_index.map_or_else(
+                    || Block::Thinking {
+                        source_id: row.row_id.clone(),
+                        text: String::new(),
+                        excerpt: row.display.clone().unwrap_or_default(),
+                        elapsed_ms: None,
+                        expanded,
+                        streamed: true,
+                    },
+                    |index| self.history[index].clone(),
+                );
+                frames.insert(
+                    row.row_id.clone(),
+                    ThoughtFrame {
+                        written: 0,
+                        commit: String::new(),
+                        source,
+                        tail: Vec::new(),
+                        committed_end: None,
+                    },
+                );
+                continue;
+            }
+            let stream = self
+                .thoughts
+                .entry(row.row_id.clone())
+                .or_insert_with(|| ThoughtStream {
+                    planner: StreamPlanner::with_fence_factory(thought_fence_factory(
+                        markdown.clone(),
+                        p.clone(),
+                    ))
+                    .without_batch_sources(),
+                    ..ThoughtStream::default()
+                });
+            // The rolling input: only the raw suffix not yet fed passes the
+            // sanitizer, appended to the uncommitted tail the buffer keeps.
+            // A planner restart (rewrite, reidentification) restarts the
+            // input with it, or positions of the old stream index the new.
+            if stream.seed != self.stream_seed {
+                stream.restart_input();
+                stream.assembled = 0;
+                stream.seen_revision = 0;
+                stream.seed = self.stream_seed;
+            }
+
+            if row.text_revision != stream.seen_revision {
+                // The projection rewrote the text in place: the escape
+                // state fed so far indexes text that no longer exists, so
+                // the whole new text passes a fresh sanitizer once — a
+                // retraction settles a thought only, never a streaming
+                // frame — and the input keeps the tail the new text covers.
+                let mut clean = String::new();
+                let mut sanitizer = crate::sanitize::Sanitizer::default();
+                sanitizer.extend(&mut clean, &row.text);
+                let clean_len = clean.len();
+                // The committed prefix of the retained history block mirrors
+                // the planner's committed watermark: the rows the rewrite
+                // meets are already in scrollback. Against it the rewrite
+                // goes one of three ways. A rollback stands only where the
+                // new text still covers every committed byte unchanged —
+                // anything shorter or diverging inside it would slice new
+                // rows out of the middle of committed lines (the planner's
+                // own validation rejects the same inputs).
+                let committed = stream
+                    .block
+                    .and_then(|block| block.checked_sub(self.dropped))
+                    .and_then(|index| match self.history.get(index) {
+                        Some(Block::Thinking { text, .. }) => {
+                            text.get(..stream.assembled.min(text.len()))
+                        }
+                        _ => None,
+                    });
+                let rewindable = committed.is_some_and(|committed| {
+                    !committed.is_empty()
+                        && clean.len() >= committed.len()
+                        && clean.starts_with(committed)
+                });
+                let retracted_prefix = committed.is_some_and(|committed| {
+                    clean.len() < committed.len() && committed.starts_with(&clean)
+                });
+                if rewindable || committed.is_none_or(str::is_empty) {
+                    // The committed prefix is unchanged: the planner rolls
+                    // back over the rewritten tail. The input still keeps
+                    // only what the tail covers — the planner's validation
+                    // re-checks exactly this prefix (by hash) or rejects the
+                    // pairing, and the rollback rewinds past it never.
+                    let base = stream.base.min(clean_len);
+                    stream.input = clean.split_off(base);
+                    stream.base = base;
+                } else if retracted_prefix && !row.streaming {
+                    // The settlement retracts the tail to a prefix of what
+                    // the rows in scrollback already stand for: those rows
+                    // stay under the append-only contract, so nothing of
+                    // the stream must run again — not even its unchanged
+                    // tail. The input restarts clean without restarting the
+                    // planner, and the settlement commits nothing: the
+                    // retained block keeps the longer published text.
+                    stream.input = clean;
+                    stream.base = 0;
+                } else {
+                    // A streaming retraction reaching into committed rows,
+                    // or a divergence inside them: the restart resumes at
+                    // the furthest offset the rows in scrollback stand for
+                    // in both texts — the last block boundary both sides
+                    // close, or the last finished line of a fence still
+                    // open in both — so the unchanged prefix is never
+                    // printed twice. The restart compares the retained
+                    // block's committed prefix with the frame's revised
+                    // input right here and keeps neither past this branch:
+                    // positions the planner already passed carry no scan
+                    // state a rescan could rebuild without it. Only a
+                    // divergence inside the first block leaves nothing
+                    // shared to resume at; there the input restarts whole.
+                    let committed = committed.unwrap_or("");
+                    let resume_at = stream.planner.restart_from(
+                        self.stream_seed,
+                        &row.row_id,
+                        committed,
+                        &clean,
+                        row.text_revision,
+                        width,
+                    );
+                    if resume_at > 0 {
+                        stream.input = clean.split_off(resume_at);
+                        stream.base = resume_at;
+                        stream.restart = false;
+                        stream.assembled = resume_at;
+                        let index = stream
+                            .block
+                            .and_then(|block| block.checked_sub(self.dropped));
+                        if let Some(index) = index
+                            && let Some(Block::Thinking {
+                                text, source_id, ..
+                            }) = self.history.get_mut(index)
+                        {
+                            text.truncate(resume_at);
+                            // The truncated prefix is the published text of
+                            // the row this frame carries: the block answers
+                            // to the row's id from here on, ahead of the
+                            // assembly that rewrites its tail.
+                            *source_id = row.row_id.clone();
+                        }
+                    } else {
+                        stream.restart_input();
+                        stream.input = clean;
+                    }
+                }
+                stream.sanitizer = sanitizer;
+                stream.raw_fed = row.text.len();
+                stream.seen_revision = row.text_revision;
+                // The rollback reclamps the planner's watermarks to the new
+                // end; the assembly watermark indexes the same text, so it
+                // follows them instead of pointing past what exists.
+                stream.assembled = stream.assembled.min(clean_len);
+            } else {
+                debug_assert!(
+                    row.text.len() >= stream.raw_fed,
+                    "row {} shrank without a revision bump: {} < {}",
+                    row.row_id,
+                    row.text.len(),
+                    stream.raw_fed,
+                );
+                if row.text.len() < stream.raw_fed {
+                    // A producer that shrinks the text without signaling it
+                    // broke the contract the debug build just rejected. Rows
+                    // of the old text are already in scrollback and history
+                    // is append-only: no answer unwrites them, so the release
+                    // build restarts the input — accepting the duplication a
+                    // broken producer already risks — over silently feeding
+                    // wrong bytes at wrong positions.
+                    stream.restart_input();
+                }
+            }
+            if row.text.len() > stream.raw_fed {
+                stream
+                    .sanitizer
+                    .extend(&mut stream.input, &row.text[stream.raw_fed..]);
+                stream.raw_fed = row.text.len();
+            }
+            let input_len = stream.base + stream.input.len();
+            let block = TextBlock {
+                id: row.row_id.as_str(),
+                text: stream.input.as_str(),
+                base: stream.base,
+                // The planner's revision tracks the input after the last
+                // restart: a seed bump passes zero, a rewrite the row's bump.
+                revision: stream.seen_revision,
+            };
+            let plan = if row.streaming {
+                stream
+                    .planner
+                    .plan(self.stream_seed, &[block], &[], width, &render)
+            } else {
+                stream
+                    .planner
+                    .plan(self.stream_seed, &[], &[block], width, &render)
+            };
+            let pending = stream.planner.pending(&row.row_id);
+            let trim_floor = pending
+                .as_ref()
+                .map_or(usize::MAX, |pending| pending.trim_floor);
+            let (stable_len, pending_text, pending_written, tail_cache) = match pending {
+                Some(pending) => (
+                    pending.stable_len,
+                    pending.text.to_owned(),
+                    pending.written,
+                    pending.tail_rows.map(|rows| rows.to_vec()),
+                ),
+                // No active stream: the row settled and the planner gave the
+                // whole text to the settlement batch, so nothing is pending.
+                None => (input_len, String::new(), 0, None),
+            };
+            // The committed prefix out of the input: trimming never passes
+            // the assembly watermark (its bytes still owe the history block
+            // their text) nor the machine window's start.
+            let floor = trim_floor
+                .min(stream.assembled)
+                .min(input_len)
+                .min(row.text.len());
+            if floor > stream.base {
+                stream.input.drain(..floor - stream.base);
+                stream.base = floor;
+            }
+            let mut batches: Vec<&crate::ui::transcript::stream::Batch> =
+                plan.active.iter().collect();
+            if !row.streaming
+                && let Some(batch) = plan.finalized.get(&row.row_id)
+            {
+                batches.push(batch);
+            }
+            let mut body: Vec<String> = Vec::new();
+            for batch in batches.into_iter().filter(|batch| !batch.lines.is_empty()) {
+                body.extend(batch.lines.iter().cloned());
+            }
+            if !row.streaming && (stream.written == 0 || stream.restart) && body.is_empty() {
+                // A thought whose stream never committed anything is not in
+                // the planner (unwritten streams are not parked), so the
+                // settlement carries no batch: the whole body goes out in one
+                // commit, in the same shape the block renderer gives it. The
+                // input trimmed nothing behind it, so the buffer is the whole
+                // sanitized text. A restarted stream's batches start the
+                // text over wherever the rows before the restart ended, and
+                // a settlement meeting one takes the same whole-body commit:
+                // the replayed prefix of the restart leaves no second copy.
+                body = thinking_body_rows(&crate::sanitize::safe(&row.text), width, p, markdown);
+            }
+            // The first write of a thought opens with the title row and the
+            // blank row under it, as the settled block's own layout does;
+            // the settlement appends the elapsed line the same way. Neither
+            // comes from the planner, whose batches are body rows only, and
+            // neither needs the body rendered to be built.
+            let mut lines: Vec<String> = Vec::new();
+            let opens = stream.written == 0 && (!body.is_empty() || !row.streaming);
+            if opens {
+                lines.extend(thinking_open_rows(width, p));
+            }
+            lines.append(&mut body);
+            if !row.streaming
+                && let Some(ms) = row.elapsed_ms
+            {
+                lines.extend(thinking_elapsed_rows(ms, width, p));
+            }
+            let commit = if lines.is_empty() {
+                String::new()
+            } else if stream.written == 0 {
+                chunk(&lines)
+            } else {
+                pad_block(&lines)
+            };
+            // `written` counts the rows this thought owns in scrollback,
+            // including the blank row `chunk` leads the first commit with.
+            let written = stream.written
+                + lines.len()
+                + usize::from(stream.written == 0 && !lines.is_empty());
+            // The frame's transit block carries no text: `frame` extends the
+            // history block in place to `stable_len` — the source of the rows
+            // already in scrollback — out of the rolling input, so the
+            // committed prefix lives in exactly one copy.
             let source = Block::Thinking {
                 source_id: row.row_id.clone(),
-                text: source_text.clone(),
+                text: String::new(),
                 excerpt: row.display.clone().unwrap_or_default(),
                 elapsed_ms,
                 expanded,
                 streamed: true,
             };
-            let rows = if expanded {
-                streamed_thinking(&text, elapsed_ms, width, &self.palette)
+            let tail = if !row.streaming {
+                Vec::new()
             } else {
-                render_block(&source, width, &self.palette, &self.markdown, false)
+                let mut tail_rows: Vec<String> = Vec::new();
+                if written == 0 {
+                    tail_rows.extend(thinking_open_rows(width, p));
+                }
+                match tail_cache {
+                    Some(rows) => tail_rows.extend(rows),
+                    None => tail_rows.extend(
+                        thinking_tail_rows(&pending_text, width, p, markdown)
+                            .into_iter()
+                            .skip(pending_written),
+                    ),
+                }
+                tail_rows
             };
-            let stable = if row.streaming && source_text.is_empty() {
-                0
-            } else {
-                render_block(&source, width, &self.palette, &self.markdown, false).len()
-            };
-            let continues = stream.written > 0;
-            let new = &rows[stream.written.min(stable)..stable];
-            let commit = if new.is_empty() {
-                String::new()
-            } else if continues {
-                pad_block(new)
-            } else {
-                chunk(new)
-            };
-            stream.written = stable;
             frames.insert(
                 row.row_id.clone(),
                 ThoughtFrame {
-                    stream,
+                    written,
                     commit,
                     source,
-                    tail: rows.into_iter().skip(stable).collect(),
+                    tail,
+                    committed_end: Some(stable_len),
                 },
             );
         }
-        self.thoughts.retain(|id, _| {
+        self.thoughts.retain(|id, stream| {
             snapshot
                 .rows
                 .iter()
-                .any(|row| row.row_id == *id && !row.text.trim().is_empty())
+                .any(|row| row.row_id == *id && (stream.written > 0 || !row.text.trim().is_empty()))
         });
         frames
     }
@@ -8139,11 +8675,13 @@ impl App {
         if !self.arm_window() {
             return (Vec::new(), Vec::new(), Vec::new());
         }
-        let thought_frames = self.thought_frames(width);
         let Some(snapshot) = &self.snapshot else {
             return (Vec::new(), Vec::new(), Vec::new());
         };
-        let p = &self.palette;
+        let rows_view: Vec<std::sync::Arc<ViewRow>> = snapshot.rows.clone();
+        let window_error = snapshot.window_error.clone();
+        let session_id = snapshot.session_id.clone();
+        let focus = snapshot.focus.clone();
 
         let is_message = |row: &ViewRow| row.kind.is_message();
         let floor = self.window_floor;
@@ -8165,7 +8703,8 @@ impl App {
         // The messages this pass put in the tail, which their hook rows follow.
         let mut tail_messages: HashSet<String> = HashSet::new();
         let mut held = false;
-        for (index, row) in snapshot.rows.iter().enumerate() {
+        let mut hold_index = rows_view.len();
+        for (index, row) in rows_view.iter().enumerate() {
             if index < floor || held {
                 continue;
             }
@@ -8176,16 +8715,23 @@ impl App {
                     live_text.push(TextBlock {
                         id: &row.row_id,
                         text: &text[..shown.min(text.len())],
+                        base: 0,
+                        revision: 0,
                     });
                     live_items.push(LiveItem::Text(row.row_id.clone()));
                 }
-                RowKind::Thinking if row.text.trim().is_empty() => {}
+                RowKind::Thinking
+                    if row.text.trim().is_empty()
+                        && self
+                            .thoughts
+                            .get(&row.row_id)
+                            .is_none_or(|stream| stream.written == 0) => {}
                 RowKind::Thinking if row.streaming => {
                     live_items.push(LiveItem::Thinking(index));
                 }
-                RowKind::ToolCall if !opens_group(&snapshot.rows, index) => {}
+                RowKind::ToolCall if !opens_group(&rows_view, index) => {}
                 RowKind::ToolCall
-                    if group_rows(&snapshot.rows, index)
+                    if group_rows(&rows_view, index)
                         .iter()
                         .any(|call| call.pending) =>
                 {
@@ -8225,14 +8771,19 @@ impl App {
                         live_text.push(TextBlock {
                             id: &row.row_id,
                             text: &text[..shown],
+                            base: 0,
+                            revision: 0,
                         });
                         live_items.push(LiveItem::Text(row.row_id.clone()));
                         held = true;
+                        hold_index = hold_index.min(index + 1);
                     }
                     _ => {
                         settled_assistant.push(TextBlock {
                             id: &row.row_id,
                             text,
+                            base: 0,
+                            revision: 0,
                         });
                         settled.push((index, row.row_id.clone()));
                     }
@@ -8264,6 +8815,8 @@ impl App {
         live_items.retain(|item| !matches!(item, LiveItem::Row(at) if forced.contains(at)));
         settled.sort_by_key(|(index, _)| *index);
         let settled_ids: Vec<String> = settled.into_iter().map(|(_, id)| id).collect();
+        let thought_frames = self.thought_frames(width, hold_index);
+        let p = &self.palette;
 
         let markdown = &self.markdown;
         let render = |source: &str, width: usize| markdown.render(source, width, 0);
@@ -8272,7 +8825,7 @@ impl App {
         // an earlier answer with identical text is already in scrollback.
         settled_assistant.retain(|b| fresh.iter().any(|id| id == b.id));
         let mut plan = self.planner.plan(
-            SESSION_REVISION,
+            self.stream_seed,
             &live_text,
             &settled_assistant,
             width,
@@ -8284,7 +8837,7 @@ impl App {
         let choices = self.tool_choices.get(&self.tool_scope());
         let thinking_choices = self.thinking_choices.get(&self.tool_scope());
         let detail_of = |index: usize| {
-            if snapshot.rows[index].kind == RowKind::Thinking {
+            if rows_view[index].kind == RowKind::Thinking {
                 return self.thinking_detail;
             }
             global
@@ -8306,26 +8859,27 @@ impl App {
         let draw = |index: usize,
                     finalized: Option<crate::ui::transcript::stream::Batch>|
          -> (String, Option<(Block, Placement)>) {
-            if let Some(thought) = thought_frames.get(&snapshot.rows[index].row_id) {
+            if let Some(thought) = thought_frames.get(&rows_view[index].row_id) {
                 return (
                     thought.commit.clone(),
                     Some((
                         thought.source.clone(),
                         Placement::Thought {
-                            id: snapshot.rows[index].row_id.clone(),
-                            stream: thought.stream,
+                            id: rows_view[index].row_id.clone(),
                             finished: true,
+                            written: thought.written,
+                            committed_end: thought.committed_end,
                         },
                     )),
                 );
             }
-            match (snapshot.rows[index].kind, finalized) {
+            match (rows_view[index].kind, finalized) {
                 (RowKind::AssistantMessage, Some(batch)) if batch.lines.is_empty() => {
                     (String::new(), None)
                 }
                 (RowKind::AssistantMessage, Some(batch)) => streamed(batch),
                 _ => {
-                    let mut block = project_row(&snapshot.rows, index, detail_of(index));
+                    let mut block = project_row(&rows_view, index, detail_of(index));
                     if self.fullscreen
                         && let Block::Thinking {
                             source_id,
@@ -8337,9 +8891,9 @@ impl App {
                     {
                         *expanded = *choice;
                     }
-                    if self.fullscreen && snapshot.rows[index].kind == RowKind::ToolCall {
+                    if self.fullscreen && rows_view[index].kind == RowKind::ToolCall {
                         block = Block::ToolGroup(project_fullscreen_group(
-                            &group_rows(&snapshot.rows, index),
+                            &group_rows(&rows_view, index),
                             global,
                             choices,
                         ));
@@ -8358,9 +8912,9 @@ impl App {
             }
         };
         if let Some((start, end)) = self.history_request.take() {
-            let len = snapshot.rows.len();
+            let len = rows_view.len();
             let (start, end) = (start.min(len), end.min(len));
-            let count = snapshot.rows[start..end]
+            let count = rows_view[start..end]
                 .iter()
                 .filter(|r| is_message(r))
                 .count();
@@ -8374,9 +8928,7 @@ impl App {
             commits.push(chunk(&[fg(&truncate_cells(&header, width), &p.muted)]));
             sources.push((Block::Note(header), Placement::New));
             for index in start..end {
-                if snapshot.rows[index].kind == RowKind::ToolCall
-                    && !opens_group(&snapshot.rows, index)
-                {
+                if rows_view[index].kind == RowKind::ToolCall && !opens_group(&rows_view, index) {
                     continue;
                 }
                 if let (text, Some(source)) = draw(index, None) {
@@ -8386,7 +8938,7 @@ impl App {
             }
         }
         for id in fresh {
-            let Some(index) = snapshot.rows.iter().position(|r| r.row_id == id) else {
+            let Some(index) = rows_view.iter().position(|r| r.row_id == id) else {
                 continue;
             };
             if let (text, Some(source)) = draw(index, plan.finalized.remove(&id)) {
@@ -8441,7 +8993,7 @@ impl App {
                     _ => Vec::new(),
                 },
                 LiveItem::Thinking(index) => {
-                    let row = &snapshot.rows[*index];
+                    let row = &rows_view[*index];
                     if let Some(thought) = thought_frames.get(&row.row_id) {
                         if !thought.commit.is_empty() {
                             commits.push(thought.commit.clone());
@@ -8449,12 +9001,13 @@ impl App {
                                 thought.source.clone(),
                                 Placement::Thought {
                                     id: row.row_id.clone(),
-                                    stream: thought.stream,
                                     finished: false,
+                                    written: thought.written,
+                                    committed_end: thought.committed_end,
                                 },
                             ));
                         }
-                        if thought.stream.written > 0 {
+                        if thought.written > 0 {
                             tail.extend(thought.tail.iter().map(|r| format!("{pad}{r}")));
                             continue;
                         }
@@ -8469,16 +9022,17 @@ impl App {
                             if expanded {
                                 &row.text
                             } else {
-                                self.excerpt(&snapshot.session_id, &snapshot.focus, row)
+                                self.excerpt(&session_id, &focus, row)
                             },
                             expanded,
                             width,
                             p,
+                            markdown,
                         )
                     }
                 }
                 LiveItem::Tool(index) => {
-                    let rows = group_rows(&snapshot.rows, *index);
+                    let rows = group_rows(&rows_view, *index);
                     let group = if self.fullscreen {
                         project_fullscreen_group(&rows, global, choices)
                     } else {
@@ -8494,7 +9048,7 @@ impl App {
                     rendered
                 }
                 LiveItem::Row(index) => render_block(
-                    &project_row(&snapshot.rows, *index, detail_of(*index)),
+                    &project_row(&rows_view, *index, detail_of(*index)),
                     width,
                     p,
                     markdown,
@@ -8509,7 +9063,7 @@ impl App {
             {
                 tail_thoughts.push((
                     tail.len() + 1..tail.len() + 1 + rows.len(),
-                    snapshot.rows[*index].row_id.clone(),
+                    rows_view[*index].row_id.clone(),
                 ));
             }
             tail.push(String::new());
@@ -8517,7 +9071,7 @@ impl App {
         }
         self.tail_groups = tail_groups;
         self.tail_thoughts = tail_thoughts;
-        if let Some(error) = snapshot.window_error.as_deref() {
+        if let Some(error) = window_error.as_deref() {
             let block = Block::Status {
                 text: format!(
                     "{}: {}",
@@ -8774,7 +9328,7 @@ impl App {
         true
     }
 
-    fn show_earlier(&mut self) {
+    fn show_earlier(&mut self, report_start: bool) {
         if self.history_request.is_some() || self.reveal_earlier() {
             return;
         }
@@ -8786,11 +9340,16 @@ impl App {
                 self.host.send(Command::Earlier {
                     line: self.target_line(),
                     session: self.target_session(),
+                    report_start,
                 });
                 self.reveal_pending = true;
             }
             Earlier::Reading => self.reveal_pending = true,
-            Earlier::AtStart => self.set_notice(t("Beginning of conversation")),
+            Earlier::AtStart => {
+                if report_start {
+                    self.set_notice(t("Beginning of conversation"));
+                }
+            }
         }
     }
 
@@ -9407,25 +9966,28 @@ impl App {
         }
     }
 
-    fn open_task(&mut self, id: &str) {
+    fn open_tasks(&mut self, category: Option<ActivityChip>) {
         let Some(snapshot) = &self.snapshot else {
             return;
         };
-        let Some(task) = snapshot.tasks.iter().find(|task| task.id == id) else {
-            return;
-        };
-        let mut panel = TasksPanel::new(snapshot);
-        match panel.open_card(task.clone()) {
-            Effect::Notice(text) => self.set_notice(text),
-            _ => self.prompt = Some(Prompt::Tasks(panel)),
-        }
+        let preselect = category.and_then(|category| {
+            snapshot.tasks.iter().find(|task| {
+                task.finished.is_none()
+                    && matches!(task.kind, TaskKind::Member(_))
+                        == (category == ActivityChip::Subagents)
+            })
+        });
+        let panel = TasksPanel::new(snapshot, preselect.map(|task| task.id.as_str()));
+        let projection_id = snapshot.projection_id;
+        self.open_prompt(Prompt::Tasks(panel));
+        self.host.send(Command::TaskHistory { projection_id });
     }
 
     /// Opens what a picked or clicked card stands for: a delegation's
     /// member, or the line a marker opened.
     fn open_card(&mut self, request_event_id: &str) {
         if request_event_id == LOAD_MORE {
-            self.show_earlier();
+            self.show_earlier(true);
             return;
         }
         let Some(snapshot) = &self.snapshot else {
@@ -9448,10 +10010,203 @@ impl App {
             self.set_notice(t("That delegation is no longer in this transcript"));
             return;
         };
-        let mut panel = TasksPanel::new(snapshot);
+        let mut panel = TasksPanel::new(snapshot, None);
         match panel.open_card(card.task.clone()) {
             Effect::Notice(text) => self.set_notice(text),
             _ => self.prompt = Some(Prompt::Tasks(panel)),
+        }
+    }
+
+    /// Extends or replaces the history block of a thought with the row source
+    /// of one frame. `Some(end)`: the block grows in place to `end` out of the
+    /// stream's rolling input and the frame's source carries metadata only;
+    /// `None`: the frame's source replaces the block whole. Returns true when
+    /// a history entry was created.
+    fn assemble_thought_source(
+        &mut self,
+        id: &str,
+        source: &Block,
+        committed_end: Option<usize>,
+    ) -> bool {
+        // The restart flag is one-shot: whichever shape the next assembly
+        // takes, it reflects post-restart input state, so the flag is spent
+        // with it.
+        let restart = self.thoughts.get(id).is_some_and(|stream| stream.restart);
+        if let Some(stream) = self.thoughts.get_mut(id) {
+            stream.restart = false;
+        }
+        if let Some(end) = committed_end {
+            let index = self
+                .thoughts
+                .get(id)
+                .and_then(|stream| stream.block)
+                .and_then(|block| block.checked_sub(self.dropped));
+            let text_len = index.and_then(|index| match self.history.get(index) {
+                Some(Block::Thinking { text, .. }) => Some(text.len()),
+                _ => None,
+            });
+            // A rollback retracts the input behind what the block carries,
+            // but rows of the retracted tail are already in scrollback and
+            // the append-only contract keeps them: the block keeps the tail
+            // only while the input still carries its bytes — the keep is a
+            // retraction of progress the written text never carried — and
+            // drops it when the rewrite diverged, or the re-render would
+            // show text the stream no longer stands behind.
+            let keep = match (index, self.thoughts.get(id)) {
+                (Some(index), Some(stream)) if !restart && end < text_len.unwrap_or(0) => {
+                    let limit = end.min(text_len.unwrap_or(0));
+                    stream.base <= limit
+                        && matches!(
+                            self.history.get(index),
+                            Some(Block::Thinking { text, .. })
+                                if text.as_bytes().get(stream.base..limit)
+                                    == stream.input.as_bytes().get(..limit - stream.base)
+                        )
+                }
+                _ => false,
+            };
+            let (delta, fresh) = {
+                let stream = self.thoughts.entry(id.to_owned()).or_default();
+                // The delta starts past everything the block already
+                // carries: the assembly watermark, or — while a rollback's
+                // keep holds bytes the watermark was clamped behind — the
+                // block's own length, whose bytes the keep above validated
+                // against the input.
+                let start = if restart {
+                    0
+                } else {
+                    stream
+                        .assembled
+                        .max(text_len.unwrap_or(0))
+                        .saturating_sub(stream.base)
+                };
+                let stop = end.saturating_sub(stream.base);
+                let delta = stream.input.get(start..stop).unwrap_or("").to_owned();
+
+                #[cfg(test)]
+                THOUGHT_ASSEMBLY_BYTES.with(|cell| cell.set(cell.get() + delta.len()));
+                (delta, restart)
+            };
+            match index {
+                Some(index) => {
+                    if let (
+                        Block::Thinking {
+                            source_id,
+                            text,
+                            excerpt,
+                            elapsed_ms,
+                            expanded,
+                            ..
+                        },
+                        Block::Thinking {
+                            source_id: sid,
+                            excerpt: e,
+                            elapsed_ms: ms,
+                            expanded: ex,
+                            ..
+                        },
+                    ) = (&mut self.history[index], source)
+                    {
+                        // A restarted stream reassembles from position zero:
+                        // the rows of the generation before it are rewritten,
+                        // not extended. A watermark behind the assembly — the
+                        // frame a fence closes leaves the machine's override
+                        // and falls back to the stale scan watermark — drops
+                        // the rows past it, the rows the wholesale replace
+                        // this reproduces never carried either. A rollback
+                        // keeps what the input still carries (see above).
+                        if fresh {
+                            text.clear();
+                        }
+                        if end < text.len() && !keep {
+                            text.truncate(end);
+                        }
+                        text.push_str(&delta);
+                        // The block follows the row it carries: the id the
+                        // row was re-identified to is the id transcript
+                        // copies and detail choices resolve it by.
+                        *source_id = sid.clone();
+                        *excerpt = e.clone();
+                        *elapsed_ms = *ms;
+                        *expanded = *ex;
+                    }
+                    if let Some(stream) = self.thoughts.get_mut(id) {
+                        stream.assembled = end;
+                    }
+                    false
+                }
+                None => {
+                    let mut block = source.clone();
+                    if let Block::Thinking { text, .. } = &mut block {
+                        *text = delta;
+                    }
+                    self.record(block);
+                    let stream = self.thoughts.entry(id.to_owned()).or_default();
+                    stream.block = Some(self.dropped + self.history.len() - 1);
+                    stream.assembled = end;
+                    true
+                }
+            }
+        } else {
+            let index = self
+                .thoughts
+                .get(id)
+                .and_then(|stream| stream.block)
+                .and_then(|block| block.checked_sub(self.dropped));
+            match index {
+                Some(index) => {
+                    // The wholesale shape replaces its block whole — except
+                    // the retraction of a tail the written text never
+                    // carried: rows of that tail are in scrollback under the
+                    // append-only contract, and the block keeps the old text
+                    // while it strictly extends the new one, or the rewrite
+                    // following a collapse or a settlement would render
+                    // divergent rows and drop the scrollback's suffix.
+                    let keep = match (&self.history[index], source) {
+                        (
+                            Block::Thinking { text: old_text, .. },
+                            Block::Thinking { text: new_text, .. },
+                        ) => {
+                            new_text.len() < old_text.len()
+                                && old_text.starts_with(new_text.as_str())
+                        }
+                        _ => false,
+                    };
+                    if keep {
+                        if let (
+                            Block::Thinking {
+                                source_id,
+                                excerpt,
+                                elapsed_ms,
+                                expanded,
+                                ..
+                            },
+                            Block::Thinking {
+                                source_id: sid,
+                                excerpt: e,
+                                elapsed_ms: ms,
+                                expanded: ex,
+                                ..
+                            },
+                        ) = (&mut self.history[index], source)
+                        {
+                            *source_id = sid.clone();
+                            *excerpt = e.clone();
+                            *elapsed_ms = *ms;
+                            *expanded = *ex;
+                        }
+                    } else {
+                        self.history[index] = source.clone();
+                    }
+                    false
+                }
+                None => {
+                    self.record(source.clone());
+                    let stream = self.thoughts.entry(id.to_owned()).or_default();
+                    stream.block = Some(self.dropped + self.history.len() - 1);
+                    true
+                }
+            }
         }
     }
 
@@ -9498,17 +10253,110 @@ impl App {
     /// one string per row: the newest `REWRITE_MAX_ROWS` rows at most.
     fn reflow_history(&mut self, cols: usize) -> Vec<String> {
         let width = cols.saturating_sub(2 + MARGIN).max(1);
-        let frames = self.thought_frames(width);
+        // The rewrite obeys the same reveal hold the frame does: a thought
+        // behind an answer still showing rows publishes nothing here, or the
+        // rewritten scrollback would carry it ahead of that answer.
+        let hold_floor = self.reveal_hold_floor();
+        let frames = self.thought_frames_mode(width, hold_floor, true);
+        // The watermark counts what the rewrite leaves in scrollback: the
+        // rows of the history block carrying the committed source at the new
+        // width, never the batch the planner happened to close while this
+        // pass ran. A thought whose rows are in scrollback but whose block
+        // entry is missing (the commits carrying them never went out) gains
+        // the entry here, or the rewrite drops rows already written and the
+        // next frame commits their title again.
+        // Assemble the history blocks before measuring: a frame whose rows
+        // commit extends its block in place out of the rolling input, the
+        // collapsed and pre-settlement shapes replace theirs whole — the same
+        // assembly `frame` runs when the commit goes out.
+        for (id, frame) in &frames {
+            self.assemble_thought_source(id, &frame.source, frame.committed_end);
+        }
+        let frames: HashMap<String, (crate::ui::transcript::block::Block, bool, usize)> = frames
+            .into_iter()
+            .map(|(id, frame)| {
+                let assembled = self
+                    .thoughts
+                    .get(&id)
+                    .and_then(|stream| stream.block)
+                    .and_then(|block| block.checked_sub(self.dropped))
+                    .and_then(|index| self.history.get(index));
+                let committed = matches!(
+                    assembled,
+                    Some(Block::Thinking { text, .. }) if !text.is_empty()
+                );
+                let rows = match assembled {
+                    Some(source) if committed => {
+                        raw_rows(&self.render_source(source, cols)).count()
+                    }
+                    _ => 0,
+                };
+                (id, (frame.source, committed, rows))
+            })
+            .collect();
+        let dropped = self.dropped;
+        let mut syncs = Vec::new();
         for (id, stream) in &mut self.thoughts {
-            if let Some(frame) = frames.get(id) {
-                if let Some(index) = stream.block.and_then(|id| id.checked_sub(self.dropped)) {
-                    self.history[index] = frame.source.clone();
-                    stream.written = frame.stream.written;
-                } else {
-                    stream.written = 0;
+            let sync = match frames.get(id) {
+                Some((_, _, rows))
+                    if stream
+                        .block
+                        .and_then(|id| id.checked_sub(dropped))
+                        .is_some() =>
+                {
+                    *rows
                 }
-            } else {
-                stream.written = 0;
+                Some((_, committed, rows)) if stream.block.is_none() && *committed => *rows,
+                _ => 0,
+            };
+            syncs.push((id.clone(), sync));
+        }
+        for (id, written) in syncs {
+            if let Some((source, _, _)) = frames.get(&id)
+                && written > 0
+                && self
+                    .thoughts
+                    .get(&id)
+                    .is_some_and(|stream| stream.block.is_none())
+            {
+                // Rows of this thought are in scrollback but no history entry
+                // carries them; register one so the rewrite keeps them.
+                self.record(source.clone());
+                let block = self.dropped + self.history.len() - 1;
+                self.mark_rewritten(block);
+                if let Some(stream) = self.thoughts.get_mut(&id) {
+                    stream.block = Some(block);
+                }
+            }
+            if let Some((source, _, _)) = frames.get(&id)
+                && let Some(stream) = self.thoughts.get_mut(&id)
+                && let Some(index) = stream.block.and_then(|id| id.checked_sub(self.dropped))
+                && matches!(source, Block::Thinking { .. })
+            {
+                // The block is already assembled; only the frame metadata of
+                // the wholesale shapes (elapsed, collapse) can still be ahead.
+                if let (
+                    Block::Thinking {
+                        excerpt,
+                        elapsed_ms,
+                        expanded,
+                        ..
+                    },
+                    Block::Thinking {
+                        excerpt: e,
+                        elapsed_ms: ms,
+                        expanded: ex,
+                        ..
+                    },
+                ) = (&mut self.history[index], source)
+                {
+                    *excerpt = e.clone();
+                    *elapsed_ms = *ms;
+                    *expanded = *ex;
+                }
+            }
+            if let Some(stream) = self.thoughts.get_mut(&id) {
+                stream.written = written;
             }
         }
         let mut chunks = Vec::new();
@@ -9566,36 +10414,72 @@ impl App {
         }
     }
 
-    /// How many tasks the Session runs apart from the turn, as its own
-    /// status segment: none while every task has ended, so an idle Session
-    /// with nothing in the background draws no segment at all.
-    fn background_label(&self) -> Option<String> {
-        let count = self
-            .snapshot
-            .as_ref()?
-            .tasks
-            .iter()
-            .filter(|task| task.finished.is_none())
-            .count();
-        (count > 0).then(|| {
-            tf(
-                "{count} in background · /tasks",
-                &[("count", &count.to_string())],
-            )
-        })
-    }
-
-    /// Whether the task line draws now: a task runs, or one ended within
-    /// [`TASK_FADE`] seconds.
-    fn task_line_shown(&self) -> bool {
-        let Some(snapshot) = &self.snapshot else {
-            return false;
+    fn activity_row(&self, cols: usize, frame: &mut Frame) -> String {
+        let task_list_open = self.fullscreen
+            && matches!(&self.prompt, Some(Prompt::Tasks(panel)) if panel.shows_list());
+        let Some(snapshot) = self.snapshot.as_ref().filter(|_| {
+            (self.prompt.is_none() || task_list_open)
+                && !self.composer.palette_open()
+                && !self.composer.mention_open()
+        }) else {
+            return String::new();
         };
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        !shown_tasks(&snapshot.tasks, now).is_empty()
+        let (mut tasks, mut members) = (0, 0);
+        for task in snapshot.tasks.iter().filter(|task| task.finished.is_none()) {
+            match task.kind {
+                TaskKind::Member(_) => members += 1,
+                TaskKind::Command(_) | TaskKind::Workflow(_) => tasks += 1,
+            }
+        }
+        let mut row = String::new();
+        let mut column = MARGIN + 1;
+        for (kind, count, mark, single, plural) in [
+            (
+                ActivityChip::Tasks,
+                LoopCount::Known(tasks),
+                "◐",
+                "1 task",
+                "{count} tasks",
+            ),
+            (
+                ActivityChip::Subagents,
+                LoopCount::Known(members),
+                "◉",
+                "1 subagent",
+                "{count} subagents",
+            ),
+            (
+                ActivityChip::Loops,
+                snapshot.active_loops,
+                "↻",
+                "1 loop",
+                "{count} loops",
+            ),
+        ] {
+            let label = match count {
+                LoopCount::Hidden | LoopCount::Known(0) => continue,
+                LoopCount::Known(1) => t(single).to_owned(),
+                LoopCount::Known(count) => tf(plural, &[("count", &count.to_string())]),
+                LoopCount::Unavailable => t("Loops unavailable").to_owned(),
+            };
+            let separator = if column == MARGIN + 1 { "" } else { " · " };
+            let start = column + display_width(separator);
+            let end = start + display_width(mark) + 1 + display_width(&label);
+            if end > cols.saturating_sub(2) {
+                continue;
+            }
+            if row.is_empty() {
+                row.push_str(&" ".repeat(column));
+            } else {
+                row.push_str(&fg(separator, &self.palette.muted));
+            }
+            row.push_str(&fg(&format!("{mark} {label}"), &self.palette.activity));
+            if self.fullscreen {
+                frame.activity_chips.push((frame.anchor, start..end, kind));
+            }
+            column = end;
+        }
+        row
     }
 
     /// `1.8K / 256K`: the main branch's context use against its window, with
@@ -9636,13 +10520,13 @@ impl App {
     }
 
     /// The composer's bottom-left status corner: the run status, the slot (a
-    /// notice in the highlight colour), background task count, goal and
+    /// notice in the highlight colour), goal and
     /// context use, fitted to `budget` cells. The first candidate that fits
     /// wins, in this order:
     ///
     /// 1. the full run status (phase and retry reason) with every optional part;
     /// 2. the phase with the slot and the optional parts, dropping context,
-    ///    then goal, then background tasks;
+    ///    then goal;
     /// 3. the optional parts with the slot and without the phase, dropped the
     ///    same way;
     /// 4. the slot alone.
@@ -9661,9 +10545,6 @@ impl App {
             fg(&slot, color)
         });
         let mut optional: Vec<String> = Vec::new();
-        if let Some(background) = self.background_label() {
-            optional.push(fg(&background, &p.muted));
-        }
         if let Some(goal) = self.goal_label() {
             optional.push(fg(goal, &p.muted));
         }
@@ -10048,126 +10929,6 @@ fn queue_strip(
         .into_iter()
         .map(|row| format!("{margin}{row}"))
         .collect()
-}
-
-/// A background task's end stays on the persistent line this long (seconds)
-/// after it ended, so it does not vanish from under the eye that just saw it.
-const TASK_FADE: u64 = 5;
-
-/// `elapsed` as the task line writes it: `0s`, `12s`, `1m12s`, `2h05m`.
-fn task_elapsed(seconds: u64) -> String {
-    if seconds < 60 {
-        return format!("{seconds}s");
-    }
-    if seconds < 3600 {
-        return format!("{}m{:02}s", seconds / 60, seconds % 60);
-    }
-    format!("{}h{:02}m", seconds / 3600, (seconds % 3600) / 60)
-}
-
-/// The tasks the line shows at `now` (Unix seconds): every unfinished task,
-/// then each finished one for [`TASK_FADE`] seconds after it ended. The
-/// second value is the task's end, absent while it runs.
-fn shown_tasks(
-    tasks: &[crate::model::view::TaskView],
-    now: u64,
-) -> Vec<(&crate::model::view::TaskView, Option<u64>)> {
-    tasks
-        .iter()
-        .filter_map(|task| match &task.finished {
-            None => Some((task, None)),
-            Some(finish) => {
-                let ended = finish.at / 1000;
-                (ended + TASK_FADE > now).then_some((task, Some(ended)))
-            }
-        })
-        .collect()
-}
-
-fn task_lines(
-    tasks: Vec<(&crate::model::view::TaskView, Option<u64>)>,
-    now: u64,
-    width: usize,
-    p: &Palette,
-) -> Vec<String> {
-    use crate::ui::text::truncate_cells;
-    if tasks.is_empty() {
-        return Vec::new();
-    }
-    let bg = p.surface.as_deref().or(p.tool_hover.as_deref());
-    let styled = |text: &str, fg| {
-        paint(
-            text,
-            Paint {
-                fg,
-                bg,
-                ..Paint::default()
-            },
-        )
-    };
-    let rail = styled("│ ", Some(&p.muted));
-    let width = width.saturating_sub(3);
-    let title = truncate_cells(t("Background tasks"), width);
-    let title_pad = " ".repeat(width.saturating_sub(display_width(&title)) + 1);
-    let mut rows = vec![format!(
-        "{rail}{}{}",
-        styled(&title, Some(&p.text)),
-        styled(&title_pad, None),
-    )];
-    for (task, end) in tasks {
-        let started = task.started_at / 1000;
-        let at = end.unwrap_or(now).max(started);
-        let elapsed = task_elapsed(at - started);
-        let label = crate::sanitize::safe(&task.label);
-        let label = label.split_whitespace().collect::<Vec<_>>().join(" ");
-        let (mark, color) = match &task.finished {
-            Some(finish) => (
-                finish.outcome.mark(),
-                match finish.outcome {
-                    TaskOutcome::Completed => &p.success,
-                    TaskOutcome::Failed => &p.danger,
-                    TaskOutcome::Stopped => &p.muted,
-                },
-            ),
-            None if task.kind
-                == crate::model::view::TaskKind::Member(
-                    crate::model::view::MemberTarget::Starting,
-                ) =>
-            {
-                ("◌ ", &p.activity)
-            }
-            None => ("◐ ", &p.activity),
-        };
-        let elapsed = if width >= display_width(mark) + elapsed.len() + 2 {
-            elapsed.as_str()
-        } else {
-            ""
-        };
-        let room = width.saturating_sub(display_width(mark) + elapsed.len() + 2);
-        let agent = task.agent.as_deref().map_or(String::new(), |name| {
-            let name = crate::sanitize::safe(name);
-            let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
-            let name = truncate_cells(&name, (room / 3).saturating_sub(3));
-            if name.is_empty() {
-                String::new()
-            } else {
-                format!(" · {name}")
-            }
-        });
-        let label = truncate_cells(&label, room.saturating_sub(display_width(&agent)));
-        let padding = width.saturating_sub(
-            display_width(mark) + display_width(&label) + display_width(&agent) + elapsed.len(),
-        );
-        rows.push(format!(
-            "{rail}{}{}{}{}{}",
-            styled(mark, Some(color)),
-            styled(&label, Some(&p.text)),
-            styled(&agent, Some(&p.muted)),
-            styled(&" ".repeat(padding), None),
-            styled(&format!("{elapsed} "), Some(&p.muted)),
-        ));
-    }
-    rows
 }
 
 /// The side panel's line drawn as its transcript, without the opening
@@ -13627,35 +14388,40 @@ mod tests {
     /// A short thought takes only its own rows.
     #[test]
     fn a_thought_grows_as_it_runs_and_settles_no_shorter() {
-        let p = &test_theme().palette;
+        let theme = test_theme();
+        let markdown = MarkdownRenderer::new(&theme);
+        let p = &theme.palette;
         let short = "A short thought.";
         let long = (1..=12)
             .map(|n| format!("Paragraph {n} of the thought."))
             .collect::<Vec<_>>()
             .join("\n\n");
-        assert_eq!(live_thinking(short, true, 60, p).len(), 3);
-        assert_eq!(settled_thinking(short, Some(1000), true, 60, p).len(), 3);
+        assert_eq!(live_thinking(short, true, 60, p, &markdown).len(), 3);
+        assert_eq!(
+            settled_thinking(short, Some(1000), true, 60, p, &markdown).len(),
+            3
+        );
         let cjk = "先看**结构**：模块、尺寸，以及集成测试。\n\n再看生成的架构图（crates.mmd），确认依赖方向是否正确……然后读功能清单。";
         for text in [long.as_str(), cjk] {
             let mut last = 0;
             for end in (0..=text.len()).filter(|end| text.is_char_boundary(*end)) {
-                let rows = live_thinking(&text[..end], true, 24, p).len();
+                let rows = live_thinking(&text[..end], true, 24, p, &markdown).len();
                 assert!(rows >= last, "shrank at {end}: {rows} < {last}");
                 assert!(rows <= 2 + THINKING_ROWS, "{end}");
                 last = rows;
             }
         }
         for text in [short, long.as_str()] {
-            let live = live_thinking(text, true, 60, p);
-            let settled = settled_thinking(text, Some(1000), true, 60, p);
+            let live = live_thinking(text, true, 60, p, &markdown);
+            let settled = settled_thinking(text, Some(1000), true, 60, p, &markdown);
             assert!(settled.len() >= live.len(), "{text:?}");
 
-            let live = live_thinking(text, false, 60, p);
-            let settled = settled_thinking(text, Some(1000), false, 60, p);
+            let live = live_thinking(text, false, 60, p, &markdown);
+            let settled = settled_thinking(text, Some(1000), false, 60, p, &markdown);
             assert_eq!(live.len(), 1, "{text:?}");
             assert_eq!(settled.len(), 1, "{text:?}");
         }
-        let row = live_thinking("Inspect the caller.", false, 40, p).remove(0);
+        let row = live_thinking("Inspect the caller.", false, 40, p, &markdown).remove(0);
         assert!(row.contains("Inspect the caller."), "{row:?}");
     }
 
@@ -13709,493 +14475,6 @@ mod tests {
         task
     }
 
-    /// A task that ended at `at_ms`, Unix milliseconds.
-    fn ended_at(
-        mut task: crate::model::view::TaskView,
-        at_ms: u64,
-    ) -> crate::model::view::TaskView {
-        task.finished = Some(crate::model::view::TaskFinish {
-            at: at_ms,
-            status: "Completed",
-            outcome: TaskOutcome::Completed,
-            replayed: false,
-            text: String::new(),
-            exit_code: None,
-        });
-        task
-    }
-
-    #[test]
-    fn the_dock_draws_the_task_line_above_the_composer_and_enter_opens_the_tasks() {
-        use crate::model::session::Command;
-        use crate::ui::render::panel::strip_escapes;
-        let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-        let theme = test_theme();
-        let home = tempfile::tempdir().unwrap();
-        let mut app = App::new(
-            Box::new(Recorder(sent.clone())),
-            MarkdownRenderer::new(&theme),
-            theme.palette.clone(),
-            home.path().to_path_buf(),
-            "/work".into(),
-        );
-        let mut task = background_task("t1", "cargo build");
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        task.started_at = (now - 72) * 1000;
-        app.apply(Update::Snapshot(Box::new(ViewSnapshot {
-            session_id: "s1".into(),
-            focus: "main".into(),
-            tasks: vec![task.clone()],
-            ..ViewSnapshot::default()
-        })));
-        for fullscreen in [false, true] {
-            app.fullscreen = fullscreen;
-            let rows: Vec<String> = app
-                .frame((80, 30))
-                .live
-                .iter()
-                .map(|row| strip_escapes(row))
-                .collect();
-            let line = rows
-                .iter()
-                .position(|row| row.contains("cargo build"))
-                .unwrap_or_else(|| panic!("{fullscreen}: no task line in {rows:?}"));
-            let composer = rows
-                .iter()
-                .position(|row| row.contains('╭'))
-                .expect("the composer's top border");
-            assert_eq!(rows[line - 1].trim(), "│ Background tasks");
-            assert!(line < composer, "{fullscreen}: the line sits above it");
-        }
-
-        let mut member = background_task("m1", "Review runtime ownership");
-        member.kind = crate::model::view::TaskKind::Member(
-            crate::model::view::MemberTarget::Session("member-session".into()),
-        );
-        member.agent = Some("Code Reviewer".into());
-        member.started_at = (now - 34) * 1000;
-        let mut starting = member.clone();
-        starting.id = "m2".into();
-        starting.label = "Inspect integration coverage".into();
-        starting.agent = Some("Test Explorer".into());
-        starting.kind =
-            crate::model::view::TaskKind::Member(crate::model::view::MemberTarget::Starting);
-        let mut stopped = ended_at(member.clone(), now * 1000);
-        stopped.finished.as_mut().unwrap().outcome = TaskOutcome::Stopped;
-        let mut failed = ended_at(starting.clone(), now * 1000);
-        failed.finished.as_mut().unwrap().outcome = TaskOutcome::Failed;
-        let mut types = member.clone();
-        types.id = "m3".into();
-        types.label = "Check generated types".into();
-        types.agent = Some("Type Checker".into());
-        let mut audit = member.clone();
-        audit.id = "m4".into();
-        audit.label = "Audit cancellation paths".into();
-        audit.agent = Some("Safety Reviewer".into());
-        audit.kind = crate::model::view::TaskKind::Member(
-            crate::model::view::MemberTarget::Session("audit-session".into()),
-        );
-        let cases = [
-            vec![member.clone(), starting.clone()],
-            vec![task.clone(), member.clone()],
-            vec![ended_at(task.clone(), now * 1000), stopped, failed],
-            vec![
-                task.clone(),
-                member.clone(),
-                starting.clone(),
-                member.clone(),
-            ],
-            vec![task.clone(), member, starting, types, audit],
-        ];
-        for fullscreen in [false, true] {
-            for size in [(32, 8), (44, 12), (44, 30), (80, 30), (120, 30)] {
-                for tasks in &cases {
-                    app.fullscreen = fullscreen;
-                    app.apply(Update::Snapshot(Box::new(ViewSnapshot {
-                        session_id: "s1".into(),
-                        focus: "main".into(),
-                        tasks: tasks.clone(),
-                        ..ViewSnapshot::default()
-                    })));
-                    let frame = app.frame(size);
-                    assert_eq!(
-                        strip_escapes(&frame.live[frame.dock]).trim(),
-                        "│ Background tasks"
-                    );
-                    let rows: Vec<_> = frame.live[frame.dock + 1..frame.anchor]
-                        .iter()
-                        .map(|row| strip_escapes(row))
-                        .collect();
-                    assert_eq!(rows.len(), tasks.len(), "{rows:?}");
-                    let task_rows = if size.1 >= 30 {
-                        rows.as_slice()
-                    } else {
-                        &rows[rows.len() - 1..]
-                    };
-                    for (row, task) in rows.iter().zip(tasks) {
-                        assert!(display_width(row) <= size.0 as usize, "{row}");
-                        let prefix: String = task.label.chars().take(4).collect();
-                        assert!(row.contains(&prefix), "{row}");
-                        assert_eq!(
-                            row.matches('◐').count()
-                                + row.matches('◌').count()
-                                + row.matches('✓').count()
-                                + row.matches('⊘').count()
-                                + row.matches('✗').count(),
-                            1,
-                            "{row}"
-                        );
-                        if size.0 >= 80 {
-                            if let Some(agent) = &task.agent {
-                                assert!(row.contains(agent), "{row}");
-                            }
-                            let elapsed = row.split_whitespace().last().unwrap();
-                            assert!(
-                                elapsed.ends_with('s')
-                                    && elapsed.starts_with(|c: char| c.is_ascii_digit()),
-                                "{row}"
-                            );
-                        }
-                    }
-                    let bytes = if fullscreen {
-                        FullScreen::new(size, true).render(&frame, size, &app.palette, &app)
-                    } else {
-                        Screen::new(size, true).render(&frame, size)
-                    };
-                    let mut emu =
-                        crate::ui::render::testterm::Emu::new(size.0 as usize, size.1 as usize);
-                    emu.feed(&bytes);
-                    let rendered = emu.rows_text().join("\n");
-                    assert!(
-                        rendered.contains("Ask anything"),
-                        "{fullscreen} {size:?}: {rendered}"
-                    );
-                    for row in task_rows {
-                        assert!(
-                            rendered.contains(row.trim_end().rsplit_once(' ').unwrap().0.trim()),
-                            "{fullscreen} {size:?}: {rendered}"
-                        );
-                    }
-                    assert!(emu.cursor_visible, "{fullscreen} {size:?}: {rendered}");
-
-                    app.composer.set_draft(
-                        "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nlast draft line",
-                    );
-                    let frame = app.frame(size);
-                    let bytes = if fullscreen {
-                        FullScreen::new(size, true).render(&frame, size, &app.palette, &app)
-                    } else {
-                        Screen::new(size, true).render(&frame, size)
-                    };
-                    let mut emu =
-                        crate::ui::render::testterm::Emu::new(size.0 as usize, size.1 as usize);
-                    emu.feed(&bytes);
-                    let rendered = emu.rows_text().join("\n");
-                    assert!(
-                        rendered.contains("last draft line"),
-                        "{fullscreen} {size:?}: {rendered}"
-                    );
-                    for row in task_rows {
-                        assert!(
-                            rendered.contains(row.trim_end().rsplit_once(' ').unwrap().0.trim()),
-                            "{fullscreen} {size:?}: {rendered}"
-                        );
-                    }
-                    assert!(emu.cursor_visible, "{fullscreen} {size:?}: {rendered}");
-                    app.composer.set_draft("");
-                }
-            }
-        }
-
-        app.fullscreen = true;
-        app.composer.set_draft("keep this draft");
-        for size in [(80, 30), (44, 12)] {
-            use crate::ui::render::fullscreen::MouseOutcome;
-            use crate::ui::terminal::{MouseEvent, MouseKind};
-            let mut screen = FullScreen::new(size, true);
-            let frame = app.frame(size);
-            let mut emu = crate::ui::render::testterm::Emu::new(size.0 as usize, size.1 as usize);
-            emu.feed(&screen.render(&frame, size, &app.palette, &app));
-            let row = emu
-                .rows_text()
-                .iter()
-                .position(|row| row.contains("Audit cancellation"))
-                .unwrap() as u16;
-            let event = |kind| MouseEvent {
-                kind,
-                column: 4,
-                row,
-            };
-            screen.mouse(event(MouseKind::Press), &app);
-            app.snapshot
-                .as_mut()
-                .unwrap()
-                .tasks
-                .last_mut()
-                .unwrap()
-                .started_at -= 1000;
-            screen.render(&app.frame(size), size, &app.palette, &app);
-            assert_eq!(
-                screen.mouse(event(MouseKind::Release), &app),
-                MouseOutcome::Task("m4".into())
-            );
-            app.open_task("m4");
-            let detail = app.frame(size);
-            let mut member_screen = FullScreen::new(size, true);
-            emu.feed(&member_screen.render(&detail, size, &app.palette, &app));
-            let rendered = emu.rows_text().join("\n");
-            if size.0 >= 80 {
-                assert!(rendered.contains("Audit cancellation"), "{rendered}");
-            }
-            assert!(rendered.contains("Read-only"), "{rendered}");
-            assert!(rendered.contains("Esc back"), "{rendered}");
-            assert!(!rendered.contains("keep this draft"), "{rendered}");
-            assert_eq!(
-                member_screen.mouse(event(MouseKind::Press), &app),
-                MouseOutcome::Ignored
-            );
-            assert!(matches!(
-                member_screen.mouse(event(MouseKind::Release), &app),
-                MouseOutcome::Click { .. } | MouseOutcome::Ignored
-            ));
-            app.handle_input(InputEvent::Key(crate::ui::terminal::KeyEvent::new(
-                KeyCode::Esc,
-                Modifiers::NONE,
-            )));
-            assert!(app.prompt.is_none());
-            assert_eq!(app.composer.text(), "keep this draft");
-
-            screen.invalidate();
-            screen.render(&app.frame(size), size, &app.palette, &app);
-            screen.mouse(event(MouseKind::Press), &app);
-            screen.mouse(event(MouseKind::Drag), &app);
-            assert_ne!(
-                screen.mouse(event(MouseKind::Release), &app),
-                MouseOutcome::Task("m4".into())
-            );
-            screen.mouse(event(MouseKind::Press), &app);
-            app.snapshot.as_mut().unwrap().tasks.swap(1, 4);
-            screen.render(&app.frame(size), size, &app.palette, &app);
-            assert_eq!(
-                screen.mouse(event(MouseKind::Release), &app),
-                MouseOutcome::Ignored
-            );
-            app.snapshot.as_mut().unwrap().tasks.swap(1, 4);
-            screen.render(&app.frame(size), size, &app.palette, &app);
-            screen.mouse(event(MouseKind::Press), &app);
-            let resized = (size.0 - 1, size.1);
-            screen.render(&app.frame(resized), resized, &app.palette, &app);
-            assert_eq!(
-                screen.mouse(event(MouseKind::Release), &app),
-                MouseOutcome::Ignored
-            );
-        }
-        app.snapshot
-            .as_mut()
-            .unwrap()
-            .tasks
-            .push(background_task("t2", "cargo test"));
-        app.open_task("t1");
-        app.sync_task_details();
-        {
-            use crate::ui::render::fullscreen::MouseOutcome;
-            use crate::ui::terminal::{MouseEvent, MouseKind};
-            let size = (80, 30);
-            let strip = |frame: &Frame| -> Vec<String> {
-                frame.live[frame.dock..frame.anchor]
-                    .iter()
-                    .map(|row| strip_escapes(row))
-                    .collect()
-            };
-            let frame = app.frame(size);
-            let overlay = strip_escapes(&frame.overlay.as_ref().unwrap().rows.join("\n"));
-            assert!(overlay.contains("Loading output..."), "{overlay}");
-            assert!(overlay.contains("x stop command · Esc close"), "{overlay}");
-            assert_eq!(strip(&frame).len(), 7, "the tasks prompt keeps the strip");
-            assert!(sent.borrow().iter().any(|command| matches!(command, Command::WatchTaskOutput { target: Some(target), .. } if target.task_id == "t1")));
-            let mut screen = FullScreen::new(size, true);
-            let mut emu = crate::ui::render::testterm::Emu::new(size.0 as usize, size.1 as usize);
-            emu.feed(&screen.render(&frame, size, &app.palette, &app));
-            let row = emu
-                .rows_text()
-                .iter()
-                .rposition(|row| row.contains("cargo test"))
-                .unwrap_or_else(|| panic!("{}", emu.rows_text().join("\n")))
-                as u16;
-            let event = |kind| MouseEvent {
-                kind,
-                column: 4,
-                row,
-            };
-            let watched_t2 = || {
-                sent.borrow().iter().any(|command| matches!(command, Command::WatchTaskOutput { target: Some(target), .. } if target.task_id == "t2"))
-            };
-            screen.mouse(event(MouseKind::Press), &app);
-            screen.mouse(
-                MouseEvent {
-                    kind: MouseKind::Drag,
-                    column: 4,
-                    row: row - 3,
-                },
-                &app,
-            );
-            screen.render(&app.frame(size), size, &app.palette, &app);
-            screen.mouse(event(MouseKind::Drag), &app);
-            assert_ne!(
-                screen.mouse(event(MouseKind::Release), &app),
-                MouseOutcome::Task("t2".into()),
-                "a drag under the tasks prompt cancels the row click"
-            );
-            app.sync_task_details();
-            assert!(!watched_t2(), "the watch stays on t1");
-            let overlay = strip_escapes(&app.frame(size).overlay.unwrap().rows.join("\n"));
-            assert!(overlay.contains("╭─ cargo build"), "{overlay}");
-
-            screen.mouse(event(MouseKind::Press), &app);
-            screen.render(&app.frame(size), size, &app.palette, &app);
-            assert_eq!(
-                screen.mouse(event(MouseKind::Release), &app),
-                MouseOutcome::Task("t2".into()),
-                "a row click under the tasks prompt retargets the detail"
-            );
-            app.open_task("t2");
-            app.sync_task_details();
-            assert!(
-                matches!(sent.borrow().last(), Some(Command::WatchTaskOutput { target: Some(target), .. }) if target.task_id == "t2")
-            );
-            let frame = app.frame(size);
-            let overlay = strip_escapes(&frame.overlay.as_ref().unwrap().rows.join("\n"));
-            assert!(overlay.contains("cargo test"), "{overlay}");
-            assert_eq!(strip(&frame).len(), 7);
-
-            let mut approval = app.snapshot.clone().unwrap();
-            approval.approvals = vec![crate::model::view::ApprovalView {
-                member: None,
-                request_id: "r1".into(),
-                branch_id: "main".into(),
-                reason: "shell command".into(),
-                tool_name: "exec".into(),
-                tool_input: serde_json::Value::Null,
-                always: None,
-            }];
-            app.apply(Update::Snapshot(Box::new(approval)));
-            assert!(matches!(app.prompt, Some(Prompt::Permission(_))));
-            let frame = app.frame(size);
-            assert!(strip(&frame).is_empty(), "an approval hides the strip");
-            assert!(frame.task_rows.is_empty());
-            screen.render(&frame, size, &app.palette, &app);
-            screen.mouse(event(MouseKind::Press), &app);
-            assert_ne!(
-                screen.mouse(event(MouseKind::Release), &app),
-                MouseOutcome::Task("t2".into())
-            );
-            let mut cleared = app.snapshot.clone().unwrap();
-            cleared.approvals.clear();
-            app.apply(Update::Snapshot(Box::new(cleared)));
-            app.sync_task_details();
-            assert!(app.prompt.is_none());
-        }
-        app.composer.set_draft("");
-        app.fullscreen = false;
-        app.handle_input(InputEvent::Key(crate::ui::terminal::KeyEvent::new(
-            KeyCode::Enter,
-            Modifiers::NONE,
-        )));
-        assert!(
-            matches!(app.prompt, Some(Prompt::Tasks(_))),
-            "Enter on the line opens /tasks"
-        );
-        assert!(
-            sent.borrow()
-                .iter()
-                .any(|command| matches!(command, Command::TaskHistory { .. })),
-            "the panel reads the Session's task history"
-        );
-        app.handle_input(InputEvent::Key(crate::ui::terminal::KeyEvent::new(
-            KeyCode::Enter,
-            Modifiers::NONE,
-        )));
-        let frame = app.frame((80, 30));
-        let rows: Vec<_> = frame.live.iter().map(|row| strip_escapes(row)).collect();
-        assert!(
-            rows.iter().any(|row| row.contains("Esc back")),
-            "a detail opened from the list goes back to it: {rows:?}"
-        );
-        assert_eq!(
-            frame.live[frame.dock..frame.anchor].len(),
-            7,
-            "the scrollback strip stays above the detail: {rows:?}"
-        );
-    }
-
-    /// The row's end is the pulse's doing: an ended task keeps its place while
-    /// it fades, and the tick that finds it gone asks for the frame that
-    /// erases the row, so the composer never keeps a row nothing draws into.
-    #[test]
-    fn the_pulse_asks_for_the_frame_that_erases_an_ended_task_row() {
-        use crate::ui::render::panel::strip_escapes;
-
-        let theme = test_theme();
-        let home = tempfile::tempdir().unwrap();
-        let mut app = App::new(
-            Box::new(Idle),
-            MarkdownRenderer::new(&theme),
-            theme.palette.clone(),
-            home.path().to_path_buf(),
-            "/work".into(),
-        );
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let snapshot = |tasks| {
-            Update::Snapshot(Box::new(ViewSnapshot {
-                session_id: "s1".into(),
-                tasks,
-                ..ViewSnapshot::default()
-            }))
-        };
-        let drawn = |app: &mut App| -> String {
-            app.frame((80, 30))
-                .live
-                .iter()
-                .map(|row| strip_escapes(row))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        let fading = ended_at(background_task("t1", "cargo build"), (now - 1) * 1000);
-        app.apply(snapshot(vec![fading]));
-        assert!(app.tick(), "the pulse repaints the fading row");
-        let rows = drawn(&mut app);
-        assert!(
-            rows.contains("cargo build"),
-            "the fading row is drawn: {rows}"
-        );
-
-        let gone = ended_at(
-            background_task("t2", "cargo test"),
-            (now - TASK_FADE) * 1000,
-        );
-        app.apply(snapshot(vec![gone]));
-        let started = Instant::now();
-        while !app.tick() {
-            assert!(
-                started.elapsed() < Duration::from_secs(5),
-                "the pulse never asked for the erasing frame"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let rows = drawn(&mut app);
-        assert!(
-            !rows.contains("cargo ") && !rows.contains("Background tasks"),
-            "the erasing frame removes the entire task strip: {rows}"
-        );
-        assert!(!app.tick(), "and then it stops asking");
-    }
-
     /// A task whose end a read of recorded history applied, as the attach
     /// read and every history page do.
     fn replayed(
@@ -14207,6 +14486,174 @@ mod tests {
             finish.replayed = true;
         }
         task
+    }
+
+    #[test]
+    fn composer_activity_counts_categories_without_filtering_the_task_list() {
+        use crate::model::view::MemberTarget;
+        use crate::ui::render::panel::strip_escapes;
+        use crate::ui::terminal::{MouseEvent, MouseKind};
+
+        let (mut app, _home) = status_app("local", "fixture-model", None);
+        let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        app.host = Box::new(Recorder(sent.clone()));
+        let mut member = background_task("member", "Waiting for a member");
+        member.kind = TaskKind::Member(MemberTarget::Starting);
+        app.apply(Update::Snapshot(Box::new(ViewSnapshot {
+            session_id: "s1".into(),
+            running: true,
+            tasks: vec![
+                background_task("build", "Build workspace"),
+                member,
+                finished(
+                    background_task("old", "Old command"),
+                    TaskOutcome::Completed,
+                ),
+                background_task("lint", "Check formatting"),
+            ],
+            active_loops: LoopCount::Known(1),
+            ..ViewSnapshot::default()
+        })));
+        app.composer.set_draft("keep this draft");
+        let size = (90, 32);
+        let key = |code| InputEvent::Key(KeyEvent::new(code, Modifiers::NONE));
+        let chips = "◐ 2 tasks · ◉ 1 subagent · ↻ 1 loop";
+        for fullscreen in [false, true] {
+            app.fullscreen = fullscreen;
+            let frame = app.frame(size);
+            assert_eq!(strip_escapes(&frame.live[frame.anchor]).trim(), chips);
+            assert!(strip_escapes(&frame.live[frame.anchor + 1]).contains('╭'));
+            if !fullscreen {
+                assert!(frame.activity_chips.is_empty());
+                app.run_command("tasks", "");
+                let frame = app.frame(size);
+                assert!(frame.overlay.is_none());
+                let rows = frame.live.join("\n");
+                assert!(
+                    rows.find("Background tasks").unwrap() < rows.find("keep this draft").unwrap()
+                );
+                app.handle_input(key(KeyCode::Esc));
+                continue;
+            }
+
+            let mut screen = FullScreen::new(size, true);
+            let mut emu = crate::ui::render::testterm::Emu::new(size.0 as usize, size.1 as usize);
+            emu.feed(&screen.render(&frame, size, &app.palette, &app));
+            let rows = emu.rows_text();
+            let (y, row) = rows
+                .iter()
+                .enumerate()
+                .find(|(_, row)| row.contains(chips))
+                .unwrap();
+            let cell = |text: &str| display_width(&row[..row.find(text).unwrap()]) as u16;
+            let press = |column| MouseEvent {
+                column,
+                row: y as u16,
+                kind: MouseKind::Press,
+            };
+            let release = |column| MouseEvent {
+                kind: MouseKind::Release,
+                ..press(column)
+            };
+            let dot = cell("·");
+            screen.mouse(press(dot), &app);
+            assert_eq!(screen.mouse(release(dot), &app), MouseOutcome::Ignored);
+            let label = cell("1 subagent");
+            screen.mouse(press(label), &app);
+            assert_eq!(
+                screen.mouse(release(label + 1), &app),
+                MouseOutcome::Ignored
+            );
+            screen.mouse(press(label), &app);
+            assert_eq!(
+                screen.mouse(release(label), &app),
+                MouseOutcome::Activity(ActivityChip::Subagents)
+            );
+            screen.mouse(press(label), &app);
+            assert!(screen.resize((size.0 - 1, size.1)));
+            assert_eq!(screen.mouse(release(label), &app), MouseOutcome::Ignored);
+
+            app.open_tasks(Some(ActivityChip::Subagents));
+            let panel = app.frame(size).overlay.unwrap().rows.join("\n");
+            assert!(
+                panel.contains("Build workspace") && panel.contains("Old command"),
+                "{panel}"
+            );
+            app.handle_input(key(KeyCode::Char('x')));
+            assert!(
+                app.notice
+                    .as_ref()
+                    .is_some_and(|(text, _)| { text.contains("no member Session to stop yet") })
+            );
+            assert!(!sent.borrow().iter().any(|command| matches!(
+                command,
+                Command::StopTask { .. } | Command::StopMember { .. }
+            )));
+            app.handle_input(key(KeyCode::Esc));
+            assert_eq!(app.composer.text(), "keep this draft");
+
+            let tight = app.frame((20, 20));
+            assert_eq!(strip_escapes(&tight.live[tight.anchor]).trim(), "◐ 2 tasks");
+            assert_eq!(tight.activity_chips.len(), 1);
+            app.open_tasks(Some(ActivityChip::Tasks));
+            app.handle_input(key(KeyCode::Char('x')));
+            assert!(sent.borrow().iter().any(|command| {
+                matches!(command, Command::StopTask { target, .. } if target.task_id == "build")
+            }));
+        }
+    }
+
+    #[test]
+    fn empty_composer_enter_opens_tasks_only_for_unfinished_work() {
+        let (mut app, _home) = status_app("local", "fixture-model", None);
+        let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        app.host = Box::new(Recorder(sent.clone()));
+        let mut member = background_task("member", "Review workspace");
+        member.kind = TaskKind::Member(crate::model::view::MemberTarget::Starting);
+        let size = (90, 32);
+        for fullscreen in [false, true] {
+            app.fullscreen = fullscreen;
+            for (tasks, loops, opens) in [
+                (
+                    vec![background_task("build", "Build workspace")],
+                    LoopCount::Hidden,
+                    true,
+                ),
+                (vec![member.clone()], LoopCount::Hidden, true),
+                (vec![], LoopCount::Known(1), false),
+                (
+                    vec![finished(
+                        background_task("old", "Old command"),
+                        TaskOutcome::Completed,
+                    )],
+                    LoopCount::Hidden,
+                    false,
+                ),
+            ] {
+                app.apply(Update::Snapshot(Box::new(ViewSnapshot {
+                    session_id: "s1".into(),
+                    tasks,
+                    active_loops: loops,
+                    ..ViewSnapshot::default()
+                })));
+                press(&mut app, KeyCode::Enter);
+                let frame = app.frame(size);
+                let rows = frame
+                    .overlay
+                    .as_ref()
+                    .map_or(&frame.live, |overlay| &overlay.rows);
+                assert_eq!(rows.join("\n").contains("Background tasks"), opens);
+                if opens {
+                    press(&mut app, KeyCode::Esc);
+                }
+            }
+        }
+        assert!(
+            !sent
+                .borrow()
+                .iter()
+                .any(|command| matches!(command, Command::Submit { .. }))
+        );
     }
 
     #[test]
@@ -14404,74 +14851,6 @@ mod tests {
                 outcome: TaskOutcome::Failed,
             }],
             "a task that ends after the return still reports"
-        );
-    }
-
-    #[test]
-    fn the_background_count_survives_a_running_turn() {
-        use crate::ui::render::panel::strip_escapes;
-        let theme = test_theme();
-        let home = tempfile::tempdir().unwrap();
-        let mut app = App::new(
-            Box::new(Idle),
-            MarkdownRenderer::new(&theme),
-            theme.palette.clone(),
-            home.path().to_path_buf(),
-            "/work".into(),
-        );
-        let bottom = |app: &mut App| -> (String, String) {
-            let rows: Vec<String> = app
-                .frame((160, 24))
-                .live
-                .iter()
-                .map(|row| strip_escapes(row))
-                .collect();
-            let border = rows
-                .iter()
-                .rev()
-                .find(|row| row.contains('╰'))
-                .cloned()
-                .expect("composer bottom border");
-            let footer = rows.last().cloned().expect("footer line");
-            (border, footer)
-        };
-        app.apply(Update::Snapshot(Box::new(ViewSnapshot {
-            session_id: "s1".into(),
-            running: true,
-            tasks: vec![
-                background_task("t1", "cargo build"),
-                background_task("t2", "cargo test"),
-            ],
-            ..ViewSnapshot::default()
-        })));
-        for fullscreen in [false, true] {
-            app.fullscreen = fullscreen;
-            let (border, footer) = bottom(&mut app);
-            assert!(border.contains("esc interrupt"), "{border}");
-            assert!(border.contains("2 in background · /tasks"), "{border}");
-            assert!(footer.contains("Workspace write"), "{footer}");
-            assert!(!footer.contains("esc interrupt"), "{footer}");
-            assert!(!footer.contains("in background"), "{footer}");
-        }
-
-        let mut no_tasks = ViewSnapshot {
-            session_id: "s1".into(),
-            running: true,
-            ..ViewSnapshot::default()
-        };
-        app.fullscreen = false;
-        app.apply(Update::Snapshot(Box::new(no_tasks.clone())));
-        let (border, footer) = bottom(&mut app);
-        assert!(border.contains("esc interrupt"), "{border}");
-        assert!(!border.contains("in background"), "{border}");
-        assert!(!footer.contains("esc interrupt"), "{footer}");
-
-        no_tasks.tasks = vec![background_task("t3", "cargo fmt")];
-        app.apply(Update::Snapshot(Box::new(no_tasks)));
-        let (border, _) = bottom(&mut app);
-        assert!(
-            border.contains("1 in background · /tasks"),
-            "a new task counts again: {border}"
         );
     }
 
@@ -14708,17 +15087,13 @@ mod tests {
                 ..ViewSnapshot::default()
             })));
 
-            // 60 columns: all three parts need 53 cells, the budget is 51, so
-            // the context (the lowest part) goes and the other two stay.
+            // Both optional parts fit without a notice or foreground status.
             let (_, bottom, _) = composer_chrome(&mut app, 60);
-            assert!(bottom.contains("1 in background · /tasks"), "{bottom}");
             assert!(bottom.contains("◎ goal active"), "{bottom}");
-            assert!(!bottom.contains("98.3K"), "{bottom}");
+            assert!(bottom.contains("98.3K"), "{bottom}");
 
-            // 40 columns: only the task count fits beside the corner's border.
-            let (_, bottom, _) = composer_chrome(&mut app, 40);
-            assert!(bottom.contains("1 in background · /tasks"), "{bottom}");
-            assert!(!bottom.contains("goal active"), "{bottom}");
+            let (_, bottom, _) = composer_chrome(&mut app, 32);
+            assert!(bottom.contains("◎ goal active"), "{bottom}");
             assert!(!bottom.contains("98.3K"), "{bottom}");
 
             // A slot wider than the border is clipped from its end. It starts at
@@ -16937,6 +17312,7 @@ mod tests {
                 provisional_id: None,
                 kind,
                 text: text.into(),
+                text_revision: 0,
                 display: None,
                 streaming: false,
                 elapsed_ms: None,
@@ -17329,6 +17705,7 @@ mod tests {
                         provisional_id: None,
                         kind: RowKind::AssistantMessage,
                         text: (*text).into(),
+                        text_revision: 0,
                         display: None,
                         streaming: false,
                         elapsed_ms: None,
@@ -18135,6 +18512,7 @@ mod tests {
                 provisional_id: None,
                 kind: RowKind::UserMessage,
                 text: "line work".into(),
+                text_revision: 0,
                 display: None,
                 streaming: false,
                 elapsed_ms: None,
@@ -18375,6 +18753,7 @@ mod tests {
                     provisional_id: None,
                     kind: RowKind::UserMessage,
                     text: format!("ask {n}"),
+                    text_revision: 0,
                     display: None,
                     streaming: false,
                     elapsed_ms: None,
@@ -18420,6 +18799,7 @@ mod tests {
             provisional_id: None,
             kind: RowKind::UserMessage,
             text: "find the leak".into(),
+            text_revision: 0,
             streaming: false,
             elapsed_ms: None,
             tone: None,
@@ -18453,6 +18833,7 @@ mod tests {
             provisional_id: None,
             kind: RowKind::Status,
             text: "stopped".into(),
+            text_revision: 0,
             streaming: false,
             elapsed_ms: None,
             tone: None,
@@ -18580,6 +18961,13 @@ mod tests {
             let mut emu = crate::ui::render::testterm::Emu::new(cols as usize, 40);
             let frame = drawn.app.frame(drawn.size);
             emu.feed(&screen.render(&frame, drawn.size, &drawn.app.palette, &drawn.app));
+            assert!(
+                emu.rows_text()
+                    .iter()
+                    .any(|row| row.trim_start().starts_with('│') && row.contains("Read callers.")),
+                "fullscreen={cols}: the streaming expanded thought draws its rail: {:?}",
+                emu.rows_text()
+            );
             let body_row = emu
                 .rows_text()
                 .iter()
@@ -18600,6 +18988,10 @@ mod tests {
             else {
                 panic!("live body must defer its collapse gesture");
             };
+            assert!(
+                drawn.app.has_detail_rail(None, row),
+                "fullscreen={cols}: a live streaming thought row belongs to the detail rail"
+            );
             assert!(drawn.app.click(None, row, cols as usize));
             let frame = drawn.app.frame(drawn.size);
             let visible = strip_escapes(&frame.live.join("\n"));
@@ -18734,7 +19126,7 @@ mod tests {
             task.kind = crate::model::view::TaskKind::Member(
                 crate::model::view::MemberTarget::Session("member".into()),
             );
-            let mut panel = TasksPanel::new(drawn.app.snapshot.as_ref().unwrap());
+            let mut panel = TasksPanel::new(drawn.app.snapshot.as_ref().unwrap(), None);
             panel.open_card(task);
             let mut member_thought = (*message(false)).clone();
             member_thought.row_id = "member-thought".into();
@@ -19350,7 +19742,7 @@ mod tests {
         thought.text = (1..=15)
             .map(|n| format!("Thought step {n:02}"))
             .collect::<Vec<_>>()
-            .join("\n");
+            .join("\n\n");
         thought.display = Some("Thought step 01".into());
         thought.elapsed_ms = Some(4000);
         let mut scrolled_thought = attached();
@@ -19669,6 +20061,13 @@ mod tests {
         }
     }
 
+    fn thought_body_fixture_row(row: &str) -> Option<&str> {
+        // These fixtures contain no literal rail. The welcome box has both edges.
+        row.trim_start()
+            .strip_prefix('│')
+            .filter(|body| !body.trim_end().ends_with('│'))
+    }
+
     #[test]
     fn expanded_thinking_streams_into_native_history_without_repeating_on_completion() {
         let paragraphs = (1..=45)
@@ -19676,6 +20075,7 @@ mod tests {
             .collect::<Vec<_>>();
         for synchronized in [false, true] {
             for separator in ["\n\n", " "] {
+                let closes = separator == "\n\n";
                 let mut drawn = Drawn::new((72, 20), Some(0), synchronized);
                 drawn.app.thinking_detail = Detail::Expanded;
                 let mut thought = (*message(false)).clone();
@@ -19702,21 +20102,57 @@ mod tests {
                         drawn.emu.feed(&bytes);
                     }
                     let transcript = drawn.transcript();
-                    for n in 1..=end {
+                    if closes {
+                        for n in 1..=end {
+                            assert_eq!(
+                                transcript.matches(&format!("Step{n:02}:")).count(),
+                                1,
+                                "{transcript}"
+                            );
+                        }
+                    } else {
                         assert_eq!(
-                            transcript.matches(&format!("Step{n:02}:")).count(),
+                            transcript.matches(&format!("Step{end:02}:")).count(),
                             1,
                             "{transcript}"
                         );
+                        let visible = transcript
+                            .lines()
+                            .filter_map(thought_body_fixture_row)
+                            .flat_map(str::chars)
+                            .filter(|ch| !ch.is_whitespace())
+                            .collect::<String>();
+                        let whole = paragraphs[..end]
+                            .join(separator)
+                            .chars()
+                            .filter(|ch| !ch.is_whitespace())
+                            .collect::<String>();
+                        assert!(
+                            !visible.is_empty() && whole.ends_with(&visible),
+                            "{visible}"
+                        );
                     }
                 }
-                assert!(
-                    drawn
-                        .emu
-                        .scrollback
-                        .iter()
-                        .any(|row| row.contains("Step01:"))
-                );
+                if closes {
+                    assert!(
+                        drawn
+                            .emu
+                            .scrollback
+                            .iter()
+                            .any(|row| row.contains("Step01:"))
+                    );
+                } else {
+                    // A non-closing paragraph never commits while it streams:
+                    // no bar or title rows of the thought reach scrollback
+                    // (the banner rows there scrolled off the viewport).
+                    assert!(
+                        drawn.emu.scrollback.iter().all(|row| {
+                            !row.contains('◆') && thought_body_fixture_row(row).is_none()
+                        }),
+                        "{:?}",
+                        drawn.emu.scrollback
+                    );
+                }
                 let before = drawn.transcript();
                 drawn.draw();
                 assert_eq!(drawn.transcript(), before);
@@ -19732,10 +20168,21 @@ mod tests {
                         "{transcript}"
                     );
                 }
+                assert!(
+                    drawn
+                        .emu
+                        .scrollback
+                        .iter()
+                        .any(|row| row.contains("Step01:"))
+                );
                 assert!(transcript.contains("Thought for 2.7s"), "{transcript}");
                 assert_eq!(transcript.matches("◆ Thought").count(), 2, "{transcript}");
                 assert!(drawn.transcript().contains("Step45:"));
-                assert_eq!(drawn.anchor(), anchor);
+                if closes {
+                    assert_eq!(drawn.anchor(), anchor);
+                } else {
+                    assert_eq!(drawn.anchor(), usize::from(drawn.size.1) - 4);
+                }
             }
         }
     }
@@ -20019,6 +20466,7 @@ mod tests {
             "先检查**锁的边界**，等待任务前释放资源。\n\n继续检查下一步！".repeat(20),
             format!("prefix {} suffix", "abcdefghij".repeat(80)),
         ] {
+            let closes = text.contains("\n\n");
             let mut drawn = Drawn::new((34, 20), Some(0), false);
             drawn.app.thinking_detail = Detail::Expanded;
             let mut thought = (*message(false)).clone();
@@ -20031,15 +20479,7 @@ mod tests {
             let body = |transcript: String| {
                 transcript
                     .lines()
-                    .map(str::trim_start)
-                    .skip_while(|row| {
-                        !row.strip_prefix('◆').is_some_and(|title| {
-                            let title = title.trim_start();
-                            title.starts_with("Thinking") || title.starts_with("Thought")
-                        })
-                    })
-                    .skip(1)
-                    .map_while(|row| row.strip_prefix('│'))
+                    .filter_map(thought_body_fixture_row)
                     .flat_map(str::chars)
                     .filter(|c| !c.is_whitespace() && *c != '\0')
                     .collect::<String>()
@@ -20049,8 +20489,26 @@ mod tests {
                 .chars()
                 .filter(|c| !c.is_whitespace())
                 .collect();
-            let transcript = drawn.transcript();
-            assert_eq!(body(transcript.clone()), expected, "{transcript}");
+            if closes {
+                let transcript = drawn.transcript();
+                assert_eq!(body(transcript.clone()), expected, "{transcript}");
+            } else {
+                // A non-closing paragraph never commits while it streams:
+                // no bar or title rows of the thought reach scrollback.
+                assert!(
+                    drawn.emu.scrollback.iter().all(|row| {
+                        !row.contains('◆')
+                            && row
+                                .trim_start()
+                                .strip_prefix('│')
+                                .is_none_or(|body| body.trim_end().ends_with('│'))
+                    }),
+                    "{:?}",
+                    drawn.emu.scrollback
+                );
+                let shown = body(drawn.transcript());
+                assert!(!shown.is_empty() && expected.ends_with(&shown), "{shown}");
+            }
             for expanded in [false, true] {
                 drawn.app.thinking_detail = if expanded {
                     Detail::Expanded
@@ -20065,7 +20523,19 @@ mod tests {
                 bytes.extend(drawn.screen.render(&frame, drawn.size));
                 drawn.emu.feed(&bytes);
                 if expanded {
-                    assert_eq!(body(drawn.transcript()), expected);
+                    if closes {
+                        assert_eq!(body(drawn.transcript()), expected);
+                    } else {
+                        assert!(
+                            drawn.emu.scrollback.iter().all(|row| {
+                                !row.contains('◆') && thought_body_fixture_row(row).is_none()
+                            }),
+                            "{:?}",
+                            drawn.emu.scrollback
+                        );
+                        let shown = body(drawn.transcript());
+                        assert!(!shown.is_empty() && expected.ends_with(&shown), "{shown}");
+                    }
                 } else {
                     assert!(drawn.transcript().contains("Thinking…"));
                     assert!(body(drawn.transcript()).is_empty());
@@ -20076,6 +20546,2807 @@ mod tests {
             show(&mut drawn, vec![std::sync::Arc::new(thought)]);
             assert_eq!(body(drawn.transcript()), expected);
         }
+    }
+
+    #[test]
+    fn thinking_that_never_streamed_a_commit_settles_with_its_whole_body() {
+        let mut drawn = Drawn::new((60, 24), Some(0), true);
+        drawn.app.thinking_detail = Detail::Expanded;
+        let mut thought = (*message(false)).clone();
+        thought.row_id = "thought".into();
+        thought.kind = RowKind::Thinking;
+        thought.streaming = true;
+        thought.text = "One unclosed paragraph that never stops".into();
+        show(&mut drawn, vec![std::sync::Arc::new(thought.clone())]);
+        assert!(
+            drawn
+                .emu
+                .scrollback
+                .iter()
+                .all(|row| thought_body_fixture_row(row).is_none()),
+            "{:?}",
+            drawn.emu.scrollback
+        );
+        thought.streaming = false;
+        thought.elapsed_ms = Some(900);
+        show(&mut drawn, vec![std::sync::Arc::new(thought)]);
+        let transcript = drawn.transcript();
+        assert_eq!(
+            transcript.matches("One unclosed paragraph").count(),
+            1,
+            "{transcript}"
+        );
+        assert!(transcript.contains("Thought for 0.9s"), "{transcript}");
+        assert_eq!(
+            transcript.matches("\u{25c6} Thought").count(),
+            2,
+            "{transcript}"
+        );
+    }
+
+    /// A thinking row streaming `text`: the shape the projection gives.
+    fn thinking_row(text: &str, streaming: bool) -> std::sync::Arc<ViewRow> {
+        let mut thought = (*message(false)).clone();
+        thought.row_id = "thought".into();
+        thought.kind = RowKind::Thinking;
+        thought.streaming = streaming;
+        thought.text = text.into();
+        std::sync::Arc::new(thought)
+    }
+
+    #[test]
+    fn an_open_fence_streams_without_feeding_committed_lines_to_the_renderer() {
+        let mut drawn = Drawn::new((60, 24), Some(0), true);
+        drawn.app.thinking_detail = Detail::Expanded;
+        // Growth steps: the fence opens and then one body line completes per
+        // frame, none of them ever forming part of a re-rendered source.
+        let opener = "```rust\n";
+        let body: Vec<String> = (0..12)
+            .map(|n| format!("fn step{n}() {{ step{n}(); }}\n"))
+            .collect();
+        let mut text = opener.to_owned();
+        show(&mut drawn, vec![thinking_row(&text, true)]);
+        for line in &body {
+            text.push_str(line);
+            show(&mut drawn, vec![thinking_row(&text, true)]);
+        }
+        // Mid-stream: no render may contain any completed body line — the
+        // machine commits them line by line and the tail is only the
+        // unfinished remainder.
+        let rendered = drawn.app.markdown.rendered.borrow();
+        let first_done = body[0].trim_end().to_owned();
+        for source in rendered.iter() {
+            assert!(
+                !source.contains(&first_done),
+                "a completed line re-entered the renderer: {source:?}"
+            );
+        }
+        assert!(
+            rendered
+                .iter()
+                .all(|source| !source.contains("step10") || !source.contains("step5")),
+            "no render spans several completed lines: {rendered:?}"
+        );
+        drop(rendered);
+
+        // The fence closes; the transcript shows every line exactly once.
+        text.push_str("```\n");
+        text.push_str("After the fence.\n");
+        show(&mut drawn, vec![thinking_row(&text, true)]);
+        show(&mut drawn, vec![thinking_row(&text, false)]);
+        drawn.draw();
+        let transcript = drawn.transcript();
+        for n in 0..12 {
+            let needle = format!("step{n}() {{");
+            assert_eq!(
+                transcript.matches(&needle).count(),
+                1,
+                "step{n} appears {} times: {transcript}",
+                transcript.matches(&needle).count()
+            );
+        }
+    }
+
+    #[test]
+    fn settling_inside_a_fence_commits_every_row_exactly_once() {
+        let mut drawn = Drawn::new((60, 24), Some(0), true);
+        drawn.app.thinking_detail = Detail::Expanded;
+        let mut text = "```rust\nfn alpha() {}\nfn beta() {}\n".to_owned();
+        show(&mut drawn, vec![thinking_row(&text, true)]);
+        text.push_str("fn gamma() {}\nfn delta");
+        show(&mut drawn, vec![thinking_row(&text, true)]);
+        // Settlement lands mid-line inside the open fence.
+        show(&mut drawn, vec![thinking_row(&text, false)]);
+        drawn.draw();
+        drawn.draw();
+        let transcript = drawn.transcript();
+        for needle in ["fn alpha()", "fn beta()", "fn gamma()", "fn delta"] {
+            assert_eq!(
+                transcript.matches(needle).count(),
+                1,
+                "{needle} appears {} times: {transcript}",
+                transcript.matches(needle).count()
+            );
+        }
+    }
+
+    /// An untagged fence settling unclosed at the end of the stream renders
+    /// its body as code: the synthesized closing marker closes the block for
+    /// the renderer and never shows up as a body row itself.
+    #[test]
+    fn an_untagged_fence_settles_as_code_without_a_literal_closer() {
+        let mut drawn = Drawn::new((60, 24), Some(0), true);
+        drawn.app.thinking_detail = Detail::Expanded;
+        let mut text = "```\nalpha = 1;\nbeta = 2;\n".to_owned();
+        show(&mut drawn, vec![thinking_row(&text, true)]);
+        text.push_str("gamma = 3");
+        show(&mut drawn, vec![thinking_row(&text, true)]);
+        // Settlement lands inside the untagged fence; no closer ever arrives.
+        show(&mut drawn, vec![thinking_row(&text, false)]);
+        drawn.draw();
+        drawn.draw();
+        let transcript = drawn.transcript();
+        for needle in ["alpha = 1;", "beta = 2;", "gamma = 3"] {
+            assert_eq!(
+                transcript.matches(needle).count(),
+                1,
+                "{needle} appears {} times: {transcript}",
+                transcript.matches(needle).count()
+            );
+        }
+        assert!(
+            transcript.contains("    alpha = 1;"),
+            "the untagged fence body keeps its code indentation: {transcript}"
+        );
+        let markers = transcript
+            .lines()
+            .filter(|line| line.trim_end().ends_with("```"))
+            .count();
+        assert_eq!(markers, 0, "no literal fence marker row: {transcript}");
+    }
+
+    /// Body lines landing in the same frame as the closing fence are fed to
+    /// the machine exactly once: the scan consumes them before the closer
+    /// ends the window, so the finish must not highlight them a second time.
+    #[test]
+    fn a_closer_arriving_with_body_lines_commits_each_once() {
+        let mut drawn = Drawn::new((60, 24), Some(0), true);
+        drawn.app.thinking_detail = Detail::Expanded;
+        let mut text = "```rust\nfn first() {}\n".to_owned();
+        show(&mut drawn, vec![thinking_row(&text, true)]);
+        text.push_str("fn second() {}\nfn third() {}\n```\n");
+        show(&mut drawn, vec![thinking_row(&text, true)]);
+        show(&mut drawn, vec![thinking_row(&text, false)]);
+        drawn.draw();
+        let transcript = drawn.transcript();
+        for needle in ["fn first()", "fn second()", "fn third()"] {
+            assert_eq!(
+                transcript.matches(needle).count(),
+                1,
+                "{needle} appears {} times: {transcript}",
+                transcript.matches(needle).count()
+            );
+        }
+    }
+
+    /// A closing fence and the paragraph closing behind it in one frame:
+    /// the machine yields the fence's rows and the settled paragraph renders
+    /// behind them, in order, nothing swallowed.
+    #[test]
+    fn a_closer_and_the_following_block_in_one_frame_stay_in_order() {
+        let mut drawn = Drawn::new((60, 24), Some(0), true);
+        drawn.app.thinking_detail = Detail::Expanded;
+        let mut text = "```rust\nfn only() {}\n".to_owned();
+        show(&mut drawn, vec![thinking_row(&text, true)]);
+        // The closer, the blank line ending the fence's block and the blank
+        // line closing the paragraph all arrive in this one frame.
+        text.push_str("```\n\nAfter the fence.\n\nTrailing block");
+        show(&mut drawn, vec![thinking_row(&text, true)]);
+        text.push_str(" grows.");
+        show(&mut drawn, vec![thinking_row(&text, true)]);
+        show(&mut drawn, vec![thinking_row(&text, false)]);
+        drawn.draw();
+        let transcript = drawn.transcript();
+        for needle in ["fn only()", "After the fence.", "Trailing block"] {
+            assert_eq!(
+                transcript.matches(needle).count(),
+                1,
+                "{needle} appears {} times: {transcript}",
+                transcript.matches(needle).count()
+            );
+        }
+        let fence_at = transcript.find("fn only()").unwrap();
+        let after_at = transcript.find("After the fence.").unwrap();
+        assert!(
+            fence_at < after_at,
+            "the fence body precedes the paragraph: {transcript}"
+        );
+        assert!(
+            !transcript.contains("    After the fence."),
+            "the paragraph must not render as fence body: {transcript}"
+        );
+    }
+
+    /// A resize in the middle of an open fence, then settlement at the end
+    /// of input with the fence still open: the replayed machine and the
+    /// settlement path share the lines exactly once, and the unfinished last
+    /// line survives the cut as code instead of dropping out.
+    #[test]
+    fn a_resized_open_fence_settles_at_eof_without_losing_rows() {
+        for sizes in [
+            [(70u16, 24u16), (40u16, 24u16)],
+            [(40u16, 24u16), (70u16, 24u16)],
+        ] {
+            let mut drawn = Drawn::new(sizes[0], Some(0), true);
+            drawn.app.thinking_detail = Detail::Expanded;
+            // Untagged on purpose: an info string would spare the EOF path
+            // the body-indentation loss this case pins.
+            let mut text = "```\nfn alpha() {}\nfn beta() {}\n".to_owned();
+            show(&mut drawn, vec![thinking_row(&text, true)]);
+            text.push_str("fn gamma() {}\n");
+            show(&mut drawn, vec![thinking_row(&text, true)]);
+            for size in [sizes[1], sizes[0]] {
+                drawn.size = size;
+                drawn.emu = crate::ui::render::testterm::Emu::new(size.0 as usize, size.1 as usize);
+                drawn.screen = Screen::new(size, true);
+                drawn.app.reflow_requested = true;
+                let _ = drawn.app.take_reflow_request();
+                let rows = drawn.app.reflow_history(size.0 as usize);
+                let frame = drawn.app.frame(drawn.size);
+                let wanted = drawn.screen.wanted_for(drawn.size, frame.live.len());
+                let mut bytes = drawn.screen.rewrite(drawn.size, &rows, wanted);
+                bytes.extend(drawn.screen.render(&frame, drawn.size));
+                drawn.emu.feed(&bytes);
+                drawn.draw();
+            }
+            text.push_str("fn delta() {}");
+            show(&mut drawn, vec![thinking_row(&text, true)]);
+            // Settlement lands inside the still-open fence.
+            show(&mut drawn, vec![thinking_row(&text, false)]);
+            drawn.draw();
+            let transcript = drawn.transcript();
+            for needle in ["fn alpha()", "fn beta()", "fn gamma()", "fn delta()"] {
+                assert_eq!(
+                    transcript.matches(needle).count(),
+                    1,
+                    "{sizes:?}: {needle} appears {} times: {transcript}",
+                    transcript.matches(needle).count()
+                );
+            }
+            let markers = transcript
+                .lines()
+                .filter(|line| line.trim_end().ends_with("```"))
+                .count();
+            assert_eq!(
+                markers, 0,
+                "{sizes:?}: no literal fence marker row: {transcript}"
+            );
+        }
+    }
+
+    // -- answer-stream layout differential ----------------------------------
+    //
+    // The answer streamer's terminal output is pinned byte for byte against
+    // the layout 29a641088700 established: the bytes emitted for every
+    // streaming frame, resize and settlement of the scenarios below, hashed
+    // per emission. `DIFF_GOLDEN_PRINT=1` prints the golden table entries.
+
+    /// One chunked answer stream: the document, the width the terminal
+    /// starts at, the frames the document is shown in, and the resizes.
+    struct StreamCase {
+        name: &'static str,
+        doc: &'static str,
+        width: u16,
+        chunking: Chunking,
+        /// (frame count, width): before the frame with this index is shown,
+        /// the terminal resizes to the width and stays there.
+        resizes: &'static [(usize, u16)],
+    }
+
+    enum Chunking {
+        Chars,
+        Fixed(usize),
+        Lines,
+    }
+
+    /// The snapshots a streamed answer takes: one row growing through the
+    /// chunks, then settling. Each entry is `(text, streaming)`.
+    fn stream_frames(doc: &str, chunking: &Chunking) -> Vec<(String, bool)> {
+        let mut ends: Vec<usize> = Vec::new();
+        {
+            let push = |ends: &mut Vec<usize>, end: usize| {
+                let end = end.min(doc.len());
+                if ends.last().is_none_or(|last| *last < end) {
+                    ends.push(end);
+                }
+            };
+            match chunking {
+                Chunking::Chars => {
+                    for (at, _) in doc.char_indices().skip(1) {
+                        push(&mut ends, at);
+                    }
+                    push(&mut ends, doc.len());
+                }
+                Chunking::Fixed(n) => {
+                    let n = (*n).max(1);
+                    let mut end = 0;
+                    while end < doc.len() {
+                        end += n;
+                        while end < doc.len() && !doc.is_char_boundary(end) {
+                            end += 1;
+                        }
+                        push(&mut ends, end);
+                    }
+                    push(&mut ends, doc.len());
+                }
+                Chunking::Lines => {
+                    for (at, _) in doc.match_indices('\n') {
+                        push(&mut ends, at + 1);
+                    }
+                    push(&mut ends, doc.len());
+                }
+            }
+        }
+        ends.iter()
+            .map(|&end| (doc[..end].to_owned(), true))
+            .chain(std::iter::once((doc.to_owned(), false)))
+            .collect()
+    }
+
+    /// FNV-1a, printed as sixteen hex digits: short enough for a golden
+    /// table, collision-safe enough for a differential test.
+    fn frame_hash(bytes: &[u8]) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash
+    }
+
+    /// The bytes one scenario's terminal receives, hashed per emission: the
+    /// first draw, then one entry per snapshot frame, resize and settlement,
+    /// in order.
+    fn stream_case_hashes(case: &StreamCase) -> Vec<u64> {
+        let mut drawn = Drawn::new((case.width, 24), Some(0), true);
+        let mut hashes = Vec::new();
+        {
+            let emit = |drawn: &mut Drawn, hashes: &mut Vec<u64>| {
+                let frame = drawn.app.frame(drawn.size);
+                let bytes = drawn.screen.render(&frame, drawn.size);
+                hashes.push(frame_hash(&bytes));
+                drawn.emu.feed(&bytes);
+            };
+            emit(&mut drawn, &mut hashes);
+            let frames = stream_frames(case.doc, &case.chunking);
+            for (index, (text, streaming)) in frames.iter().enumerate() {
+                for &(after, width) in case.resizes {
+                    if index == after {
+                        drawn.size = (width, 24);
+                        drawn.emu = crate::ui::render::testterm::Emu::new(width as usize, 24);
+                        drawn.screen = Screen::new((width, 24), true);
+                        drawn.app.reflow_requested = true;
+                        let _ = drawn.app.take_reflow_request();
+                        let rows = drawn.app.reflow_history(width as usize);
+                        let frame = drawn.app.frame(drawn.size);
+                        let wanted = drawn.screen.wanted_for(drawn.size, frame.live.len());
+                        let mut bytes = drawn.screen.rewrite(drawn.size, &rows, wanted);
+                        bytes.extend(drawn.screen.render(&frame, drawn.size));
+                        hashes.push(frame_hash(&bytes));
+                        drawn.emu.feed(&bytes);
+                    }
+                }
+                let mut row = (*message(false)).clone();
+                row.row_id = "answer".into();
+                row.kind = RowKind::StreamingAssistant;
+                row.streaming = *streaming;
+                row.text = text.clone();
+                drawn.app.apply(Update::Snapshot(Box::new(ViewSnapshot {
+                    session_id: "s1".into(),
+                    rows: vec![std::sync::Arc::new(row)],
+                    focus: "main".into(),
+                    history_complete: true,
+                    ..ViewSnapshot::default()
+                })));
+                // The reveal paces an answer onto the screen on wall-clock
+                // time, so the harness drains it before the frame: with the
+                // pace finished, `advance_reveal` keeps the drained end and
+                // every emission is time-independent, which a differential
+                // test needs. The drain is the same call the reveal itself
+                // would make, only moved ahead.
+                let mut pace = crate::ui::transcript::reveal::Reveal::new(Instant::now());
+                pace.advance(Instant::now(), text.len(), true);
+                let end = pace.advance(Instant::now() + Duration::from_secs(2), text.len(), true);
+                drawn.app.revealed.insert("answer".into(), (pace, end));
+                emit(&mut drawn, &mut hashes);
+            }
+        }
+        hashes
+    }
+
+    const DIFF_CASES: &[StreamCase] = &[
+        StreamCase {
+            name: "prose",
+            doc: "The quick brown fox jumps over the lazy dog.",
+            width: 30,
+            chunking: Chunking::Chars,
+            resizes: &[],
+        },
+        StreamCase {
+            name: "headings-lists",
+            doc: "# Title\n\nIntro text.\n\n## Part one\n\n- alpha\n- beta\n- gamma\n\n## Part two\n\n1. first\n2. second\n",
+            width: 40,
+            chunking: Chunking::Lines,
+            resizes: &[],
+        },
+        StreamCase {
+            name: "fences",
+            doc: "Before.\n\n```rust\nfn main() {\n    println!(\"hi\");\n}\n```\n\nAfter.\n",
+            width: 40,
+            chunking: Chunking::Fixed(4),
+            resizes: &[],
+        },
+        StreamCase {
+            name: "table",
+            doc: "| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n",
+            width: 40,
+            chunking: Chunking::Lines,
+            resizes: &[],
+        },
+        StreamCase {
+            name: "blockquote",
+            doc: "> quoted words here\n> and more of them\n\nplain after\n",
+            width: 36,
+            chunking: Chunking::Fixed(5),
+            resizes: &[],
+        },
+        StreamCase {
+            name: "mermaid",
+            doc: "Before.\n\n```mermaid\nflowchart LR\nA --> B\nB --> C\n```\n",
+            width: 44,
+            chunking: Chunking::Lines,
+            resizes: &[],
+        },
+        StreamCase {
+            name: "links",
+            doc: "See [the docs](https://example.com/docs) and plain https://example.com links.\n",
+            width: 40,
+            chunking: Chunking::Fixed(6),
+            resizes: &[],
+        },
+        StreamCase {
+            name: "inline-marks",
+            doc: "**bold** and *emphasis* with `inline code` and ~~strike~~ mixed in.\n",
+            width: 36,
+            chunking: Chunking::Fixed(4),
+            resizes: &[],
+        },
+        StreamCase {
+            name: "thematic-break",
+            doc: "First part.\n\n---\n\nSecond part.\n",
+            width: 36,
+            chunking: Chunking::Lines,
+            resizes: &[],
+        },
+        StreamCase {
+            name: "resize-mid-prose",
+            doc: "One two three four five six seven eight nine ten eleven twelve.\n",
+            width: 40,
+            chunking: Chunking::Fixed(5),
+            resizes: &[(5, 24)],
+        },
+        StreamCase {
+            name: "resize-mid-fence",
+            doc: "```rust\nfn alpha() {}\nfn beta() {}\nfn gamma() {}\n```\n",
+            width: 40,
+            chunking: Chunking::Fixed(4),
+            resizes: &[(7, 26)],
+        },
+        StreamCase {
+            name: "resize-mid-table",
+            doc: "| col | value |\n|-----|-------|\n| one | 1     |\n| two | 2     |\n",
+            width: 40,
+            chunking: Chunking::Lines,
+            resizes: &[(2, 26)],
+        },
+        StreamCase {
+            name: "resize-at-settle-list",
+            doc: "- alpha\n- beta\n- gamma\n- delta\n",
+            width: 36,
+            chunking: Chunking::Fixed(5),
+            resizes: &[(7, 24)],
+        },
+        StreamCase {
+            name: "wide-chars",
+            doc: "Thinking in \u{601d}\u{8003} fragments \u{788e}\u{7247}.\n",
+            width: 40,
+            chunking: Chunking::Fixed(2),
+            resizes: &[],
+        },
+        StreamCase {
+            name: "html-blocks",
+            doc: "Before.\n\n<div>\nblock\n</div>\n\nAfter.\n",
+            width: 40,
+            chunking: Chunking::Lines,
+            resizes: &[],
+        },
+        StreamCase {
+            // The reviewer's `untagged` scenario: a closing untagged fence,
+            // a character at a time.
+            name: "untagged-chars-30",
+            doc: "```\nplain text\nsecond line\n```\n",
+            width: 30,
+            chunking: Chunking::Chars,
+            resizes: &[],
+        },
+        StreamCase {
+            // The reviewer's `unclosed-char-44` scenario: an unclosed rust
+            // fence, a character at a time, at 44 columns.
+            name: "unclosed-char-44",
+            doc: "Intro\n\n```rust\nfn alpha() {\n    let value = 1;\n    println!(\"{value}\");\n}\n\nfn beta() {\n",
+            width: 44,
+            chunking: Chunking::Chars,
+            resizes: &[],
+        },
+        StreamCase {
+            // The reviewer's `two-fences-40` scenario: two fenced blocks in
+            // one answer at 40 columns.
+            name: "two-fences-40",
+            doc: "```rust\nfn one() {}\n```\n\nmiddle text\n\n```rust\nfn two() {}\n```\n",
+            width: 40,
+            chunking: Chunking::Fixed(4),
+            resizes: &[],
+        },
+        StreamCase {
+            // The reviewer's `list-indented` scenario: an untagged fence
+            // indented inside a list item.
+            name: "list-indented",
+            doc: "- item\n\n  ```\n  inside one\n  inside two\n",
+            width: 36,
+            chunking: Chunking::Fixed(4),
+            resizes: &[],
+        },
+        StreamCase {
+            // The reviewer's mixed-shape scenario: the closing fence and
+            // the prose behind it arrive in one chunk.
+            name: "closer-with-tail-44",
+            doc: "text before\n\n```rust\nfn beta() { let x = compute(x); }\n```\n\nAfter the fence.\n",
+            width: 44,
+            chunking: Chunking::Fixed(7),
+            resizes: &[],
+        },
+        StreamCase {
+            name: "blank-runs",
+            doc: "First.\n\n\n\nSecond after blanks.\n",
+            width: 36,
+            chunking: Chunking::Lines,
+            resizes: &[],
+        },
+    ];
+
+    /// (case index, per-emission hashes) as emitted by 29a641088700, whose
+    /// answer-stream layout the terminal keeps byte for byte. The table is
+    /// the capture of this same harness running on that revision.
+    const DIFF_GOLDEN: &[(usize, &str)] = &[
+        (
+            0,
+            "cbf29ce484222325,7e9a2dbc212fde19,fc702e47d0bc622c,e04d1f40a7bac269,cbf29ce484222325,c0cc0df19ddf02ea,307860e205207e13,220a534fcb05aed8,4adff8c2d92f002f,872a1c8edefad93e,cbf29ce484222325,19402d72b9ba81b4,f55d37a2b8ca4c1c,393b863563d4c3c7,fc2906cd89917232,57fda24db17336be,cbf29ce484222325,c8d2fca619d71fa8,83e43f4a0281e0b3,dbcaece40b7f3acf,cbf29ce484222325,9eb1a7681f2887e1,1b93f1a45da939f6,aee6a085a3dc0977,6d159b24d61e6403,87f2c86f775d5ed2,cbf29ce484222325,b563a8cb5fa8eab3,8cdf96499dd65bff,968a22b17f6e4bd4,a061a2196a338626,cbf29ce484222325,420777bbf765e45a,d933c6d51c1f8ada,7b1ae54f90612e1d,cbf29ce484222325,c3410ae17a844861,e767fb69851f94e4,b8f2934fa777090e,a2e4cfcebe6fe9a5,cbf29ce484222325,1c8663a8695877f1,b01837859faeb13e,a44587d1a55706bb,e80b0f1f1994617f,cbf29ce484222325",
+        ),
+        (
+            1,
+            "cbf29ce484222325,3d011d813f257e02,cbf29ce484222325,0cb290a2018107e3,cbf29ce484222325,182ac1e4038452d4,cbf29ce484222325,73eab831e5fd6efd,ff75928e5173bcab,7f205dfd146ffb10,cbf29ce484222325,504f52c534bb617c,cbf29ce484222325,8887143ae20ce31f,2ce7adf7fd04381a,cbf29ce484222325",
+        ),
+        (
+            2,
+            "cbf29ce484222325,9abff7922f27120d,874de4e4462df5ba,228ff9c01cabb745,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,af511b286cd32af3,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,52a3173acd1c4105,cbf29ce484222325,e2bb0f55053fb460,6989a40bb9c26154,cbf29ce484222325",
+        ),
+        (
+            3,
+            "cbf29ce484222325,0727b4a34817ebaa,63f568c43079fba3,40f2ac404272a8e9,5aee8adf3b60e1d2,cbf29ce484222325",
+        ),
+        (
+            4,
+            "cbf29ce484222325,a88a08d4ea4769de,0eb2ea27ed376b51,d35ff6d73c4e3939,1b1b0cbd5bca2dcf,e83529e1e05600e8,3392a0ee82f07a8a,b8b8fabb81d4eba7,346f358a6be59513,0e4f50aee26400a7,61a97381aad339ac,feee62545638154e,cbf29ce484222325",
+        ),
+        (
+            5,
+            "cbf29ce484222325,3ad6ee8a1506b167,cbf29ce484222325,010b66f527247489,c6d2e7d26095e1fb,70f5b1a11cbe17ca,bd943c743835b171,686bdc660c982a65,cbf29ce484222325",
+        ),
+        (
+            6,
+            "cbf29ce484222325,c36251b13a839b19,13b73f1f1278a2fc,cf2f4bd75b78ad58,86f8629fb92cd42c,e67bba459978c57e,7966d38a2708bc5e,138488b9c4f3e832,28409c07f6511987,c986aa05c92fbfd8,5f90568a4fabcbac,1ede13d087f8b212,4bbfdd6201bd73c8,9a406c5157cd6b21,cbf29ce484222325",
+        ),
+        (
+            7,
+            "cbf29ce484222325,4b1e445098fffe88,28d7ca5603fc5d9a,3717eb88297ce933,815274f07febecbb,8fe5b24fda2f1a67,6e09b2cebfec3902,76c09c77bdf21854,0c68d5711e1ac93f,cdfe5e6efc4f8ef5,1c24fe9c03367729,8c10bd7a9ada524c,509fb4e66e8417ec,1743b4865589665d,8bf22cdfaf45a86e,6a499eae3a969115,6e969cccd221998e,8238fcf36a085e1d,cbf29ce484222325",
+        ),
+        (
+            8,
+            "cbf29ce484222325,6f693b25dfd0c92a,cbf29ce484222325,fedecf6f7424d482,cbf29ce484222325,b8eb75b0c3cafbf4,cbf29ce484222325",
+        ),
+        (
+            9,
+            "cbf29ce484222325,c6702771e5a60729,211ab586916432e5,58392f9e9e7ebf69,278d2453ce5a2df7,09d80ab96e310fae,a96995fcb3f92bf8,163e9e0bb2ad520d,0016be587cf0b95d,42d253eb4a40e16d,ea02dbe078c897bd,138fce58fabc1748,db28d32ba0dc2bf8,236d15536a850810,1df29227f628a7c2,cbf29ce484222325",
+        ),
+        (
+            10,
+            "cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,54f6f9f0774a265e,cbf29ce484222325,15141791fae3e15f,cbf29ce484222325,031c27f6bd4ca755,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,ad75666d5a4cfbb5,cbf29ce484222325,cbf29ce484222325",
+        ),
+        (
+            11,
+            "cbf29ce484222325,0a47c9461d512d50,55b7977a62fcd6d3,cbc0528cea40dc42,6033172cbe7f02aa,25a0b5163572d70e,cbf29ce484222325",
+        ),
+        (
+            12,
+            "cbf29ce484222325,a16d476d3e9ebe23,12402b24d29aa21a,a4372f212b343d1b,299e94a2fc22f9c1,6ff56ce2c049247d,0d6dc56a2e517969,cbf29ce484222325,5cda2280fb60ee2a,cbf29ce484222325",
+        ),
+        (
+            13,
+            "cbf29ce484222325,edd484666287d493,633a4c547b94c70c,9fc2d3709c9ffe44,5bbab076e50b3857,8b92906ce071b1f0,f921188193c8b3fe,25e0816515d02dfb,ff0c03ea0f552df4,db2687da45a7753a,643baab57575604b,b1ced510f03cfcab,818d2d28ca9f2520,b85767eafeb58295,ae59d0e47864a4f0,d4c90d63be1de9c9,430f3112c665943d,cbf29ce484222325",
+        ),
+        (
+            14,
+            "cbf29ce484222325,9fb05aa19675c6bc,cbf29ce484222325,6a65ef8411beeff5,d0c8efea606db36b,e1e4b50194da5b0c,cbf29ce484222325,35df22ccba33bb68,cbf29ce484222325",
+        ),
+        (
+            15,
+            "cbf29ce484222325,41499eeef1f5eb85,6f16662b8ef6f3a0,43cb548d9d71c182,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,86d9b3339012d2f5,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,228ff9c01cabb745,67758dc862687983,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325",
+        ),
+        (
+            16,
+            "cbf29ce484222325,274696642dc93cd7,ac7f516b82d5e6bc,3019fffd158ca756,1d3a51d0fda77e4e,642ba81863ba7d1d,cbf29ce484222325,cbf29ce484222325,8f7339a72e83ce13,457ae6ef2c1c7108,a25428a1668e1930,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,bc0ce4ff91e64422,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,228ff9c01cabb745,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,c16e16a8453a94cd,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,228ff9c01cabb745,64851647daa2b182,228ff9c01cabb745,cbf29ce484222325,0600bc28ade01f4f,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,228ff9c01cabb745,cbf29ce484222325",
+        ),
+        (
+            17,
+            "cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,4626facb7aa0c32e,60e29d8cc1fb98ba,8f41c2135bcee28d,910a6fdbe74ee92a,aebcaf2bfdc3a576,8025d94b897e70a0,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,32ad70f9a2643c07,cbf29ce484222325,cbf29ce484222325",
+        ),
+        (
+            18,
+            "cbf29ce484222325,9876f7f08692d429,34c15f5a3eecf8b2,a1d38e0117c6a7ea,56b0b60e5445afdd,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,9bf9c50e8ca5bbe6,cbf29ce484222325,228ff9c01cabb745,cbf29ce484222325",
+        ),
+        (
+            19,
+            "cbf29ce484222325,ec0311967b87717a,a3d7c188530c6e0d,a25428a1668e1930,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,809298f5b86c95a2,0d08e8e090ee8dfa,616b61f8bf266d95,b8a5e5e978d55a92,cbf29ce484222325",
+        ),
+        (
+            20,
+            "cbf29ce484222325,d3bb708575145aa1,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,c93f63289954bb1a,cbf29ce484222325",
+        ),
+    ];
+
+    #[test]
+    fn answer_streams_emit_exactly_the_bytes_the_reference_layout_pinned() {
+        if std::env::var_os("DIFF_GOLDEN_PRINT").is_some() {
+            for (index, case) in DIFF_CASES.iter().enumerate() {
+                let hashes: Vec<String> = stream_case_hashes(case)
+                    .iter()
+                    .map(|hash| format!("{hash:016x}"))
+                    .collect();
+                println!("        ({index}, \"{}\"),", hashes.join(","));
+            }
+            return;
+        }
+        assert_eq!(
+            DIFF_GOLDEN.len(),
+            DIFF_CASES.len(),
+            "every case needs its golden"
+        );
+        for (index, case) in DIFF_CASES.iter().enumerate() {
+            let golden = DIFF_GOLDEN
+                .iter()
+                .find(|(at, _)| *at == index)
+                .unwrap_or_else(|| panic!("no golden for {}", case.name))
+                .1;
+            let want: Vec<u64> = golden
+                .split(',')
+                .map(|hex| u64::from_str_radix(hex, 16).expect("golden hex"))
+                .collect();
+            let got = stream_case_hashes(case);
+            assert_eq!(
+                got.len(),
+                want.len(),
+                "{}: emission count differs: got {} want {}",
+                case.name,
+                got.len(),
+                want.len()
+            );
+            for (frame, (got, want)) in got.iter().zip(want.iter()).enumerate() {
+                assert_eq!(
+                    got, want,
+                    "{}: emission {frame} differs: got {got:016x} want {want:016x}",
+                    case.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_rewrapping_open_fence_neither_repeats_nor_reorders_rows() {
+        let mut drawn = Drawn::new((40, 24), Some(0), true);
+        drawn.app.thinking_detail = Detail::Expanded;
+        let mut text = "```rust\n".to_owned();
+        for n in 0..8 {
+            text.push_str(&format!("let item_{n} = compute(item_{n});\n"));
+        }
+        show(&mut drawn, vec![thinking_row(&text, true)]);
+        text.push_str("let item_8 = compute(");
+        show(&mut drawn, vec![thinking_row(&text, true)]);
+        text.push_str("item_8);\n");
+        show(&mut drawn, vec![thinking_row(&text, true)]);
+        // Resize narrower and back while the fence is still open.
+        for size in [(30u16, 24u16), (70, 24)] {
+            drawn.size = size;
+            drawn.emu = crate::ui::render::testterm::Emu::new(size.0 as usize, size.1 as usize);
+            drawn.screen = Screen::new(size, true);
+            drawn.app.reflow_requested = true;
+            let _ = drawn.app.take_reflow_request();
+            let rows = drawn.app.reflow_history(size.0 as usize);
+            let frame = drawn.app.frame(drawn.size);
+            let wanted = drawn.screen.wanted_for(drawn.size, frame.live.len());
+            let mut bytes = drawn.screen.rewrite(drawn.size, &rows, wanted);
+            bytes.extend(drawn.screen.render(&frame, drawn.size));
+            drawn.emu.feed(&bytes);
+            drawn.draw();
+        }
+        text.push_str("```\n");
+        show(&mut drawn, vec![thinking_row(&text, true)]);
+        show(&mut drawn, vec![thinking_row(&text, false)]);
+        drawn.draw();
+        let transcript = drawn.transcript();
+        let mut last = 0;
+        for n in 0..=8 {
+            let needle = format!("let item_{n} =");
+            let count = transcript.matches(&needle).count();
+            assert_eq!(count, 1, "item_{n} appears {count} times: {transcript}");
+            let at = transcript.find(&needle).unwrap();
+            assert!(at >= last, "item_{n} out of order: {transcript}");
+            last = at;
+        }
+    }
+
+    #[test]
+    fn an_opening_diagram_fence_never_hides_the_lines_before_it() {
+        use crate::ui::render::panel::strip_escapes;
+
+        // Text streams, then an unfinished mermaid fence begins: the rows
+        // ahead of it stay visible exactly once, the diagram segment is the
+        // placeholder, and the unfinished diagram itself never shows.
+        let mut text = "Read callers.\nKeep locks.".to_owned();
+        text.push_str("\n```mermaid\nflowchart LR\nA --> B");
+        for fullscreen in [true, false] {
+            let mut drawn = attached();
+            drawn.size = (100, 40);
+            drawn.app.set_fullscreen(fullscreen);
+            drawn.app.thinking_detail = Detail::Expanded;
+            let mut thought = (*message(false)).clone();
+            thought.row_id = "diagram-thought".into();
+            thought.kind = RowKind::Thinking;
+            thought.streaming = true;
+            thought.text = text.clone();
+            thought.display = Some("diagram".into());
+            show(&mut drawn, vec![std::sync::Arc::new(thought)]);
+            drawn.draw();
+            let transcript = drawn.transcript();
+            let visible = strip_escapes(&transcript);
+            assert_eq!(
+                visible.matches("Read callers.").count(),
+                1,
+                "fullscreen={fullscreen}: the lines before the fence show once: {visible}"
+            );
+            assert_eq!(
+                visible.matches("Keep locks.").count(),
+                1,
+                "fullscreen={fullscreen}: the last line before the fence shows once: {visible}"
+            );
+            assert!(
+                visible.contains("drawing diagram"),
+                "fullscreen={fullscreen}: the diagram segment is the placeholder: {visible}"
+            );
+            assert!(
+                !visible.contains("flowchart LR"),
+                "fullscreen={fullscreen}: the unfinished diagram itself stays hidden: {visible}"
+            );
+        }
+    }
+
+    #[test]
+    fn thinking_marks_bold_code_and_fences_in_cell_styles_under_both_layouts() {
+        use crate::ui::render::panel::strip_escapes;
+
+        // The same markdown thought renders with its styles on the rows in
+        // fullscreen and in the default layout — the rows going into the
+        // terminal carry the SGR the cell attributes come from — and the
+        // click-to-collapse gesture on the styled thought works in both.
+        let text = "**bold move** and `inline_code`\n\n```rust\nlet x = 1;\n```\n";
+        for fullscreen in [true, false] {
+            let mut drawn = attached();
+            drawn.size = (100, 40);
+            drawn.app.set_fullscreen(fullscreen);
+            drawn.app.thinking_detail = Detail::Expanded;
+            let mut thought = (*message(false)).clone();
+            thought.row_id = "styled-thought".into();
+            thought.kind = RowKind::Thinking;
+            thought.streaming = true;
+            thought.text = text.into();
+            thought.display = Some("styled".into());
+            show(&mut drawn, vec![std::sync::Arc::new(thought)]);
+            drawn.draw();
+            // The rows the terminal received this frame (committed batches
+            // plus the live rewrite), with their escape sequences intact.
+            let transcript = strip_escapes(&drawn.transcript());
+            assert!(
+                transcript.contains("bold move"),
+                "fullscreen={fullscreen}: {transcript}"
+            );
+            assert!(
+                transcript.contains("inline_code"),
+                "fullscreen={fullscreen}: {transcript}"
+            );
+            assert!(
+                transcript.contains("let x = 1;"),
+                "fullscreen={fullscreen}: {transcript}"
+            );
+            assert!(
+                transcript.lines().any(|row| {
+                    let row = row.trim_start();
+                    row.starts_with('│') && row.contains("    let x = 1;")
+                }),
+                "fullscreen={fullscreen}: the indented fence row has a thin rail: {transcript}"
+            );
+            // The frame rows themselves carry the markup: bold as an SGR
+            // effect, inline code with its own treatment.
+            let frame = drawn.app.frame(drawn.size);
+            let mut raw: Vec<String> = frame.commits.clone();
+            raw.extend(frame.live.iter().cloned());
+            let joined = raw.join("\n");
+            let bold_row = raw
+                .iter()
+                .find(|row| strip_escapes(row).contains("bold move"))
+                .cloned()
+                .or_else(|| {
+                    drawn
+                        .app
+                        .reflow_history(100)
+                        .into_iter()
+                        .find(|row| strip_escapes(row).contains("bold move"))
+                })
+                .expect("bold row");
+            assert!(
+                bold_row.contains("\x1b[1m"),
+                "fullscreen={fullscreen}: bold SGR reaches the row: {bold_row:?}"
+            );
+            assert!(
+                !joined.is_empty(),
+                "fullscreen={fullscreen}: rows exist: {joined:?}"
+            );
+            // The collapse gesture on the styled thought still works.
+            let live = drawn.app.frame(drawn.size).live;
+            if let Some(header) = live.iter().position(|row| row.contains("Thinking")) {
+                assert!(
+                    drawn.app.click(None, header, 100),
+                    "fullscreen={fullscreen}"
+                );
+                let collapsed = drawn.app.frame(drawn.size);
+                let now = strip_escapes(&collapsed.live.join("\n"));
+                assert!(
+                    !now.contains("let x = 1;"),
+                    "fullscreen={fullscreen}: the styled thought collapsed: {now}"
+                );
+            }
+        }
+    }
+
+    /// Resize at `size` inside the fence scenario: narrow-to-wide and back
+    /// each once, at three moments — before the first fence row commits,
+    /// with a wrapping fence half written, and after settlement. Every body
+    /// line shows exactly once, in order.
+    fn resize_scenario(sizes: [(u16, u16); 2], timing: &str) {
+        let mut drawn = Drawn::new(sizes[0], Some(0), true);
+        drawn.app.thinking_detail = Detail::Expanded;
+        let mut text = "```rust\n".to_owned();
+        let mut shown = 0usize;
+        let feed = |drawn: &mut Drawn, text: &str| {
+            show(drawn, vec![thinking_row(text, true)]);
+        };
+        for n in 0..8u32 {
+            text.push_str(&format!("let item_{n} = compute(item_{n});\n"));
+            feed(&mut drawn, &text);
+            shown = n as usize;
+            let before_commit = timing == "before-commit" && n == 0;
+            let mid_fence = timing == "mid-fence" && n == 4;
+            if before_commit || mid_fence {
+                for size in [sizes[1], sizes[0]] {
+                    drawn.size = size;
+                    drawn.emu =
+                        crate::ui::render::testterm::Emu::new(size.0 as usize, size.1 as usize);
+                    drawn.screen = Screen::new(size, true);
+                    drawn.app.reflow_requested = true;
+                    let _ = drawn.app.take_reflow_request();
+                    let rows = drawn.app.reflow_history(size.0 as usize);
+                    let frame = drawn.app.frame(drawn.size);
+                    let wanted = drawn.screen.wanted_for(drawn.size, frame.live.len());
+                    let mut bytes = drawn.screen.rewrite(drawn.size, &rows, wanted);
+                    bytes.extend(drawn.screen.render(&frame, drawn.size));
+                    drawn.emu.feed(&bytes);
+                    drawn.draw();
+                }
+            }
+        }
+        let _ = shown;
+        text.push_str("```\n");
+        feed(&mut drawn, &text);
+        let mut settled_row = (*thinking_row(&text, false)).clone();
+        settled_row.elapsed_ms = Some(2_300);
+        show(&mut drawn, vec![std::sync::Arc::new(settled_row)]);
+        drawn.draw();
+        if timing == "at-settle" {
+            for size in [sizes[1], sizes[0]] {
+                drawn.size = size;
+                drawn.emu = crate::ui::render::testterm::Emu::new(size.0 as usize, size.1 as usize);
+                drawn.screen = Screen::new(size, true);
+                drawn.app.reflow_requested = true;
+                let _ = drawn.app.take_reflow_request();
+                let rows = drawn.app.reflow_history(size.0 as usize);
+                let frame = drawn.app.frame(drawn.size);
+                let wanted = drawn.screen.wanted_for(drawn.size, frame.live.len());
+                let mut bytes = drawn.screen.rewrite(drawn.size, &rows, wanted);
+                bytes.extend(drawn.screen.render(&frame, drawn.size));
+                drawn.emu.feed(&bytes);
+                drawn.draw();
+            }
+        }
+        drawn.draw();
+        let transcript = drawn.transcript();
+        let mut last = 0;
+        for n in 0..8u32 {
+            let needle = format!("let item_{n} =");
+            let count = transcript.matches(&needle).count();
+            assert_eq!(
+                count, 1,
+                "{timing} {sizes:?}: item_{n} appears {count} times: {transcript}"
+            );
+            let at = transcript.find(&needle).unwrap();
+            assert!(
+                at >= last,
+                "{timing} {sizes:?}: item_{n} out of order: {transcript}"
+            );
+            last = at;
+        }
+        let elapsed_rows = transcript
+            .lines()
+            .filter(|row| row.contains("Thought for") || row.contains("Thinking for"))
+            .count();
+        assert_eq!(
+            elapsed_rows, 1,
+            "{timing} {sizes:?}: the elapsed-time chrome shows {elapsed_rows} times: {transcript}"
+        );
+    }
+
+    /// One resize turn of the main loop: history reflow, then the frame,
+    /// rewritten scrollback before the frame's commits, exactly the order the
+    /// loop applies them in.
+    fn resize_once(drawn: &mut Drawn, size: (u16, u16)) {
+        drawn.size = size;
+        drawn.emu = crate::ui::render::testterm::Emu::new(size.0 as usize, size.1 as usize);
+        drawn.screen = Screen::new(size, true);
+        drawn.app.reflow_requested = true;
+        let _ = drawn.app.take_reflow_request();
+        let rows = drawn.app.reflow_history(size.0 as usize);
+        let frame = drawn.app.frame(drawn.size);
+        let wanted = drawn.screen.wanted_for(drawn.size, frame.live.len());
+        let mut bytes = drawn.screen.rewrite(drawn.size, &rows, wanted);
+        bytes.extend(drawn.screen.render(&frame, drawn.size));
+        drawn.emu.feed(&bytes);
+        drawn.draw();
+    }
+
+    /// While the answer in front of a thought is still streaming into the
+    /// live region, nothing of the thought jumps the queue into scrollback.
+    #[test]
+    fn a_thought_behind_a_streaming_answer_never_jumps_into_scrollback() {
+        for sizes in [
+            [(30u16, 24u16), (70u16, 24u16)],
+            [(70u16, 24u16), (30u16, 24u16)],
+        ] {
+            let mut drawn = Drawn::new(sizes[0], Some(0), true);
+            drawn.app.thinking_detail = Detail::Expanded;
+            let mut answer = String::new();
+            // A thought long enough to reach scrollback: prose filler lines
+            // before an open fence.
+            let mut thought = "before the fence.\n\n".to_owned();
+            for n in 0..20 {
+                thought.push_str(&format!("fn filler{n}() {{ filler{n}(); }}\n"));
+            }
+            thought.push_str(
+                "```rust\nlet hidden = compute(hidden);\nlet second = compute(second);\n",
+            );
+            for n in 0..12u32 {
+                answer.push_str(&format!(
+                    "the answer keeps growing steadily step {n} of the way "
+                ));
+                let mut answering = (*message(false)).clone();
+                answering.row_id = "answer".into();
+                answering.kind = RowKind::StreamingAssistant;
+                answering.streaming = true;
+                answering.text = answer.clone();
+                show(
+                    &mut drawn,
+                    vec![std::sync::Arc::new(answering), thinking_row(&thought, true)],
+                );
+            }
+            for size in [sizes[1], sizes[0]] {
+                drawn.size = size;
+                drawn.emu = crate::ui::render::testterm::Emu::new(size.0 as usize, size.1 as usize);
+                drawn.screen = Screen::new(size, true);
+                drawn.app.reflow_requested = true;
+                let _ = drawn.app.take_reflow_request();
+                let rows = drawn.app.reflow_history(size.0 as usize);
+                let frame = drawn.app.frame(drawn.size);
+                let wanted = drawn.screen.wanted_for(drawn.size, frame.live.len());
+                let mut bytes = drawn.screen.rewrite(drawn.size, &rows, wanted);
+                bytes.extend(drawn.screen.render(&frame, drawn.size));
+                drawn.emu.feed(&bytes);
+                drawn.draw();
+            }
+            drawn.draw();
+            // While the answer still streams, the scrollback holds nothing
+            // of the thought's fence body.
+            let scrollback: String = drawn.emu.scrollback.join("\n");
+            assert!(
+                !scrollback.contains("compute(hidden)"),
+                "{sizes:?}: the thought jumped into scrollback ahead of the streaming answer: {scrollback}"
+            );
+            // Resize replays of the thought's prose rows commit each exactly
+            // once across the whole transcript.
+            let transcript = drawn.transcript();
+            for needle in ["filler3(); }", "compute(hidden)"] {
+                let count = transcript.matches(needle).count();
+                assert_eq!(
+                    count, 1,
+                    "{sizes:?}: {needle} appears {count} times after the resizes: {transcript}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn resizing_neither_repeats_nor_reorders_fence_rows() {
+        for sizes in [
+            [(30u16, 24u16), (70u16, 24u16)],
+            [(70u16, 24u16), (30u16, 24u16)],
+        ] {
+            for timing in ["before-commit", "mid-fence", "at-settle"] {
+                resize_scenario(sizes, timing);
+            }
+        }
+    }
+
+    /// A fence whose closer and following prose first arrive in the settled
+    /// snapshot, without any intermediate streaming frame: the fence rows,
+    /// the prose behind the closer and the elapsed footer each appear exactly
+    /// once and in order.
+    #[test]
+    fn a_fence_settling_with_its_closer_and_prose_in_one_frame_publishes_them_once() {
+        for resized in [false, true] {
+            let mut drawn = Drawn::new((60, 24), Some(0), true);
+            drawn.app.thinking_detail = Detail::Expanded;
+            let mut text = "```rust\n".to_owned();
+            for n in 0..8u32 {
+                text.push_str(&format!("fn settle_{n}() {{ work({n}); }}\n"));
+            }
+            let end = text.len() / 2;
+            show(&mut drawn, vec![thinking_row(&text[..end], true)]);
+            show(&mut drawn, vec![thinking_row(&text, true)]);
+            text.push_str("```\n\nSettled prose after the fence.\n");
+            let mut settled = (*thinking_row(&text, false)).clone();
+            settled.elapsed_ms = Some(2_600);
+            // No draw between applying the settled snapshot and the resize:
+            // the first frame that sees the settlement is the reflow frame.
+            drawn.app.apply(Update::Snapshot(Box::new(ViewSnapshot {
+                session_id: "s1".into(),
+                rows: vec![std::sync::Arc::new(settled)],
+                focus: "main".into(),
+                history_complete: true,
+                ..ViewSnapshot::default()
+            })));
+            if resized {
+                resize_once(&mut drawn, (40, 24));
+                resize_once(&mut drawn, (60, 24));
+            } else {
+                drawn.draw();
+            }
+            drawn.draw();
+            let transcript = drawn.transcript();
+            for n in 0..8u32 {
+                let needle = format!("fn settle_{n}()");
+                assert_eq!(
+                    transcript.matches(&needle).count(),
+                    1,
+                    "resized={resized}: {needle} appears {} times: {transcript}",
+                    transcript.matches(&needle).count()
+                );
+            }
+            assert_eq!(
+                transcript.matches("Settled prose after the fence.").count(),
+                1,
+                "resized={resized}: the prose behind the closer appears {} times: {transcript}",
+                transcript.matches("Settled prose after the fence.").count()
+            );
+            assert_eq!(
+                transcript
+                    .lines()
+                    .filter(|row| row.contains("Thought for"))
+                    .count(),
+                1,
+                "resized={resized}: the elapsed footer shows {} times: {transcript}",
+                transcript
+                    .lines()
+                    .filter(|row| row.contains("Thought for"))
+                    .count()
+            );
+            assert!(
+                !transcript.contains("    Settled prose after the fence."),
+                "resized={resized}: the prose must not render as fence body: {transcript}"
+            );
+        }
+    }
+
+    /// The first settled snapshot of a thought in the same frame as the
+    /// resize, in both width directions: the elapsed footer reaches
+    /// scrollback exactly once.
+    #[test]
+    fn settlement_sharing_the_resize_frame_commits_its_footer_once() {
+        for sizes in [
+            [(70u16, 24u16), (40u16, 24u16)],
+            [(40u16, 24u16), (70u16, 24u16)],
+        ] {
+            let mut drawn = Drawn::new(sizes[0], Some(0), true);
+            drawn.app.thinking_detail = Detail::Expanded;
+            let mut text = "before the fence.\n\n```rust\n".to_owned();
+            for n in 0..10u32 {
+                text.push_str(&format!("fn footer_{n}() {{ work({n}); }}\n"));
+            }
+            show(&mut drawn, vec![thinking_row(&text, true)]);
+            text.push_str("```\n");
+            show(&mut drawn, vec![thinking_row(&text, true)]);
+            let mut settled = (*thinking_row(&text, false)).clone();
+            settled.elapsed_ms = Some(3_100);
+            drawn.app.apply(Update::Snapshot(Box::new(ViewSnapshot {
+                session_id: "s1".into(),
+                rows: vec![std::sync::Arc::new(settled)],
+                focus: "main".into(),
+                history_complete: true,
+                ..ViewSnapshot::default()
+            })));
+            resize_once(&mut drawn, sizes[1]);
+            drawn.draw();
+            let transcript = drawn.transcript();
+            assert_eq!(
+                transcript
+                    .lines()
+                    .filter(|row| row.contains("Thought for") || row.contains("Thinking for"))
+                    .count(),
+                1,
+                "{sizes:?}: the elapsed footer shows {} times: {transcript}",
+                transcript
+                    .lines()
+                    .filter(|row| row.contains("Thought for") || row.contains("Thinking for"))
+                    .count()
+            );
+            for needle in ["before the fence.", "fn footer_3()"] {
+                assert_eq!(
+                    transcript.matches(needle).count(),
+                    1,
+                    "{sizes:?}: {needle} appears {} times: {transcript}",
+                    transcript.matches(needle).count()
+                );
+            }
+        }
+    }
+
+    /// A resize while the answer ahead is still revealing must not let the
+    /// rewrite publish the thought behind it — whether the thought settled
+    /// in the resize frame or is still streaming: no footer or body row of
+    /// the thought may sit in scrollback before the answer's own rows.
+    #[test]
+    fn a_resized_frame_keeps_the_settled_thought_behind_the_revealing_answer() {
+        for sizes in [
+            [(70u16, 24u16), (40u16, 24u16)],
+            [(40u16, 24u16), (70u16, 24u16)],
+        ] {
+            for thought_settles_in_resize in [true, false] {
+                let mut drawn = Drawn::new(sizes[0], Some(0), true);
+                drawn.app.thinking_detail = Detail::Expanded;
+                // The fence body must be long enough to reach scrollback, or
+                // the assertions against it would pass on an empty scrollback.
+                // The streaming variant's trailing block start settles the fence
+                // for the streaming split, so its rows are committable the moment
+                // the hold lifts — without it a fence-only thought never commits
+                // a row while streaming, and the resize would have nothing to
+                // withhold.
+                let mut thought = "```rust\n".to_owned();
+                for n in 0..30u32 {
+                    thought.push_str(&format!("fn behind_{n}() {{ work({n}); }}\n"));
+                }
+                thought.push_str("```\n");
+                if !thought_settles_in_resize {
+                    thought.push_str("\nafter");
+                }
+                let mut answer = String::new();
+                for n in 0..12u32 {
+                    answer.push_str(&format!("the answer reveals steadily step {n} of the way "));
+                    let mut answering = (*message(false)).clone();
+                    answering.row_id = "answer".into();
+                    answering.kind = RowKind::StreamingAssistant;
+                    answering.streaming = true;
+                    answering.text = answer.clone();
+                    let rows = if thought_settles_in_resize {
+                        vec![std::sync::Arc::new(answering), thinking_row(&thought, true)]
+                    } else {
+                        vec![std::sync::Arc::new(answering)]
+                    };
+                    show(&mut drawn, rows);
+                }
+                // The answer settles while most of it is still revealing; the
+                // hold now covers the thought behind it.
+                let mut answering = (*message(false)).clone();
+                answering.row_id = "answer".into();
+                answering.kind = RowKind::AssistantMessage;
+                answering.streaming = false;
+                answering.text = answer.clone();
+                let rows = if thought_settles_in_resize {
+                    vec![
+                        std::sync::Arc::new(answering.clone()),
+                        thinking_row(&thought, true),
+                    ]
+                } else {
+                    vec![std::sync::Arc::new(answering.clone())]
+                };
+                show(&mut drawn, rows);
+                assert!(
+                    drawn.app.shown("answer") < answer.len(),
+                    "{sizes:?}: the answer must still be revealing"
+                );
+                // In one variant the thought settles while the answer still
+                // reveals; in the other it appears streaming, behind the hold,
+                // so nothing of it is in scrollback yet. Either way its new
+                // snapshot is applied without a draw, and the first frame that
+                // sees it is the reflow frame.
+                let mut settled = (*thinking_row(&thought, !thought_settles_in_resize)).clone();
+                if thought_settles_in_resize {
+                    settled.elapsed_ms = Some(1_900);
+                }
+                drawn.app.apply(Update::Snapshot(Box::new(ViewSnapshot {
+                    session_id: "s1".into(),
+                    rows: vec![std::sync::Arc::new(answering), std::sync::Arc::new(settled)],
+                    focus: "main".into(),
+                    history_complete: true,
+                    ..ViewSnapshot::default()
+                })));
+                resize_once(&mut drawn, sizes[1]);
+                let scrollback: String = drawn.emu.scrollback.join("\n");
+                assert!(
+                    !scrollback.contains("fn behind_0()") && !scrollback.contains("Thought for"),
+                    "{sizes:?} settle={thought_settles_in_resize}: the resize published the held thought ahead of the revealing answer: {scrollback}"
+                );
+                let revealed = scrollback.matches("of the way").count();
+                assert!(
+                    revealed < 12,
+                    "{sizes:?} settle={thought_settles_in_resize}: the answer must not have finished revealing at the resize"
+                );
+                // Let the reveal finish, settle the thought when it was still
+                // streaming, and it publishes once, after the answer.
+                let (pace, shown) = drawn.app.revealed.get_mut("answer").unwrap();
+                *shown = pace.advance(Instant::now() + Duration::from_secs(1), answer.len(), true);
+                drawn.draw();
+                if !thought_settles_in_resize {
+                    let mut answering = (*message(false)).clone();
+                    answering.row_id = "answer".into();
+                    answering.kind = RowKind::AssistantMessage;
+                    answering.streaming = false;
+                    answering.text = answer.clone();
+                    let mut settled = (*thinking_row(&thought, false)).clone();
+                    settled.elapsed_ms = Some(1_900);
+                    show(
+                        &mut drawn,
+                        vec![std::sync::Arc::new(answering), std::sync::Arc::new(settled)],
+                    );
+                }
+                for _ in 0..40 {
+                    drawn.draw();
+                }
+                let transcript = drawn.transcript();
+                assert_eq!(
+                    transcript
+                        .lines()
+                        .filter(|row| row.contains("Thought for"))
+                        .count(),
+                    1,
+                    "{sizes:?} settle={thought_settles_in_resize}: the footer shows {} times: {transcript}",
+                    transcript
+                        .lines()
+                        .filter(|row| row.contains("Thought for"))
+                        .count()
+                );
+                for n in 0..30u32 {
+                    let needle = format!("fn behind_{n}()");
+                    assert_eq!(
+                        transcript.matches(&needle).count(),
+                        1,
+                        "{sizes:?} settle={thought_settles_in_resize}: {needle} appears {} times: {transcript}",
+                        transcript.matches(&needle).count()
+                    );
+                }
+            }
+        }
+    }
+
+    /// A streamed-and-settled thought never needs more of its source than
+    /// the unfinished tail: every finished line went out row by row, so the
+    /// settled twin is written from the machine's remainder alone. If a
+    /// second full copy of the body came back, the committed fence lines
+    /// would go out twice.
+    #[test]
+    fn a_settled_fence_thought_needs_no_second_copy_of_its_body() {
+        let mut drawn = Drawn::new((60, 24), Some(0), true);
+        drawn.app.thinking_detail = Detail::Expanded;
+        let mut text = "```rust\n".to_owned();
+        for n in 0..30u32 {
+            text.push_str(&format!("fn work_{n}() {{ step({n}); }}\n"));
+        }
+        for end in [
+            text.len() / 3,
+            text.len() / 2,
+            text.len() * 2 / 3,
+            text.len(),
+        ] {
+            let mut end = end;
+            while !text.is_char_boundary(end) {
+                end += 1;
+            }
+            show(&mut drawn, vec![thinking_row(&text[..end], true)]);
+        }
+        text.push_str("```\n");
+        text.push_str("after the fence.\n");
+        show(&mut drawn, vec![thinking_row(&text, true)]);
+        show(&mut drawn, vec![thinking_row(&text, false)]);
+        drawn.draw();
+        let transcript = drawn.transcript();
+        for n in 0..30u32 {
+            let needle = format!("fn work_{n}()");
+            let count = transcript.matches(&needle).count();
+            assert_eq!(count, 1, "work_{n} appears {count} times: {transcript}");
+        }
+        assert_eq!(
+            transcript.matches("after the fence.").count(),
+            1,
+            "the text after the fence shows once: {transcript}"
+        );
+        // The paragraph after the fence renders as prose, not as a fence
+        // body line: no code indentation ahead of it.
+        assert!(
+            !transcript.contains("    after the fence."),
+            "the text after the fence must not render as fence body: {transcript}"
+        );
+    }
+
+    /// The per-frame work of an expanded streaming thought stays with the
+    /// frame's new bytes, never with what is already committed: sanitizing,
+    /// scanning, hashing and assembly all cost the same behind a short
+    /// committed prefix as behind a long one — both for a redrawn frame with
+    /// nothing new and for a frame appending one finished fence line.
+    #[test]
+    fn streaming_thought_frames_cost_the_new_bytes_only() {
+        use crate::sanitize::take_sanitized_bytes;
+        use crate::ui::transcript::split::take_scanned_bytes;
+        use crate::ui::transcript::stream::{hashed_bytes, take_batch_source_bytes};
+
+        #[derive(Debug)]
+        struct Cost {
+            scan: usize,
+            sanitize: usize,
+            hash: usize,
+            source: usize,
+            assembly: usize,
+        }
+
+        /// Drives `frames` frames of an expanded streaming thought whose
+        /// committed prefix is `paras` paragraphs long, through the real
+        /// terminal pipeline. `append` grows one fence line per frame after
+        /// the warmup; without it the frames redraw unchanged. Returns the
+        /// bytes each stage of the pipeline consumed over the measured
+        /// frames.
+        fn measure(paras: usize, append: bool) -> Cost {
+            measure_with_fence(paras, 0, append)
+        }
+
+        /// `measure` with `fence_prefix` complete fence body lines streamed
+        /// and committed before the warmup ends. The drain batches an open
+        /// fence produces copy the fence's whole window when the planner
+        /// carries batch sources, so only with body already inside the fence
+        /// does the copy's growth with what the stream already committed
+        /// become measurable.
+        fn measure_with_fence(paras: usize, fence_prefix: usize, append: bool) -> Cost {
+            let mut drawn = Drawn::new((60, 24), Some(0), true);
+            drawn.app.thinking_detail = Detail::Expanded;
+            let mut text = String::new();
+            for n in 1..=paras {
+                text.push_str(&format!("committed paragraph {n}.\n\n"));
+            }
+            text.push_str("```rust\n");
+            // Warm up: the prose and the fence opener are committed.
+            for end in [text.len() / 2, text.len()] {
+                show(&mut drawn, vec![thinking_row(&text[..end], true)]);
+            }
+            // Stream the fence prefix in one line per frame, then stop: the
+            // drain batches of those frames belong to the warmup and their
+            // cost is reset below. The warm frames keep draining rows into
+            // scrollback past the last input, so the warmup ends only when
+            // the transcript stops changing.
+            for n in 0..fence_prefix {
+                text.push_str(&format!("fn committed_{n:03}() {{ initial({n:03}); }}\n"));
+                show(&mut drawn, vec![thinking_row(&text, true)]);
+            }
+            let mut before = String::new();
+            for _ in 0..60 {
+                drawn.draw();
+                let now = drawn.transcript();
+                if now == before {
+                    break;
+                }
+                before = now;
+            }
+            take_scanned_bytes();
+            take_sanitized_bytes();
+            take_batch_source_bytes();
+            let _ = take_thought_assembly_bytes();
+            let before_hash = hashed_bytes();
+            for n in 0..10u32 {
+                if append {
+                    text.push_str(&format!("fn line_{n}() {{ step({n}); }}\n"));
+                }
+                show(&mut drawn, vec![thinking_row(&text, true)]);
+                drawn.draw();
+            }
+            Cost {
+                scan: take_scanned_bytes(),
+                sanitize: take_sanitized_bytes(),
+                hash: hashed_bytes().saturating_sub(before_hash),
+                source: take_batch_source_bytes(),
+                assembly: take_thought_assembly_bytes(),
+            }
+        }
+
+        for (name, append) in [("redrawn", false), ("appended", true)] {
+            let short = measure(2, append);
+            let long = measure(120, append);
+            for (stage, a, b) in [
+                ("scan", short.scan, long.scan),
+                ("sanitize", short.sanitize, long.sanitize),
+                ("hash", short.hash, long.hash),
+                ("batch source", short.source, long.source),
+                ("assembly", short.assembly, long.assembly),
+            ] {
+                assert_eq!(
+                    a, b,
+                    "{name}: {stage} cost must not grow with the committed prefix: short={a} long={b}"
+                );
+            }
+            if !append {
+                assert_eq!(
+                    short.scan + short.sanitize + short.hash,
+                    0,
+                    "{name}: an unchanged frame must scan, sanitize and hash nothing: {short:?}"
+                );
+            }
+        }
+
+        // The same appends into a fence whose body is already long: nothing
+        // may re-walk the committed fence body either. The drain batches of
+        // a planner that copied the fence's window into every batch would
+        // cost the whole fence per line — the batch source column catches it
+        // only because the fence prefix exists before the measured frames.
+        for (stage, a, b) in {
+            let short = measure_with_fence(2, 4, true);
+            let long = measure_with_fence(2, 200, true);
+            [
+                ("scan", short.scan, long.scan),
+                ("sanitize", short.sanitize, long.sanitize),
+                ("hash", short.hash, long.hash),
+                ("batch source", short.source, long.source),
+                ("assembly", short.assembly, long.assembly),
+            ]
+        } {
+            assert_eq!(
+                a, b,
+                "fenced: {stage} cost must not grow with the committed fence body: short={a} long={b}"
+            );
+        }
+    }
+
+    /// A blank line inside a fence is a content row once another line
+    /// follows it; a trailing blank stays live instead of committing, so a
+    /// resize cannot drop rows the batch render would have trimmed.
+    #[test]
+    fn blank_fence_lines_survive_resizes_without_duplication() {
+        for sizes in [
+            [(30u16, 24u16), (70u16, 24u16)],
+            [(70u16, 24u16), (30u16, 24u16)],
+        ] {
+            let mut drawn = Drawn::new(sizes[0], Some(0), true);
+            drawn.app.thinking_detail = Detail::Expanded;
+            let text = "```rust\nfn first() {}\n\nfn second() {}\n";
+            show(&mut drawn, vec![thinking_row(text, true)]);
+            for size in [sizes[1], sizes[0]] {
+                drawn.size = size;
+                drawn.emu = crate::ui::render::testterm::Emu::new(size.0 as usize, size.1 as usize);
+                drawn.screen = Screen::new(size, true);
+                drawn.app.reflow_requested = true;
+                let _ = drawn.app.take_reflow_request();
+                let rows = drawn.app.reflow_history(size.0 as usize);
+                let frame = drawn.app.frame(drawn.size);
+                let wanted = drawn.screen.wanted_for(drawn.size, frame.live.len());
+                let mut bytes = drawn.screen.rewrite(drawn.size, &rows, wanted);
+                bytes.extend(drawn.screen.render(&frame, drawn.size));
+                drawn.emu.feed(&bytes);
+                drawn.draw();
+            }
+            let mut closed = text.to_owned();
+            closed.push_str("```\n");
+            show(&mut drawn, vec![thinking_row(&closed, true)]);
+            show(&mut drawn, vec![thinking_row(&closed, false)]);
+            drawn.draw();
+            let transcript = drawn.transcript();
+            for needle in ["fn first()", "fn second()"] {
+                assert_eq!(
+                    transcript.matches(needle).count(),
+                    1,
+                    "{sizes:?}: {needle} count wrong: {transcript}"
+                );
+            }
+            let first = transcript.find("fn first()").unwrap();
+            let second = transcript.find("fn second()").unwrap();
+            assert!(first < second, "order broken: {transcript}");
+        }
+    }
+
+    /// A thought row fed through the real projection: durable deltas plus a
+    /// progress tail, then the end of the model output.
+    fn project_thinking(
+        projection: &mut crate::projection::Projection,
+        deltas: &[&str],
+        tail: Option<&str>,
+        characters: &mut u64,
+    ) {
+        use serde_json::json;
+        for (index, delta) in deltas.iter().enumerate() {
+            let sequence = index as u64 + 1;
+            projection.apply(
+                "main",
+                &serde_json::from_value(json!({
+                    "id": format!("thought-{sequence}"), "sequence": sequence, "create_at": 100,
+                    "type": "step", "name": "thinking",
+                    "data": {"turn_id": "t1", "request_id": "r1", "delta": delta},
+                }))
+                .unwrap(),
+            );
+            *characters += delta.chars().count() as u64;
+        }
+        if let Some(tail) = tail {
+            projection.progress(
+                &serde_json::from_value(json!({
+                    "sessionId": "s1", "branchId": "main", "requestId": "r1",
+                    "text": "", "textOffset": 0,
+                    "thinking": tail, "thinkingOffset": characters,
+                    "thinkingStartedAt": 100,
+                }))
+                .unwrap(),
+            );
+        }
+    }
+
+    /// `project_thinking`'s closing event: the model output ends, settling
+    /// the thought the way an interrupted turn does.
+    fn settle_thinking(projection: &mut crate::projection::Projection) {
+        use serde_json::json;
+        projection.apply(
+            "main",
+            &serde_json::from_value(json!({
+                "sequence": 9, "create_at": 1600, "type": "step", "name": "model-output-end",
+                "data": {"turn_id": "t1", "request_id": "r1", "status": "cancelled",
+                    "reason": "cancelled"},
+            }))
+            .unwrap(),
+        );
+    }
+
+    /// Progress ahead of the written deltas belongs to the live region only:
+    /// when the model output ends before the tail lands in the Timeline, the
+    /// settlement must not write the retracted tail into native history.
+    /// Driven through the real projection (`#2301`).
+    #[test]
+    fn settling_a_thought_drops_progress_the_written_text_never_carried() {
+        use crate::projection::Projection;
+
+        for tail in ["丙", "丙\n\n丁"] {
+            let mut drawn = Drawn::new((72, 20), Some(0), true);
+            drawn.app.thinking_detail = Detail::Expanded;
+            let mut projection = Projection::default();
+            let mut characters = 0u64;
+            project_thinking(&mut projection, &["甲\n\n乙\n\n"], None, &mut characters);
+            show(&mut drawn, projection.snapshot().rows);
+            project_thinking(&mut projection, &[], Some(tail), &mut characters);
+            show(&mut drawn, projection.snapshot().rows);
+            // Before the interruption: the first durable paragraph is in
+            // native history, and the progress tail shows in the live region.
+            let transcript = drawn.transcript();
+            assert!(transcript.contains('甲'), "{tail:?}: {transcript}");
+            assert!(transcript.contains('丙'), "{tail:?}: {transcript}");
+            assert!(transcript.contains('乙'), "{tail:?}: {transcript}");
+            assert!(
+                transcript.lines().any(|row| {
+                    let row = row.trim_start();
+                    row.starts_with('│') && row.contains('甲')
+                }),
+                "{tail:?}: the streaming thought draws its rail: {transcript}"
+            );
+            settle_thinking(&mut projection);
+            show(&mut drawn, projection.snapshot().rows);
+            for _ in 0..2 {
+                drawn.draw();
+            }
+            let transcript = drawn.transcript();
+            for needle in ['甲', '乙'] {
+                assert_eq!(
+                    transcript.matches(needle).count(),
+                    1,
+                    "{tail:?}: {needle} must be written exactly once: {transcript}"
+                );
+            }
+            assert_eq!(
+                transcript.matches("Thought for").count(),
+                1,
+                "{tail:?}: one footer: {transcript}"
+            );
+            // The paragraph whose blank line arrived before the interruption
+            // commits while it streams, by the unchanged commit boundary:
+            // it stays in native history, exactly once. Nothing incomplete
+            // ever commits, and nothing retracted is written again.
+            if tail == "丙" {
+                assert!(
+                    !transcript.contains('丙'),
+                    "{tail:?}: retracted progress must not reach scrollback: {transcript}"
+                );
+            } else {
+                assert_eq!(
+                    transcript.matches('丙').count(),
+                    1,
+                    "{tail:?}: the committed copy survives the settlement: {transcript}"
+                );
+            }
+            assert!(
+                !transcript.contains('丁'),
+                "{tail:?}: retracted progress must not reach scrollback: {transcript}"
+            );
+            assert!(
+                transcript.lines().any(|row| {
+                    let row = row.trim_start();
+                    row.starts_with('│') && row.contains('甲')
+                }),
+                "{tail:?}: the settled thought keeps drawing its rail: {transcript}"
+            );
+            // A real scrollback rewrite at new widths, the way a resize
+            // drives it: the committed copy survives in the retained history
+            // block both ways, the retracted tail never comes back, and the
+            // footer stays exactly once (`#2301`).
+            for cols in [54u16, 96] {
+                drawn.size = (cols, 20);
+                drawn.emu = crate::ui::render::testterm::Emu::new(cols as usize, 20);
+                drawn.screen = Screen::new((cols, 20), true);
+                drawn.app.reflow_requested = true;
+                let _ = drawn.app.take_reflow_request();
+                let rows = drawn.app.reflow_history(cols as usize);
+                let frame = drawn.app.frame(drawn.size);
+                let wanted = drawn.screen.wanted_for(drawn.size, frame.live.len());
+                let mut bytes = drawn.screen.rewrite(drawn.size, &rows, wanted);
+                bytes.extend(drawn.screen.render(&frame, drawn.size));
+                drawn.emu.feed(&bytes);
+                drawn.draw();
+                let transcript = drawn.transcript();
+                assert!(
+                    transcript.lines().any(|row| {
+                        let row = row.trim_start();
+                        row.starts_with('│') && row.contains('甲')
+                    }),
+                    "{tail:?} at {cols} cols: the reflow redraws the rail: {transcript}"
+                );
+                assert_eq!(
+                    transcript.matches("Thought for").count(),
+                    1,
+                    "{tail:?} at {cols} cols: one footer: {transcript}"
+                );
+                assert!(
+                    !transcript.contains('丁'),
+                    "{tail:?} at {cols} cols: the retracted tail must not come back: {transcript}"
+                );
+                if tail == "丙" {
+                    assert!(
+                        !transcript.contains('丙'),
+                        "{tail:?} at {cols} cols: retracted progress stays out of scrollback: {transcript}"
+                    );
+                } else {
+                    assert_eq!(
+                        transcript.matches('丙').count(),
+                        1,
+                        "{tail:?} at {cols} cols: the committed copy survives the rewrite: {transcript}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A fence line the settlement cuts mid-way: the durable fragment of
+    /// the unfinished youngest line still prints exactly once, the
+    /// progress-only suffix never does, and the finished lines the machine
+    /// committed are not replayed — the rollback adopts the retracted text
+    /// instead of restarting the stream (`#2301`). Driven through the real
+    /// projection.
+    #[test]
+    fn a_settled_fence_keeps_the_durable_fragment_of_an_unfinished_line() {
+        use crate::projection::Projection;
+
+        let mut drawn = Drawn::new((72, 20), Some(0), true);
+        drawn.app.thinking_detail = Detail::Expanded;
+        let mut projection = Projection::default();
+        let mut characters = 0u64;
+        // The durable text opens a fence and carries thirty finished lines
+        // plus the fragment of the thirty-first, without its newline.
+        let mut durable = String::from("```rust\n");
+        for n in 0..30 {
+            durable.push_str(&format!("fn fence_line_{n:02}() {{ step({n}); }}\n"));
+        }
+        durable.push_str("let durable_fragment");
+        project_thinking(&mut projection, &[&durable], None, &mut characters);
+        show(&mut drawn, projection.snapshot().rows);
+        // Progress completes the line with a suffix the written text never
+        // carries. The progress text is the increment after the durable
+        // text, so it repeats nothing of the fragment. The machine commits
+        // every finished line but the youngest, and the consumed watermark
+        // runs past the durable end.
+        project_thinking(
+            &mut projection,
+            &[],
+            Some(" = WITHDRAWN;\n"),
+            &mut characters,
+        );
+        show(&mut drawn, projection.snapshot().rows);
+        for _ in 0..3 {
+            drawn.draw();
+        }
+        settle_thinking(&mut projection);
+        show(&mut drawn, projection.snapshot().rows);
+        for _ in 0..2 {
+            drawn.draw();
+        }
+        let transcript = drawn.transcript();
+        assert_eq!(
+            transcript.matches("durable_fragment").count(),
+            1,
+            "the durable fragment of the unfinished line prints exactly once: {transcript}"
+        );
+        assert!(
+            !transcript.contains("WITHDRAWN"),
+            "the progress-only suffix never reaches scrollback: {transcript}"
+        );
+        for needle in ["fn fence_line_00()", "fn fence_line_29()"] {
+            assert_eq!(
+                transcript.matches(needle).count(),
+                1,
+                "{needle}: a committed fence line must not be replayed: {transcript}"
+            );
+        }
+        for n in 0..30 {
+            assert_eq!(
+                transcript
+                    .matches(&format!("fn fence_line_{n:02}()"))
+                    .count(),
+                1,
+                "fence line {n} exactly once: {transcript}"
+            );
+        }
+        assert_eq!(
+            transcript.matches("Thought for").count(),
+            1,
+            "one footer: {transcript}"
+        );
+        assert!(
+            transcript.lines().any(|row| {
+                let row = row.trim_start();
+                row.starts_with('│') && row.contains("fn fence_line_00()")
+            }),
+            "the settled fence thought draws its rail: {transcript}"
+        );
+    }
+
+    /// The first durable delta lands diverging from the progress it
+    /// follows — the write bumps the text revision while the row is
+    /// re-identified from its provisional id in the same frame. The stream
+    /// the progress grew adopts the retraction instead of restarting: the
+    /// fence lines committed before the bump are never re-emitted, and the
+    /// durable line completes exactly once (`#2301`). Driven through the
+    /// real projection.
+    #[test]
+    fn a_reidentified_thought_adopts_its_first_delta_without_replaying() {
+        use crate::projection::Projection;
+
+        let mut drawn = Drawn::new((72, 20), Some(0), true);
+        drawn.app.thinking_detail = Detail::Expanded;
+        let mut projection = Projection::default();
+        let mut characters = 0u64;
+        // Progress ahead of the written text opens the row under its
+        // provisional id: three finished fence lines the machine commits —
+        // the watermark stands at the end of `gamma()`, byte 31 — and the
+        // youngest line `delta_progress_line` fed whole, the consumed
+        // watermark at byte 51.
+        project_thinking(
+            &mut projection,
+            &[],
+            Some("```rust\nalpha()\nbeta()\ngamma()\ndelta_progress_line\n"),
+            &mut characters,
+        );
+        show(&mut drawn, projection.snapshot().rows);
+        for _ in 0..3 {
+            drawn.draw();
+        }
+        // The first durable delta diverges inside the machine's unfinished
+        // youngest line — never inside the committed lines — ending mid-line
+        // at byte 48, between the committed and the consumed watermarks:
+        // the write is not an append, so the revision bumps in the same
+        // frame the row takes its durable id.
+        project_thinking(
+            &mut projection,
+            &["```rust\nalpha()\nbeta()\ngamma()\ndelta_durable_rep"],
+            None,
+            &mut characters,
+        );
+        show(&mut drawn, projection.snapshot().rows);
+        // The written text grows and settles.
+        project_thinking(
+            &mut projection,
+            &["lacement fills\ntail more"],
+            None,
+            &mut characters,
+        );
+        show(&mut drawn, projection.snapshot().rows);
+        settle_thinking(&mut projection);
+        show(&mut drawn, projection.snapshot().rows);
+        for _ in 0..2 {
+            drawn.draw();
+        }
+        let transcript = drawn.transcript();
+        for needle in ["alpha()", "beta()", "gamma()"] {
+            assert_eq!(
+                transcript.matches(needle).count(),
+                1,
+                "{needle}: a committed fence line must not be replayed by the re-identification: {transcript}"
+            );
+        }
+        assert!(
+            !transcript.contains("delta_progress_line"),
+            "the divergent progress line never reaches scrollback: {transcript}"
+        );
+        assert_eq!(
+            transcript
+                .matches("delta_durable_replacement fills")
+                .count(),
+            1,
+            "the durable youngest line prints exactly once: {transcript}"
+        );
+        assert_eq!(
+            transcript.matches("Thought for").count(),
+            1,
+            "one footer: {transcript}"
+        );
+    }
+
+    /// A retraction ending behind the committed watermark — the new
+    /// durable text stops mid-line inside rows already written — cannot be
+    /// adopted: growth over it would slice blocks out of the middle of
+    /// committed lines. The stream restarts whole instead: the committed
+    /// paragraph is re-emitted as full lines (the duplication the rewrite
+    /// already risks), never as displaced fragments, and the durable text
+    /// completes once each (`#2301`). Driven through the real projection.
+    #[test]
+    fn a_deep_retraction_restarts_without_displacing_committed_rows() {
+        use crate::projection::Projection;
+
+        let mut drawn = Drawn::new((72, 20), Some(0), true);
+        drawn.app.thinking_detail = Detail::Expanded;
+        let mut projection = Projection::default();
+        let mut characters = 0u64;
+        // Progress ahead of the written text opens the row: the first
+        // paragraph and the second one the blank line closes commit into
+        // scrollback — the watermark stands at byte 43 — and the consumed
+        // scan runs into the unfinished `more`.
+        project_thinking(
+            &mut projection,
+            &[],
+            Some("weighing the options.\n\nprogress fills tail\n\nmore"),
+            &mut characters,
+        );
+        show(&mut drawn, projection.snapshot().rows);
+        for _ in 0..3 {
+            drawn.draw();
+        }
+        // The first durable delta diverges from the progress and ends at
+        // byte 28, behind the committed watermark at 43: a deep retraction
+        // no rollback can adopt. The write is not an append, so the revision
+        // bumps in the same frame the row takes its durable id.
+        project_thinking(
+            &mut projection,
+            &["weighing the options.\n\nstill"],
+            None,
+            &mut characters,
+        );
+        show(&mut drawn, projection.snapshot().rows);
+        // The written text regrows past the watermark and settles.
+        project_thinking(
+            &mut projection,
+            &[" weighing? yes.\n\nfinal answer."],
+            None,
+            &mut characters,
+        );
+        show(&mut drawn, projection.snapshot().rows);
+        settle_thinking(&mut projection);
+        show(&mut drawn, projection.snapshot().rows);
+        for _ in 0..2 {
+            drawn.draw();
+        }
+        let transcript = drawn.transcript();
+        // A rollback over this input would clamp the watermark into rows
+        // already written and re-emit the new text from byte 28, printing
+        // the displaced fragment ` weighing? yes.` (leading space) — and
+        // losing the `still` the line opens with. The restart emits whole
+        // lines instead: the fragment never stands alone.
+        for line in transcript.lines() {
+            assert!(
+                !(line.contains("weighing? yes.") && !line.contains("still")),
+                "the displaced fragment must never print as a row of its own: {line:?}"
+            );
+        }
+        // The restart resumes at the boundary both texts close — the end
+        // of the first paragraph — so the unchanged committed paragraph
+        // stays exactly the one copy scrollback already holds, and only
+        // what the rewrite changed is laid out again.
+        assert_eq!(
+            transcript.matches("weighing the options.").count(),
+            1,
+            "the unchanged committed paragraph must print exactly once: {transcript}"
+        );
+        assert_eq!(
+            transcript.matches("still weighing? yes.").count(),
+            1,
+            "the durable continuation prints exactly once, whole: {transcript}"
+        );
+        assert_eq!(
+            transcript.matches("final answer.").count(),
+            1,
+            "the durable tail prints exactly once: {transcript}"
+        );
+        // The progress rows committed before the retraction stay in
+        // scrollback either way — terminal history is append-only — exactly
+        // once: an adopted rollback duplicates none of them, and the restart
+        // replays only what the new text carries, which never includes the
+        // retracted line.
+        assert_eq!(
+            transcript.matches("progress fills tail").count(),
+            1,
+            "the retracted progress stays as the one copy scrollback already holds: {transcript}"
+        );
+        assert_eq!(
+            transcript.matches("Thought for").count(),
+            1,
+            "one footer: {transcript}"
+        );
+    }
+
+    /// A rewrite that diverges inside the first block leaves no shared
+    /// closed boundary to resume at: the restart still replays the input
+    /// wholesale, so the changed first line and everything behind it
+    /// re-print as whole lines — the one duplication a divergence this
+    /// early cannot avoid — and never as mid-line fragments. Driven
+    /// through the real projection (`#2301`).
+    #[test]
+    fn a_rewrite_inside_the_first_block_restarts_wholesale_without_midline_fragments() {
+        use crate::projection::Projection;
+
+        let mut drawn = Drawn::new((72, 20), Some(0), true);
+        drawn.app.thinking_detail = Detail::Expanded;
+        let mut projection = Projection::default();
+        let mut characters = 0u64;
+        // The first paragraph commits while it streams; the rewrite
+        // diverges inside that first block itself, before any closed
+        // boundary both texts share.
+        project_thinking(
+            &mut projection,
+            &[],
+            Some("weighing the early options.\n\nsecond stays.\n\nunfinished"),
+            &mut characters,
+        );
+        show(&mut drawn, projection.snapshot().rows);
+        for _ in 0..3 {
+            drawn.draw();
+        }
+        project_thinking(
+            &mut projection,
+            &["weighing the final options.\n\nsecond stays.\n\nsettled tail."],
+            None,
+            &mut characters,
+        );
+        show(&mut drawn, projection.snapshot().rows);
+        settle_thinking(&mut projection);
+        show(&mut drawn, projection.snapshot().rows);
+        for _ in 0..2 {
+            drawn.draw();
+        }
+        let transcript = drawn.transcript();
+        for line in transcript.lines() {
+            assert!(
+                !(line.contains("final options") && !line.contains("weighing the final options.")),
+                "no fragment of the rewritten first line ever stands alone: {line:?}"
+            );
+        }
+        assert_eq!(
+            transcript.matches("weighing the final options.").count(),
+            1,
+            "the rewritten first block re-prints whole, exactly once: {transcript}"
+        );
+        assert_eq!(
+            transcript.matches("weighing the early options.").count(),
+            1,
+            "the superseded first line stays as the one copy scrollback holds: {transcript}"
+        );
+        assert_eq!(
+            transcript.matches("second stays.").count(),
+            2,
+            "the wholesale restart re-prints the unchanged paragraph whole, exactly once more: {transcript}"
+        );
+        assert_eq!(
+            transcript.matches("settled tail.").count(),
+            1,
+            "the durable tail prints exactly once: {transcript}"
+        );
+        assert_eq!(
+            transcript.matches("Thought for").count(),
+            1,
+            "one footer: {transcript}"
+        );
+    }
+
+    /// Inside a fence still open on both sides, finished body lines commit
+    /// one at a time: a divergence reaching into the lines whose rows are
+    /// already in scrollback resumes at the last finished line they share,
+    /// so the shared fence rows print exactly once and only the changed
+    /// lines are laid out again. Driven through the real projection
+    /// (`#2301`).
+    #[test]
+    fn a_rewrite_inside_an_open_fence_resumes_after_the_shared_lines() {
+        use crate::projection::Projection;
+
+        let mut drawn = Drawn::new((72, 20), Some(0), true);
+        drawn.app.thinking_detail = Detail::Expanded;
+        let mut projection = Projection::default();
+        let mut characters = 0u64;
+        // Three finished body lines feed while the fence streams: the drain
+        // releases the first two, so `fn beta()`'s rows are in scrollback and
+        // `fn gamma()` is the youngest line held back. The rewrite reaches
+        // into the released `fn beta()` line and closes the fence in the
+        // same frame.
+        project_thinking(
+            &mut projection,
+            &[],
+            Some("before the fence.\n\n```rust\nfn alpha() {}\nfn beta() {}\nfn gamma() {}\n"),
+            &mut characters,
+        );
+        show(&mut drawn, projection.snapshot().rows);
+        for _ in 0..3 {
+            drawn.draw();
+        }
+        project_thinking(
+            &mut projection,
+            &[
+                "before the fence.\n\n```rust\nfn alpha() {}\nfn beta_revised() {}\nfn gamma_revised() {}\n```\n\nafter the fence.",
+            ],
+            None,
+            &mut characters,
+        );
+        show(&mut drawn, projection.snapshot().rows);
+        settle_thinking(&mut projection);
+        show(&mut drawn, projection.snapshot().rows);
+        for _ in 0..2 {
+            drawn.draw();
+        }
+        let transcript = drawn.transcript();
+        for line in transcript.lines() {
+            assert!(
+                !(line.contains("revised") && !line.contains("fn")),
+                "no fragment of a rewritten code line ever stands alone: {line:?}"
+            );
+        }
+        assert_eq!(
+            transcript.matches("before the fence.").count(),
+            1,
+            "the paragraph before the fence must print exactly once: {transcript}"
+        );
+        assert_eq!(
+            transcript.matches("fn alpha() {}").count(),
+            1,
+            "the shared fence line must print exactly once: {transcript}"
+        );
+        assert_eq!(
+            transcript.matches("fn beta_revised() {}").count(),
+            1,
+            "the rewritten continuation prints exactly once, whole: {transcript}"
+        );
+        assert_eq!(
+            transcript.matches("fn gamma_revised() {}").count(),
+            1,
+            "the regrown fence line prints exactly once: {transcript}"
+        );
+        assert_eq!(
+            transcript.matches("after the fence.").count(),
+            1,
+            "the closing tail prints exactly once: {transcript}"
+        );
+        assert_eq!(
+            transcript.matches("Thought for").count(),
+            1,
+            "one footer: {transcript}"
+        );
+    }
+
+    /// A settlement frame may itself carry the divergence: the durable
+    /// text arrives in the frame that settles the row, already rewritten
+    /// behind the committed watermark. The resume must hold there too —
+    /// an unseeded planner would either replay the whole final text from
+    /// byte zero or commit nothing of it. Driven through the real
+    /// projection (`#2301`).
+    #[test]
+    fn a_settlement_frame_diverging_directly_resumes_at_the_shared_prefix() {
+        use crate::projection::Projection;
+
+        let mut drawn = Drawn::new((72, 20), Some(0), true);
+        drawn.app.thinking_detail = Detail::Expanded;
+        let mut projection = Projection::default();
+        let mut characters = 0u64;
+        // Two paragraphs commit while they stream. The one durable delta
+        // arrives together with the settlement, diverging at the start of
+        // the second committed paragraph.
+        project_thinking(
+            &mut projection,
+            &[],
+            Some("shared opening.\n\nprogress middle.\n\nunfinished"),
+            &mut characters,
+        );
+        show(&mut drawn, projection.snapshot().rows);
+        for _ in 0..3 {
+            drawn.draw();
+        }
+        project_thinking(
+            &mut projection,
+            &["shared opening.\n\nrevised continuation.\n\nsettled tail."],
+            None,
+            &mut characters,
+        );
+        settle_thinking(&mut projection);
+        show(&mut drawn, projection.snapshot().rows);
+        for _ in 0..2 {
+            drawn.draw();
+        }
+        let transcript = drawn.transcript();
+        for line in transcript.lines() {
+            assert!(
+                !(line.contains("continuation") && !line.contains("revised continuation.")),
+                "no fragment of the rewritten continuation ever stands alone: {line:?}"
+            );
+        }
+        assert_eq!(
+            transcript.matches("shared opening.").count(),
+            1,
+            "the unchanged committed paragraph must print exactly once: {transcript}"
+        );
+        assert_eq!(
+            transcript.matches("revised continuation.").count(),
+            1,
+            "the rewritten continuation prints exactly once, whole: {transcript}"
+        );
+        assert_eq!(
+            transcript.matches("settled tail.").count(),
+            1,
+            "the settlement tail prints exactly once: {transcript}"
+        );
+        assert_eq!(
+            transcript.matches("Thought for").count(),
+            1,
+            "one footer: {transcript}"
+        );
+    }
+
+    /// A thought interrupted inside an unfinished diagram fence settles to
+    /// the bounded notice it showed live: at settlement and across reflows
+    /// at other widths the fence source never becomes rows (`#2301`).
+    #[test]
+    fn a_settled_thought_keeps_the_bounded_notice_for_an_unfinished_diagram() {
+        use crate::projection::Projection;
+        use crate::ui::render::panel::strip_escapes;
+
+        let mut drawn = Drawn::new((72, 20), Some(0), true);
+        drawn.app.thinking_detail = Detail::Expanded;
+        let mut projection = Projection::default();
+        let mut characters = 0u64;
+        // The paragraph ahead of the fence commits; the diagram itself only
+        // ever shows its bounded notice.
+        project_thinking(
+            &mut projection,
+            &["Read callers.\n\n```mermaid\nflowchart LR\nA --> B\nB --> C"],
+            None,
+            &mut characters,
+        );
+        show(&mut drawn, projection.snapshot().rows);
+        for _ in 0..3 {
+            drawn.draw();
+        }
+        assert!(
+            drawn
+                .app
+                .thoughts
+                .values()
+                .next()
+                .is_some_and(|stream| stream.written > 0),
+            "the paragraph ahead of the fence must be in scrollback"
+        );
+        settle_thinking(&mut projection);
+        show(&mut drawn, projection.snapshot().rows);
+        for _ in 0..2 {
+            drawn.draw();
+        }
+        let visible = strip_escapes(&drawn.transcript());
+        assert!(
+            visible.contains("drawing diagram"),
+            "the settled thought keeps the bounded notice: {visible}"
+        );
+        assert!(
+            !visible.contains("flowchart LR") && !visible.contains("A --> B"),
+            "the unfinished diagram source never becomes rows: {visible}"
+        );
+        assert_eq!(
+            visible.matches("Thought for").count(),
+            1,
+            "one footer: {visible}"
+        );
+        for size in [(38u16, 20u16), (96, 20)] {
+            resize_once(&mut drawn, size);
+            let visible = strip_escapes(&drawn.transcript());
+            assert!(
+                visible.contains("drawing diagram"),
+                "{size:?}: the reflow keeps the bounded notice: {visible}"
+            );
+            assert!(
+                !visible.contains("flowchart LR"),
+                "{size:?}: the reflow never renders the diagram source: {visible}"
+            );
+            assert_eq!(
+                visible.matches("Thought for").count(),
+                1,
+                "{size:?}: one footer across the reflow: {visible}"
+            );
+        }
+    }
+
+    /// A thought whose stream committed nothing still settles the same way:
+    /// an unfinished diagram fence keeps its bounded notice instead of
+    /// turning into source rows, in scrollback and fullscreen (`#2301`).
+    #[test]
+    fn a_thought_with_no_written_rows_keeps_the_bounded_notice_for_an_unfinished_diagram() {
+        use crate::projection::Projection;
+        use crate::ui::render::panel::strip_escapes;
+
+        for fullscreen in [false, true] {
+            let mut drawn = Drawn::new((72, 20), Some(0), true);
+            drawn.app.set_fullscreen(fullscreen);
+            drawn.app.thinking_detail = Detail::Expanded;
+            let mut projection = Projection::default();
+            let mut characters = 0u64;
+            project_thinking(
+                &mut projection,
+                &["```mermaid\nflowchart LR\nA --> B"],
+                None,
+                &mut characters,
+            );
+            show(&mut drawn, projection.snapshot().rows);
+            for _ in 0..3 {
+                drawn.draw();
+            }
+            if !fullscreen {
+                assert!(
+                    drawn
+                        .app
+                        .thoughts
+                        .values()
+                        .all(|stream| stream.written == 0),
+                    "nothing may commit while only the diagram streams"
+                );
+            }
+            settle_thinking(&mut projection);
+            show(&mut drawn, projection.snapshot().rows);
+            for _ in 0..2 {
+                drawn.draw();
+            }
+            let visible = strip_escapes(&drawn.transcript());
+            assert!(
+                visible.contains("drawing diagram"),
+                "fullscreen={fullscreen}: the settlement keeps the bounded notice: {visible}"
+            );
+            assert!(
+                !visible.contains("flowchart LR") && !visible.contains("A --> B"),
+                "fullscreen={fullscreen}: no diagram source rows: {visible}"
+            );
+            assert_eq!(
+                visible.matches("Thought for").count(),
+                1,
+                "fullscreen={fullscreen}: one footer: {visible}"
+            );
+        }
+    }
+
+    /// The deep retraction's resumed text stays whole across reflows: after
+    /// settlement a narrow and a wide resize each lay the shared paragraph,
+    /// the rewritten continuation and the tail out exactly once (`#2301`).
+    #[test]
+    fn a_deep_retraction_keeps_its_text_whole_across_narrow_and_wide_reflows() {
+        use crate::projection::Projection;
+
+        let mut drawn = Drawn::new((72, 20), Some(0), true);
+        drawn.app.thinking_detail = Detail::Expanded;
+        let mut projection = Projection::default();
+        let mut characters = 0u64;
+        project_thinking(
+            &mut projection,
+            &[],
+            Some("weighing the options.\n\nprogress fills tail\n\nmore"),
+            &mut characters,
+        );
+        show(&mut drawn, projection.snapshot().rows);
+        for _ in 0..3 {
+            drawn.draw();
+        }
+        project_thinking(
+            &mut projection,
+            &["weighing the options.\n\nstill"],
+            None,
+            &mut characters,
+        );
+        show(&mut drawn, projection.snapshot().rows);
+        project_thinking(
+            &mut projection,
+            &[" weighing? yes.\n\nfinal answer."],
+            None,
+            &mut characters,
+        );
+        show(&mut drawn, projection.snapshot().rows);
+        settle_thinking(&mut projection);
+        show(&mut drawn, projection.snapshot().rows);
+        for _ in 0..2 {
+            drawn.draw();
+        }
+        for size in [(54u16, 20u16), (96, 20)] {
+            resize_once(&mut drawn, size);
+            let transcript = drawn.transcript();
+            for line in transcript.lines() {
+                assert!(
+                    !(line.contains("weighing? yes.") && !line.contains("still")),
+                    "{size:?}: no fragment of the rewritten line stands alone: {line:?}"
+                );
+            }
+            assert_eq!(
+                transcript.matches("weighing the options.").count(),
+                1,
+                "{size:?}: the shared paragraph once: {transcript}"
+            );
+            assert_eq!(
+                transcript.matches("still weighing? yes.").count(),
+                1,
+                "{size:?}: the rewritten continuation once: {transcript}"
+            );
+            assert_eq!(
+                transcript.matches("final answer.").count(),
+                1,
+                "{size:?}: the settlement tail once: {transcript}"
+            );
+            assert_eq!(
+                transcript.matches("Thought for").count(),
+                1,
+                "{size:?}: one footer: {transcript}"
+            );
+        }
+    }
+    /// An interruption can settle a thought whose durable text is empty
+    /// while progress already wrote rows in scrollback: the settlement
+    /// must still frame the row and print its footer exactly once — the
+    /// empty-text fast paths must not drop a stream that already wrote
+    /// (`#2301`). Driven through the real projection.
+    #[test]
+    fn a_thought_with_empty_written_text_still_prints_its_footer_once() {
+        use crate::projection::Projection;
+
+        let mut drawn = Drawn::new((72, 20), Some(0), true);
+        drawn.app.thinking_detail = Detail::Expanded;
+        let mut projection = Projection::default();
+        let mut characters = 0u64;
+        // Progress only, no durable delta at all: the whole paragraph
+        // commits while it streams, then the interruption retracts the
+        // text to the empty written prefix.
+        project_thinking(
+            &mut projection,
+            &[],
+            Some("progress ahead.\n\nmore"),
+            &mut characters,
+        );
+        show(&mut drawn, projection.snapshot().rows);
+        for _ in 0..3 {
+            drawn.draw();
+        }
+        settle_thinking(&mut projection);
+        show(&mut drawn, projection.snapshot().rows);
+        for _ in 0..2 {
+            drawn.draw();
+        }
+        let transcript = drawn.transcript();
+        assert_eq!(
+            transcript.matches("progress ahead.").count(),
+            1,
+            "the rows progress committed stay exactly once: {transcript}"
+        );
+        assert_eq!(
+            transcript.matches("Thought for").count(),
+            1,
+            "an empty-written thought still prints its footer exactly once: {transcript}"
+        );
+    }
+
+    /// A shrink the revision never signaled restarts the input wholesale:
+    /// the sanitized tail, its base, the escape state and the planner's
+    /// positions all belong to the text that no longer exists, so nothing
+    /// of them may feed the next frame. Debug builds reject the producer
+    /// before this ever runs — the existing `should_panic` test pins that
+    /// half — and release builds take the restart over silently planning
+    /// wrong bytes at wrong positions.
+    #[test]
+    fn an_unsignaled_shrink_restarts_the_input_state() {
+        let mut stream = ThoughtStream {
+            input: "sanitized tail".to_owned(),
+            base: 42,
+            raw_fed: 128,
+            ..Default::default()
+        };
+        stream.sanitizer.extend(&mut stream.input, "more");
+        stream.restart_input();
+        assert!(
+            stream.input.is_empty(),
+            "the input rebuilds from the whole text: {:?}",
+            stream.input
+        );
+        assert_eq!(stream.base, 0, "positions re-anchor at zero");
+        assert_eq!(stream.raw_fed, 0, "nothing is fed anymore");
+        assert!(
+            stream.restart,
+            "the next assembly must rebuild the history block whole"
+        );
+    }
+
+    /// The rolling input of a thought keeps only the uncommitted tail: an
+    /// open fence with four committed body lines retains exactly what one
+    /// with thousands does, because a resize rebuilds the fence machine from
+    /// width-independent state plus the uncommitted lines, never by replaying
+    /// the committed source the history block already carries (`#2301`).
+    #[test]
+    fn an_open_fence_keeps_only_the_uncommitted_tail_in_the_rolling_input() {
+        fn retained(committed_lines: usize) -> usize {
+            let mut drawn = Drawn::new((60, 24), Some(0), true);
+            drawn.app.thinking_detail = Detail::Expanded;
+            let line = "fn committed_line_body() { step(); }\n";
+            let mut text = String::from("```rust\n");
+            let mut lines = 0usize;
+            while lines < committed_lines {
+                // Fifty finished lines per frame: the machine commits every
+                // line but the youngest without needing one frame per line.
+                for _ in 0..50.min(committed_lines - lines) {
+                    text.push_str(line);
+                    lines += 1;
+                }
+                show(&mut drawn, vec![thinking_row(&text, true)]);
+            }
+            text.push_str("fn trailing_partial() { grow");
+            show(&mut drawn, vec![thinking_row(&text, true)]);
+            for _ in 0..8 {
+                drawn.draw();
+            }
+            drawn
+                .app
+                .thoughts
+                .get("thought")
+                .expect("thought stream")
+                .input
+                .len()
+        }
+        let small = retained(4);
+        let large = retained(4000);
+        assert_eq!(
+            small, large,
+            "the retained input must not grow with the committed fence body: 4 lines={small} 4000 lines={large}",
+        );
+        assert!(small > 0, "the uncommitted tail must be retained: {small}");
+    }
+
+    /// A line the split and the renderer disagree on is no fence at all:
+    /// with the opener rejected on both sides, the thought's rolling input
+    /// keeps only the uncommitted tail instead of the whole window the
+    /// legacy whole-block path retains (`#2301`).
+    #[test]
+    fn a_fence_the_renderer_rejects_keeps_only_the_uncommitted_tail_in_the_rolling_input() {
+        fn retained(opener: &str, committed_lines: usize) -> usize {
+            let mut drawn = Drawn::new((60, 24), Some(0), true);
+            drawn.app.thinking_detail = Detail::Expanded;
+            let mut text = String::from(opener);
+            let mut lines = 0usize;
+            while lines < committed_lines {
+                for _ in 0..50.min(committed_lines - lines) {
+                    text.push_str("body paragraph.\n\n");
+                    lines += 1;
+                }
+                show(&mut drawn, vec![thinking_row(&text, true)]);
+            }
+            text.push_str("trailing tail");
+            show(&mut drawn, vec![thinking_row(&text, true)]);
+            for _ in 0..8 {
+                drawn.draw();
+            }
+            drawn
+                .app
+                .thoughts
+                .get("thought")
+                .expect("thought stream")
+                .input
+                .len()
+        }
+        for opener in ["```rust`info\n", "\t```rust\n"] {
+            let small = retained(opener, 4);
+            let large = retained(opener, 4000);
+            assert_eq!(
+                small, large,
+                "{opener:?}: the retained input must not grow with the body: 4 lines={small} 4000 lines={large}",
+            );
+            assert!(
+                small > 0,
+                "{opener:?}: the uncommitted tail must be retained: {small}"
+            );
+        }
+    }
+
+    /// The rolling input trusts the producer's signal: text that shrinks
+    /// without a revision bump is a contract violation the debug build
+    /// rejects instead of silently re-scanning. Release builds restart the
+    /// stream, accepting the duplication a broken producer already risks.
+    #[test]
+    #[should_panic(expected = "shrank without a revision bump")]
+    fn shrinking_text_without_a_revision_signal_is_a_contract_violation() {
+        let mut drawn = Drawn::new((72, 20), Some(0), true);
+        drawn.app.thinking_detail = Detail::Expanded;
+        show(
+            &mut drawn,
+            vec![thinking_row("first paragraph\n\nsecond", true)],
+        );
+        show(&mut drawn, vec![thinking_row("first", true)]);
+    }
+
+    /// A fence open across a resize: after the rewrite every line of the
+    /// fence and the footer appear exactly once, in order (`#2301`).
+    #[test]
+    fn an_open_fence_resized_while_streaming_prints_every_line_once() {
+        let mut drawn = Drawn::new((70, 24), Some(0), true);
+        drawn.app.thinking_detail = Detail::Expanded;
+        let mut text = String::from("```rust\n");
+        for n in 0..20 {
+            text.push_str(&format!("fn fence_line_{n:02}() {{ step({n}); }}\n"));
+        }
+        show(&mut drawn, vec![thinking_row(&text, true)]);
+        for _ in 0..8 {
+            drawn.draw();
+        }
+        text.push_str("fn after_resize() { tail");
+        show(&mut drawn, vec![thinking_row(&text, true)]);
+        for size in [(38u16, 24u16), (70, 24)] {
+            drawn.size = size;
+            drawn.emu = crate::ui::render::testterm::Emu::new(size.0 as usize, size.1 as usize);
+            drawn.screen = Screen::new(size, true);
+            drawn.app.reflow_requested = true;
+            let _ = drawn.app.take_reflow_request();
+            let rows = drawn.app.reflow_history(size.0 as usize);
+            let frame = drawn.app.frame(drawn.size);
+            let wanted = drawn.screen.wanted_for(drawn.size, frame.live.len());
+            let mut bytes = drawn.screen.rewrite(drawn.size, &rows, wanted);
+            bytes.extend(drawn.screen.render(&frame, drawn.size));
+            drawn.emu.feed(&bytes);
+            drawn.draw();
+        }
+        text = text.trim_end().to_owned();
+        text.push_str("\n```\n");
+        show(&mut drawn, vec![thinking_row(&text, true)]);
+        let mut settled = (*thinking_row(&text, false)).clone();
+        settled.elapsed_ms = Some(1500);
+        show(&mut drawn, vec![std::sync::Arc::new(settled)]);
+        for _ in 0..2 {
+            drawn.draw();
+        }
+        let transcript = drawn.transcript();
+        let mut previous = 0;
+        for n in 0..20 {
+            let needle = format!("fn fence_line_{n:02}()");
+            assert_eq!(
+                transcript.matches(&needle).count(),
+                1,
+                "{needle} must appear exactly once: {transcript}"
+            );
+            let at = transcript.find(&needle).unwrap();
+            assert!(at >= previous, "order broken at {needle}: {transcript}");
+            previous = at;
+        }
+        assert_eq!(
+            transcript.matches("fn after_resize()").count(),
+            1,
+            "the tail line must appear exactly once: {transcript}"
+        );
+        assert_eq!(
+            transcript.matches("Thought for").count(),
+            1,
+            "one footer: {transcript}"
+        );
+    }
+
+    #[test]
+    fn streaming_frames_never_re_render_committed_thinking_text() {
+        let mut drawn = Drawn::new((60, 24), Some(0), true);
+        drawn.app.thinking_detail = Detail::Expanded;
+        let mut thought = (*message(false)).clone();
+        thought.row_id = "thought".into();
+        thought.kind = RowKind::Thinking;
+        thought.streaming = true;
+        thought.text = "First paragraph ends here.\n\n".into();
+        show(&mut drawn, vec![std::sync::Arc::new(thought.clone())]);
+        thought.text = "First paragraph ends here.\n\nSecond paragraph grows".into();
+        show(&mut drawn, vec![std::sync::Arc::new(thought.clone())]);
+        // The first paragraph closed and committed with the frame above. No
+        // streaming frame after it may render a source containing it again:
+        // the commit stream carries closed batches once, the live tail only
+        // what is still pending.
+        drawn.app.markdown.rendered.borrow_mut().clear();
+        thought.text = "First paragraph ends here.\n\nSecond paragraph grows longer".into();
+        show(&mut drawn, vec![std::sync::Arc::new(thought.clone())]);
+        thought.text = "First paragraph ends here.\n\nSecond paragraph grows longer still".into();
+        show(&mut drawn, vec![std::sync::Arc::new(thought)]);
+        let rendered = drawn.app.markdown.rendered.borrow();
+        assert!(
+            rendered
+                .iter()
+                .any(|source| source.contains("Second paragraph")),
+            "the pending tail still renders while streaming"
+        );
+        for source in rendered.iter() {
+            assert!(
+                !source.contains("First paragraph"),
+                "committed text re-rendered: {source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn streaming_thinking_commits_are_append_only_through_settlement() {
+        let blocks: Vec<String> = (1..=30)
+            .map(|n| format!("Step{n:02}: check the **lock** and `guard` ordering"))
+            .collect();
+        let mut drawn = Drawn::new((50, 22), Some(0), true);
+        drawn.app.thinking_detail = Detail::Expanded;
+        let mut thought = (*message(false)).clone();
+        thought.row_id = "thought".into();
+        thought.kind = RowKind::Thinking;
+        thought.streaming = true;
+        let mut scrollbacks: Vec<Vec<String>> = Vec::new();
+        for end in 1..=blocks.len() {
+            thought.text = blocks[..end].join("\n\n");
+            show(&mut drawn, vec![std::sync::Arc::new(thought.clone())]);
+            scrollbacks.push(drawn.emu.scrollback.clone());
+        }
+        // Rows committed into scrollback never move while the stream runs:
+        // each frame's scrollback extends the frame before it.
+        for pair in scrollbacks.windows(2) {
+            let (earlier, later) = (&pair[0], &pair[1]);
+            assert!(
+                later.len() >= earlier.len() && later[..earlier.len()] == earlier[..],
+                "scrollback rewrote rows mid-stream:\n{earlier:?}\n{later:?}"
+            );
+        }
+        let before = drawn.emu.scrollback.clone();
+        assert!(
+            before.iter().any(|row| row.contains("Step01:")),
+            "closing paragraphs reach scrollback while streaming: {before:?}"
+        );
+        thought.streaming = false;
+        thought.elapsed_ms = Some(1200);
+        show(&mut drawn, vec![std::sync::Arc::new(thought)]);
+        let after = drawn.emu.scrollback.clone();
+        assert!(
+            after.len() >= before.len() && after[..before.len()] == before[..],
+            "settlement appends, never rewrites:\nbefore: {before:?}\nafter: {after:?}"
+        );
+        let transcript = drawn.transcript();
+        for n in 1..=30 {
+            assert_eq!(
+                transcript.matches(&format!("Step{n:02}:")).count(),
+                1,
+                "{transcript}"
+            );
+        }
+        assert_eq!(drawn.emu.flickers, 0);
+    }
+
+    #[test]
+    fn thinking_rows_committed_inside_a_reflow_stay_visible() {
+        let mut drawn = Drawn::new((60, 24), Some(0), true);
+        drawn.app.thinking_detail = Detail::Expanded;
+        let mut thought = (*message(false)).clone();
+        thought.row_id = "thought".into();
+        thought.kind = RowKind::Thinking;
+        thought.streaming = true;
+        // The first snapshot already carries text past the blank line, so
+        // the paragraph is closable; it lands while a resize is being
+        // debounced, and no frame runs before the rewrite, so the planner
+        // closes the paragraph inside the reflow pass itself.
+        thought.text = "first paragraph committed during the reflow\n\nsecond starts".into();
+        drawn.app.apply(Update::Snapshot(Box::new(ViewSnapshot {
+            session_id: "s1".into(),
+            rows: vec![std::sync::Arc::new(thought.clone())],
+            focus: "main".into(),
+            history_complete: true,
+            ..ViewSnapshot::default()
+        })));
+        let rows = drawn.app.reflow_history(60);
+        let frame = drawn.app.frame(drawn.size);
+        let wanted = drawn.screen.wanted_for(drawn.size, frame.live.len());
+        drawn.emu = crate::ui::render::testterm::Emu::new(60, 24);
+        let mut bytes = drawn.screen.rewrite(drawn.size, &rows, wanted);
+        bytes.extend(drawn.screen.render(&frame, drawn.size));
+        drawn.emu.feed(&bytes);
+        let transcript = drawn.transcript();
+        assert_eq!(
+            transcript.matches("first paragraph committed").count(),
+            1,
+            "{transcript}"
+        );
+        // The rows the reflow wrote are the thought's own: streaming on must
+        // not draw the title again.
+        thought.text =
+            "first paragraph committed during the reflow\n\nsecond starts and grows".into();
+        show(&mut drawn, vec![std::sync::Arc::new(thought)]);
+        let transcript = drawn.transcript();
+        assert_eq!(
+            transcript.matches("first paragraph committed").count(),
+            1,
+            "{transcript}"
+        );
+        assert_eq!(
+            transcript.matches("\u{25c6} Thought").count(),
+            1,
+            "{transcript}"
+        );
     }
 
     #[test]
@@ -23373,6 +26644,39 @@ mod tests {
         }
     }
 
+    /// The draft Ctrl+O replaced over an open question comes back when the
+    /// command bar closes; the question keeps the screen.
+    #[test]
+    fn closing_the_command_bar_over_a_question_restores_the_stashed_draft() {
+        for fullscreen in [false, true] {
+            let (mut app, _sent, _home) = asked();
+            app.fullscreen = fullscreen;
+            assert!(matches!(app.prompt, Some(Prompt::Ask(_))));
+            app.composer.prepend_skill("/skill:review");
+            typed(&mut app, "remote draft");
+            let draft = app.composer.text().to_owned();
+            assert_eq!(draft, "/skill:review remote draft");
+
+            let ctrl_o = crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
+            app.handle(InputEvent::Key(ctrl_o));
+            assert!(app.palette_stash.is_some());
+            assert_eq!(app.composer.text(), "/");
+
+            press(&mut app, KeyCode::Esc);
+            assert!(!app.composer.palette_open());
+            assert_eq!(
+                app.composer.text(),
+                draft,
+                "closing the command bar restores the draft and its token"
+            );
+            assert!(
+                matches!(app.prompt, Some(Prompt::Ask(_))),
+                "the question keeps the screen"
+            );
+            assert!(app.palette_stash.is_none());
+        }
+    }
+
     /// `/update` answers asynchronously. Its dialog returns to the command
     /// list it was run from; a background offer keeps dismissing as before.
     #[test]
@@ -23813,9 +27117,9 @@ mod tests {
             };
             let screen = report.render(110, 20, &app.palette).join("\n");
             assert!(screen.contains(t("Error diagnostics only; no session text is available.")));
-            assert!(!screen.contains(t("Default: current-session diagnostics only.")));
-            assert!(!screen.contains(t("Turn Redact off to attach recent user/assistant text to ZIP; it may contain sensitive data.")));
-            for _ in 0..3 {
+            assert!(!screen.contains(t("[ ] Include conversation")));
+            assert!(!screen.contains(t("Check the preview for sensitive text before sharing.")));
+            for _ in 0..6 {
                 press(&mut app, KeyCode::Down);
             }
             press(&mut app, KeyCode::Enter);
@@ -23877,8 +27181,8 @@ mod tests {
                     })
                     .collect();
                 for notice in [
-                    "Default: current-session diagnostics only.",
-                    "Turn Redact off to attach recent user/assistant text to ZIP; it may contain sensitive data.",
+                    "Diagnostics only; no conversation.",
+                    "[ ] Include conversation",
                     "Generate/save never uploads. Share manually after saving.",
                 ] {
                     let notice: String = t(notice).chars().filter(|c| !c.is_whitespace()).collect();
@@ -23888,7 +27192,7 @@ mod tests {
                     );
                 }
             }
-            for _ in 0..3 {
+            for _ in 0..7 {
                 press(&mut app, KeyCode::Down);
             }
             let Some(Prompt::Report(report)) = &app.prompt else {
@@ -23980,7 +27284,11 @@ mod tests {
         assert!(matches!(
             sent.borrow().last(),
             Some(Command::Report(Request {
-                action: Action::Plan { redact: false, .. },
+                action: Action::Plan {
+                    redact: false,
+                    include_conversation: false,
+                    ..
+                },
                 ..
             }))
         ));
@@ -23989,15 +27297,32 @@ mod tests {
         };
         let notice = report.render(110, 20, &app.palette).join("\n");
         assert!(notice.contains(t("Redact [ ]")));
-        assert!(notice.contains(t(
-            "Redact is off. The ZIP may contain sensitive text from recent messages."
-        )));
-        assert!(!notice.contains(t("Default: current-session diagnostics only.")));
+        assert!(notice.contains(t("Diagnostics only; no conversation.")));
+        assert!(notice.contains(t("[ ] Include conversation")));
         app.apply(Update::ReportReply {
             panel,
             reply: Reply::Plan(prepared_report("r1", "p2").plan),
         });
         press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(
+            sent.borrow().last(),
+            Some(Command::Report(Request {
+                action: Action::Plan {
+                    redact: false,
+                    include_conversation: true,
+                    ..
+                },
+                ..
+            }))
+        ));
+        app.apply(Update::ReportReply {
+            panel,
+            reply: Reply::Plan(prepared_report("r1", "p2b").plan),
+        });
+        for _ in 0..4 {
+            press(&mut app, KeyCode::Down);
+        }
         press(&mut app, KeyCode::Enter);
         typed(&mut app, "omit timeline");
         press(&mut app, KeyCode::Enter);
@@ -24038,6 +27363,7 @@ mod tests {
                 action: Action::Plan {
                     draft,
                     redact: false,
+                    include_conversation: true,
                     instructions,
                 },
                 ..
@@ -24071,6 +27397,7 @@ mod tests {
                 action: Action::Plan {
                     draft,
                     redact: false,
+                    include_conversation: true,
                     instructions,
                 },
                 ..
@@ -24078,6 +27405,502 @@ mod tests {
                 && draft.session.as_deref() == Some("s1")
                 && instructions == "omit timeline"
         ));
+    }
+
+    #[test]
+    fn report_previews_both_complete_files_and_replaces_stale_redaction_preview() {
+        use crate::report::{Reply, ReportFiles};
+
+        for fullscreen in [false, true] {
+            let (mut app, _sent, _home) = asked();
+            app.fullscreen = fullscreen;
+            app.session_id = "s1".into();
+            let panel = open_test_report(&mut app);
+            let make_plan = |id, report| {
+                let mut prepared = prepared_report("r1", id);
+                prepared.plan.files = Some(ReportFiles {
+                    report,
+                    diagnostics: "diagnostic line\n".repeat(60) + "last-diagnostic",
+                });
+                prepared
+            };
+            let prepared = make_plan(
+                "p1",
+                "report line\n".repeat(60) + "last-report\x1b]52;terminal\x07",
+            );
+            app.apply(Update::ReportReply {
+                panel,
+                reply: Reply::Prepared(Some("s1".into()), prepared),
+            });
+            press(&mut app, KeyCode::Enter);
+            let screen = |app: &App| {
+                let Some(Prompt::Report(report)) = &app.prompt else {
+                    panic!("expected report")
+                };
+                crate::ui::render::panel::strip_escapes(
+                    &report.render(100, 8, &app.palette).join("\n"),
+                )
+            };
+            assert!(screen(&app).contains("--- report.md ---"));
+            assert!(!screen(&app).contains("last-diagnostic"));
+            let mut both = String::new();
+            for _ in 0..25 {
+                both.push_str(&screen(&app));
+                press(&mut app, KeyCode::PageDown);
+            }
+            assert!(both.contains("last-report\\u{1b}]52;terminal\\u{7}"));
+            assert!(both.contains("--- diagnostics.json ---"));
+            assert!(both.contains("last-diagnostic"));
+            press(&mut app, KeyCode::Esc);
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Enter);
+            app.apply(Update::ReportReply {
+                panel,
+                reply: Reply::Plan(make_plan("p2", "unredacted-marker".into()).plan),
+            });
+            press(&mut app, KeyCode::Up);
+            press(&mut app, KeyCode::Enter);
+            assert!(screen(&app).contains("unredacted-marker"));
+            press(&mut app, KeyCode::Esc);
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Enter);
+            press(&mut app, KeyCode::Up);
+            press(&mut app, KeyCode::Enter);
+            assert!(screen(&app).contains(t("Preview pending")));
+            assert!(!screen(&app).contains("unredacted-marker"));
+            app.apply(Update::ReportReply {
+                panel,
+                reply: Reply::Failed {
+                    message: "offline".into(),
+                    draft_missing: false,
+                },
+            });
+            press(&mut app, KeyCode::Enter);
+            assert!(screen(&app).contains(t("Preview unavailable")));
+            assert!(!screen(&app).contains("unredacted-marker"));
+        }
+    }
+
+    #[test]
+    fn report_conversation_opt_in_replaces_preview_and_hides_it_again_when_unchecked() {
+        use crate::report::{Action, Reply, ReportFiles, Request};
+
+        for fullscreen in [false, true] {
+            let (mut app, sent, _home) = asked();
+            app.fullscreen = fullscreen;
+            app.session_id = "s1".into();
+            let panel = open_test_report(&mut app);
+            let mut prepared = prepared_report("r1", "p1");
+            prepared.plan.files = Some(ReportFiles {
+                report: "diagnostics-only-marker".into(),
+                diagnostics: "{}".into(),
+            });
+            app.apply(Update::ReportReply {
+                panel,
+                reply: Reply::Prepared(Some("s1".into()), prepared),
+            });
+            let render = |app: &App, width, height| {
+                let Some(Prompt::Report(report)) = &app.prompt else {
+                    panic!("expected report panel")
+                };
+                let rows = report.render(width, height, &app.palette);
+                assert!(rows.len() <= height);
+                assert!(
+                    rows.iter()
+                        .all(|line| crate::ui::render::panel::visible_width(line) <= width)
+                );
+                rows.join("\n")
+            };
+            press(&mut app, KeyCode::Enter);
+            assert!(render(&app, 60, 8).contains("diagnostics-only-marker"));
+            press(&mut app, KeyCode::Esc);
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Down);
+            assert!(render(&app, 32, 6).contains(t("[ ] Include conversation")));
+            press(&mut app, KeyCode::Enter);
+            assert!(matches!(
+                sent.borrow().last(),
+                Some(Command::Report(Request {
+                    action: Action::Plan {
+                        redact: true,
+                        include_conversation: true,
+                        ..
+                    },
+                    ..
+                }))
+            ));
+            assert!(!render(&app, 90, 20).contains("diagnostics-only-marker"));
+            let mut plan = prepared_report("r1", "p2").plan;
+            plan.evidence.conversation = serde_json::from_value(serde_json::json!([{}])).unwrap();
+            plan.files = Some(ReportFiles {
+                report: "redacted-excerpt-marker".into(),
+                diagnostics: "{}".into(),
+            });
+            app.apply(Update::ReportReply {
+                panel,
+                reply: Reply::Plan(plan),
+            });
+            let screen = render(&app, 90, 20);
+            assert!(screen.contains(t("[x] Include conversation")));
+            assert!(screen.contains(t(
+                "Conversation included; redaction does not remove all sensitive text."
+            )));
+            press(&mut app, KeyCode::Enter);
+            assert!(matches!(
+                sent.borrow().last(),
+                Some(Command::Report(Request {
+                    action: Action::Plan {
+                        redact: true,
+                        include_conversation: false,
+                        ..
+                    },
+                    ..
+                }))
+            ));
+            let screen = render(&app, 90, 20);
+            assert!(screen.contains(t("Diagnostics only; no conversation.")));
+            assert!(!screen.contains("redacted-excerpt-marker"));
+        }
+    }
+
+    #[test]
+    fn report_email_saves_exact_bytes_and_keeps_scope_out_of_public_sharing() {
+        use crate::report::{GeneratedReport, Reply};
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use sha2::{Digest, Sha256};
+
+        let archive = concat!(
+            "UEsDBBQAAAAAAAAAIQBDv6ajAgAAAAIAAAAQAAAAZGlhZ25vc3RpY3MuanNvbnt9",
+            "UEsDBBQAAAAAAAAAIQAdZACtFQAAABUAAAAJAAAAcmVwb3J0Lm1kc2VjcmV0LXNlc3Npb24tbWFya2Vy",
+            "UEsBAhQDFAAAAAAAAAAhAEO/pqMCAAAAAgAAABAAAAAAAAAAAAAAAIABAAAAAGRpYWdub3N0aWNzLmpzb24",
+            "QSwECFAMUAAAAAAAAACEAHWQArRUAAAAVAAAACQAAAAAAAAAAAAAAgAEwAAAAcmVwb3J0Lm1kUEsFBgAAAAACAAIAdQAAAGwAAAAAAA==",
+        );
+        let bytes = STANDARD.decode(archive).unwrap();
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        for fullscreen in [false, true] {
+            for (regression, outcome) in [
+                (false, "match"),
+                (true, "match"),
+                (true, "mismatch"),
+                (true, "stale"),
+                (true, "close"),
+                (true, "cancel"),
+                (true, "failure"),
+                (true, "old"),
+            ] {
+                let (mut app, sent, home) = asked();
+                app.fullscreen = fullscreen;
+                app.session_id = "s1".into();
+                app.cwd_key = home.path().display().to_string();
+                let panel = open_test_report(&mut app);
+                let files = serde_json::json!({"report.md":"secret-session-marker", "diagnostics.json":"{}"});
+                let mut prepared = prepared_report("r1", "p1");
+                let planned = if outcome != "mismatch" {
+                    files.clone()
+                } else {
+                    serde_json::json!({"report.md":"different", "diagnostics.json":"{}"})
+                };
+                prepared.plan.files =
+                    (outcome != "old").then(|| serde_json::from_value(planned).unwrap());
+                app.apply(Update::ReportReply {
+                    panel,
+                    reply: Reply::Prepared(Some("s1".into()), prepared),
+                });
+                let Some(Prompt::Report(report)) = &app.prompt else {
+                    panic!("expected panel")
+                };
+                let screen = report.render(100, 20, &app.palette).join("\n");
+                assert!(
+                    screen.contains(t("(o) Investigation only"))
+                        && screen.contains(t("( ) Team-internal regression of this ZIP only"))
+                        && screen.contains(t("Open email draft"))
+                );
+                if outcome == "match" {
+                    assert!(
+                        screen.contains("report.md: secret-session-marker")
+                            && screen.contains("diagnostics.json: {}")
+                    );
+                }
+                let before = sent.borrow().len();
+                for _ in 0..4 {
+                    press(&mut app, KeyCode::Down);
+                }
+                if regression {
+                    press(&mut app, KeyCode::Enter);
+                }
+                press(&mut app, KeyCode::Down);
+                press(&mut app, KeyCode::Enter);
+                press(&mut app, KeyCode::Enter);
+                if outcome == "old" {
+                    assert_eq!(sent.borrow().len(), before);
+                    continue;
+                }
+                assert_eq!(sent.borrow().len(), before + 1);
+                assert!(
+                    matches!(sent.borrow().last(),Some(Command::Report(crate::report::Request {action:crate::report::Action::Generate(draft),..})) if draft.plan_id == "p1")
+                );
+                let generated: GeneratedReport = serde_json::from_value(serde_json::json!({
+                    "title":"private-subject-marker", "files": files,
+                    "archive":{"base64":archive},
+                    "sharing":{"githubIssueUrl":"https://github.com/arcships/dim/issues/new?title=Diagnostic", "discordUrl":"https://discord.gg/ds35K3TadP", "description":"Diagnostic"}
+                })).unwrap();
+                if outcome == "cancel" {
+                    press(&mut app, KeyCode::Esc);
+                }
+                if outcome == "close" {
+                    for _ in 0..3 {
+                        press(&mut app, KeyCode::Down);
+                    }
+                    press(&mut app, KeyCode::Enter);
+                    assert!(!matches!(app.prompt, Some(Prompt::Report(_))));
+                }
+                if outcome == "failure" {
+                    app.report_reply(
+                        panel,
+                        Reply::Failed {
+                            message: "offline".into(),
+                            draft_missing: false,
+                        },
+                        |_| panic!("failed generation opened mail"),
+                    );
+                }
+                let mut mail = String::new();
+                app.report_reply(
+                    if outcome == "stale" { panel + 1 } else { panel },
+                    Reply::Generated(generated),
+                    |uri| {
+                        mail = uri.to_owned();
+                        false
+                    },
+                );
+                if outcome != "match" {
+                    assert!(mail.is_empty(), "{outcome}");
+                    assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
+                    if outcome == "mismatch" {
+                        let Some(Prompt::Report(report)) = &app.prompt else {
+                            panic!("expected result")
+                        };
+                        let screen = report.render(110, 20, &app.palette).join("\n");
+                        assert!(screen.contains(t(
+                            "Email unavailable without matching plan and ZIP previews."
+                        )));
+                        assert!(!screen.contains(t("Open email draft")));
+                        assert!(!screen.contains(t("Email details")));
+                    }
+                    continue;
+                }
+                let Some(Prompt::Report(report)) = &mut app.prompt else {
+                    panic!("expected report")
+                };
+                let enter = || crate::ui::terminal::KeyEvent::new(KeyCode::Enter, Modifiers::NONE);
+                let path = report.saved_path().unwrap();
+                assert_eq!(std::fs::read(path).unwrap(), bytes);
+                assert!(mail.starts_with("mailto:feedback@arcships.ai?subject=Dim%20report&body="));
+                assert!(mail.contains(&format!("%0D%0ASHA-256%3A%20{digest}")));
+                assert_eq!(
+                    mail.contains(
+                        "team-internal%20regression%20evaluation%20of%20this%20ZIP%20only"
+                    ),
+                    regression
+                );
+                assert_eq!(
+                    mail.contains(
+                        "No%20external%20model%20providers%2C%20training%2C%20or%20publication."
+                    ),
+                    regression
+                );
+                assert_eq!(
+                    mail.contains("no%20evaluation%20authorization"),
+                    !regression
+                );
+                for forbidden in [
+                    "secret-session-marker",
+                    "private-subject-marker",
+                    "dim-report-",
+                    "+",
+                ] {
+                    assert!(!mail.contains(forbidden), "{mail}");
+                }
+                let manual = report.render(160, 20, &app.palette).join("\n");
+                assert!(manual.contains(t(
+                    "Could not launch email. Compose manually and attach the saved ZIP."
+                )));
+                assert!(manual.contains(&path.display().to_string()));
+                assert!(manual.contains(&digest));
+                assert!(manual.contains("feedback@arcships.ai"));
+                report.key_with_opener(enter(), home.path(), |_| {
+                    panic!("returning from details must not reopen mail")
+                });
+                for _ in 0..4 {
+                    press(&mut app, KeyCode::Down);
+                }
+                let Some(Prompt::Report(report)) = &mut app.prompt else {
+                    panic!("expected report")
+                };
+                let mut public = String::new();
+                report.key_with_opener(enter(), home.path(), |uri| {
+                    public = uri.to_owned();
+                    false
+                });
+                assert_eq!(
+                    public,
+                    "https://github.com/arcships/dim/issues/new?title=Diagnostic"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn report_result_email_reuses_zip_after_preview_save_or_save_retry() {
+        use crate::report::{Archive, GeneratedReport, Reply, ReportFiles, Sharing};
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use sha2::{Digest, Sha256};
+
+        let bytes = b"PK\x03\x04fixture";
+        let digest = format!("{:x}", Sha256::digest(bytes));
+        for fullscreen in [false, true] {
+            for retry in [false, true] {
+                let (mut app, _sent, home) = asked();
+                app.fullscreen = fullscreen;
+                app.session_id = "s1".into();
+                let workspace = home.path().join("report-workspace");
+                if !retry {
+                    std::fs::create_dir(&workspace).unwrap();
+                }
+                app.cwd_key = workspace.display().to_string();
+                let panel = open_test_report(&mut app);
+                let files = || ReportFiles {
+                    report: "reviewed diagnostic".into(),
+                    diagnostics: "{}".into(),
+                };
+                let mut prepared = prepared_report("r1", "p1");
+                prepared.plan.files = Some(files());
+                app.apply(Update::ReportReply {
+                    panel,
+                    reply: Reply::Prepared(Some("s1".into()), prepared),
+                });
+                for _ in 0..if retry { 5 } else { 7 } {
+                    press(&mut app, KeyCode::Down);
+                }
+                press(&mut app, KeyCode::Enter);
+                app.report_reply(
+                    panel,
+                    Reply::Generated(GeneratedReport {
+                        title: "Test report".into(),
+                        files: Some(files()),
+                        archive: Archive {
+                            base64: STANDARD.encode(bytes),
+                        },
+                        sharing: Sharing {
+                            github_issue_url: String::new(),
+                            discord_url: String::new(),
+                            description: String::new(),
+                        },
+                    }),
+                    |_| panic!("mail must not launch on Generate or on a failed save"),
+                );
+                let render = |app: &App, width, height| {
+                    let Some(Prompt::Report(report)) = &app.prompt else {
+                        panic!("expected result")
+                    };
+                    report.render(width, height, &app.palette).join("\n")
+                };
+                if retry {
+                    assert!(render(&app, 100, 16).contains(t("Could not save ZIP")));
+                    std::fs::create_dir(&workspace).unwrap();
+                }
+                press(&mut app, KeyCode::Down);
+                press(&mut app, KeyCode::Enter);
+                assert!(render(&app, 64, 8).contains("reviewed diagnostic"));
+                press(&mut app, KeyCode::Esc);
+                press(&mut app, KeyCode::Up);
+                press(&mut app, KeyCode::Enter);
+                let path = std::fs::read_dir(&workspace)
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .path();
+                assert_eq!(std::fs::read(&path).unwrap(), bytes);
+                press(&mut app, KeyCode::Down);
+                press(&mut app, KeyCode::Down);
+                assert!(render(&app, 32, 6).contains(t("Open email draft")));
+                let enter = || crate::ui::terminal::KeyEvent::new(KeyCode::Enter, Modifiers::NONE);
+                let Some(Prompt::Report(report)) = &mut app.prompt else {
+                    panic!("expected result")
+                };
+                let mut opened = false;
+                report.key_with_opener(enter(), &workspace, |uri| {
+                    opened = true;
+                    assert!(uri.contains(&format!("%0D%0ASHA-256%3A%20{digest}")));
+                    assert!(!uri.contains("reviewed"));
+                    false
+                });
+                assert!(opened);
+                assert_eq!(report.saved_path(), Some(path.as_path()));
+                assert_eq!(std::fs::read_dir(&workspace).unwrap().count(), 1);
+                assert!(render(&app, 140, 14).contains(t(
+                    "Could not launch email. Compose manually and attach the saved ZIP."
+                )));
+                press(&mut app, KeyCode::Esc);
+                press(&mut app, KeyCode::Down);
+                assert!(render(&app, 32, 6).contains(t("Email details")));
+                let Some(Prompt::Report(report)) = &mut app.prompt else {
+                    panic!("expected result")
+                };
+                report.key_with_opener(enter(), &workspace, |_| {
+                    panic!("manual details must not open mail")
+                });
+                let details = render(&app, 160, 14);
+                assert!(details.contains(&path.display().to_string()));
+                assert!(details.contains(&digest));
+                press(&mut app, KeyCode::Esc);
+                std::fs::write(&path, b"changed archive").unwrap();
+                press(&mut app, KeyCode::Up);
+                let Some(Prompt::Report(report)) = &mut app.prompt else {
+                    panic!("expected result")
+                };
+                report.key_with_opener(enter(), &workspace, |_| {
+                    panic!("changed ZIP must not open mail")
+                });
+                let screen = render(&app, 140, 14);
+                assert!(screen.contains(t(
+                    "Saved ZIP missing, unreadable, or changed. Save a new copy."
+                )));
+                assert!(!screen.contains(&digest));
+                assert_eq!(std::fs::read_dir(&workspace).unwrap().count(), 1);
+
+                press(&mut app, KeyCode::Enter);
+                let Some(Prompt::Report(report)) = &app.prompt else {
+                    panic!("expected result")
+                };
+                let copy = report.saved_path().unwrap().to_owned();
+                assert_ne!(copy, path);
+                assert_eq!(std::fs::read(&copy).unwrap(), bytes);
+                assert_eq!(std::fs::read(&path).unwrap(), b"changed archive");
+                press(&mut app, KeyCode::Down);
+                press(&mut app, KeyCode::Down);
+                let Some(Prompt::Report(report)) = &mut app.prompt else {
+                    panic!("expected result")
+                };
+                let mut launched = false;
+                report.key_with_opener(enter(), &workspace, |uri| {
+                    launched = true;
+                    assert!(uri.contains(&format!("%0D%0ASHA-256%3A%20{digest}")));
+                    true
+                });
+                assert!(launched);
+                press(&mut app, KeyCode::Esc);
+                press(&mut app, KeyCode::Down);
+                let Some(Prompt::Report(report)) = &mut app.prompt else {
+                    panic!("expected result")
+                };
+                report.key_with_opener(enter(), &workspace, |_| panic!("manual details"));
+                let details = render(&app, 160, 14);
+                assert!(details.contains(&copy.display().to_string()));
+                assert!(details.contains(&digest));
+            }
+        }
     }
 
     #[test]
@@ -24095,6 +27918,7 @@ mod tests {
                 panel,
                 reply: Reply::Generated(GeneratedReport {
                     title: "Test report".into(),
+                    files: None,
                     archive: Archive {
                         base64: STANDARD.encode(b"PK\x03\x04fixture"),
                     },
@@ -24141,6 +27965,7 @@ mod tests {
                 panel,
                 reply: Reply::Generated(GeneratedReport {
                     title: "Test report".into(),
+                    files: None,
                     archive: Archive {
                         base64: STANDARD.encode(&bytes),
                     },
@@ -24167,7 +27992,7 @@ mod tests {
             };
             assert_eq!(report.saved_path().is_some(), should_save);
             let screen = report.render(36, 20, &app.palette).join("\n");
-            assert_eq!(screen.contains("feedback@arcships.ai"), should_save);
+            assert!(!screen.contains(t("Open email draft")));
             assert_eq!(screen.contains(t("Draft a GitHub issue")), should_save);
             assert_eq!(screen.contains(t("Give feedback on Discord")), should_save);
             if !should_save {
@@ -25168,7 +28993,7 @@ mod tests {
             let mut main = drawn.app.snapshot.as_ref().unwrap().clone();
             main.tasks.push(task.clone());
             drawn.app.apply(Update::Snapshot(Box::new(main.clone())));
-            let mut panel = TasksPanel::new(&main);
+            let mut panel = TasksPanel::new(&main, None);
             panel.open_card(task);
             panel.member(
                 "member",
@@ -25555,6 +29380,7 @@ mod tests {
                     kind: RowKind::UserMessage,
                     display: None,
                     text: format!("ask {n}"),
+                    text_revision: 0,
                     streaming: false,
                     elapsed_ms: None,
                     tone: None,
@@ -25770,9 +29596,23 @@ mod tests {
         drawn.draw();
         assert_eq!(drawn.app.hidden_messages(), 0);
         let before = drawn.transcript();
-        drawn.app.show_earlier();
+        drawn.app.show_earlier(false);
         assert_eq!(sent.borrow().len(), 1, "an unread prefix is requested");
-        assert!(matches!(sent.borrow()[0], Command::Earlier { .. }));
+        assert!(matches!(
+            sent.borrow()[0],
+            Command::Earlier {
+                report_start: false,
+                ..
+            }
+        ));
+        drawn.app.show_earlier(true);
+        assert!(matches!(
+            sent.borrow()[1],
+            Command::Earlier {
+                report_start: true,
+                ..
+            }
+        ));
         drawn.draw();
         assert_eq!(drawn.transcript(), before, "the request draws nothing");
         let queued = drawn.app.snapshot.as_ref().unwrap().clone();
@@ -25823,14 +29663,17 @@ mod tests {
         assert_eq!(drawn.app.jump, Some(Jump::Before(join)));
         sent.borrow_mut().clear();
         drawn.app.snapshot.as_mut().unwrap().earlier = Earlier::Reading;
-        drawn.app.show_earlier();
+        drawn.app.show_earlier(false);
         assert!(sent.borrow().is_empty(), "a read in flight is not repeated");
 
         let mut drawn = Drawn::new((80, 40), None, true);
         let (app, sent) = fullscreen_app();
         drawn.app = app;
-        drawn.app.show_earlier();
+        drawn.app.show_earlier(false);
         assert!(sent.borrow().is_empty(), "AtStart sends nothing");
+        drawn.draw();
+        assert!(!drawn.transcript().contains("Beginning of conversation"));
+        drawn.app.show_earlier(true);
         drawn.draw();
         assert!(drawn.transcript().contains("Beginning of conversation"));
 
@@ -25851,7 +29694,7 @@ mod tests {
     fn a_page_longer_than_one_window_leaves_the_rest_behind_the_load_more_row() {
         let (mut app, sent) = fullscreen_app();
         app.snapshot.as_mut().unwrap().earlier = Earlier::Unread;
-        app.show_earlier();
+        app.show_earlier(false);
         assert_eq!(sent.borrow().len(), 1);
         // A page of one window plus ten messages lands.
         let mut rows = older_rows(HISTORY_WINDOW + 10);
@@ -25879,7 +29722,7 @@ mod tests {
             matches!(&app.history[at + 1], Block::User { text, .. } if text == "older 10"),
             "the page is drawn from the first row the window does not hide"
         );
-        app.show_earlier();
+        app.show_earlier(false);
         assert_eq!(sent.borrow().len(), 1, "no second read is requested");
         assert_eq!(app.hidden_messages(), 0, "the rest of the page is drawn");
     }

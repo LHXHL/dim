@@ -305,7 +305,7 @@ function pluginCheckout(t, prefix) {
   const bin = path.join(temporary, 'tools');
   const home = path.join(temporary, 'isolated home');
   const log = path.join(temporary, 'npm.log');
-  for (const relative of ['scripts', 'target/debug', 'runtime/plugins/goal', 'runtime/plugins/session-title', 'runtime/plugins/workflow']) {
+  for (const relative of ['scripts', 'target/debug', 'runtime/plugins/goal', 'runtime/plugins/session-title']) {
     mkdirSync(path.join(repo, relative), { recursive: true });
   }
   mkdirSync(bin);
@@ -317,7 +317,7 @@ function pluginCheckout(t, prefix) {
     writeFileSync(path.join(repo, `runtime/plugins/${name}/package.json`), `${JSON.stringify({ name: `@dim/${name}`, private: true })}\n`);
     writeFileSync(path.join(repo, `runtime/plugins/${name}/package-lock.json`), `${JSON.stringify({ name: `@dim/${name}`, lockfileVersion: 3 })}\n`);
   }
-  for (const name of ['goal', 'session-title', 'workflow']) {
+  for (const name of ['goal', 'session-title']) {
     writeFileSync(path.join(repo, `runtime/plugins/${name}/index.ts`), `export const name = '${name}';\n`);
   }
   writeFileSync(path.join(bin, 'cargo'), '#!/bin/bash\nexit 0\n', { mode: 0o755 });
@@ -360,7 +360,6 @@ test('a run stages the default plugins and updates them only when needed', { ski
   for (const file of ['default-plugins.json', 'plugins/goal/index.ts', 'plugins/session-title/index.ts']) {
     assert(existsSync(path.join(checkout.staged, file)), file);
   }
-  assert.equal(existsSync(path.join(checkout.staged, 'plugins/workflow')), false);
   assert.deepEqual(checkout.installs().map(installName).sort(), ['goal', 'session-title']);
   assert.match(first.stderr, /Updated 2 plugins \(npm ci: goal, session-title\)\./);
   const second = checkout.run();

@@ -5,7 +5,7 @@ use std::collections::{HashSet, VecDeque};
 use dim_agent_types::{BranchCreateFailedData, ROOT_BRANCH_ID};
 
 use super::*;
-use crate::model::view::{MemberTarget, TaskKind};
+use crate::model::view::{MemberTarget, TaskKind, WorkflowAction};
 
 #[derive(Default)]
 pub(super) struct BranchHistory {
@@ -104,6 +104,7 @@ impl Worker {
         self.line_configurations.clear();
         self.unreadable_line = None;
         self.focus = DEFAULT_BRANCH_ID.into();
+        self.reset_loops();
         self.side = None;
         self.lines.clear();
         self.task_history.clear();
@@ -225,6 +226,7 @@ impl Worker {
                         self.line_projection(&parent);
                     }
                     self.focus = parent;
+                    self.reset_loops();
                     self.changed();
                 } else if first_terminal {
                     // `/lines` draws the directory from published snapshots.
@@ -280,8 +282,8 @@ impl Worker {
         self.changed();
     }
 
-    pub(super) fn earlier(&mut self, line: &str) {
-        if self.earlier_member() {
+    pub(super) fn earlier(&mut self, line: &str, report_start: bool) {
+        if self.earlier_member(report_start) {
             return;
         }
         let Some(history) = self.task_history.get_mut(line) else {
@@ -291,7 +293,9 @@ impl Worker {
             return;
         }
         if history.window.before.is_none() {
-            self.send(Update::Notice("Beginning of conversation".into()));
+            if report_start {
+                self.send(Update::Notice("Beginning of conversation".into()));
+            }
             return;
         }
         history.earlier = EarlierRead::Reading;
@@ -679,6 +683,10 @@ impl Worker {
                         transcript_mut(&mut self.projection, &mut self.lines, &request.branch_id)
                     {
                         projection.prepend(older);
+                        // A duplicated row's head is extended in place, so
+                        // the streaming planners re-validate what they
+                        // already consumed (`ViewSnapshot::stream_revision`).
+                        self.stream_revision += 1;
                     }
                 } else {
                     for event in events {
@@ -818,7 +826,7 @@ impl Worker {
             ));
             return;
         }
-        let stop_workflows = self.client.supports(&["workflow.stop"]);
+        let stop_workflows = self.client.supports(&["workflow.control"]);
         let mut members = HashSet::new();
         let mut targets = VecDeque::new();
         let mut workflows = Vec::new();
@@ -839,9 +847,7 @@ impl Worker {
                     unavailable += 1
                 }
                 TaskKind::Workflow(view)
-                    if stop_workflows
-                        && view.run.state == crate::wire::WorkflowState::Running
-                        && !view.stop_pending =>
+                    if stop_workflows && view.run.state.unfinished() && view.pending.is_none() =>
                 {
                     workflows.push(task.kind.clone())
                 }
@@ -882,8 +888,8 @@ impl Worker {
                 workflow = Some(run_id.clone());
                 (
                     format!("workflow {run_id}"),
-                    "workflow.stop",
-                    json!({"run_id": run_id}),
+                    "workflow.control",
+                    json!({"run_id": run_id, "action": "stop"}),
                 )
             }
             TaskKind::Command(target) => (
@@ -909,7 +915,8 @@ impl Worker {
         match self.client.send(method, params).await {
             Ok(id) => {
                 if current && let Some(run_id) = &workflow {
-                    self.projection.workflow_stop_pending(run_id, true);
+                    self.projection
+                        .workflow_control_pending(run_id, Some(WorkflowAction::Stop));
                     self.changed();
                 }
                 self.task_stops.as_mut().expect("stop batch").request = Some((id, label, workflow));
@@ -927,7 +934,7 @@ impl Worker {
         let (_, target, workflow) = batch.request.take().expect("matched stop target");
         let result = match workflow {
             Some(run_id) if batch.projection_id == self.projection_id => {
-                self.workflow_stopped(&run_id, result)
+                self.workflow_controlled(&run_id, WorkflowAction::Stop, result)
             }
             _ => result.map(drop).map_err(|error| error.to_string()),
         };
@@ -1140,7 +1147,7 @@ mod tests {
             "the loaded window has older history"
         );
 
-        worker.earlier("main");
+        worker.earlier("main", false);
         assert_eq!(
             worker.earlier_view(),
             Earlier::Reading,
@@ -1154,7 +1161,7 @@ mod tests {
             Earlier::Unread,
             "a failed earlier read leaves the older history to read"
         );
-        worker.earlier("main");
+        worker.earlier("main", false);
         assert_eq!(
             worker.task_history["main"].earlier,
             EarlierRead::Reading,
@@ -1189,7 +1196,7 @@ mod tests {
         }
         worker.apply("b-7c", event(300, "r-loaded", "the answer loaded first"));
 
-        worker.earlier("b-7c");
+        worker.earlier("b-7c", false);
         worker.poll_task_history().await.unwrap();
         fail(&mut worker, "the earlier read").await;
 
@@ -1245,6 +1252,55 @@ mod tests {
         );
     }
 
+    /// A prepend that overlaps the loaded rows concatenates the duplicated
+    /// row's head in place, so the screen's streaming planners can no longer
+    /// trust the bytes they consumed: the prepend starts the stream revision
+    /// over, and the re-validating planners republish nothing committed.
+    #[tokio::test]
+    async fn an_overlapping_earlier_page_starts_the_stream_revision_over() {
+        let (mut worker, _receiver, _sent) =
+            crate::session_host::test_worker(&crate::session_host::TEST_FEATURES).await;
+        worker.session_id = "s1".into();
+        worker.discover_branch("b-7c");
+        worker
+            .command(crate::model::session::Command::FocusLine("b-7c".into()))
+            .await
+            .unwrap();
+        {
+            let history = worker.task_history.get_mut("b-7c").unwrap();
+            history.done = true;
+            history.window.before = Some(200);
+            history.window.through = Some(300);
+        }
+        worker.apply("b-7c", event(300, "r-loaded", "the second half."));
+        let revision = worker.stream_revision;
+
+        worker.earlier("b-7c", false);
+        worker.poll_task_history().await.unwrap();
+        // The page overlaps the loaded rows: one of its events continues the
+        // request the loaded event completed, so the prepend concatenates
+        // that row's head in place.
+        let mut older: Vec<_> = (2..=100)
+            .map(|sequence| text(sequence, &format!("r-older-{sequence}"), "older "))
+            .collect();
+        older.push(text(101, "r-loaded", "the first half, "));
+        answer(
+            &mut worker,
+            json!({"events": older, "through": 300, "nextBefore": 2, "nextAfter": 101}),
+        )
+        .await;
+
+        assert!(
+            worker.stream_revision > revision,
+            "the prepend started the stream revision over"
+        );
+        assert_eq!(
+            worker.lines["b-7c"].projection.rows()[99].text,
+            "the first half, the second half.",
+            "the duplicated row is one row of concatenated text"
+        );
+    }
+
     /// A branch that ends while its older page is in flight does not finish
     /// its window on that page: the page is history the window has not read
     /// yet, not the branch's first window. Only a reply that answered no
@@ -1265,7 +1321,7 @@ mod tests {
             history.window.before = Some(200);
             history.window.through = Some(300);
         }
-        worker.earlier("b-7c");
+        worker.earlier("b-7c", false);
         worker.poll_task_history().await.unwrap();
         {
             let history = worker.task_history.get_mut("b-7c").unwrap();
@@ -1343,7 +1399,7 @@ mod tests {
             history.window.before = Some(7);
             history.window.through = Some(9);
         }
-        worker.earlier("main");
+        worker.earlier("main", false);
         worker.poll_task_history().await.unwrap();
         fail(&mut worker, "the earlier read").await;
 
@@ -1359,7 +1415,7 @@ mod tests {
             "the retried read is the earlier read the window still holds"
         );
         worker.task_history_queue.clear();
-        worker.earlier("main");
+        worker.earlier("main", false);
         assert!(
             worker.task_history_queue.is_empty(),
             "a press during the retried read queues nothing"
@@ -1518,7 +1574,7 @@ mod tests {
             "the line's window starts after its start, so the cut counts nothing"
         );
 
-        worker.earlier("b-7c");
+        worker.earlier("b-7c", false);
         assert_eq!(worker.earlier_view(), Earlier::Reading);
         worker.poll_task_history().await.unwrap();
         answer(
@@ -1692,7 +1748,7 @@ mod tests {
         );
 
         worker.task_history.get_mut("b-7c").unwrap().done = true;
-        worker.earlier("b-7c");
+        worker.earlier("b-7c", false);
         assert_eq!(worker.earlier_view(), Earlier::Reading);
         worker.poll_task_history().await.unwrap();
         answer(
@@ -1793,7 +1849,7 @@ mod tests {
         );
 
         worker.task_history.get_mut("b-7c").unwrap().done = true;
-        worker.earlier("b-7c");
+        worker.earlier("b-7c", false);
         worker.poll_task_history().await.unwrap();
         answer(
             &mut worker,
@@ -1935,7 +1991,7 @@ mod tests {
         worker.task_history_queue.clear();
         worker.task_history.get_mut("b-7c").unwrap().done = true;
 
-        worker.earlier("b-7c");
+        worker.earlier("b-7c", false);
         for (first, count) in [(321, 10), (301, 20), (271, 30)] {
             worker.poll_task_history().await.unwrap();
             answer(
@@ -1972,7 +2028,7 @@ mod tests {
             Earlier::Unread,
             "the dropped page is the earlier history left to read"
         );
-        worker.earlier("b-7c");
+        worker.earlier("b-7c", false);
         worker.poll_task_history().await.unwrap();
         answer(&mut worker, transcript_page(asked_page(11, 250), 11, true)).await;
         assert_eq!(

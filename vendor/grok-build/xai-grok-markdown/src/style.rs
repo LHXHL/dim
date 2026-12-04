@@ -1,3 +1,5 @@
+// Modified by dim-agent: publish merge_styles for the incremental fence
+// highlighter (see PATCHES.md).
 //! Markdown styling types.
 //!
 //! This module provides the `MarkdownStyle` struct which defines colors and effects for all markdown elements.
@@ -224,9 +226,9 @@ pub(crate) fn all_hidden(styles: impl IntoIterator<Item = Option<Style>>) -> boo
     has_any && all_are_hidden
 }
 
-/// Merge multiple styles into one for rendering.
-/// Strips HIDDEN from the final output, since it marks text to skip rather than an effect to draw.
-pub(crate) fn merge_styles(styles: impl IntoIterator<Item = Option<Style>>) -> Style {
+/// Merge multiple styles into one for rendering: effects union (HIDDEN
+/// dropped), later foreground/background win.
+pub fn merge_styles(styles: impl IntoIterator<Item = Option<Style>>) -> Style {
     let mut out = Style::new();
     let mut prev = Style::new();
     for style in styles {

@@ -915,7 +915,11 @@ test("the bundled catalog marks chat-unavailable rows and keeps them discoverabl
   assert.deepEqual(fireworks.metadata.chatUnavailable, ["accounts/fireworks/models/nemotron-3-ultra-nvfp4"]);
   assert.equal(fireworks.metadata.chatUnavailable.includes(fireworks.metadata.defaultModelId), false);
 
-  for (const entry of [openrouter, fireworks]) {
+  const huggingface = provider("huggingface");
+  assert.deepEqual(huggingface.metadata.chatUnavailable, ["Qwen/Qwen3.8-Flash-Next"]);
+  assert.equal(huggingface.metadata.chatUnavailable.includes(huggingface.metadata.defaultModelId), false);
+
+  for (const entry of [openrouter, fireworks, huggingface]) {
     for (const id of entry.metadata.chatUnavailable) {
       assert.ok(entry.models.some((model) => model.modelId === id), `${entry.providerId}/${id} stays discoverable`);
     }

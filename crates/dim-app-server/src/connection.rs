@@ -1068,8 +1068,18 @@ impl Connection {
         id: RequestId,
         call: Call,
     ) -> Option<Result<Reply, RpcError>> {
+        // A cold acquisition can restore the Session. Only the subsequent
+        // read can promise a retry, even when restoration encountered a lock.
+        let admission_error = |error: RpcError| match &call {
+            Call::Attach(_)
+            | Call::SessionMethods(_)
+            | Call::History(_)
+            | Call::HistoryDisplay(..)
+            | Call::HistoryDetail(_) => error.for_failed_read(),
+            _ => error,
+        };
         if let Err(error) = self.validate_call(rpc, &call) {
-            return Some(Err(error));
+            return Some(Err(admission_error(error)));
         }
         if call.is_web_entry() {
             return Some(self.web(call).await);
@@ -1122,7 +1132,7 @@ impl Connection {
                 .await
             {
                 Ok(usage) => Some(usage),
-                Err(error) => return Some(Err(RpcError::from(error))),
+                Err(error) => return Some(Err(admission_error(error.into()))),
             }
         } else {
             None

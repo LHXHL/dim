@@ -2350,69 +2350,6 @@ export interface McpSession {
   call(server: string, tool: string, arguments: import('./plugin.js').BridgeJsonObject): Promise<McpAppCallResult>
 }
 
-export type WorkflowRoot = { project: string } | { package: string }
-
-export type WorkflowReadRequest = {
-  root: WorkflowRoot
-  path: string
-}
-
-export type WorkflowFilesError =
-  | { code: "invalid_path"; message: string }
-  | { code: "closed"; message: string }
-  | { code: "cancelled"; message: string }
-  | { code: "locked"; message: string }
-  | { code: "unsupported"; message: string }
-  | { code: "unsynced"; message: string }
-  | { code: "io"; message: string }
-  | { code: "not_found"; message: string }
-  | { code: "invalid_data"; message: string }
-
-export type WorkflowDirectoryRequest = {
-  root: WorkflowRoot
-}
-
-/** What a directory entry is, without following links. */
-export type EntryKind =
-  | "file"
-  | "directory"
-  | /** A symbolic link, reparse point or special file. Storage operations never follow it. */ "other"
-
-export type WorkflowFileEntry = {
-  name: string
-  kind: EntryKind
-}
-
-export type WorkflowReplaceRequest = {
-  root: WorkflowRoot
-  path: string
-  bytes: Uint8Array
-}
-
-/** Generated access to authorized project definitions and the calling row's packages. */
-export interface WorkflowFiles {
-  /**
-   * Reads raw bytes from one .yaml basename; no S10 envelope or text conversion.
-   * @throws {WorkflowFilesErrorThrown}
-   */
-  read(request: WorkflowReadRequest): Promise<Uint8Array>
-  /**
-   * Lists the fixed definition directory; non-UTF-8 names fail without aliases.
-   * @throws {WorkflowFilesErrorThrown}
-   */
-  list(request: WorkflowDirectoryRequest): Promise<WorkflowFileEntry[]>
-  /**
-   * Atomically replaces a project definition. Package selectors return invalid_path.
-   * @throws {WorkflowFilesErrorThrown}
-   */
-  replace(request: WorkflowReplaceRequest): Promise<void>
-  /**
-   * Ensures only the project's .dimcode and .dimcode/workflows directories.
-   * @throws {WorkflowFilesErrorThrown}
-   */
-  createDirectory(request: WorkflowDirectoryRequest): Promise<void>
-}
-
 /**
  * The `read` reply: the addresses as UTF-8 text, as every path that crosses
  * is ([service faces §1](../../../docs/design/service-faces.md#1-规则)).
@@ -2467,7 +2404,7 @@ export interface UiResources {
 }
 
 /** What a method returning `Err(AgentError)` throws. */
-export type AgentErrorThrown = RustError<"AgentError", "InvalidInput" | "Closed" | "UnknownBranch" | "InputBlocked" | "BranchEnded" | "BranchRefused" | "Storage" | "PublicationUnknown" | "Build" | "Cancelled" | "Reloading" | "AmbiguousSubmission" | "PartialSubmission" | "Fault" | "Framework" | "Multiple", undefined>
+export type AgentErrorThrown = RustError<"AgentError", "InvalidInput" | "Closed" | "UnknownBranch" | "InputBlocked" | "BranchEnded" | "BranchRefused" | "Storage" | "StorageBusy" | "PublicationUnknown" | "Build" | "Cancelled" | "Reloading" | "AmbiguousSubmission" | "PartialSubmission" | "Fault" | "Framework" | "Multiple", undefined>
 
 /** What a method returning `Err(ApprovalRespondError)` throws. */
 export type ApprovalRespondErrorThrown = RustError<"ApprovalRespondError", "Unknown" | "Cancelled" | "Closed", undefined>
@@ -2529,9 +2466,6 @@ export type WaitCallErrorThrown = RustError<"WaitCallError", "AlreadyWaiting" | 
 /** What a method returning `Err(WaitError)` throws. */
 export type WaitErrorThrown = RustError<"WaitError", "read" | "unknown" | "closed" | "timeout", WaitError>
 
-/** What a method returning `Err(WorkflowFilesError)` throws. */
-export type WorkflowFilesErrorThrown = RustError<"WorkflowFilesError", "invalid_path" | "closed" | "cancelled" | "locked" | "unsupported" | "unsynced" | "io" | "not_found" | "invalid_data", WorkflowFilesError>
-
 /** What a method returning `Err(WorktreeAssociationError)` throws. */
 export type WorktreeAssociationErrorThrown = RustError<"WorktreeAssociationError", "failed", WorktreeAssociationError>
 
@@ -2574,7 +2508,6 @@ export interface Services {
   collaborationDirectory: CollaborationDirectory
   processActivity: ProcessActivity
   mcpSession: McpSession
-  workflowFiles: WorkflowFiles
   listenAddresses: ListenAddresses
   uiResources: UiResources
 }

@@ -1,148 +1,76 @@
-//! The Workflow area: its definitions and the kinds the client can do on
-//! them (`workflow.list`, `workflow.save` and `workflow.start`, plus the
-//! Settings client methods the toggle and a user definition's edit use).
+//! The Workflow area: its saved scripts and the kinds the client can do on
+//! them (`workflow.list`, `workflow.save`, `workflow.enable`,
+//! `workflow.start`, `workflow.status` and `workflow.control`).
 //!
-//! A definition's enabled state lives in the user Settings document, keyed
-//! by workspace and name, so it is a client write of that document; the
-//! owner's own service refuses the member. A user definition's write reads
-//! the same document for its revision. Project definitions are files in the
-//! repository: the owner serves no per-file document, so the area lists,
-//! enables and starts them, and they are edited where they live.
+//! A script is one `.js` file: a user script is enabled by its file, a project
+//! script only after the workspace enables it. The owner parses and validates
+//! every script at the write boundary, so this adapter sends the text and the
+//! name it was asked for and never reads a definition itself.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 use super::Groups;
 use crate::client::Client;
 use crate::model::session::{
-    ActionKind, EntryDocument, EntryState, ManagementAction, ManagementDetail, ManagementEntry,
-    ManagementView, RemoveVerb,
+    ActionKind, EntryState, ManagementAction, ManagementDetail, ManagementEntry, ManagementView,
+    RemoveVerb,
 };
 use crate::ui::i18n::{t, tf};
 
-/// The Settings source the owner declares for its document.
-const SOURCE: &str = "workflow";
-
-/// One definition as `workflow.list` reports it (`visible()` in
-/// `runtime/plugins/workflow/index.ts`).
-#[derive(Debug, Deserialize)]
+/// One saved script as `workflow.list` reports it.
+#[derive(Debug, Clone, Deserialize)]
 pub struct Entry {
     pub name: String,
-    /// `user`, `project` or `plugin`.
+    /// `user` or `project`.
     pub source: String,
-    #[serde(default)]
-    pub package_id: Option<String>,
     pub enabled: bool,
     #[serde(default)]
     pub description: Option<String>,
     #[serde(default)]
-    pub parameters: Vec<Parameter>,
-    /// Whether the owner could use the definition.
-    pub valid: bool,
+    pub when_to_use: Option<String>,
     #[serde(default)]
-    pub issues: Vec<String>,
+    pub phases: Vec<String>,
+    /// Why the owner cannot read the script as a definition.
     #[serde(default)]
-    pub issue_count: usize,
+    pub problem: Option<Problem>,
 }
 
-/// One declared parameter of a definition.
-#[derive(Debug, Deserialize)]
-pub struct Parameter {
-    pub name: String,
-    #[serde(default)]
-    pub description: String,
-    #[serde(default)]
-    pub required: bool,
-    #[serde(default)]
-    pub default: Option<String>,
+/// Why one saved script is not a usable definition.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Problem {
+    pub code: String,
+    pub message: String,
 }
 
-/// The `workflow.list` reply: the definitions, and whether the owner cut the
-/// listing at one frame's payload.
+/// The `workflow.list` reply: the scripts of the user source and of this
+/// workspace's project source.
 #[derive(Debug, Deserialize)]
 struct Catalog {
-    definitions: Vec<Entry>,
     #[serde(default)]
-    truncated: bool,
+    scripts: Vec<Entry>,
 }
 
-/// The user Settings document and its revision, read as the owner stores it.
-#[derive(Debug, Deserialize)]
-struct Snapshot {
-    revision: String,
-    document: Value,
-}
-
-/// The definitions as their owner reports them, with the user document when
-/// the daemon serves `settings.read`.
+/// The scripts as their owner reports them.
 pub struct Listing {
     pub entries: Vec<Entry>,
-    settings: Option<Snapshot>,
-    /// The owner stopped at one payload: later definitions are not listed.
-    pub truncated: bool,
 }
 
 impl Listing {
     /// The entry `id` names: one of the panel's ids (`user:<name>`,
-    /// `project:<name>`, `plugin:<package>:<name>`), or a bare name.
+    /// `project:<name>`), or a bare name.
     ///
-    /// A bare name resolves by source precedence, project then user then
-    /// package, and an enabled entry first: a name several sources define
-    /// takes the one that can start, and a name only a disabled definition
-    /// carries still resolves, since a project definition starts disabled.
+    /// A bare name prefers a user script, then the workspace's project script,
+    /// and an enabled entry first, which is the order the owner starts them in.
     pub fn find(&self, id: &str) -> Option<&Entry> {
-        if let Some((source, rest)) = id.split_once(':') {
-            return match source {
-                "user" | "project" => self
-                    .entries
-                    .iter()
-                    .find(|entry| entry.source == source && entry.name == rest),
-                "plugin" => {
-                    let (package, name) = rest.split_once(':')?;
-                    self.entries.iter().find(|entry| {
-                        entry.source == "plugin"
-                            && entry.name == name
-                            && entry.package_id.as_deref() == Some(package)
-                    })
-                }
-                // A name with a colon of its own is not one of the ids this
-                // client builds.
-                _ => None,
-            };
-        }
-        let named = |source: &&str| {
-            self.entries
-                .iter()
-                .find(|entry| entry.name == id && entry.source == *source)
-        };
-        ["project", "user", "plugin"]
-            .iter()
-            .find_map(|source| named(source).filter(|entry| entry.enabled))
-            .or_else(|| ["project", "user", "plugin"].iter().find_map(named))
-    }
-
-    /// The user definition `entry` names, with the revision a write of it
-    /// takes: the whole user document's.
-    pub fn document(&self, entry: &Entry) -> Option<(&str, &Value)> {
-        if entry.source != "user" {
-            return None;
-        }
-        let settings = self.settings.as_ref()?;
-        let definition = settings.document.get("definitions")?.get(&entry.name)?;
-        Some((&settings.revision, definition))
+        named(&self.entries, id)
     }
 }
 
 /// Why a Workflow action did not produce a view.
 pub enum Failure {
-    /// The user document changed since it was read: nothing was written, and
-    /// this is the area as it now is, or why the read that reports it failed.
-    Conflict {
-        message: String,
-        listing: Result<Box<Listing>, String>,
-    },
     /// The action was applied and the read that follows failed.
     ReadFailed { note: Option<String>, error: String },
     /// The daemon or the owner refused it: nothing was written.
@@ -152,43 +80,28 @@ pub enum Failure {
 impl std::fmt::Display for Failure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Conflict { message, listing } => match listing {
-                Ok(_) => formatter.write_str(message),
-                Err(error) => write!(formatter, "{message} {error}"),
-            },
-            Self::ReadFailed { error: message, .. } | Self::Refused(message) => {
-                formatter.write_str(message)
-            }
+            Self::ReadFailed { error, .. } | Self::Refused(error) => formatter.write_str(error),
         }
     }
 }
 
 /// What a Workflow action came to.
 pub enum Answer {
-    /// The definitions after the action, and what the owner answered when
-    /// that is more than the list.
-    Definitions {
+    /// The scripts after the action, and what the owner answered when that is
+    /// more than the list.
+    Scripts {
         listing: Listing,
         note: Option<String>,
     },
-    /// An inspect: one definition's detail, not a view.
+    /// An inspect: one script's detail, not a view.
     Detail(ManagementDetail),
 }
 
-/// What `workflow.save` answers.
-#[derive(Debug, Deserialize)]
-struct Saved {
-    name: String,
-}
-
-/// One run as `workflow.status` reports it, for the parts an inspect shows.
+/// One run as the recent-run index lists it.
 #[derive(Debug, Deserialize)]
 pub struct Run {
     pub run_id: String,
     pub name: String,
-    pub source: String,
-    /// The workspace the run started in.
-    pub cwd: String,
     pub state: String,
     pub created_at: String,
     #[serde(default)]
@@ -201,6 +114,16 @@ impl Run {
         self.ended_at.as_deref().unwrap_or(&self.created_at)
     }
 }
+
+/// `workflow.status` without a run id: the recent runs the index holds.
+#[derive(Debug, Deserialize)]
+struct Recent {
+    #[serde(default)]
+    runs: Vec<Run>,
+}
+
+/// How many recent runs an inspect lists.
+const RECENT_RUNS: usize = 10;
 
 /// Performs `action`, then reads the area back as its owner reports it.
 pub async fn apply(
@@ -226,26 +149,16 @@ pub async fn apply(
                 tf("Saved {name}.", &[("name", &name)])
             });
         }
-        ManagementAction::Save {
-            id,
-            expected_revision,
-            document,
-            ..
-        } => {
+        ManagementAction::Save { id, document, .. } => {
             let Some(id) = id else {
                 return Err(Failure::Refused(
-                    "The Workflow area has no document of its own.".to_owned(),
+                    "A workflow save names the script it replaces.".to_owned(),
                 ));
             };
-            // The save's name is the shared line's: the surface composes
-            // "Saved {name}." from the read that follows, which holds it.
-            save(client, id, expected_revision, document, cwd).await?;
+            save_document(client, id, document, cwd).await?;
         }
-        ManagementAction::Run {
-            id, document, seed, ..
-        } => {
-            let (name, run_id) =
-                start(client, id, document.as_ref(), seed.as_ref(), cwd, line).await?;
+        ManagementAction::Run { id, document, .. } => {
+            let (name, run_id) = start(client, id, document.as_ref(), cwd, line).await?;
             note = Some(tf(
                 "Started {name}: {run_id}.",
                 &[("name", &name), ("run_id", &run_id)],
@@ -262,175 +175,123 @@ pub async fn apply(
     }
     let applied = !matches!(action, ManagementAction::List | ManagementAction::Reload);
     match read(client, cwd).await {
-        Ok(listing) => Ok(Answer::Definitions { listing, note }),
+        Ok(listing) => Ok(Answer::Scripts { listing, note }),
         Err(error) if applied => Err(Failure::ReadFailed { note, error }),
         Err(error) => Err(Failure::Refused(error)),
     }
 }
 
-/// The definitions as their owner reports them, with the user document when
-/// the daemon serves its read.
+/// The scripts as their owner reports them.
 pub async fn read(client: &mut Client, cwd: &str) -> Result<Listing, String> {
-    let catalog = catalog(client, cwd).await?;
-    let settings = if client.supports(&["settings.read"]) {
-        Some(
-            client
-                .typed("settings.read", json!({"source": SOURCE, "scope": "user"}))
-                .await
-                .map_err(|error| error.to_string())?,
-        )
-    } else {
-        None
-    };
+    let catalog: Catalog = client
+        .typed("workflow.list", json!({"cwd": cwd}))
+        .await
+        .map_err(|error| error.to_string())?;
     Ok(Listing {
-        entries: catalog.definitions,
-        settings,
-        truncated: catalog.truncated,
+        entries: catalog.scripts,
     })
 }
 
-/// `workflow.list` alone, for a read that needs no user document.
-async fn catalog(client: &mut Client, cwd: &str) -> Result<Catalog, String> {
-    client
-        .typed("workflow.list", json!({"cwd": cwd}))
-        .await
-        .map_err(|error| error.to_string())
-}
-
-/// Enables or disables the project definition `id` names.
+/// Enables or disables the project script `id` names in this workspace.
 async fn toggle(client: &mut Client, id: &str, enabled: bool, cwd: &str) -> Result<(), Failure> {
     let name = id.trim_prefix("project:");
-    // The panel lists project entries only; the CLI twin's name is typed, so
-    // it is checked against the owner's list rather than trusted.
-    let entries = catalog(client, cwd)
-        .await
-        .map_err(Failure::Refused)?
-        .definitions;
+    // The CLI's name is typed, so it is checked against the owner's list
+    // rather than trusted.
+    let entries = read(client, cwd).await.map_err(Failure::Refused)?.entries;
     if !entries
         .iter()
         .any(|entry| entry.source == "project" && entry.name == name)
     {
-        return Err(Failure::Refused(tf(
-            "No project definition is named {name}.",
-            &[("name", name)],
+        return Err(Failure::Refused(format!(
+            "No project script is named {name}."
         )));
     }
-    let snapshot: Snapshot = client
-        .typed("settings.read", json!({"source": SOURCE, "scope": "user"}))
+    client
+        .rpc(
+            "workflow.enable",
+            json!({"cwd": cwd, "name": name, "enabled": enabled}),
+        )
         .await
         .map_err(|error| Failure::Refused(error.to_string()))?;
-    let document = enabled_document(&snapshot.document, cwd, name, enabled).ok_or_else(|| {
-        Failure::Refused("The workflow settings document is not an object.".to_owned())
-    })?;
-    let written = client
-        .rpc(
-            "settings.update",
-            json!({
-                "source": SOURCE,
-                "scope": "user",
-                "expectedRevision": snapshot.revision,
-                "document": document,
-            }),
-        )
-        .await;
-    if let Err(error) = written {
-        if crate::client::app_error(&error) != Some("settings_conflict") {
-            return Err(Failure::Refused(error.to_string()));
-        }
-        return Err(conflict(
-            client,
-            cwd,
-            t("The definitions changed since they were read; nothing was written."),
-        )
-        .await);
-    }
     Ok(())
 }
 
-/// Writes the user definition `id` names at `expected_revision`, and answers
-/// the name the owner saved.
-async fn save(
+/// Creates a script from the add document `{source, name, script}`.
+async fn add(client: &mut Client, input: &Value, cwd: &str) -> Result<(String, String), Failure> {
+    let Some(object) = input.as_object() else {
+        return Err(Failure::Refused(
+            "A workflow script is saved as an object with a source, a name and its text."
+                .to_owned(),
+        ));
+    };
+    let source = match object.get("source").and_then(Value::as_str) {
+        Some("project") => "project",
+        Some("user") | None => "user",
+        Some(_) => {
+            return Err(Failure::Refused(
+                "A script is saved to the user source or the project source.".to_owned(),
+            ));
+        }
+    };
+    let (Some(name), Some(script)) = (
+        object.get("name").and_then(Value::as_str),
+        object.get("script").and_then(Value::as_str),
+    ) else {
+        return Err(Failure::Refused(
+            "A workflow script is saved with its name and its text.".to_owned(),
+        ));
+    };
+    let saved = write_script(client, cwd, source, name, script, false).await?;
+    Ok((source.to_owned(), saved))
+}
+
+/// Replaces the script `id` names from a document `{script}`.
+async fn save_document(
     client: &mut Client,
     id: &str,
-    expected_revision: &str,
     document: &Value,
     cwd: &str,
 ) -> Result<String, Failure> {
-    let name = id.trim_prefix("user:");
-    // The owner keys a definition by the document's name, and this area has
-    // no remove: a rename would save a second definition and leave the old
-    // one behind.
-    if let Some(saved_as) = document.get("name").and_then(Value::as_str)
-        && saved_as != name
-    {
+    let Some(script) = document.get("script").and_then(Value::as_str) else {
         return Err(Failure::Refused(
-            t("A definition's name is its key; add it to save it under another name.").to_owned(),
+            "A workflow script is saved with its text.".to_owned(),
         ));
-    }
-    let request = json!({
-        "source": "user",
-        "expectedRevision": expected_revision,
-        "document": document,
-    });
-    let saved = match client.rpc("workflow.save", request).await {
-        Ok(saved) => saved,
-        Err(error) => {
-            if crate::client::app_error(&error) != Some("conflict") {
-                return Err(Failure::Refused(error.to_string()));
-            }
-            return Err(conflict(
-                client,
-                cwd,
-                t("The definition changed since it was read; nothing was written."),
-            )
-            .await);
-        }
     };
-    let saved: Saved = serde_json::from_value(saved)
+    let entries = read(client, cwd).await.map_err(Failure::Refused)?.entries;
+    let entry = named(&entries, id).ok_or_else(|| not_found(id))?;
+    let (source, name) = (entry.source.clone(), entry.name.clone());
+    write_script(client, cwd, &source, &name, script, true).await
+}
+
+/// Writes one script through `workflow.save` and answers the name it saved.
+pub async fn write_script(
+    client: &mut Client,
+    cwd: &str,
+    source: &str,
+    name: &str,
+    script: &str,
+    overwrite: bool,
+) -> Result<String, Failure> {
+    let mut request = json!({
+        "source": source,
+        "name": name,
+        "script": script,
+        "overwrite": overwrite,
+    });
+    if source == "project" {
+        request["cwd"] = json!(cwd);
+    }
+    let saved: Saved = client
+        .typed("workflow.save", request)
+        .await
         .map_err(|error| Failure::Refused(format!("workflow.save: {error}")))?;
     Ok(saved.name)
 }
 
-/// Creates or replaces a definition from the add document `{source,
-/// document}`, and answers the source it went to and the name it saved.
-async fn add(client: &mut Client, input: &Value, cwd: &str) -> Result<(String, String), Failure> {
-    let Some(object) = input.as_object() else {
-        return Err(Failure::Refused(
-            t("A workflow definition is saved as an object with a source and a document.")
-                .to_owned(),
-        ));
-    };
-    let source = object
-        .get("source")
-        .and_then(Value::as_str)
-        .unwrap_or("user");
-    let document = object.get("document").cloned().unwrap_or(Value::Null);
-    let request = match source {
-        "user" => json!({"source": "user", "document": document}),
-        "project" => json!({"source": "project", "cwd": cwd, "document": document}),
-        _ => {
-            return Err(Failure::Refused(
-                t("A definition is saved to the user source or the project source.").to_owned(),
-            ));
-        }
-    };
-    let saved = match client.rpc("workflow.save", request).await {
-        Ok(saved) => saved,
-        Err(error) => {
-            if crate::client::app_error(&error) != Some("conflict") {
-                return Err(Failure::Refused(error.to_string()));
-            }
-            return Err(conflict(
-                client,
-                cwd,
-                t("The definitions changed since they were read; nothing was written."),
-            )
-            .await);
-        }
-    };
-    let saved: Saved = serde_json::from_value(saved)
-        .map_err(|error| Failure::Refused(format!("workflow.save: {error}")))?;
-    Ok((source.to_owned(), saved.name))
+/// What `workflow.save` answers.
+#[derive(Debug, Deserialize)]
+struct Saved {
+    name: String,
 }
 
 /// What `workflow.start` answers.
@@ -439,71 +300,55 @@ struct Started {
     run_id: String,
 }
 
-/// Why `id` names no definition: when the listing was cut at its size limit,
-/// the definition may be past the cut, and the message says so.
-fn not_found(listing: &Listing, id: &str) -> Failure {
-    if listing.truncated {
-        Failure::Refused(tf(
-            "No workflow definition named {name} is in the list, which reached its size limit.",
-            &[("name", name_of(id))],
-        ))
-    } else {
-        Failure::Refused(tf(
-            "No workflow definition is named {name}.",
-            &[("name", name_of(id))],
-        ))
+/// The entry `id` names: `source:name`, or a bare name in the owner's start
+/// order (an enabled user script, a user script, an enabled project script,
+/// a project script).
+fn named<'a>(entries: &'a [Entry], id: &str) -> Option<&'a Entry> {
+    let find = |source: &str, name: &str, enabled: Option<bool>| {
+        entries.iter().find(|entry| {
+            entry.source == source
+                && entry.name == name
+                && enabled.is_none_or(|enabled| entry.enabled == enabled)
+        })
+    };
+    if let Some((source, name)) = id.split_once(':') {
+        return find(source, name, None);
     }
+    [
+        ("user", true),
+        ("user", false),
+        ("project", true),
+        ("project", false),
+    ]
+    .into_iter()
+    .find_map(|(source, enabled)| find(source, id, Some(enabled)))
 }
 
-/// Starts the definition `id` names with its parameters, and answers the
-/// name and the run the owner started.
+/// Why `id` names no script.
+fn not_found(id: &str) -> Failure {
+    let name = id.rsplit(':').next().unwrap_or(id);
+    Failure::Refused(format!("No workflow script is named {name}."))
+}
+
+/// Starts the script `id` names with `args`, and answers the name and the run
+/// the owner started.
 async fn start(
     client: &mut Client,
     id: &str,
-    document: Option<&Value>,
-    seed: Option<&Value>,
+    args: Option<&Value>,
     cwd: &str,
     line: Option<&super::SessionLine>,
 ) -> Result<(String, String), Failure> {
-    let catalog = catalog(client, cwd).await.map_err(Failure::Refused)?;
-    let listing = Listing {
-        entries: catalog.definitions,
-        settings: None,
-        truncated: catalog.truncated,
-    };
-    let entry = listing.find(id).ok_or_else(|| not_found(&listing, id))?;
-    // The editor's document is the user's parameter input, checked at the
-    // client boundary: an object whose keys the definition declares and
-    // whose values are strings. An empty string is a supplied value.
-    let params = match document {
-        None => json!({}),
-        Some(document) => {
-            let well_formed = document.as_object().is_some_and(|object| {
-                object.values().all(Value::is_string)
-                    && object.keys().all(|key| {
-                        entry
-                            .parameters
-                            .iter()
-                            .any(|parameter| parameter.name == *key)
-                    })
-            });
-            if !well_formed {
-                return Err(Failure::Refused(
-                    t("Parameters are a JSON object of strings.").to_owned(),
-                ));
-            }
-            document.clone()
-        }
-    };
-    let params = sent_params(params, seed);
+    let entries = read(client, cwd).await.map_err(Failure::Refused)?.entries;
+    let entry = named(&entries, id).ok_or_else(|| not_found(id))?;
     let mut request = json!({
         "name": entry.name,
         "source": entry.source,
         "cwd": cwd,
-        "params": params,
+        "args": args.cloned().unwrap_or_else(|| json!({})),
     });
-    // A panel start reports to the Session's line, which is how `/tasks`
-    // finds the run; the command line has no Session and reports nowhere.
+    // A panel start reports to the Session's line, which is how `/tasks` finds
+    // the run; the command line has no Session and reports nowhere.
     if let Some(line) = line {
         request["report_to"] = json!({
             "session_id": line.session_id,
@@ -517,76 +362,30 @@ async fn start(
     Ok((entry.name.clone(), started.run_id))
 }
 
-/// The area after a conflict, when the definitions changed since they were
-/// read: nothing was written, and this is the area as it now is, or why the
-/// read that reports it failed.
-async fn conflict(client: &mut Client, cwd: &str, message: &str) -> Failure {
-    Failure::Conflict {
-        message: message.to_owned(),
-        listing: read(client, cwd).await.map(Box::new),
-    }
-}
-
-/// `document` with `projectEnabled[cwd][name]` set to `enabled`, copied as it
-/// was read.
-///
-/// The member is the one the Workflow owner declares user-only in
-/// `runtime/plugins/workflow/settings.ts` (`userOnly: ["/projectEnabled"]`):
-/// the owner's own write refuses it, so the client writes the document
-/// through `settings.update`, which may change any field. Copying the
-/// document as read keeps every member this client does not know and every
-/// other workspace's map.
-fn enabled_document(document: &Value, cwd: &str, name: &str, enabled: bool) -> Option<Value> {
-    let mut document = document.clone();
-    let root = document.as_object_mut()?;
-    let projects = root
-        .entry("projectEnabled")
-        .or_insert_with(|| Value::Object(Map::new()));
-    let projects = projects.as_object_mut()?;
-    let workspace = projects
-        .entry(cwd)
-        .or_insert_with(|| Value::Object(Map::new()));
-    let workspace = workspace.as_object_mut()?;
-    workspace.insert(name.to_owned(), json!(enabled));
-    Some(document)
-}
-
-/// One definition's recent runs, or its detail when no run store is read.
+/// One script's recent runs, or its detail when the owner lists none.
 async fn inspect(client: &mut Client, id: &str, cwd: &str) -> Result<Answer, Failure> {
-    let catalog = catalog(client, cwd).await.map_err(Failure::Refused)?;
-    let listing = Listing {
-        entries: catalog.definitions,
-        settings: None,
-        truncated: catalog.truncated,
-    };
-    let entry = listing.find(id).ok_or_else(|| not_found(&listing, id))?;
-    let runs: Vec<Run> = client
+    let entries = read(client, cwd).await.map_err(Failure::Refused)?.entries;
+    let entry = named(&entries, id).ok_or_else(|| not_found(id))?;
+    let recent: Recent = client
         .typed("workflow.status", json!({}))
         .await
         .map_err(|error| Failure::Refused(error.to_string()))?;
-    // A project definition belongs to one workspace, so only its runs
-    // started there are its history. A user or package definition is the
-    // same everywhere, so every run of it is, and each line names the
-    // workspace it started in.
-    let mut runs: Vec<Run> = runs
+    let mut runs: Vec<Run> = recent
+        .runs
         .into_iter()
-        .filter(|run| run.name == entry.name && run.source == entry.source)
-        .filter(|run| entry.source != "project" || run.cwd == cwd)
+        .filter(|run| run.name == entry.name)
         .collect();
     runs.sort_by(|a, b| b.instant().cmp(a.instant()));
-    runs.truncate(10);
+    runs.truncate(RECENT_RUNS);
     let mut lines = detail_lines(entry, Path::new(cwd));
     lines.push(t("Recent runs").to_owned());
     if runs.is_empty() {
         lines.push(t("No run yet.").to_owned());
     } else {
-        lines.extend(runs.iter().map(|run| {
-            let mut line = format!("{}  {}  {}", run.instant(), run.state, run.run_id);
-            if entry.source != "project" {
-                line.push_str(&format!("  {}", run.cwd));
-            }
-            line
-        }));
+        lines.extend(
+            runs.iter()
+                .map(|run| format!("{}  {}  {}", run.instant(), run.state, run.run_id)),
+        );
     }
     Ok(Answer::Detail(ManagementDetail {
         title: entry.name.clone(),
@@ -594,32 +393,16 @@ async fn inspect(client: &mut Client, id: &str, cwd: &str) -> Result<Answer, Fai
     }))
 }
 
-/// The name an entry id carries, for a message about an id the area no
-/// longer lists.
-fn name_of(id: &str) -> &str {
-    id.rsplit(':').next().unwrap_or(id)
-}
-
-/// The definitions as entries, with the kinds the daemon can serve.
+/// The scripts as entries, with the kinds the daemon can serve.
 pub(super) fn view(listing: &Listing, available: &[ActionKind], cwd: &str) -> ManagementView {
     let mut groups = Groups::default();
     for entry in &listing.entries {
         let mut states = Vec::new();
-        if !entry.valid {
+        if entry.problem.is_some() {
             states.push(EntryState::Invalid);
         }
-        let heading = match entry.source.as_str() {
-            "plugin" => format!("plugin:{}", entry.package_id.as_deref().unwrap_or("")),
-            source => source.to_owned(),
-        };
-        let document = listing
-            .document(entry)
-            .map(|(revision, document)| EntryDocument {
-                revision: revision.to_owned(),
-                document: document.clone(),
-            });
         groups.push(
-            &heading,
+            &entry.source,
             ManagementEntry {
                 id: id_of(entry),
                 source: None,
@@ -632,16 +415,10 @@ pub(super) fn view(listing: &Listing, available: &[ActionKind], cwd: &str) -> Ma
                     .filter(|kind| available.contains(kind))
                     .copied()
                     .collect(),
-                document,
-                run: run_template(entry),
+                document: None,
+                run: None,
                 remove_verb: RemoveVerb::Remove,
             },
-        );
-    }
-    let mut issues = Vec::new();
-    if listing.truncated {
-        issues.push(
-            t("The list reached its size limit; later definitions are not shown.").to_owned(),
         );
     }
     ManagementView {
@@ -651,81 +428,33 @@ pub(super) fn view(listing: &Listing, available: &[ActionKind], cwd: &str) -> Ma
         create: Some(create()),
         actions: super::area_kinds(available),
         groups: groups.into_vec(),
-        issues,
+        issues: Vec::new(),
     }
 }
 
-/// The id a panel action carries back: the source, the package when the
-/// definition came from one, and the name.
+/// The id a panel action carries back: the source and the name.
 fn id_of(entry: &Entry) -> String {
-    match (entry.source.as_str(), entry.package_id.as_deref()) {
-        ("user" | "project", _) => format!("{}:{}", entry.source, entry.name),
-        (_, Some(package)) => format!("plugin:{package}:{}", entry.name),
-        (_, None) => format!("plugin::{}", entry.name),
-    }
+    format!("{}:{}", entry.source, entry.name)
 }
 
 /// The kinds one entry offers before the daemon's advertisement is applied:
-/// a disabled or invalid entry never starts, and a user entry is always
-/// enabled.
+/// an invalid script never starts, and a project script starts only after it
+/// is enabled.
 fn kinds(entry: &Entry) -> &'static [ActionKind] {
-    match (entry.source.as_str(), entry.valid, entry.enabled) {
-        ("user", true, _) => &[ActionKind::Edit, ActionKind::Run, ActionKind::Inspect],
-        ("user", false, _) => &[ActionKind::Edit, ActionKind::Inspect],
-        ("project", true, true) => &[ActionKind::Toggle, ActionKind::Run, ActionKind::Inspect],
+    match (
+        entry.source.as_str(),
+        entry.problem.is_some(),
+        entry.enabled,
+    ) {
+        ("user", false, _) => &[ActionKind::Run, ActionKind::Inspect],
+        ("project", false, true) => &[ActionKind::Toggle, ActionKind::Run, ActionKind::Inspect],
         ("project", _, _) => &[ActionKind::Toggle, ActionKind::Inspect],
-        ("plugin", true, _) => &[ActionKind::Run, ActionKind::Inspect],
         _ => &[ActionKind::Inspect],
     }
 }
 
-/// The operation's input document: one key per declared parameter, its
-/// default where the definition gives one and an empty string where it does
-/// not. A definition with no parameters starts at once, so it carries none.
-fn run_template(entry: &Entry) -> Option<Value> {
-    if !kinds(entry).contains(&ActionKind::Run) || entry.parameters.is_empty() {
-        return None;
-    }
-    Some(Value::Object(
-        entry
-            .parameters
-            .iter()
-            .map(|parameter| {
-                (
-                    parameter.name.clone(),
-                    json!(parameter.default.clone().unwrap_or_default()),
-                )
-            })
-            .collect(),
-    ))
-}
-
-/// The parameters to send for a run. With a seed (the document the panel's
-/// editor opened with), a parameter still at its seed value is left out, so
-/// the owner applies the definition's full default even when the seed held a
-/// cut preview. An empty seed value is the placeholder of a parameter with
-/// no default, not a default, and stays a supplied value. Without a seed the
-/// document came from a file or stdin and is sent as given.
-fn sent_params(params: Value, seed: Option<&Value>) -> Value {
-    let Some(seed) = seed.and_then(Value::as_object) else {
-        return params;
-    };
-    let mut params = params;
-    if let Some(object) = params.as_object_mut() {
-        for (name, seeded) in seed {
-            let Some(seeded) = seeded.as_str().filter(|value| !value.is_empty()) else {
-                continue;
-            };
-            if object.get(name).and_then(Value::as_str) == Some(seeded) {
-                object.remove(name);
-            }
-        }
-    }
-    params
-}
-
-/// What a definition says about itself: its description, its parameters, the
-/// source it is saved in and the issues that make it unusable.
+/// What a script says about itself: its description, the phases it declares,
+/// where it is saved and why it cannot be run.
 fn detail_lines(entry: &Entry, cwd: &Path) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(description) = &entry.description
@@ -733,115 +462,107 @@ fn detail_lines(entry: &Entry, cwd: &Path) -> Vec<String> {
     {
         lines.push(description.clone());
     }
-    for parameter in entry.parameters.iter().take(10) {
-        lines.push(parameter_line(parameter));
+    if let Some(when) = &entry.when_to_use
+        && !when.is_empty()
+    {
+        lines.push(when.clone());
+    }
+    if !entry.phases.is_empty() {
+        lines.push(entry.phases.join(", "));
     }
     match entry.source.as_str() {
-        "user" => lines.push(t("Saved in the user workflow source; always enabled.").to_owned()),
         "project" => {
             lines.push(project_path(cwd, &entry.name).display().to_string());
             if !entry.enabled {
                 lines.push(t("Starts only after you enable it.").to_owned());
             }
         }
-        _ => lines.push(tf(
-            "Defined by package {package}.",
-            &[("package", entry.package_id.as_deref().unwrap_or(""))],
-        )),
+        _ => lines.push(t("Saved in the user workflow source; always enabled.").to_owned()),
     }
-    if !entry.valid {
-        lines.extend(entry.issues.iter().cloned());
-        if entry.issue_count > entry.issues.len() {
-            lines.push(tf(
-                "and {count} more",
-                &[(
-                    "count",
-                    &(entry.issue_count - entry.issues.len()).to_string(),
-                )],
-            ));
-        }
+    if let Some(problem) = &entry.problem {
+        lines.push(format!("{}: {}", problem.code, problem.message));
     }
     lines
 }
 
-/// Where a project definition is saved: the fixed project layout of
-/// `docs/design/plugins/Workflow.md` §1.3.
-pub fn project_path(cwd: &Path, name: &str) -> std::path::PathBuf {
+/// Where a project script is saved: the fixed project layout of
+/// `docs/design/plugins/Workflow.md` §4.
+pub fn project_path(cwd: &Path, name: &str) -> PathBuf {
     cwd.join(".dimcode")
         .join("workflows")
-        .join(format!("{name}.yaml"))
+        .join(format!("{name}.js"))
 }
 
-/// One parameter as a line: its name, and what the definition says about it.
-fn parameter_line(parameter: &Parameter) -> String {
-    match (&parameter.default, parameter.description.as_str()) {
-        (Some(default), _) => tf(
-            "{name} — default: {default}",
-            &[("name", &parameter.name), ("default", default)],
-        ),
-        (None, description) if !description.is_empty() && parameter.required => tf(
-            "{name} — {description} (required)",
-            &[("name", &parameter.name), ("description", description)],
-        ),
-        (None, description) if !description.is_empty() => tf(
-            "{name} — {description}",
-            &[("name", &parameter.name), ("description", description)],
-        ),
-        (None, _) if parameter.required => tf("{name} — required", &[("name", &parameter.name)]),
-        (None, _) => parameter.name.clone(),
-    }
+/// Where a user script is saved under the product home.
+pub fn user_path(home: &Path, name: &str) -> PathBuf {
+    home.join("workflow")
+        .join("scripts")
+        .join(format!("{name}.js"))
 }
 
-/// The add document: the `workflow.save` request without the workspace, so
-/// the destination is chosen in the same edit as the definition.
+/// The add document: a new script in the user source, with the metadata an
+/// author starts from.
 fn create() -> Value {
     json!({
         "source": "user",
-        "document": {
-            "schema": "dim.workflow/v1",
-            "name": "example",
-            "description": "Say what this workflow does.",
-            "parameters": [
-                {"name": "target", "description": "Path to review", "required": true}
-            ],
-            "steps": [
-                {"stage": {"id": "review", "prompt": "Review {{params.target}} and list the problems."}}
-            ]
-        }
+        "name": "example",
+        "script": "export const meta = {\n  \"schema\": \"dim.workflow/script/v1\",\n  \"name\": \"example\",\n  \"description\": \"Say what this workflow does.\",\n  \"phases\": [{ \"title\": \"Review\" }]\n};\n\nconst result = await workflow.stage({\n  prompt: `Review ${args.target}`,\n  label: \"review\",\n  phase: \"Review\"\n});\nreturn { result };\n"
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::sent_params;
-    use serde_json::json;
+    use super::*;
 
-    /// The rule's two cases: a value equal to a non-empty seed value is left
-    /// out so the owner applies the definition's full default, while an
-    /// untouched empty placeholder stays a supplied value.
+    fn entry(source: &str, enabled: bool, problem: bool) -> Entry {
+        Entry {
+            name: "review".into(),
+            source: source.into(),
+            enabled,
+            description: None,
+            when_to_use: None,
+            phases: Vec::new(),
+            problem: problem.then(|| Problem {
+                code: "invalid_meta".into(),
+                message: "the metadata is not JSON".into(),
+            }),
+        }
+    }
+
+    /// A project script is toggleable in every state, starts only when it is
+    /// valid and enabled, and an invalid script is never started.
     #[test]
-    fn a_seeded_document_leaves_only_unchanged_non_empty_values_out() {
-        let seed = json!({
-            "target": "a long default the listing cut …",
-            "style": "",
-            "edited": "old",
-        });
-        let document = json!({
-            "target": "a long default the listing cut …",
-            "style": "",
-            "edited": "new",
-        });
+    fn kinds_follow_validity_and_enablement() {
         assert_eq!(
-            sent_params(document, Some(&seed)),
-            json!({"style": "", "edited": "new"})
+            kinds(&entry("project", false, true)),
+            &[ActionKind::Toggle, ActionKind::Inspect]
+        );
+        assert_eq!(
+            kinds(&entry("project", true, false)),
+            &[ActionKind::Toggle, ActionKind::Run, ActionKind::Inspect]
+        );
+        assert_eq!(kinds(&entry("user", false, true)), &[ActionKind::Inspect]);
+        assert_eq!(
+            kinds(&entry("user", true, false)),
+            &[ActionKind::Run, ActionKind::Inspect]
         );
     }
 
-    /// A document with no seed came from a file or stdin: it is sent as the
-    /// caller wrote it, whatever the listing says.
+    /// A bare name prefers the user script, then the workspace's project one.
     #[test]
-    fn a_document_without_a_seed_is_sent_as_given() {
-        let document = json!({"target": "a long default the listing cut …"});
-        assert_eq!(sent_params(document.clone(), None), document);
+    fn a_bare_name_prefers_the_user_script() {
+        let listing = Listing {
+            entries: vec![entry("project", true, false), entry("user", true, false)],
+        };
+        assert_eq!(
+            listing.find("review").map(|entry| entry.source.as_str()),
+            Some("user")
+        );
+        assert_eq!(
+            listing
+                .find("project:review")
+                .map(|entry| entry.source.as_str()),
+            Some("project")
+        );
     }
 }

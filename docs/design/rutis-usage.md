@@ -541,7 +541,7 @@ chain, resolves the rows of both runtimes: `py:<module>` on the `py` session, ev
 name on `session-node`, where the Node runtime resolves npm names. It is attached to the loader
 before the loader mounts (`attach`), and follows each runtime row once the loader runs
 (`follow_row`). Dim's `SnapshotResolver` wraps it only for what rutis does not do: it checks each row
-against its `provides` snapshot and hands `workflowFiles` rows their packages. With configured runtime paths,
+against its `provides` snapshot. With configured runtime paths,
 admission waits for each runtime's rows (`SessionRows::key(row)`); a runtime RuntimeManager acquires
 is optional, so startup never waits for a download. `plugin.reload` is `Loader::reload(row)`; there
 is no resolver cache.

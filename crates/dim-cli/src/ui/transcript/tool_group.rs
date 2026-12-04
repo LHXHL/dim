@@ -245,6 +245,14 @@ impl<'a> Call<'a> {
         self.input?.get(key)?.as_str().filter(|s| !s.is_empty())
     }
 
+    /// The model-written title, first line only and trimmed; `None` when the
+    /// call has no title or only whitespace.
+    fn title(&self) -> Option<String> {
+        let title = first_line(self.string("title"));
+        let title = title.trim();
+        (!title.is_empty()).then(|| title.to_owned())
+    }
+
     fn path(&self) -> &'a str {
         self.string("path")
             .or_else(|| self.string("file_path"))
@@ -408,6 +416,7 @@ fn project(
             Tone::Danger,
         ));
     }
+    let title = single_command_title(&roots, &children);
 
     let id = group_id(rows[0]);
     let cards = items
@@ -460,6 +469,10 @@ fn project(
                 line.body_of = Some(id.clone());
             }
         }
+        let header = match &title {
+            Some(title) => vec![span(title.clone(), Tone::Text)],
+            None => header,
+        };
         let mut first = header_line(0, mark, header);
         first.disclosure = (!body.is_empty()).then_some((id.clone(), open));
         let mut expanded = vec![first];
@@ -481,7 +494,11 @@ fn project(
         };
     }
 
-    let mut expanded = vec![header_line(0, mark, header.clone())];
+    let mut expanded_header = header.clone();
+    if let Some(title) = &title {
+        expanded_header = vec![span(title.clone(), Tone::Text)];
+    }
+    let mut expanded = vec![header_line(0, mark, expanded_header.clone())];
     for run in section_runs(&roots) {
         if run[0].section() == Section::Program {
             continue;
@@ -513,7 +530,12 @@ fn project(
             }
         }
     }
-    if !programs.is_empty() {
+    let mut collapsed_header = expanded_header;
+    if title.is_some() {
+        if let Some((program, _)) = programs.first() {
+            collapsed_header.push(span(format!(" · {program}"), Tone::Muted));
+        }
+    } else if !programs.is_empty() {
         let names = programs
             .into_iter()
             .map(|(name, count)| {
@@ -525,9 +547,9 @@ fn project(
             })
             .collect::<Vec<_>>()
             .join(", ");
-        header.push(span(format!(" · {names}"), Tone::Muted));
+        collapsed_header.push(span(format!(" · {names}"), Tone::Muted));
     }
-    let mut collapsed = vec![header_line(0, mark, header)];
+    let mut collapsed = vec![header_line(0, mark, collapsed_header)];
     let now = now_ms();
     for item in &items {
         if let Item::Agent { call, .. } = item
@@ -832,14 +854,14 @@ fn append_summary(lines: &mut Vec<Line>, item: &Item<'_>) {
                 detail.clone()
             } else {
                 match call.name.as_str() {
-                    "exec" | "execute" | "bash" => {
+                    "exec" | "execute" | "bash" => call.title().unwrap_or_else(|| {
                         let command = normalize(call.string("command").unwrap_or(""));
                         let mut preview = first_line(Some(&command));
                         if command.trim().lines().count() > 1 {
                             preview.push_str(" …");
                         }
                         preview
-                    }
+                    }),
                     "read" => call.path().to_owned(),
                     "grep" => [
                         call.path().to_owned(),
@@ -1918,6 +1940,19 @@ fn command_program(command: &str) -> Option<String> {
             chars.next();
         }
     }
+}
+
+/// The title of a batch that is one command card: one root call, classified as
+/// a command, with no child calls.
+fn single_command_title(roots: &[&Item<'_>], children: &[&Item<'_>]) -> Option<String> {
+    if roots.len() != 1 || !children.is_empty() {
+        return None;
+    }
+    let item = roots[0];
+    if !matches!(item, Item::Command { .. }) {
+        return None;
+    }
+    item.call().title()
 }
 
 /// Shell words in the roles a highlighter gives them: the program after every

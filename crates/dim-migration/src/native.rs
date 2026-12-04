@@ -624,7 +624,7 @@ pub(crate) fn history(data: &SessionData) -> Result<Vec<StoredEvent>> {
         id: Option<String>,
         now: u64,
     ) -> String {
-        let id = id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let id = id.unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
         let sequence = events.len() as u64 + 1;
         events.push(StoredEvent {
             event: Arc::new(AgentEvent {
@@ -871,7 +871,7 @@ pub(crate) fn history(data: &SessionData) -> Result<Vec<StoredEvent>> {
         None,
         now,
     );
-    let cut = uuid::Uuid::new_v4().to_string();
+    let cut = uuid::Uuid::now_v7().to_string();
     let mut replacement = vec![Message::text(Role::User, marker)];
     replacement.extend(
         data.records

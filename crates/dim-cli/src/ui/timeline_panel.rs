@@ -240,6 +240,7 @@ mod tests {
             provisional_id: None,
             kind,
             text: text.into(),
+            text_revision: 0,
             display: None,
             streaming: false,
             elapsed_ms: None,

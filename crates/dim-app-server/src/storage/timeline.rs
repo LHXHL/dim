@@ -6,6 +6,7 @@ use super::{
     },
     files,
     metadata::{self, Titles},
+    postgres::{PostgresStorage, PostgresTimelineStore},
     sqlite::{LaunchKeyInput, error, record_launch_key},
 };
 use crate::protocol::SessionOrigin;
@@ -307,6 +308,8 @@ pub struct SqliteTimelineStore {
     #[cfg(feature = "testing")]
     query_statistics: Arc<Mutex<Option<Vec<super::query::QueryStatementStats>>>>,
     #[cfg(feature = "testing")]
+    query_failure: Mutex<Option<(u64, rusqlite::Error)>>,
+    #[cfg(feature = "testing")]
     round_deadlines: Mutex<Vec<Option<Instant>>>,
 }
 struct Admission {
@@ -383,6 +386,11 @@ impl SqliteTimelineStore {
     pub fn take_node_loads(&self) -> codec::NodeLoads {
         std::mem::take(&mut *self.node_loads.lock().unwrap())
     }
+    /// Makes the next query pinned at `through` encounter this driver error.
+    #[cfg(feature = "testing")]
+    pub fn fail_query_at(&self, through: u64, failure: rusqlite::Error) {
+        *self.query_failure.lock().unwrap() = Some((through, failure));
+    }
     /// Starts SQL selection diagnostics on this store; feature `testing` only.
     /// Records actual statement counters and plans, without bound parameter values.
     #[cfg(feature = "testing")]
@@ -441,6 +449,8 @@ impl SqliteTimelineStore {
             node_loads: Mutex::default(),
             #[cfg(feature = "testing")]
             query_statistics: Arc::default(),
+            #[cfg(feature = "testing")]
+            query_failure: Mutex::default(),
             #[cfg(feature = "testing")]
             round_deadlines: Mutex::default(),
         });
@@ -1415,10 +1425,16 @@ pub struct TurnWindow {
     pub window_start: u64,
 }
 
+#[derive(Clone)]
+pub(super) enum SessionBackend {
+    Sqlite(Arc<SqliteTimelineStore>),
+    Postgres(Arc<PostgresTimelineStore>),
+}
+
 /// Session directory service; Agent hosting owns the profile and owner meaning.
 #[derive(Clone)]
 pub struct SessionStore {
-    pub(super) timeline: Arc<SqliteTimelineStore>,
+    pub(super) backend: SessionBackend,
     binding: Arc<TimelineStoreBinding>,
     /// The file steps on the Session's resource node: Session files and the
     /// command output a delete removes.
@@ -1546,12 +1562,37 @@ impl SessionStore {
     /// database directory.
     pub fn new(db: Arc<SqliteStorage>, ctx: Ctx, files_root: usize) -> Self {
         let timeline = SqliteTimelineStore::new(db.clone());
-        let binding = TimelineStoreBinding::new(timeline.clone());
+        let files =
+            files::SessionFiles::new(db, ctx.clone(), files_root, timeline.sweep_files.clone());
+        Self::assemble(SessionBackend::Sqlite(timeline), files, ctx)
+    }
+
+    fn with_postgres(
+        local: Arc<SqliteStorage>,
+        pg: Arc<PostgresStorage>,
+        ctx: Ctx,
+        root: usize,
+    ) -> Self {
+        let timeline = PostgresTimelineStore::new(pg.clone());
+        let files = files::SessionFiles::with_postgres(
+            local,
+            pg,
+            ctx.clone(),
+            root,
+            timeline.sweep_files.clone(),
+        );
+        Self::assemble(SessionBackend::Postgres(timeline), files, ctx)
+    }
+
+    fn assemble(backend: SessionBackend, files: files::SessionFiles, ctx: Ctx) -> Self {
+        let binding = TimelineStoreBinding::new(match &backend {
+            SessionBackend::Sqlite(store) => store.clone(),
+            SessionBackend::Postgres(store) => store.clone(),
+        });
         binding.install(&ctx);
-        let titles = Titles::new(db.clone(), ctx.clone());
-        let files = files::SessionFiles::new(db, ctx, files_root, timeline.sweep_files.clone());
+        let titles = Titles::new(ctx);
         Self {
-            timeline,
+            backend,
             binding,
             files,
             titles,
@@ -1572,7 +1613,12 @@ impl SessionStore {
     /// Native query counters for product-flow verification.
     #[cfg(feature = "testing")]
     pub fn timeline_diagnostics(&self) -> &SqliteTimelineStore {
-        &self.timeline
+        match &self.backend {
+            SessionBackend::Sqlite(timeline) => timeline,
+            SessionBackend::Postgres(_) => {
+                panic!("SQLite diagnostics require a SQLite Session store")
+            }
+        }
     }
     /// Adds a canonical user grant for `session_id`. The caller resolves
     /// `path`; a write grant is not downgraded by a later read grant, and a
@@ -1594,9 +1640,11 @@ impl SessionStore {
             GrantMode::Read => "read",
             GrantMode::Write => "write",
         };
-        self.timeline
-            .db
-            .run(move |connection| {
+        let sqlite = match &self.backend {
+            SessionBackend::Postgres(t) => return t.db.add_grant(&id, &path, kind, mode).await,
+            SessionBackend::Sqlite(t) => &t.db,
+        };
+        sqlite.run(move |connection| {
                 connection
                     .execute(
                         "INSERT INTO session_grants (session_id, path, kind, mode) VALUES (?1, ?2, ?3, ?4) \
@@ -1614,8 +1662,11 @@ impl SessionStore {
     pub async fn remove_grant(&self, session_id: &str, path: PathBuf) -> Result<()> {
         let id = session_id.to_owned();
         let path = path.to_string_lossy().into_owned();
-        self.timeline
-            .db
+        let sqlite = match &self.backend {
+            SessionBackend::Postgres(t) => return t.db.remove_grant(&id, &path).await,
+            SessionBackend::Sqlite(t) => &t.db,
+        };
+        sqlite
             .run(move |connection| {
                 connection
                     .execute(
@@ -1636,8 +1687,20 @@ impl SessionStore {
         mode: dim_agent_runtime::ToolMode,
     ) -> Result<()> {
         let session = session_id.to_owned();
-        self.timeline
-            .db
+        let sqlite = match &self.backend {
+            SessionBackend::Postgres(t) => {
+                return t
+                    .db
+                    .set_config_field(
+                        &session,
+                        "toolMode",
+                        (!mode.is_normal()).then_some(mode.as_str()),
+                    )
+                    .await;
+            }
+            SessionBackend::Sqlite(t) => &t.db,
+        };
+        sqlite
             .run(move |connection| {
                 let changed = if mode.is_normal() {
                     connection.execute(
@@ -1666,8 +1729,20 @@ impl SessionStore {
         language: Option<ReplyLanguage>,
     ) -> Result<()> {
         let session = session_id.to_owned();
-        self.timeline
-            .db
+        let sqlite = match &self.backend {
+            SessionBackend::Postgres(t) => {
+                return t
+                    .db
+                    .set_config_field(
+                        &session,
+                        "language",
+                        language.as_ref().map(|value| value.code()),
+                    )
+                    .await;
+            }
+            SessionBackend::Sqlite(t) => &t.db,
+        };
+        sqlite
             .run(move |connection| {
                 let changed = match language {
                     Some(language) => connection.execute(
@@ -1691,9 +1766,11 @@ impl SessionStore {
     }
     pub async fn grants(&self, session_id: &str) -> Result<Vec<SessionGrant>> {
         let id = session_id.to_owned();
-        self.timeline
-            .db
-            .run_read(move |connection| {
+        let sqlite = match &self.backend {
+            SessionBackend::Postgres(t) => return t.db.grants(&id).await,
+            SessionBackend::Sqlite(t) => &t.db,
+        };
+        sqlite.run_read(move |connection| {
                 let mut query = connection
                     .prepare("SELECT path, kind, mode FROM session_grants WHERE session_id=?1 ORDER BY path")
                     .map_err(error)?;
@@ -1751,8 +1828,11 @@ impl SessionStore {
         session_id: &str,
     ) -> Result<(SessionOrigin, Option<String>)> {
         let id = session_id.to_owned();
-        self.timeline
-            .db
+        let sqlite = match &self.backend {
+            SessionBackend::Postgres(t) => return t.db.creation_record(&id).await,
+            SessionBackend::Sqlite(t) => &t.db,
+        };
+        sqlite
             .run_read(move |connection| {
                 let (text, parent): (String, Option<String>) = connection
                     .query_row(
@@ -1773,8 +1853,11 @@ impl SessionStore {
     /// loaded (EventHub §9.1).
     pub async fn owner(&self, id: &str) -> Result<Option<String>> {
         let id = id.to_owned();
-        self.timeline
-            .db
+        let sqlite = match &self.backend {
+            SessionBackend::Postgres(t) => return t.db.owner(&id).await,
+            SessionBackend::Sqlite(t) => &t.db,
+        };
+        sqlite
             .run_read(move |connection| {
                 connection
                     .query_row(
@@ -1789,8 +1872,11 @@ impl SessionStore {
     }
     pub async fn has_records(&self, id: &str) -> Result<bool> {
         let id = id.to_owned();
-        self.timeline
-            .db
+        let sqlite = match &self.backend {
+            SessionBackend::Postgres(t) => return t.db.has_records(&id).await,
+            SessionBackend::Sqlite(t) => &t.db,
+        };
+        sqlite
             .run_read(move |connection| {
                 connection
                     .query_row(
@@ -1825,9 +1911,18 @@ impl SessionStore {
         if stored {
             self.files.remove_output(id).await?;
         }
-        self.touch_worktree_directories(id).await?;
+        let sqlite = match &self.backend {
+            SessionBackend::Postgres(timeline) => {
+                timeline.release_session(id).await?;
+                let removed = timeline.db.delete_owned_session(id).await?;
+                timeline.sweep_files.notify_one();
+                return Ok(removed);
+            }
+            SessionBackend::Sqlite(timeline) => timeline,
+        };
+        Self::touch_worktree_directories(&sqlite.db, id).await?;
         let session = id.to_owned();
-        self.timeline
+        sqlite
             .db
             .run(move |connection| {
                 connection
@@ -1839,8 +1934,8 @@ impl SessionStore {
                 Ok(())
             })
             .await?;
-        self.timeline.rollback_session(id).await?;
-        self.timeline.sweep_files.notify_one();
+        sqlite.rollback_session(id).await?;
+        sqlite.sweep_files.notify_one();
         Ok(stored)
     }
 
@@ -1848,23 +1943,21 @@ impl SessionStore {
     /// The association is about to go, so this is the last evidence of use a
     /// prune can age a candidate by; a directory it never associated is not
     /// touched. The caller holds the ownership lock.
-    async fn touch_worktree_directories(&self, session_id: &str) -> Result<()> {
+    async fn touch_worktree_directories(db: &Arc<SqliteStorage>, session_id: &str) -> Result<()> {
         let session = session_id.to_owned();
         let now = sql_sequence(dim_agent_runtime::core::unix_millis())?;
-        self.timeline
-            .db
-            .run(move |connection| {
-                connection
-                    .execute(
-                        "UPDATE worktree_directories SET last_used_at_ms=?1 \
+        db.run(move |connection| {
+            connection
+                .execute(
+                    "UPDATE worktree_directories SET last_used_at_ms=?1 \
                          WHERE (repository, root) IN \
                          (SELECT repository, root FROM session_worktrees WHERE session_id=?2)",
-                        params![now, session],
-                    )
-                    .map_err(error)?;
-                Ok(())
-            })
-            .await
+                    params![now, session],
+                )
+                .map_err(error)?;
+            Ok(())
+        })
+        .await
     }
     /// The prepare step of `session.fork`; the ownership lock keeps this copy
     /// and a delete's output removal apart. [`SqliteTimelineStore::fork_session`]
@@ -1885,12 +1978,18 @@ impl SessionStore {
         if let Some(cwd) = config_cwd(config) {
             self.reject_deletion(&cwd).await?;
         }
-        self.timeline.fork_session(source, fork, at, config).await
+        match &self.backend {
+            SessionBackend::Sqlite(t) => t.fork_session(source, fork, at, config).await,
+            SessionBackend::Postgres(t) => t.db.fork_session(source, fork, at, config).await,
+        }
     }
     /// The source record's configuration text, for a caller that copies it
     /// into another record: parsing and re-serializing would change bytes.
     pub async fn session_config_text(&self, session_id: &str) -> Result<Option<String>> {
-        self.timeline.session_config_text(session_id).await
+        match &self.backend {
+            SessionBackend::Sqlite(t) => t.session_config_text(session_id).await,
+            SessionBackend::Postgres(t) => t.db.session_config_text(session_id).await,
+        }
     }
     #[expect(
         clippy::too_many_arguments,
@@ -1974,7 +2073,25 @@ impl SessionStore {
                 },
             )
             .transpose()?;
-        write_with_output_root(&self.timeline.db, move |connection, output_root| {
+        let sqlite = match &self.backend {
+            SessionBackend::Postgres(t) => {
+                return t
+                    .db
+                    .create_owned(
+                        &session,
+                        &config,
+                        &agent,
+                        protocol_version,
+                        leader.as_deref(),
+                        origin,
+                        worktree.as_ref(),
+                        launch.as_ref(),
+                    )
+                    .await;
+            }
+            SessionBackend::Sqlite(t) => &t.db,
+        };
+        write_with_output_root(sqlite, move |connection, output_root| {
             if create_session(
                 connection,
                 output_root,
@@ -2056,8 +2173,16 @@ impl SessionStore {
         }
         let session = session_id.to_owned();
         let now = sql_sequence(dim_agent_runtime::core::unix_millis())?;
-        self.timeline
-            .db
+        let sqlite = match &self.backend {
+            SessionBackend::Postgres(t) => {
+                return t
+                    .db
+                    .associate_worktree(&session, &repository, &root, &subtree_text, now)
+                    .await;
+            }
+            SessionBackend::Sqlite(t) => &t.db,
+        };
+        sqlite
             .run(move |connection| {
                 let tx = connection
                     .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -2094,9 +2219,11 @@ impl SessionStore {
     /// Lists recorded directories, including those with no Session association.
     /// The result is not a Git inventory or authority to delete any directory.
     pub async fn worktree_directories(&self) -> Result<Vec<WorktreeDirectoryRecord>> {
-        self.timeline
-            .db
-            .run_read(|connection| {
+        let sqlite = match &self.backend {
+            SessionBackend::Postgres(t) => return t.db.worktree_directories().await,
+            SessionBackend::Sqlite(t) => &t.db,
+        };
+        sqlite.run_read(|connection| {
                 connection
                     .prepare("SELECT repository, root, last_used_at_ms FROM worktree_directories ORDER BY repository, root")
                     .map_err(error)?
@@ -2120,9 +2247,12 @@ impl SessionStore {
     /// including those that are not loaded. A management operation re-checks
     /// this under the ownership lock before it removes a directory.
     pub async fn sessions_under_workspace(&self, root: &Path) -> Result<Vec<String>> {
+        let sqlite = match &self.backend {
+            SessionBackend::Postgres(t) => return t.db.sessions_under_workspace(root).await,
+            SessionBackend::Sqlite(t) => &t.db,
+        };
         let root = root.to_path_buf();
-        self.timeline
-            .db
+        sqlite
             .run_read(move |connection| {
                 let mut statement = connection
                     .prepare("SELECT session_id, cwd FROM session_catalog")
@@ -2156,8 +2286,17 @@ impl SessionStore {
         let root = stored_worktree_path(&directory.root)?.to_owned();
         let _ownership = self.ownership.lock().await;
         self.reject_deletion(Path::new(&root)).await?;
-        self.timeline
-            .db
+        self.forget_worktree(repository, root).await
+    }
+
+    async fn forget_worktree(&self, repository: String, root: String) -> Result<bool> {
+        let sqlite = match &self.backend {
+            SessionBackend::Postgres(t) => {
+                return t.db.remove_worktree_directory(&repository, &root).await;
+            }
+            SessionBackend::Sqlite(t) => &t.db,
+        };
+        sqlite
             .run(move |connection| {
                 let tx = connection
                     .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -2228,27 +2367,12 @@ impl SessionStore {
     ) -> Result<bool> {
         let repository = stored_worktree_path(&directory.repository)?.to_owned();
         let root = stored_worktree_path(&directory.root)?.to_owned();
-        let checked = (repository.clone(), root.clone());
         let path = PathBuf::from(&root);
         let store = self.clone();
         tokio::spawn(async move {
             let deleting = {
                 let _ownership = store.ownership.lock().await;
-                let used: bool = store
-                    .timeline
-                    .db
-                    .run_read(move |connection| {
-                        connection
-                            .query_row(
-                                "SELECT EXISTS(SELECT 1 FROM session_worktrees \
-                                 WHERE repository=?1 AND root=?2)",
-                                params![checked.0, checked.1],
-                                |row| row.get(0),
-                            )
-                            .map_err(error)
-                    })
-                    .await?;
-                if used {
+                if !store.worktree_usages(directory).await?.is_empty() {
                     return Err(AgentError::InvalidInput(
                         "the worktree directory still has Session associations".into(),
                     ));
@@ -2266,20 +2390,9 @@ impl SessionStore {
             };
             remove(path).await?;
             let _ownership = store.ownership.lock().await;
-            let removed = store
-                .timeline
-                .db
-                .run(move |connection| {
-                    connection
-                        .execute(
-                            "DELETE FROM worktree_directories WHERE repository=?1 AND root=?2",
-                            params![repository, root],
-                        )
-                        .map_err(error)
-                })
-                .await?;
+            let removed = store.forget_worktree(repository, root).await?;
             drop(deleting);
-            Ok(removed > 0)
+            Ok(removed)
         })
         .await
         .map_err(|error| AgentError::Storage(format!("the removal task failed: {error}")))?
@@ -2454,8 +2567,11 @@ impl SessionStore {
     ) -> Result<Vec<WorktreeUsage>> {
         let repository = stored_worktree_path(&directory.repository)?.to_owned();
         let root = stored_worktree_path(&directory.root)?.to_owned();
-        self.timeline
-            .db
+        let sqlite = match &self.backend {
+            SessionBackend::Postgres(t) => return t.db.worktree_usages(&repository, &root).await,
+            SessionBackend::Sqlite(t) => &t.db,
+        };
+        sqlite
             .run_read(move |connection| {
                 connection
                     .prepare(
@@ -2489,10 +2605,13 @@ impl SessionStore {
         if sessions.is_empty() {
             return Ok(Vec::new());
         }
+        let sqlite = match &self.backend {
+            SessionBackend::Postgres(t) => return t.db.worktree_origins(sessions, cancel).await,
+            SessionBackend::Sqlite(t) => &t.db,
+        };
         let sessions = serde_json::to_string(sessions).map_err(error)?;
         let cancel = cancel.clone();
-        self.timeline
-            .db
+        sqlite
             .run_read_cancellable(cancel, move |connection| {
                 connection
                     .prepare(
@@ -2565,12 +2684,14 @@ fn config_cwd(config: &str) -> Option<PathBuf> {
 /// `sessionMetadata` service. Session files live below the FileStorage root
 /// `files_root`, which is the database directory.
 pub struct SessionStorePlugin {
+    pub(crate) postgres: Option<Arc<PostgresStorage>>,
     files_root: usize,
     db: Key<SqliteStorage>,
 }
 impl SessionStorePlugin {
     pub fn new(names: &Names<'_>, files_root: usize) -> rutis::Result<Self> {
         Ok(Self {
+            postgres: None,
             files_root,
             db: names.key()?,
         })
@@ -2586,14 +2707,24 @@ impl DynPlugin for SessionStorePlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let db = ctx.require_at(&self.db)?;
-            let store = Arc::new(SessionStore::new(db, ctx.clone(), self.files_root));
+            let store = Arc::new(match &self.postgres {
+                Some(pg) => {
+                    pg.set_output_root(db.output_root.clone())?;
+                    SessionStore::with_postgres(db, pg.clone(), ctx.clone(), self.files_root)
+                }
+                None => SessionStore::new(db, ctx.clone(), self.files_root),
+            });
             let files = store.files.clone();
-            let (timeline, owned_files, titles) =
-                (store.timeline.clone(), files.clone(), store.titles.clone());
+            let (backend, owned_files, titles) =
+                (store.backend.clone(), files.clone(), store.titles.clone());
             ctx.effect(move || async move {
                 titles.close().await;
                 owned_files.close().await;
-                timeline.close().await.map_err(Into::into)
+                match backend {
+                    SessionBackend::Sqlite(timeline) => timeline.close().await,
+                    SessionBackend::Postgres(timeline) => timeline.shutdown().await,
+                }
+                .map_err(Into::into)
             })?;
             files.start();
             ctx.provide_as::<SessionStore>(store.clone())?;
@@ -2838,7 +2969,7 @@ impl Destination {
 /// and, when it differs, the form the longest existing prefix canonicalizes
 /// to — `/var` and `/private/var` are the same directory, and a comparison
 /// that knew only one spelling would miss the overlap.
-struct OutputRoot {
+pub(super) struct OutputRoot {
     posix: Vec<Destination>,
     windows: Vec<Destination>,
 }
@@ -3146,7 +3277,7 @@ fn real_root_forms(output_root: &Path) -> Vec<PathBuf> {
 /// compares by its lossy form, which can only widen a refusal. Resolving the
 /// root probes the filesystem, so the admission only runs it outside every
 /// write lock, once the legacy index proves a comparison is needed (#2204).
-fn output_root_destinations(output_root: &Path) -> OutputRoot {
+pub(super) fn output_root_destinations(output_root: &Path) -> OutputRoot {
     #[cfg(feature = "testing")]
     testing::resolution(output_root);
     let mut posix = Vec::new();
@@ -3229,7 +3360,7 @@ fn branch_overlaps_candidate(branch: &Destination, root: &Destination, candidate
 /// positive. Both rule sets apply wherever the store runs, so a store moving
 /// between platforms keeps its isolation: refusing too much is safe, missing
 /// a collision is not.
-fn shares_output_directory(root: &OutputRoot, stored: &str, candidate: &str) -> bool {
+pub(super) fn shares_output_directory(root: &OutputRoot, stored: &str, candidate: &str) -> bool {
     for form in &root.posix {
         let branch = posix_destination(form, stored);
         if branch_overlaps_candidate(&branch, form, candidate) {
@@ -3289,7 +3420,7 @@ fn create_session(
 /// The creation origin a stored value names. The column's `CHECK` and the
 /// format gate keep any other text out; reaching this error means the store
 /// was written around them, so it is reported rather than mapped to a value.
-fn origin_from_stored(text: &str) -> Result<SessionOrigin> {
+pub(super) fn origin_from_stored(text: &str) -> Result<SessionOrigin> {
     SessionOrigin::from_stored(text)
         .ok_or_else(|| error(format!("Session origin {text:?} is not a stored origin")))
 }
@@ -4385,7 +4516,7 @@ fn copy_fork_rows(
         if at > 0 {
             let forked = StoredEvent {
                 event: Arc::new(AgentEvent {
-                    id: uuid::Uuid::new_v4().to_string(),
+                    id: uuid::Uuid::now_v7().to_string(),
                     sequence: at + 1,
                     create_at: dim_agent_runtime::core::unix_millis(),
                     tags: None,
@@ -4682,6 +4813,15 @@ impl TimelineStore for SqliteTimelineStore {
         page: Option<&'a dim_agent_runtime::QueryPage>,
     ) -> BoxFuture<'a, Result<dim_agent_runtime::QueryResult>> {
         Box::pin(async move {
+            #[cfg(feature = "testing")]
+            if let Some((_, failure)) = self
+                .query_failure
+                .lock()
+                .unwrap()
+                .take_if(|(through, _)| *through == scope.through)
+            {
+                return Err(error(failure));
+            }
             let scope = scope.clone();
             let query = query.clone();
             let page = page.cloned();
@@ -4965,6 +5105,12 @@ fn directory_rows(connection: &Connection, session: &str) -> Result<Vec<StoredBr
             },
         );
     }
+    validate_directory(branches)
+}
+
+pub(super) fn validate_directory(
+    branches: BTreeMap<String, StoredBranch>,
+) -> Result<Vec<StoredBranch>> {
     let main = branches
         .get(ROOT_BRANCH_ID)
         .ok_or_else(|| error("Session main directory is missing"))?;

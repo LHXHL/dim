@@ -4,7 +4,7 @@ members = ["crates/dim-agent-types", "crates/dim-agent-runtime", "crates/dim-age
 exclude = ["vendor/grok-build"]
 
 [workspace.package]
-version = "0.1.0-alpha.31"
+version = "0.1.0-alpha.32"
 edition = "2024"
 license = "MIT"
 rust-version = "1.100"
@@ -44,11 +44,9 @@ tokio = { version = "1.53.3", features = ["rt-multi-thread", "sync", "macros", "
 tokio-util = { version = "0.7.19", features = ["rt"] }
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = { version = "1.0", features = ["raw_value", "float_roundtrip"] }
-saphyr = "0.4.1"
-saphyr-parser = "0.4.1"
 thiserror = "2.0.20"
 futures-util = { version = "0.3", features = ["sink"] }
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v4", "v7"] }
 rquickjs = { version = "0.14", features = ["futures", "parallel"] }
 axum = { version = "0.8", default-features = false, features = ["ws", "http1", "tokio"] }
 tokio-tungstenite = "0.29"

@@ -1,6 +1,7 @@
 import "@fontsource-variable/geist"
 import "@fontsource-variable/geist-mono"
 import "markstream-vue/index.css"
+import "katex/dist/katex.min.css"
 import "./styles/global.css"
 import "./styles/settings.css"
 import { createApp, watch } from "vue"

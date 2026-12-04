@@ -251,6 +251,28 @@ pub fn run_with(
             return Err("--connect-pipe requires Windows".into());
         }
     }
+    if argv.first().map(String::as_str) == Some("--import-postgres") {
+        let [_, flag, database] = argv.as_slice() else {
+            return Err("Use --import-postgres --database PATH".into());
+        };
+        if flag != "--database" {
+            return Err("Use --import-postgres --database PATH".into());
+        }
+        let url_file = std::env::var_os("DIM_SESSION_POSTGRES_URL_FILE")
+            .ok_or("--import-postgres requires DIM_SESSION_POSTGRES_URL_FILE")?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let sessions = runtime.block_on(async {
+            let pg =
+                crate::storage::PostgresStorage::open_url_file(std::path::Path::new(&url_file))
+                    .await?;
+            crate::storage::postgres::import::import_postgres(std::path::Path::new(database), &pg)
+                .await
+        })?;
+        println!("SQLite import complete ({sessions} Sessions)");
+        return Ok(());
+    }
     if argv.first().map(String::as_str) == Some("--export-timeline") {
         let [session, flag, database] = &argv[1..] else {
             return Err("Use --export-timeline SESSION_ID --database PATH".into());
@@ -347,6 +369,8 @@ pub fn run_with(
         .with_writer(std::io::stderr)
         .init();
     let mut config = ServerConfig {
+        session_postgres_url_file: std::env::var_os("DIM_SESSION_POSTGRES_URL_FILE")
+            .map(PathBuf::from),
         websocket_address: Some(([127, 0, 0, 1], 8787).into()),
         tool_modes: vec![
             dim_agent_types::ToolMode::Codemode,
@@ -446,6 +470,7 @@ pub fn run_with(
             "--help" => {
                 println!(
                     "dim-app-server (--product-home PATH | --model-config PATH | --mock-model) [--unix PATH | --pipe NAME] [--ws HOST:PORT | --no-ws] [--threads COUNT] [--home PATH | --database PATH] [--defaults FILE|--defaults=FILE] [--session-rows FILE] [--node PATH --js-runtime PATH] [--python PATH] [--web-assets PATH]\n\
+                     dim-app-server --import-postgres --database PATH\n\
                      dim-app-server --export-timeline SESSION_ID --database PATH\n\
                      dim-app-server --vacuum --database PATH\n\
                      dim-app-server --migrate-prompt-references --database PATH --session ID --branch NAME"

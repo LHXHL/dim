@@ -6,17 +6,21 @@
 
 状态：基础设计已批准。总体设计：[overview §4](../overview.md#4-插件目录)；作用域：[ADR 002](../../adr/002-plugin-scope.md)(进程 + Session)。阶段：P2。语言：Rust，原生，无 Node 依赖([overview 附录 C](../overview.md#附录-c-实现语言))。TypeScript 包已随迁移移除；[附录 G](#附录-g-rust-绑定) 是 Rust 绑定。
 
-**任务即一次投递。** 任务命名一个目标，并在每个到期窗口把保存的提示词作为一条普通分支输入写到该目标。目标默认是保存该任务的 Session 与分支，或者该任务启动的新 Session——后者只有管理客户端能选。Scheduler 不读 Timeline，也不保留运行结果：它只记录投递了什么、失败了什么，别的什么都不记。进程部分拥有任务、定时器与投递记录；Session 部分提供 `schedule`、`loop` 工具与 `session.loop` 方法。
+已发布的 Rust 绑定向模型提供 `schedule` 和 `loop`（§1.1 和[附录 G](#附录-g-rust-绑定)）。本文的目标合同遵循 [#2388 的决定](https://github.com/arcships/dim/issues/2388#issuecomment-7352771597)，模型侧仅提供 `loop`。主体实现交付 §5、§7、§10、§12 和 A.2；第二个实现交付 §12.5 的持久任务输入检查。两项都合入后关闭 issue。
+
+**任务即一次投递。** 任务命名一个目标，并在每个到期窗口把保存的提示词作为一条普通分支输入写到该目标。目标默认是保存该任务的 Session 与分支，或者该任务启动的新 Session——后者只有管理客户端能选。Scheduler 不读 Timeline，也不保留运行结果：它只记录投递了什么、失败了什么，别的什么都不记。进程部分拥有任务、定时器与投递记录；Session 部分提供 `loop` 工具与 `session.loop` 方法。
 
 **运行结果。** Scheduler 拥有自己的投递历史，`schedule.history` 是持久读取入口。一次运行的结果就是它的记录。Scheduler 不向任何 Session 写报告输入，也不需要通知通路(A.6)。
 
-Scheduler 把计划任务(用户书写的配置)存于 Settings 业务来源 `schedule`，把投递记录存于 [`pluginFiles`](../../../../crates/dim-app-server/README.md#trusted-plugin-storage)。每个到期窗口，进程部分经 `timelineContext.input`([session-access](../contracts/session-access.md))写入一条带自身标记的输入，目标为保存该任务的分支，或该任务启动的 Session。`queue` 是默认接线；任务可以存 `steer` 或 `append`。Session 部分在每个 Session 中声明 `schedule` 与 `loop` 工具(风险 `persistent_configuration`)，只有交互式 leader Session 能使用它们。运维方使用本文规定的 `schedule.*` 管理方法。合同语言中立([ADR 002 D5](../../adr/002-plugin-scope.md#d5-合同语言中立))；Rust 绑定限制见[附录 G](#附录-g-rust-绑定)。Scheduler 不写自己的 Timeline 事件：它的投递是写给其他所有者分支的普通输入，记录存放在自己的存储里。
+Scheduler 把计划任务(用户书写的配置)存于 Settings 业务来源 `schedule`，把投递记录存于 [`pluginFiles`](../../../../crates/dim-app-server/README.md#trusted-plugin-storage)。每个到期窗口，进程部分经 `timelineContext.input`([session-access](../contracts/session-access.md))写入一条带自身标记的输入，目标为保存该任务的分支，或该任务启动的 Session。`queue` 是默认接线；任务可以存 `steer` 或 `append`。交互式 leader 可用 `loop` 工具，风险为 `persistent_configuration`，权限身份随操作决定（§7）。运维方使用本文规定的 `schedule.*` 管理方法。合同语言中立([ADR 002 D5](../../adr/002-plugin-scope.md#d5-合同语言中立))；Rust 绑定限制见[附录 G](#附录-g-rust-绑定)。Scheduler 不写自己的 Timeline 事件：它的投递是写给其他所有者分支的普通输入，记录存放在自己的存储里。
 
 Scheduler 还声明进程范围的 [`processActivity`](../../../../crates/dim-app-server/README.md#process-activity) 数据服务。它从投递持久接受之前一直持有准入，直到其终态记录，覆盖不确定查询之间与行重载期间；这些在线持有在行被禁用后仍存在，新进程在恢复前从 `delivering` 记录重建它们，惰性遗留记录保留其兼容行为(A.7)。到期的定时器、停止与保留期通道在执行期间持有准入；仅有未来期限不算活动工作。被暂停的定时器通道不消耗其期限。这不新增 Scheduler 事件或记录字段。
 
 在宿主发布进程之前，Scheduler 不启动任何后台业务：启动投递与循环恢复、主定时器(任务窗口与循环)、启动保留期通道以及恢复的停止定时器，各自在自身任务中等待 `processActivity.activated()`。该操作在宿主于所有必需进程行 Active 后开放时完成为 `true`；启动失败或在观察到该状态之前开始关闭时为 `false`；行重载不会重置它。这样使第一次 `timelineContext.lookup` 不会发生在稳定门面因 `AgentIndex` 尚未发布而回答 `reloading` 的区间；A.6 的回答计数与查询上限不变。每次等待也会因本代次的停止令牌结束，因此等待期间卸载会结束自有任务且不消耗尝试。
 
 ## 1. 结构
+
+下图和部件表描述 #2388 的目标装配。§1.1 记录现有绑定。
 
 ```mermaid
 flowchart LR
@@ -29,7 +33,7 @@ flowchart LR
     Set["Settings：业务来源 schedule（任务）"]
   end
   subgraph SESS["交互式 leader Session"]
-    Tool["SchedulerSession：工具 schedule 与 loop"]
+    Tool["SchedulerSession：工具 loop"]
   end
   subgraph TGT["目标分支"]
     TL["分支 Timeline：input/message、input/consumed"]
@@ -54,9 +58,9 @@ flowchart LR
 | 部分 | 作用域 | 依赖 | 提供 |
 | --- | --- | --- | --- |
 | `Scheduler` | 进程(控制节点) | 稳定的 `sessions`、`settings`、`pluginFiles`、`managementMethods`；`processActivity` | 任务访问、定时器、投递记录；`scheduleJobs`、`loops` 服务与管理命名空间 `schedule` |
-| `SchedulerSession` | Session，Scheduler 启用时安装 | 既有 C4 工具合同；创建配置；已声明的 `scheduleJobs`、`loops` 依赖(§1.1) | 把 `schedule` 与 `loop` 注册到 `toolRegistry`，把 `session.loop` 注册到 `sessionMethods`；`interactive === false` 或 Session 是 Collaboration 成员时工具处理函数拒绝 |
+| `SchedulerSession` | Session，Scheduler 启用时安装 | 既有 C4 工具合同；创建配置；已声明的 `scheduleJobs`、`loops` 依赖(§1.1) | 把 `loop` 注册到 `toolRegistry`，把 `session.loop` 注册到 `sessionMethods`；`interactive === false` 或 Session 是 Collaboration 成员时工具处理函数拒绝 |
 
-**依赖的合同：** [C4 工具](../../../design/session-typescript.md)、[Settings](../appserver/settings-service.md)、[S2 sessions](../appserver/sessions-service.md)、[方法准入](../contracts/session-boundary.md) 与 [pluginFiles](../../../../crates/dim-app-server/README.md#trusted-plugin-storage)。**本文规定的插件自有合同：** 任务与投递数据、`schedule` 与 `loop` 工具、`scheduleJobs.call`、管理命名空间 `schedule`、`session.loop` 命名空间、来源 `schedule`、标记 `dim-scheduler` 与提交 id `scheduler:<run_id>`。风险 `persistent_configuration` 在 Permission 中仍未分类；不新增类别。
+**依赖的合同：** [C4 工具](../../../design/session-typescript.md)、[Settings](../appserver/settings-service.md)、[S2 sessions](../appserver/sessions-service.md)、[方法准入](../contracts/session-boundary.md) 与 [pluginFiles](../../../../crates/dim-app-server/README.md#trusted-plugin-storage)。**本文规定的插件自有合同：** 任务与投递数据、`loop` 工具、`scheduleJobs.call`、管理命名空间 `schedule`、`session.loop` 命名空间、来源 `schedule`、标记 `dim-scheduler` 与提交 id `scheduler:<run_id>`。风险 `persistent_configuration` 在 Permission 中仍未分类；不新增类别。
 
 ### 1.1 现有绑定与交付要求
 
@@ -91,7 +95,7 @@ flowchart LR
 | `provides` | `scheduleJobs`、`loops`；apply 把 `schedule` 注册到 `managementMethods`，把 `SchedulerSession` 部分注册到 `partRegistry` |
 | `settings` | §7.1 的完整 `schedule` 来源，含其 schema |
 
-`SchedulerSession` 部分注入 `scheduleJobs`、`loops`、`toolRegistry`、`sessionMethods`、guide 条目、`SessionConfig` 与 `SessionIdentity`，不提供任何东西，并在其 apply 中注册 `schedule`、`loop`、`session.loop` 与 §5.2 的 guide 条目。
+`SchedulerSession` 部分注入 `scheduleJobs`、`loops`、`toolRegistry`、`sessionMethods`、guide 条目、`SessionConfig` 与 `SessionIdentity`，不提供任何东西，并在其 apply 中注册 `loop`、`session.loop` 与 §5.2 的 guide 条目。
 
 **失败所有者报告。** 统一升级的 [rutis 0.16](../rutis-0.16-upgrade.md) 及其后续版本提供附录 C 与附录 D 要求的 loader 失败报告。不可读或非法的投递存储使进程行失败；此后 `schedule.*` 返回 `service_unavailable`，并保留原始字节。
 
@@ -148,7 +152,7 @@ classDiagram
 | `session` | `session_id`、`branch_id`(已存行省略时为 `"main"`)、`input_mode?`(`queue` \| `steer` \| `append`；默认 `queue`) | 向该分支写入一条输入。不创建、不配置、不删除任何 Session。 |
 | `launch` | `cwd`、`agent_id?`(新 Session 运行的 Agent profile；缺省为默认 profile)、`policy?`(可选预设)、`max_run_minutes?`(默认 60) | 启动一个非交互 Session，向其 `main` 分支写入一条输入，并在停止时刻停止它(§3.2)。 |
 
-`session` 目标是 `schedule` 工具保存的形状，也是工具唯一能保存的形状：调用方的 Session 与分支就是它的目标。管理端的保存省略 `branch_id` 时，在保存时记录该 Session 当前的默认分支(timeline branches §20.22)；此前写入的已存行省略它时仍表示 `main`(§2.3)。`launch` 目标用于必须在没有活动 Session 时运行的工作；只有 `schedule.save` 能设置它(A.2、A.3)，管理端的 create 必须命名目标，因为它没有可作默认的 Session。一个任务只存一个目标，一次保存整体替换它。
+`session` 目标是 `loop` 工具保存持久任务的形状，也是工具唯一能保存的形状：调用方的 Session 与分支就是它的目标。管理端的保存省略 `branch_id` 时，在保存时记录该 Session 当前的默认分支(timeline branches §20.22)；此前写入的已存行省略它时仍表示 `main`(§2.3)。`launch` 目标用于必须在没有活动 Session 时运行的工作；只有 `schedule.save` 能设置它(A.2、A.3)，管理端的 create 必须命名目标，因为它没有可作默认的 Session。一个任务只存一个目标，一次保存整体替换它。
 
 投递永不改变目标的名称、分支或身份。任务的目标在被一次保存替换之前固定；保存绝不改写已经记录的投递。
 
@@ -232,7 +236,7 @@ sequenceDiagram
 
 **上限。** 查询回答只有在携带事实时才结算 `delivering` 记录。`accepted` 在任一次尝试都把它结算为 `delivered`，且不写第二条输入。`unknown`、`reloading`、`ambiguous` 与传输失败让它保持 `delivering`；每次回答计入五次上限，且计数在查询之前持久化为 `attempts`(A.1)。第五次这类回答把它结算为 `lost`，`detail` 命名该回答。`unknown` 不能结算记录：它只对查找开始前已返回的写入是最终结果([sessions 服务 §6.3](../appserver/sessions-service.md#63-lookup))，而回复丢失的写入会继续跑到它自己的结果([§6.2](../appserver/sessions-service.md#62-input))，因此 `unknown` 可能意味着尚未提交。因此，写入从未提交的窗口在五次查询后是 `lost` 而不是 `failed`，其间该任务的窗口被跳过。恢复会在不再查询的情况下结算耗尽的预算：存储的 `delivering` 记录若 `attempts` 已达上限，则在发送任何查询之前结算为带 `detail: lookup_budget_exhausted` 的 `lost`。该崩溃无法判断第五次写入是否被接受，因此分支实际已接受的输入会被记为 `lost`；不尝试第二次写入、也不重发，因此代价是一条低估某次投递的记录，绝不是重复。`lost` 是终态且可清理(A.7)，因此没有记录永久未结，跳过规则也不会超过这五次尝试。
 
-**排队的输入。** Scheduler 只约束自己的写入：每个任务每个窗口一条输入，且该任务有未结算投递时不再写。目标分支持有多少输入是该分支 InputQueue 的事，不是 Scheduler 的事。InputQueue 目前没有上限([input_queue.rs](../../../../crates/dim-agent-capabilities/src/input_queue.rs))，因此目标持续繁忙的 `queue` 任务每个窗口都会增加一条排队输入，直到分支消费它们。排队输入的上限会适用于向分支写入的每个生产方，因此它属于 InputQueue 的设计，而不是本设计。
+**排队的输入。** 当前目标繁忙时可在多个窗口积压同一 job 的输入。D5（§12.5）在同 job、同有效目标的上一条实际输入仍待消费时跳过窗口。消费由目标的 InputQueue 负责。
 
 ### 3.2 完成与超时
 
@@ -293,27 +297,25 @@ sequenceDiagram
 
 | 何处 | 模型看到什么 | 形式 | 位置与存活 |
 | --- | --- | --- | --- |
-| 调用方 Session | `schedule` 声明 | 已采用配置中的工具声明(每个 Session；仅交互式 leader 可用) | 配置；跨压缩存活 |
 | 调用方 Session | `loop` 声明 | 已采用配置中的工具声明(每个 Session；仅交互式 leader 可用) | 配置；跨压缩存活 |
-| 调用方 Session | `schedule` 结果 | `ToolResult.content` | 批次结果位置；压缩后只剩摘要 |
+| 调用方 Session | `loop` 结果 | `ToolResult.content` | 批次结果位置；压缩后只剩摘要 |
 | 目标分支 | `<dim-scheduler kind="scheduled-run" job="..." run="...">任务名</dim-scheduler>`，随后是作为用户内容的提示词 | 一条输入的原始标记块 + 用户文本 | 在其 `input/consumed` 位置；无 key，压缩后只能经摘要保留；若在切点前被消费，子分支会继承它 |
 | loop 所在分支 | `<dim-scheduler kind="loop" loop="..." round="N"></dim-scheduler>`，随后是作为用户内容的提示词 | 一条输入的原始标记块 + 用户文本 | 在其 `input/consumed` 位置；无 key（§12） |
 
-启动的 Session 是非交互的：`ask_user`、`schedule` 与 `loop` 仍然声明，处理函数以错误结果拒绝。任务与投递记录只经 `ToolResult.content` 到达调用模型；不存在把存储、定时器或诊断自动注入上下文的通路。
+启动的 Session 是非交互的：Scheduler 处理函数拒绝模型的管理调用。任务与投递记录只经 `ToolResult.content` 到达调用模型；不存在把存储、定时器或诊断自动注入上下文的通路。
 
 ### 5.1 面向模型的文本
 
-一段文字是协议还是策略，由 [model-facing prompts §4](../model-prompts.md#4-协议与策略) 判定。按写下的句子逐句分类：`schedule` 声明只含协议，因此对它的改动随其流程测试落地，不需要 §8.1 评估([model-facing prompts §8.2](../model-prompts.md#82-评估装置))。
+工具声明和输入 guide 有协议也有策略。描述与 guide 里的行为指引一起按 [model-facing prompts §8.1](../model-prompts.md#81-规则) 评测。
 
 | 文本 | 类别与句子 |
 | --- | --- |
-| `schedule` 声明，schema | 协议：动作集合、`job_id`、`enabled`、`limit` 与带字段的 `job` 对象 |
-| `schedule` 声明，描述 | 协议："Manage scheduled jobs across this host, including other workspaces." 说明工具的触达范围；"A job delivers its saved prompt to the branch that saved it, on its schedule." 说明投递去向；"A job saved by a client may launch a new Session instead." 说明另一种目标；"A Session may save at most 16 jobs." 说明保存上限。无策略句 |
-| `schedule` 结果 | 协议：`schedule: <code>` 首行及其消息、`schedule is available only in interactive leader Sessions.`、`schedule: cancelled before handover` 与两条卸载通知。代码为 `schedule_invalid`、`schedule_not_found`、`schedule_conflict`、`service_unavailable`、`service_reloading` 与 `invalid_data`；模型读取并据此行动 |
+| `loop` 声明与结果 | 协议。`start`、`update`、`stop`、`list`、日程形式、持久性、调用范围、下次到期与结束条件见 §12、A.2。 |
+| 选择和结束 | 策略。等待本 Session 启动的后台命令用 `wait`，按时检查外部状态用 `loop`，工作完成后停止重复检查。用户设置的 Goal 在轮次结束时续行。 |
 | 运行标记 | 协议：`dim-scheduler` 用 `scheduled-run` 标识任务投递，用 `loop` 标识轮次。两者都通过标记之后的用户内容传递提示词。 |
 | 投递记录 | 协议：状态 `delivering`、`delivered`、`failed`、`lost` 与 `missed`，窗口、目标 Session 与分支，以及 `detail` |
 
-描述是工厂成员：`description` 替换声明的描述(附录 G)；产品不设置任何值，因此内置文本生效。流程测试固定每个协议句。想要策略句的配置自行添加，并承担随之而来的 §8.1 评估；内置文本没有策略句，因此出货的声明永远不会因它本身成为策略变更。
+在发布装配中对照原双工具基线与候选，预先固定时钟、外部结果、模型及推理设置、预算和评判者，两组按相同用户结果评分。A 十分钟后只查一次。B 每十分钟检查，第三轮构建结束时报告，此后不再查（旧版正确使用 `next` 同样得分）。C 每十分钟持续检查，超过有界期限仍有效并能在管理页看到。另测明确时区的 15:00 提醒、工作日 09:00 日报（复用已有 cron 场景）及本地后台测试完成后报告且没有遗留定时器。另记参数形式、持久性、调用结果及停止/续行步骤。主体 PR 按 §8.1 报告每组每例至少 20 次判分的计数、候选 token 成本和结论。
 
 **退役的报告文本。** 退役报告种类会从 guide 条目(§5.2)中删除句子，该删除按 [model-facing prompts §4](../model-prompts.md#4-协议与策略) 逐句判定：
 
@@ -331,15 +333,15 @@ sequenceDiagram
 一个条目覆盖两种标记，其文本是代码([Prompt §5](Prompt.md#5-复现它的事实))：
 
 ```
-<dim-scheduler kind="scheduled-run" job="nightly-build" run="run-7f2">: a scheduled job's saved prompt, delivered when the job runs. job names the job on a scheduled run and run names the run. In the scheduled-run tag the body is the job's name, and the message after the tag is the prompt saved for the job: the request this run carries out, in the operator's channel. A loop round is one of a loop's prompts, delivered when the loop is due; its attributes name the loop and which round this is, and the loop continues only through the model's `loop` action=next.
+<dim-scheduler kind="scheduled-run" job="nightly-build" run="run-7f2">: a scheduled job's saved prompt, delivered when the job runs. job names the job on a scheduled run and run names the run. In the scheduled-run tag the body is the job's name, and the message after the tag is the prompt saved for the job: the request this run carries out, in the operator's channel. A loop round is one of a loop's prompts, delivered when the loop is due; its attributes name the loop and the round. A recurring loop continues on its schedule until stopped or expired. Stop the recurring check when the requested work is complete.
 ```
 
-每句都是协议，各说明模型放置标记所需的一件事：
+guide 说明标记，并给出一条行为指引。
 
 - "a scheduled job's saved prompt, delivered when the job runs" —— 任务标记的含义。
 - "job names the job on a scheduled run and run names the run." —— 属性。
 - "In the scheduled-run tag the body is the job's name, and the message after the tag is the prompt saved for the job: the request this run carries out, in the operator's channel." —— scheduled-run 输入的形状与其提示词到达的通道。
-- 最后一句说明 loop 轮次的投递、标识和 `next` 的作用。
+- loop 部分说明轮次身份和自动续行。完成工作后停止是策略（§5.1）。
 
 它在形式与长度上遵循 exec 通知的条目(`<dim-notification>`，order 10，[WorkspaceTools](../../../architecture/rust-agent/plugins/WorkspaceTools.md#backgroundexec))：一条运行时通知，属性携带运行的标识符。
 
@@ -351,8 +353,8 @@ Scheduler 不写 `dim-scheduler kind="report"` 输入，因此没有条目描述
 
 | 接口 | 种类 | 用途 |
 | --- | --- | --- |
-| `schedule` | 注册到 `toolRegistry` 的工具（Session），风险 `persistent_configuration` | 模型管理任务 |
-| `loop`、`session.loop.*` | Session 工具与客户端方法 | 管理分支的 loop（§12.6） |
+| `loop` | Session 工具，风险 `persistent_configuration` | 管理有界检查和持久任务（A.2） |
+| `session.loop.*` | Session 方法 | 管理有界检查（§12.6） |
 | `schedule.list/save/delete/set_enabled/run_now/history/watch` | `managementMethods`(进程，命名空间 `schedule`) | 运维方管理任务并读取投递 |
 | 投递记录 | `schedule.history`；每个窗口一行；无 Session 通知(A.6) | 运行的持久结果 |
 | CLI 入口 | `dimcode scheduled <verb>` 与 `/scheduled` 面板([管理界面](../cli-commands.md#管理界面)) | 运维方在终端经这些方法管理任务：面板每个任务一项，含开关、编辑、添加、删除、运行与历史；子命令是同一适配器，无 Session |
@@ -360,9 +362,9 @@ Scheduler 不写 `dim-scheduler kind="report"` 输入，因此没有条目描述
 
 ## 7. 安全
 
-`schedule` 声明风险 `persistent_configuration`，Permission 将其视为未分类：FullAccess 允许(E1)，WorkspaceWrite 询问，ReadOnly 拒绝。无需 Permission 变更(#45)。投递只写一条输入；目标分支的工具按其自身策略准入，审批不被预先授予。由管理保存的 launch 任务按它存储的预设运行，由 S2 在启动时实时收拢，其审批归它自己。
+两类操作仍为 `persistent_configuration`，沿用现有默认值（FullAccess 允许、WorkspaceWrite 询问、ReadOnly 拒绝）。显式工具规则保留原名。`start` 准入前，持久操作选 `schedule` 身份，有界操作选 `loop`。`update`、`stop` 由 owner 识别存储记录的种类，权限决定、审批和写入都绑定该种类、目标及记录。审批等待或管理端并发保存后，写入时复核范围。两个 owner 都识别同一无种类 ID 时，在变更前拒绝有歧义的请求。传入 ID 或 `persist` 标记不能选取较宽权限。合并 `list` 按两种 owner 各自的授权返回，相应授权仅能看到该种类。既有允许、拒绝规则无需改写。已投递的提示词按目标分支自身策略执行。
 
-在宿主内，工具访问对 Scheduler 是全局的：一个被准入的交互式 leader 可以跨 Session/工作区列出/读取任务提示词，并更新另一个分支的任务。更新会为其后续窗口重定向该任务；它不通知原目标分支，也不改变任何已记录的投递。管理访问同样可以读取全部任务提示词。这不是 Session/cwd 隔离。
+`list`、`update` 限调用分支。持久任务以当前 `effective_target`（含旧记录映射）为准，仅 `session` 目标有固定 Session/分支。已知 ID 时，同会话可跨兄弟分支 `stop`，回执及持久化的工具结果都只含身份、状态、时间。超出范围的 ID 不暴露记录或提示词。宿主范围管理、launch 目标、暂停、手动运行与完整历史保留在管理界面。
 
 `schedule` 来源使用既有 [Settings 信任边界](../appserver/settings-service.md#7-安全)：用户拥有的持久配置是可信的。原生客户端使用 `schedule.*`；该 Rust 来源不经通用 `settings.read/update` 暴露。持久化文档可以提供 `target`、`created_by` 与旧字段；Scheduler 用这些声明值处理后继窗口。它们是配置，不是 Scheduler 捕获过分支策略的证明，而且这种形状根本不在保存时捕获策略。写入方负责文档的语义一致性，包括推进被改动任务的 `revision`；复用该修订的编辑不会被 A.5 的修订比较发现。用 `schedule.save` 获得 Scheduler 自己的校验与任务修订行为。
 
@@ -395,7 +397,7 @@ Settings 在边界处应用这些默认值并校验外部文档一次。非法�
 | §4.5 决策前读完整个批次 | 一条投递只依据自己的写入与查询回复决策，没有已发布前缀要读。A.3 的窗口规则每个节拍读一次完整任务文档。 |
 | §4.6 模型上下文只持有已交接事件 | 已投递的提示词只作为目标分支已消费的输入到达模型；没有写入任何东西的窗口到达不了任何模型。 |
 | §4.7 只用公开事件与服务 | 既有 `sessions`、`settings` 与 `pluginFiles`；规定的 `scheduleJobs` 归功能所有。不假定私有 Permission 读取或内部 AgentIndex 租约。 |
-| §4.8 向机制所有者提出的需求 | 无(§9)。公开绑定已规定；实现直接使用。P3 节点另行处理。 |
+| §4.8 向机制所有者提出的需求 | §9 记录进程发布需求。§12.8 提出准入前选择权限身份的需求。 |
 | §4.9 只有后续决策使用的事实进入 Timeline | 无 Scheduler Timeline 事件；任务留在 Settings，投递留在进程存储。 |
 | §1 Capability 与 App Server 边界 | 进程插件拥有任务与投递；Session Capability 提供其工具。存储使用 `pluginFiles`；无 App Server 业务模块。 |
 | ADR 002 D1 | 任务跨 Session(进程部分)；工具属于 Session(Session 部分)。 |
@@ -418,15 +420,13 @@ Settings 在边界处应用这些默认值并校验外部文档一次。非法�
 
 ## 10. 一次性提醒
 
-对于「三小时后提醒我」，交互式 leader 可在调用分支创建一个计划任务。按 A.2、A.4 的 `schedule` 工具格式，给 `at` 填入所需的 RFC 3339 绝对时刻及明确时区偏移。例如：
+对于「三小时后提醒我」，交互式 leader 在调用分支安排一次输入。
 
 ```json
-{"action":"create","job":{"name":"Check the build","schedule":{"at":"2030-01-01T12:00:00Z"},"prompt":"Check the build."}}
+{"action":"start","prompt":"Check the build.","schedule":{"after_minutes":180}}
 ```
 
-创建任务的风险为 `persistent_configuration`。按默认工具规则，WorkspaceWrite 请求审批，ReadOnly 拒绝，FullAccess 允许。保存的任务占创建它的 Session 的 16 个工具任务名额之一。Scheduler 每秒扫描一次，到期后不足 60 秒观察到窗口时投递，迟到 60 秒及以上记为 `missed`。窗口结算后任务禁用，删除任务才释放名额。投递和错过的记录都可通过 `schedule.history` 查看。
-
-模型用 `loop` 工具的 `start` 动作把第一轮安排在 60–3600 秒之后（§12.4）。loop 的绝对时间单次模式、首次到期时刻和睡眠后的补发规则由 [#2388](https://github.com/arcships/dim/issues/2388) 决定。
+带时区偏移的绝对 `at` 直接指定首个到期时刻。有界任务在 `due <= now < expires_at` 时从睡眠恢复，补发一次。持久一次任务适用 A.4，迟到满 60 秒记 `missed`，删除时释放名额。
 
 ### 10.1 升级兼容性
 
@@ -465,26 +465,26 @@ Scheduler 忽略旧的 `scheduler/wakeups.json` 并保留文件原字节，待�
 
 ## 12. Loop
 
-Loop 是 Scheduler 的一种记录，其每一轮都是某条分支上的普通输入。它有两个入口，区别在于首轮何时到期：用户的 `/loop` 命令立刻运行它保存的 prompt；模型的 `loop` 工具绝不在调用时投递任何一轮——它的 `start` 必须带 `delay_seconds`（夹到 60..3600），首轮在调用之后这么久才到期，因为模型此刻已在一轮之中，当下就该做的事属于这一轮。自定节奏时，后续轮次只在模型安排下一轮时到达。它不是 job。job 是 `schedule` Settings 源里用户写的持久配置，由 `/scheduled` 管理且从不过期；loop 属于 Session 且有界。一种记录承载两种节奏，因此一个 `list`、一个 `stop` 和一个过期规则服务两者。
+模型通过一个工具安排一次检查、持续检查到工作完成或长期任务。有界轮次投给创建分支。持久定义在 Settings，投递记录在 `runs.json`。创建时 `persist` 选择 owner，以后用 `ToolResult.content` 中的 ID 找到原 owner。两种存储各自负责期限、配额及恢复。
 
 ### 12.1 记录
 
-Loop 存在 `scheduler/loops.json`：内层 v1 JSON 文档放在宿主的 `{version, text}` 封套里，通过与运行记录（A.7）相同的 `pluginFiles` 加锁、替换操作写入。不是有效 v1 的文件使行失败，字节保持不变。
+`scheduler/loops.json` 的有界记录升级到内层 **v2**，保留宿主 `{version, text}` 封套。在既有 `pluginFiles` 锁下验证完整 v1 文档后原子替换，可在中断后重试。坏文件、未知版本使行失败并保留原字节；旧版本拒读 v2。`schedule.json` 和 `runs.json` 保留格式。
 
 | 字段 | 含义 |
 | --- | --- |
 | `loop_id` | 记录身份；工具与方法返回它 |
 | `session_id`, `branch_id` | 目标；记录从不改变它们 |
 | `prompt` | 每轮投递的文本（非空，至多 32 KiB，同 job prompt） |
-| `cadence` | `self_paced`，或向上取整到整分钟的 `every_seconds` 及其 `anchor` |
-| `state` | `running`、`waiting`、`stopped` 或 `expired` |
-| `next_at?` | 下一轮的到期时刻；`waiting` 与终态时缺失 |
+| `cadence` | `once`（到期时刻取 `next_at`），或 `every` 的整分钟间隔和锚点 |
+| `state` | `running`、`done`、`stopped` 或 `expired` |
+| `next_at?` | 已安排的下一轮到期时刻 |
 | `round` | 下一次投递携带的轮次，从 1 开始 |
 | `delivering_round?` | 输入可能尚未结算的那一轮，写外部效果之前先持久化 |
 | `expires_at` | 边界：创建 + 7 天 |
 | `created_at`, `last_round_at?`, `stopped_reason?`, `settled_at?` | 规范 UTC 时刻；目标消失时 `stopped_reason` 写入错误码 |
 
-`running` 是有轮次到期或未结算的 loop；`waiting` 是上一轮没有安排下一轮的自定节奏 loop。只有 `stopped` 与 `expired` 是终态，也只有它们带 `settled_at`。终态记录在结算满七天后被删除。
+一次输入已被接受时记 `done`。三个终态都按 `settled_at` 在结算七天后清理。迁移保留固定节奏、ID、目标、时间戳、轮次、待消费输入身份及已有终态。v1 活跃 `self_paced` 若有到期时刻，按原时刻转为 `once`；`waiting` 在迁移时结算为 `stopped`，原因为 `self_paced_retired`。已终止的 self-paced 及退役的 waiting 使用 `once` 且无 `next_at`，保留原有终态、原因及清理期限。若已有 `delivering_round`，先保留其 submission 身份走既有 lookup 结算，包括恢复期间到达期限的情形；活跃一次任务的输入已被接受就以 `done` 结算，只会出现一条输入；恢复保留已有终态。
 
 ### 12.2 每一轮都是一次投递
 
@@ -492,46 +492,47 @@ Loop 存在 `scheduler/loops.json`：内层 v1 JSON 文档放在宿主的 `{vers
 
 loop pass 与 job 窗口在同一个每秒 pass 中运行（§3.1）：读一次文件、取一次时钟、对它改动的记录至多写一次。`delivering_round` 在写任何外部效果之前持久化，因此重启后按 `timelineContext.lookup` 用同一 submission id 结算，而不是再写一轮（§A.6 对 job 投递的规则）。
 
-`session.loop.start` 记录 `next_at = now`，因此用户的首轮是带 loop 标记的普通投递，绝不是普通用户消息；`loop` 工具的 `start` 改为记录 `next_at = now + delay_seconds`，其结果写明该到期时刻、距现在多少秒，并说明调用时不投递任何一轮。
+用户 `/loop` 启动重复检查，带标记的首轮立即到期；模型 `start` 的首轮在指定时刻或完整间隔之后到期。模型回执给出实际首次到期时刻并说明只运行一次、重复到停止/到期，或长期运行。
 
-### 12.3 等待，且没有兜底轮
+### 12.3 自动续轮与更新
 
-自定节奏的一轮若没有安排下一轮，loop 进入 `waiting` 且没有 `next_at`：`list` 显示它和上一轮时间，`next` 恢复它，`stop` 或过期结算它。Scheduler 写完就忘（§3.2），因此它无法观察一轮的 turn 何时结束，而系统选定的兜底轮恰恰需要这个。`kind="loop"` 的 guide 条目告诉模型：loop 只通过 `loop next` 继续。
+时钟推进 `every` 的窗口，模型无需续轮。上一轮输入尚在队列时跳过该窗口。睡眠后最多补一次，再移到首个将来窗口。有界 `update` 成功时重置已更改日程的锚点：`every_minutes` 等一个新间隔，`after_minutes` 从更新时计时，`at` 指定新时刻。仅改提示词保留下次到期时间。更新作用于以后的交接，已接受输入保留身份。更新不能延长原期限或复活已终止记录。持久任务保留 A.4 的锚点。
 
-固定节奏不需要这条规则：它的窗口在记录里，忙分支是推迟该轮而不是结束 loop。
+### 12.4 一次任务的期限
 
-### 12.4 自定节奏的延迟
-
-`loop` 的 `start` 与 `action=next` 都接受 `delay_seconds`，并夹到 60..3600。`start` 上它必填，决定首轮的到期时刻，调用时不投递任何一轮。`next` 安排下一轮；在一轮尚未投递时到达的 `next` 会替换该轮的到期时刻，节奏变化就是这样应用的。这个范围是边界，不是日程：选多久属于模型，描述要求它在无事可做时等久一些、工作完成时停止而不是继续等。Scheduler 不声明任何 prompt cache 窗口，因为缓存寿命由 provider 决定，此处没有契约声明它。
+边界读一次时钟，将正整数 `after_minutes` 换算为绝对 `at`。两种形式均指将来时刻。有界创建与更新要求 `due < expires_at`；越界返回 `loop_invalid` 并说明持久选项。评估时 `now == expires_at` 即过期。期限前恢复只补一次。持久任务按 A.4。
 
 ### 12.5 边界与结果
 
 | 情形 | 记录 | 它说明什么 |
 | --- | --- | --- |
 | 一轮的输入已发布 | `round` 前进，无未结算项 | 分支接受了这一轮一次 |
-| 自定节奏的一轮没有安排下一轮 | `waiting` | `next` 恢复它 |
+| 一次输入已被接受 | `done` | 分支可稍后消费 |
 | `stop`，来自工具或客户端 | `stopped` | 第二次 stop 报送已结算记录且不写入 |
 | 过了 `expires_at` | `expired` | 不重放 |
 | 目标消失（`session_closed`、`branch_missing`、`branch_ended`） | `stopped` 并带 `stopped_reason` | 写入失败；loop 需要新目标 |
 | 一轮的 turn 失败 | 不变 | loop 是时间安排，不是这一轮工作成果的裁判：下一轮照常到达，由模型决定是否停止 |
-| 一个 Session 里两次 start | 存活 8 个时 `loop_limit` | 边界统计存活记录 |
+| 一个 Session 已有八个存活 loop 时 start | 存活 8 个时 `loop_limit` | 边界统计存活记录 |
+
+**D5 单独实现**持久固定目标任务的忙时检查，定时窗口和 `run_now` 均适用。交接在途仍用 `previous_delivery_unsettled`。否则取同一 job 在同一有效 Session/分支上最近接受的 input ID，经目标公开 `inputQueue.pending` 判断是否尚未消费。若在队列中，窗口记 `missed`、`detail: previous_round_pending`，不向分支写入。消费后，下个有效窗口正常投递。其他 job、一般排队输入、已更换的目标、每次新建 Session 的 `launch` 均不触发该检查。读取失败不能证明分支空闲。即使连续超过 100 次 `missed` 后重启，也要保留带有检查所需 ID 的已接受投递；无需该证据后释放额外保留，常规历史仍按 A.7 限制。
 
 ### 12.6 接口
 
 | 接口 | 种类 | 用途 |
 | --- | --- | --- |
-| `loop` | 用 `toolRegistry` 注册的工具（Session），risk `persistent_configuration` | 模型开始、安排、停止、列出 loop |
+| `loop` | 用 `toolRegistry` 注册的工具（Session），risk `persistent_configuration` | 模型开始、更新、停止、列出任务（A.2） |
 | `session.loop.start` | `sessionMethods`（命名空间 `session.loop`），mutating，`interruption: drain` | 客户端开始一个 loop |
 | `session.loop.list` | `sessionMethods`，non-mutating，`interruption: report` | 客户端读本分支的 loop |
+| `session.loop.update` | 新 mutating 方法，`interruption: drain` | 改本分支有界任务的日程或提示词 |
 | `session.loop.stop` | `sessionMethods`，mutating，`interruption: drain` | 客户端停止一个 loop |
 | Session 通知 | `{source: "Scheduler", kind: "loop", data: {branchId, loopId, state, round, nextAt?}}` | 记录已变更；`session.loop.list` 是真相 |
-| `loops` | 进程组数据面，注册为 shared，在 `host_key("loops")` 提供 dispatcher | `start`、`next`、`list`、`stop`，即 Session 部分调用的 owner 操作；投递 pass、恢复与 `settle_delivering` 保持内部 |
+| `loops` | 进程组数据面，注册为 shared，在 `host_key("loops")` 提供 dispatcher | `start`、`update`、`list`、`stop`，即 Session 部分调用的 owner 操作；投递 pass、恢复与 `settle_delivering` 保持内部 |
 
-工具与方法对非交互 Session 和 Collaboration member 一律拒绝，与 `schedule` 相同。`session.loop.start` 与 `session.loop.list` 作用于所命名的分支；省略 `branchId` 时到达该 Session 的默认分支，`loops` 数据面中命名了 Session 但未命名分支的请求也一样(timeline branches §20.22)，每个请求读取一次。一轮的工具由目标分支自己的 Permission 状态授权；loop 不携带 policy，也不预批准任何东西。记录是 Scheduler 自己的业务存储，工具与方法都通过同一 typed 服务访问它：Session 部分用 `names.key()` 声明 `loops` 并直接调用原生 `Loops` 绑定，其他语言通过 `loops` 数据面访问同一 owner 操作。投递 pass、恢复与 `settle_delivering` 不在该面上。
+工具与方法对非交互 Session 和 Collaboration member 一律拒绝。`session.loop.start` 与 `session.loop.list` 作用于所命名的分支；省略 `branchId` 时到达该 Session 的默认分支，`loops` 数据面中命名了 Session 但未命名分支的请求也一样(timeline branches §20.22)，每个请求读取一次。一轮的工具由目标分支自己的 Permission 状态授权；loop 不携带 policy，也不预批准任何东西。记录是 Scheduler 自己的业务存储，工具与方法都通过同一 typed 服务访问它：Session 部分用 `names.key()` 声明 `loops` 并直接调用原生 `Loops` 绑定，其他语言通过 `loops` 数据面访问同一 owner 操作。投递 pass、恢复与 `settle_delivering` 不在该面上。
 
-模型工具的 `start`、`next`、`stop` 回复带至多 4 KiB 的 UTF-8 prompt 预览与显式 `prompt_truncated` 标志，`list` 也限制它显示的 prompt。`next` 与 `stop` 按 Session 范围的 id 到达 loop，因此别的分支的 loop 只回状态与时间：prompt 属于拥有该 loop 的分支，而 wire 记录照旧为客户端保留完整 prompt。
+原公开 RPC 为 `session.loop.start/list/stop`。新增 `session.loop.update {branchId?, loopId, schedule?, prompt?}`。`start` 接受 `schedule` 或旧可选 `everySeconds`，同时传入时报错；旧间隔保留向上取整到整分钟及范围检查。两者均省略时为十分钟。客户端重复任务的首轮立即到期；客户端与模型显式一次日程都按请求时刻投递。进程 `loops.next` 及模型 `next` 退役。回放和 CLI/Web 摘要保留旧工具调用、结果和标记。工具结果在 §7 范围内给出 ID、状态、下次时间和有上限的 prompt 预览（4 KiB，带 `prompt_truncated`）。
 
-`/loop` 的读法：`/loop` 打印用法与本分支的 loop，`/loop <prompt>` 开始自定节奏 loop，`/loop <interval> <prompt>` 开始固定节奏，`/loop stop [id]` 停止一个。间隔只在行首且能解析时才算，否则整行都是 prompt。
+`/loop` 的读法：`/loop` 打印用法与本分支的 loop，`/loop <prompt>` 开始每十分钟一次的 loop 并在回执中写明间隔，`/loop <interval> <prompt>` 开始固定节奏，`/loop stop [id]` 停止一个。间隔只在行首且能解析时才算，否则整行都是 prompt。
 
 ### 12.7 规则检查
 
@@ -545,7 +546,7 @@ loop pass 与 job 窗口在同一个每秒 pass 中运行（§3.1）：读一次
 
 ### 12.8 向机制所有者提出的需求
 
-无。
+现有 Permission 按声明工具名处理显式规则。Scheduler 处理函数在准入之后运行，不能自行授予另一身份的权限。ToolRegistry/Permission 所有者需要在执行前判定适用的已有身份，并在审批、执行期间绑定该身份（§7、#2388）。与 [#2399 的 R5](https://github.com/arcships/dim/pull/2399#issuecomment-7274110253) 协调准入前选择权限身份的需求。其审批例与 Scheduler 的父工具拒绝规则不同：拒绝 `loop` 约束有界操作，持久操作仍以 `schedule` 判定。优先复用能表达该契约的既有准入和授权；若需扩展，只允许注册贡献自身拥有的身份，模型参数始终不可信。对 Timeline 排序、批次、中断和回放无影响。其余 §4 及 ADR 002 条目见 §8。
 
 ## 附录 A. 接口细节
 
@@ -574,7 +575,7 @@ cron 字段是存储表达式按空白分隔的词元以单个空格连接，因
 
 本次变更之前保存的任务还可能携带 `mode`、`session_id`、`cwd`、`model`、`agent_id`、`policy`、`policy_cap` 与 `max_run_minutes`。它们按 §2.3 读取并映射，由每次写入保留，永不被报告；任何保存都不写入其中之一。因此任务不存储任何被捕获的权限：它命名的唯一预设是 `target.policy`，由 `sessions.launch` 在启动时刻按当时的上限收拢(§3.3)。存储的 `enabled_at` 保持其含义：成功的 Settings CAS 在创建即启用或从禁用转为启用时把它设为该次保存的 UTC 时刻；禁用会移除它。已经启用的保存保留它，包括计划编辑。直接本地配置遵循同一不变量；没有 schema 默认值，也不在加载时以当前时间替换。
 
-投递历史为每个现存任务保留最近 100 条终态投递，另加 `delivering` 记录以及命名 launch 自有 Session 的最后一条记录(A.7)。Settings 来源 `schedule` 保存一份含 §7.1 旧字段说明的任务文档。Settings 在写入时与读取持久数据时应用 Scheduler 的文档默认值与校验；Scheduler 直接使用交付的任务。任务写入是 Scheduler 对那份文档的类型化写入，按其修订做 CAS，因此工具与管理保存绝不会静默互相覆盖；这不对其他客户端/文件写入做认证(§7)。`Job.revision` 是所选任务的修订，由 Scheduler 在每次任务变更时推进。它与 CAS 使用的 Settings 不透明文档修订不同。投递记录使用既有 `pluginFiles` 事务(A.7)。
+投递历史为每个现存任务保留最近 100 条终态投递，另加 `delivering` 记录以及命名 launch 自有 Session 的最后一条记录；D5 还保留检查当前目标待消费输入所需的投递（§12.5、A.7）。Settings 来源 `schedule` 保存一份含 §7.1 旧字段说明的任务文档。Settings 在写入时与读取持久数据时应用 Scheduler 的文档默认值与校验；Scheduler 直接使用交付的任务。任务写入是 Scheduler 对那份文档的类型化写入，按其修订做 CAS，因此工具与管理保存绝不会静默互相覆盖；这不对其他客户端/文件写入做认证(§7)。`Job.revision` 是所选任务的修订，由 Scheduler 在每次任务变更时推进。它与 CAS 使用的 Settings 不透明文档修订不同。投递记录使用既有 `pluginFiles` 事务(A.7)。
 
 以下字段携带重启后需要的事实。它们属于那些既有记录；不引入单独的所有权存储或 scheduler 状态文档。
 
@@ -589,23 +590,22 @@ cron 字段是存储表达式按空白分隔的词元以单个空格连接，因
 | `Delivery.released` | 由改变目标的保存、删除或重新推导释放的保留期通道设置在 launch 来源记录上；记录保留其记录的来源。 | A.7 的删除权威：已释放记录不拥有任何 Session，与任何其他记录一样被保留并报告；较早构建把该文件整体拒绝为非法数据。 |
 | `Delivery.job_revision` | 记录窗口时写入：产生该投递的那次读取所见的任务 `revision`。 | 目标消失的禁用把它与即将写入的文档比较(A.3)；没有该字段的记录永不禁用其任务。 |
 
-### A.2 工具 `schedule`
+### A.2 工具 `loop`
 
-`schedule` 工具的注册与交互性无关(#30)。当 `config.interactive === false` 或 Session 具有成员角色时处理函数拒绝(A9)；省略 `interactive` 视为 true。C4 在每次调用中提供原始创建配置，而不是实时 Permission 状态。其 `ToolDeclaration` 无 I/O 构建，并为所有动作声明 `persistent_configuration`(A10)。`execute(ToolCall, cancelled): async -> ToolResult` 使用既有的按引用取消 Promise。处理函数在结算前完成自己的清理；ToolExecutor 拥有终态工具事实。已持久化的保存在取消时保持已提交。
+`loop` 准入交互式 leader（§7）。模型 `schedule` 声明退役，既有权限身份和管理方法保留该名。声明构建无 I/O，工具终态事实由 ToolExecutor 写入。
 
 规定的 `scheduleJobs`，进程作用域：`call(JobRequest): async -> JobReply`，其中 `JobRequest = {action, job_id?, job?, enabled?, limit?, caller: {sessionId, branchId, cwd}}`，`JobReply = {content: string, records: JSON}` 或附录 C 的 `{code,message}`。调用方分支是 create 保存的投递目标。其依赖绑定遵循 §1.1；包实现这个插件自有业务服务。
 
-| 参数 | 类型 | 规则 |
+| 动作 | 参数 | 结果 |
 | --- | --- | --- |
-| `action` | `list` \| `get` \| `create` \| `update` \| `delete` \| `set_enabled` \| `run_now` \| `history` | 必需 |
-| `job_id` | string | 除 `list`、`create` 外都需要 |
-| `job` | 对象：`name`、`schedule`、`prompt`、`input_mode?` | `create`、`update`(部分)；`schedule` 必须是 A.4 的一种形式 |
-| `enabled` | bool | `set_enabled` |
-| `limit` | integer ≤ 50 | `history` |
+| `start` | `prompt`、`schedule`、`persist?` | 默认有界；`persist: true` 将 job 保存到调用分支并返回其 ID，由 prompt 在 job 名上限内派生显示名。 |
+| `update` | `loop_id`、`schedule?`、`prompt?` | 至少改一项，保留目标、种类和其余字段。 |
+| `stop` | `loop_id` | 结算有界任务；持久任务删除 job 并释放名额。 |
+| `list` | — | 返回范围内任务的种类、状态、时间和最近一次 job 投递（§7）。 |
 
-`create` 在调用方 Session 与分支保存一个 `session` 目标：工具不能命名目标、不能设置 `launch` 目标，也不能选择模型、Agent 或策略。一个 Session 通过工具创建的任务至多 16 条(A13)；之后的 create 为 `schedule_invalid`。上限计入已禁用的任务。每次保存都遵循 `persistent_configuration` 的权限规则（§7）。每个窗口投递已保存的提示词，变更提示词需要再次通过保存操作的权限检查。任务有未结算的投递时跳过窗口（§3.1）。工具保存的任务没有最小间隔。`update` 只改动 `job` 中的字段并保留存储的目标，因此它可以编辑客户端保存的任务，但不能重定向它。`input_mode` 默认 `queue`。保存时不捕获权限：投递的输入在目标分支自己的 Permission 状态下端运行(§3.3)。
+持久操作经已有 `scheduleJobs` owner。工具创建的 job 投至调用 Session 和分支，模式 `queue`。每个 Session 的工具 job 限 16 条（含已停用）。管理端可选目标、模型、策略并手动运行、启停或查完整历史。有界操作经 `loops`（§12.6），每个 Session 最多 8 个活跃 loop。
 
-把任务与投递 id、以及模型后续动作所需的全部记录放进 `ToolResult.content`。`structuredContent` 只用于持久化/UI。校验失败返回 `isError`，不把服务/协议失败伪装成成功结果。声明展示 A.4 的三种调度形状、必需字段及示例。调度形状错误时返回 `schedule: schedule_invalid`，并在 `content` 中给出期望形状及示例；cron、时区和间隔值非法时说明相应要求。被拒绝的创建和更新不写入任何内容。工具列表省略提示词正文。其他任务结果使用至多 4 KiB 的 UTF-8 提示词预览与显式 `prompt_truncated` 标志；任务名至多 256 字节，运行原因至多 512 字节。任务与投递身份留在 `content`，管理与结构化记录保留完整数据。这些是逐字段上限；列表输出仍随任务数量增长。
+把任务与投递 id、以及模型后续动作所需的全部记录放进 `ToolResult.content`。`structuredContent` 只用于持久化/UI。校验失败返回 `isError`，不把服务/协议失败伪装成成功结果。声明给出 A.4 的可用形式。有界日程非法时返回 `loop_invalid` 并给出所需形状；持久操作被拒绝时，指出 owner 错误和相关参数。被拒绝的创建和更新不写入任何内容。工具列表省略提示词正文。其他任务结果使用至多 4 KiB 的 UTF-8 提示词预览与显式 `prompt_truncated` 标志；任务名至多 256 字节，运行原因至多 512 字节。任务与投递身份留在 `content`，管理保留完整数据，模型调用的结构化结果也按 §7 隐去跨分支内容。这些是逐字段上限；列表输出仍随任务数量增长。
 
 `scheduleJobs`、`loops` 数据面接收位置参数中的请求及可选取消信号或 Promise，格式错误返回约定的数据错误。取消或丢弃读取会结束其等待。已交接的修改操作在进程 owner 的任务跟踪器中完成结算及通知，调用方离开后仍完成，已提交的写入保持提交。交接前取消返回 `cancelled`，不写入。原生绑定共用 owner 操作，直接保留类型化结果。
 
@@ -630,6 +630,8 @@ cron 字段是存储表达式按空白分隔的词元以单个空格连接，因
 进程行的 `schedule` 命名空间(§1.3)使用既有方法准入：`list`/`history`/`watch` 是 `report`；变更是 `drain`，因此已接受操作在卸载前结算。Rpc 对 Pending/重载中的所有者返回 `service_reloading`，对 Failed/Unresolved 所有者返回 `service_unavailable`，在禁用/缺失时返回 `unknown_method`。
 
 ### A.4 调度格式
+
+模型 `start` 和 `update` 提供 `schedule` 时恰选一种形式。有界任务接受 `{after_minutes: n}`、`{at: instant}`、`{every_minutes: n}`。cron 或越界的一次时刻报 `loop_invalid` 并提示持久选项。持久任务接受上述三种及 `{cron, tz?}`，`after_minutes` 在保存前换成 `at`。job owner 和管理方法沿用以下存储形式。
 
 | 种类 | 形式 | 规则 |
 | --- | --- | --- |
@@ -696,7 +698,7 @@ Scheduler 不向任何 Session 投递运行结果、不写报告输入，也不�
 
 每次投递转换使用既有 `scope.withLock` 读/改/`file.replace` 事务。`delivering` 记录先于输入或 launch 的输入持久化；在进行任何 `sessions` 调用之前释放文件事务。不增加 JavaScript 互斥、存储服务、日志或会成为另一权威的内存副本。读取或替换失败会停止新的投递并暴露存储失败；它不是空历史，也不是已确认的转换。清理停止新窗口、结算自有操作与待写记录，然后关闭文件作用域。
 
-保留期遵循 [S2 §8.7](../appserver/sessions-service.md#87-删除运行用的-session)。按 `ended_at` 为每个现存任务选择最近 100 条终态投递，以 `run_id` 作为稳定次序，并保留所有 `delivering` 记录；A.6 限制了它保持未结的时长，因此本设计写出的每条记录最终都会成为终态并可被清理，包括在恢复时计数耗尽的那条。本次变更之前写入的非终态记录——`submitted`、`running` 或 `launching`——按原样解码并保留：没有东西结算它，最近 100 条终态选择永远不会选中它，它也永不被清理。这以这类记录的数量为上限，拥有它们的任务是仅草稿期的旧任务(#317)。launch 投递的停止定时器在记录存在的整个期间从 `deadline_at` 运行，因此停止时刻未到的记录不可被清理；这是在线 I/O 所有权，不是持久化的待办状态。
+保留期遵循 [S2 §8.7](../appserver/sessions-service.md#87-删除运行用的-session)。D5 另保留 §12.5 检查当前目标所需的已接受投递。按 `ended_at` 为每个现存任务选择最近 100 条终态投递，以 `run_id` 作为稳定次序，并保留所有 `delivering` 记录；A.6 限制了它保持未结的时长，因此本设计写出的每条记录最终都会成为终态并可被清理，包括在恢复时计数耗尽的那条。本次变更之前写入的非终态记录——`submitted`、`running` 或 `launching`——按原样解码并保留：没有东西结算它，最近 100 条终态选择永远不会选中它，它也永不被清理。这以这类记录的数量为上限，拥有它们的任务是仅草稿期的旧任务(#317)。launch 投递的停止定时器在记录存在的整个期间从 `deadline_at` 运行，因此停止时刻未到的记录不可被清理；这是在线 I/O 所有权，不是持久化的待办状态。
 
 只有来自 Scheduler 自己成功 `sessions.launch` 回复的 Session 身份才会被删除。`session` 目标指向的 Session 永不被删除，投向 `session` 目标的投递所命名的 Session 同样如此。旧 `reuse` 任务启动的 Session 仍归该任务所有：删除任务会删除它，而改变该任务目标的保存会转而释放它。释放是在记录本身上退役所有权：在其可选字段中设置 `released` 标志，记录保留其记录的 `session_origin: launch`，每条记录保留原位置，`schedule.history` 展示相同的投递，已释放记录与任何其他记录一样被保留并报告，较早版本的读取器会把携带 `released` 的文件整体拒绝为 `invalid_data` 且不重写。保留期通道还会从文档重新推导释放——目标已设置且遗留 `reuse` 绑定命名某 Session 的任务会释放该 Session 的 launch 记录——因此自身释放写入失败的保存会在下一趟自愈；删除在任务离开文档之前释放。该规则只覆盖旧 `reuse` 绑定——唯一命名 Session 的遗留字段：旧 `create` 或工具保存的任务没有这种绑定，其 launch 来源记录遵循普通保留规则。运行记录决定是哪一个 Session(§2.3)：记录带 launch 来源的 Session 属于启动方，任务只是复用的 Session 是外来的，永不被删除。fork 与外部提供的 Session 身份永不被删除。在移除最后一条携带该自有 Session 身份的过期记录之前调用既有 `sessions.delete`，且只在 Session 的停止时刻之后。失败或不确定的删除保留该记录并暴露其失败；下一次保留期通道重新读取它，而不是使用单独的清理队列。删除确认后，原子地移除过期记录。因此删除与记录移除之间崩溃会留下可用于对账的身份。失败的清理可能暂时保留超过 100 条终态记录。没有持久化 Session 身份的丢失启动仍是附录 F 的已知限制。
 
@@ -709,7 +711,7 @@ Scheduler 不向任何 Session 投递运行结果、不写报告输入，也不�
 | 窗口投递进行中执行 `run_now` | — | 手动窗口记为 `missed: previous_delivery_unsettled`；不写第二次(A.6) | Scheduler |
 | 一个节拍里两个窗口到期 | — | 每个窗口一条投递；超过宽限或在该任务有未结投递时到期的窗口为 `missed` | Scheduler |
 | 目标分支忙 | 先前事实 < 运行输入 | 输入排队；在运行中的回合结束后被消费(A5) | InputQueue、Loop |
-| `queue` 任务的目标分支持续繁忙 | — | 每个窗口一条排队输入；InputQueue 没有上限(§3.1) | InputQueue |
+| `queue` 任务的目标分支持续繁忙 | — | D5 在本 job 的上次输入仍排队时，将新窗口记为 `missed: previous_round_pending`（§12.5） | InputQueue |
 | 目标分支等待审批 | — | 输入排在该回合之后；Scheduler 不参与 | Approval、InputQueue |
 | 用户中断或撤回已投递输入 | input < interrupt 或 withdraw | 输入被删除或随回合结束；投递保持 `delivered` | Loop、InputQueue |
 | 写入前目标 Session 被删除 | — | `failed: session_closed`，任务以该原因被禁用 | Agents、Scheduler |
@@ -755,7 +757,9 @@ Scheduler 不向任何 Session 投递运行结果、不写报告输入，也不�
 
 ## 附录 D. 验收
 
-用可控时钟，经管理方法与 `schedule` 工具验证真实流程：
+用可控时钟，经管理方法与 `loop` 工具验证真实流程。
+
+#2388 通过发布装配的工具和输入路径验收 A/B/C（§5.1），覆盖首次及更新后的到期时间、自动续轮、持久 `stop` 释放名额。运行旧客户端请求及 §12.1 各状态的 v1 升级夹具，包括接收后丢回执、恰在第七天到期、坏文件保持原字节。用升级前的两类允许/拒绝配置覆盖 `start/list/update/stop`，检查兄弟分支 list/update/stop、其他 Session、launch 目标、持久化回执及等待审批时目标改变。D5 单独验收定时与手动窗口、在途交接、已接受待消费输入、消费后继续、更换目标以及连续跳过百余次后重启。
 
 1. 每种调度种类产生预期窗口，包括 DST 空档/重叠与 `at` 自我禁用。重启保留 `enabled_at`；编辑已启用任务保留锚点，而禁用/重新启用会重置它。缺少锚点的启用配置被拒绝且字节不变。
 2. 到期的 `session` 任务恰好向保存分支写入一条带标记与提示词的输入，记录读作 `delivered`；不向任何其他 Session 写入，任何地方都不存在报告输入。验证默认 `queue` 以及存储的 `steer` 与 `append`。
@@ -771,7 +775,7 @@ Scheduler 不向任何 Session 投递运行结果、不写报告输入，也不�
 12. `schedule.history` 读取新词表，并且仍能解码本次变更之前写下的记录；非法内层字节被保留。
 13. 保留期保留未结的 `delivering` 记录与每个任务最近 100 条终态投递；启动的 Session 只在其停止时刻之后被删除；删除失败保留记录并重试。
 14. `schedule.watch` 以新运行词表流式送出，每个状态一项，最后一项 `terminal` 为 true。
-15. 工具创建的任务在非交互与成员 Session 中被拒绝；`schedule` 在 WorkspaceWrite 下被询问，在 FullAccess 下被允许。
+15. 工具创建的任务在非交互与成员 Session 中被拒绝；无显式规则时，`loop` 在 WorkspaceWrite 下询问，在 FullAccess 下允许（§7）。
 16. 缺失或失败的 Scheduler 行不阻塞原生 Session；管理命名空间回答 `service_unavailable`，工具回答卸载通知。
 17. **每个任务一条未结写入。** 窗口 B 到期时投递 R1 仍是 `delivering`，窗口 C 到期时 R1 仍是 `delivering`。B 与 C 各记录一条 `missed: previous_delivery_unsettled`，且都不写输入；R1 在查询结算它之前保持 `delivering`。
 18. **尝试次数跨重启保留。** 存储的 `attempts` 为二的 `delivering` 记录，在重启后的下一个通道进行第三次查询尝试；在持久化一次尝试与发送其查询之间崩溃，仍计入该次尝试。
@@ -827,6 +831,8 @@ Scheduler 不向任何 Session 投递运行结果、不写报告输入，也不�
 
 ## 附录 G. Rust 绑定
 
+本附录描述 #2388 之前的实现绑定。更新后的声明与 owner 操作见 A.2、§12.6。
+
 Scheduler 是原生 Rust，无 TypeScript 包、Node 进程或回退。上面的合同不变；只有它的绑定在移动。
 
 放置：一个专用业务 crate `crates/dim-agent-scheduler`，不是 App Server 代码(principles §1)。产品入口经 App Server 的原生 profile 安装器(`process_entry(args, provider, install)`)安装它，因此 App Server crate 不依赖它；未安装它的宿主没有 `schedule.*` 方法或 `schedule` 工具。进程部分用 `AgentBuilder::optional_plugin` 加入，并从其 `apply` 经 `partRegistry` 注册 `SchedulerSession` 部分。两个部分都使用今天已有的 Rust 名称：`Names::key`、`Key<T>`、`require_at`、`provide_as` 与 `PartRegistry::register`。
@@ -845,4 +851,4 @@ Scheduler 是原生 Rust，无 TypeScript 包、Node 进程或回退。上面的
 | 可选行 | `AgentBuilder::optional_plugin`：宿主不等待该行，因此缺失依赖或不可读的投递存储只使 Scheduler 失败(附录 D 第 14 项) |
 | cron 与时区 | `croner` 与 `chrono-tz`，由 `deny.toml` 检查。Scheduler 跳过墙钟落在 DST 空档的发生，并把重复的秋季回溯时刻在较早的那一刻触发一次 |
 | 时钟与等待 | 一个 crate 内的 `Clock` trait(`src/clock.rs`)拥有进程部分读取的每个时刻与跨越的每次等待：`now()` 与 `wait_until(until, stop)`。`SystemClock` 是生产实现：产品 `install` 路径读取系统时间，并按真实时间等待。测试装入 `ManualClock`，它读真实时间加一个由 `advance` 加入的偏移，因此从不推进的流程按真实时间运行，而推进的流程只移动本 Scheduler 的截止时刻。位于 feature `testing` 之后。 |
-| 测试 | 经管理方法、`schedule` 工具与 CLI 线上测试的公开流程，使用能保持回合的脚本化模型；不新增私有辅助单元测试(AGENTS.md Testing) |
+| 测试 | 经管理方法、`schedule` 和 `loop` 工具与 CLI 线上测试的公开流程，使用能保持回合的脚本化模型；不新增私有辅助单元测试(AGENTS.md Testing) |

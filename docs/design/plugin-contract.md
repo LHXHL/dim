@@ -107,7 +107,6 @@ Dim service names follow the identity and shape rules in [rutis usage §3](rutis
 | `settings` | process | Settings | yes | Business configuration |
 | `auxiliaryModel` | process | the profile's model-selection owner | yes | Auxiliary model requests |
 | `pluginFiles` | process | host | yes, when the host supplies a root | A process part's own files |
-| `workflowFiles` | process | App Server | yes | Marked `#[rutis::service]` |
 | `eventHub` | process | EventHub | designed, not implemented | A producer declares a source and publishes an event; EventHub delivers it to the Sessions subscribed, through Agents' `sessions` ([EventHub](plugins/EventHub.md)) |
 | `collaborationMembers` | process | Collaboration | proposed | [ExternalAgent registration requirement](plugins/ExternalAgent.md#92-collaboration-member-providers) |
 | `timelineTree` | `session` | TimelineTree | yes | `input` by branch id, `create`, `list`, `info` |

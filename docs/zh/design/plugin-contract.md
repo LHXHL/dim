@@ -98,7 +98,6 @@ process (root)                 process parts: storage, catalogs, connections, Ag
 | `settings` | 进程 | Settings | 是 | 业务配置 |
 | `auxiliaryModel` | 进程 | 该配置中模型选择的所有者 | 是 | 辅助模型请求 |
 | `pluginFiles` | 进程 | 宿主 | 是，当宿主提供根目录时 | 进程部件自己的文件 |
-| `workflowFiles` | 进程 | App Server | 是 | 标记了 `#[rutis::service]` |
 | `eventHub` | 进程 | EventHub | 已设计，未实现 | 生产方声明来源并发布事件；EventHub 经 Agents 的 `sessions` 把它投递给订阅了的 Session ([EventHub](plugins/EventHub.md)) |
 | `collaborationMembers` | 进程 | Collaboration | 提案 | [ExternalAgent 成员注册需求](plugins/ExternalAgent.md#92-collaboration-成员提供方) |
 | `timelineTree` | `session` | TimelineTree | 是 | 按分支 id 的 `input`、`create`、`list`、`info` |

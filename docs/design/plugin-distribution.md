@@ -6,7 +6,7 @@
 
 ## 1. 目标与归属
 
-用户能搜索插件、核对来源和兼容性，再通过 CLI 或受支持的客户端安装。官方插件可以继续放在 Dim 主仓库的子目录里；可发现、可安装与是否随产品打包、是否启用分别决定。Workflow 是这一流程的验收包，基础 CLI 仍不交付它及其私有依赖。
+用户能搜索插件、核对来源和兼容性，再通过 CLI 或受支持的客户端安装。官方插件可以继续放在 Dim 主仓库的子目录里；可发现、可安装与是否随产品打包、是否启用分别决定。可选插件是这一流程的验收包，基础 CLI 仍不交付它们的私有依赖。
 
 | 内容 | 所有者 | 本设计提出的要求 |
 | --- | --- | --- |
@@ -101,7 +101,7 @@ PluginManager 的安装记录分别持久化此次获取的 commit、仓库与�
 
 写入这些字段前必须确定新的记录格式版本、旧记录读取、备份和旧二进制拒绝策略；不能复用旧格式号或丢弃字段后当作仓库根目录安装。具体版本号由实现时的当前格式决定，属于 [R1](#r1-pluginmanager) 的验收。
 
-禁用、移除、来源变化及目录变化都不删除插件业务设置或历史记录。Workflow 的配置与运行记录仍由 [Workflow](plugins/Workflow.md) 拥有；本设计不迁移其格式。
+禁用、移除、来源变化及目录变化都不删除插件业务设置或历史记录。插件的配置与运行记录仍由各自所有者拥有；本设计不迁移其格式。
 
 ## 5. Runtime 选择要求
 
@@ -155,15 +155,15 @@ Agent 复用现有 `plugin` 工具，遵守其 Permission/Approval 规则；需�
 预览后安装的示意中，`<preview-selection>` 表示详情返回的完整选择（§4.2），不是短名或仅一个 commit；实际参数与编码由 R1 固定。
 
 ```text
-$ dimcode plugin search workflow
+$ dimcode plugin search light-ocr
 NAME              SOURCE               COMPATIBILITY  INSTALLED
-workflow          Official             Compatible     No
-alice/workflow    GitHub (unreviewed)  Unknown        No
+light-ocr         Official             Compatible     No
+alice/light-ocr   GitHub (unreviewed)  Unknown        No
 
-$ dimcode plugin inspect workflow
+$ dimcode plugin inspect light-ocr
 Source       https://github.com/arcships/dim.git
 Revision     <compatible-tag> -> <commit>
-Directory    runtime/plugins/workflow
+Directory    runtime/plugins/light-ocr
 Compatible   Yes
 Selection    <preview-selection>
 
@@ -174,7 +174,7 @@ Package      Installed
 Plugin       pending (waiting for runtime connection)
 
 $ dimcode plugin list
-workflow     running    Official    <commit>
+light-ocr    running    Official    <commit>
 ```
 
 不携带预览的直接安装是独立流程；以下示例在各自的干净 home 执行，在操作内解析当前来源，不承诺使用先前 `inspect` 的结果。
@@ -280,13 +280,13 @@ TypeScript、纯内容包、Python runtime 和 UI 资源的能力分别按其实
 - **顺序、批次、中断、重载**：不写 Timeline；来源在获取开始时决定，连接代内不漂移；启动约束先于解释器发布，获取中到达的候选不得绕过实际选择检查；按 §5 协调约束/选择变化。共享获取的取消和配置/记录格式兼容由 owner 规定，不隐式覆盖旧配置。
 - **归属与 issue**：RuntimeManager，[#1410](https://github.com/arcships/dim/issues/1410)。
 
-### R3. Workflow 与发布所有者
+### R3. 可选插件与发布所有者
 
-- **受阻功能与合同**：[Workflow 安装入口](../../runtime/plugins/workflow/README.md#loading)需要源码准备；基础 CLI 不携带该包。
+- **受阻功能与合同**：`light-ocr` 等可选插件以源码目录随仓库维护，安装需要先准备该目录；基础 CLI 不携带这些包。
 - **已有机制为何不足**：恢复默认打包会改变产品选择；仅增加目录项不会让包脱离 checkout 运行。
-- **所需通用能力**：将现有子目录准备为自包含插件，加入官方 JSON 目录；发布时检查目录引用、包名、兼容元数据及生产依赖，不在安装器里判断 Workflow。
-- **顺序、批次、中断、重载**：不改变 Workflow 事件、运行、配置和记录格式；通过既有插件路径验证安装、更新及移除。
-- **归属与 issue**：Workflow/发布所有者，[#1091](https://github.com/arcships/dim/issues/1091)。
+- **所需通用能力**：将现有子目录准备为自包含插件，加入官方 JSON 目录；发布时检查目录引用、包名、兼容元数据及生产依赖，不在安装器里判断某个插件名。
+- **顺序、批次、中断、重载**：不改变插件事件、运行、配置和记录格式；通过既有插件路径验证安装、更新及移除。
+- **归属与 issue**：发布所有者，[#1091](https://github.com/arcships/dim/issues/1091)。
 
 ### R4. 客户端与作者资料
 
@@ -314,7 +314,7 @@ TypeScript、纯内容包、Python runtime 和 UI 资源的能力分别按其实
 
 | 场景 | 必须观察到的结果 |
 | --- | --- |
-| 离线搜索官方 Workflow；GitHub 限流 | 官方条目可见，社区来源明确不可用，未安装或获取 runtime |
+| 离线搜索官方可选插件；GitHub 限流 | 官方条目可见，社区来源明确不可用，未安装或获取 runtime |
 | 社区同名包、伪造官方描述、无效根 manifest | 不覆盖官方身份；无效仓库不能成为可安装结果 |
 | 上游首个页均无效，下一页有有效插件；请求预算耗尽 | 空页保留续页位置，不报告结束；已验证条目可返回，余项能继续，刷新使游标失效时明确报错 |
 | 已见插件的刷新失败、新插件 manifest 暂时超时 | 缓存保留原读取时间并附本次错误，不将插件判定为消失或永久隐藏；revision 变化和负缓存到期后重读 |
@@ -336,7 +336,7 @@ TypeScript、纯内容包、Python runtime 和 UI 资源的能力分别按其实
 | 使用调试 skill 定位 manifest/依赖错误、Pending、内容拒绝和重载未生效 | 能用公开工具与相关日志定位失败阶段、给出证据，最小修复后复验同一流程，不重置产品数据 |
 | Node/Python 不可用且无网络 | 两个纯内容 skill 仍可读取，必要工具说明和排障参考在本地可用 |
 | 按工具参考执行最小调用 | Agent/CLI/RPC 入口、参数和返回字段与当前宿主一致；写入、取消和授权边界明确，不引用虚构工具 |
-| 基础发行包与 Workflow 安装后功能 | 基础包仍无 Workflow；显式安装后既有 `workflow.*` 和工具可用 |
+| 基础发行包与可选插件安装后功能 | 基础包不带可选插件；显式安装后该插件的工具与设置可用 |
 
 ## 10. Rule check
 
@@ -346,7 +346,7 @@ TypeScript、纯内容包、Python runtime 和 UI 资源的能力分别按其实
 | §4.1 指令与结果 | 无分支业务状态变更；进程配置使用 owner 类型化操作，适用 §4.9 |
 | §4.2 交接 | 不增加 Timeline 交接点；安装记录提交与加载之间的结果按第 4 节报告，不把断线解释为撤销 |
 | §4.3 before | 不使用 before，也不在提交锁内执行网络、包管理器或插件代码 |
-| §4.4 核心无业务含义 | 不修改 Timeline/Dispatcher/rutis，不增加 Workflow 特判 |
+| §4.4 核心无业务含义 | 不修改 Timeline/Dispatcher/rutis，不增加某个插件的特判 |
 | §4.5 批次 | 无新 Timeline 批次；安装配置仍由 PluginManager 原子提交 |
 | §4.6 模型上下文 | 只通过现有工具结果和已采用输入进入模型；目录不会主动注入上下文 |
 | §4.7 公开交互 | 客户端与 Agent 不读取 owner 内部记录；服务面见 §8.1 |
@@ -367,13 +367,13 @@ TypeScript、纯内容包、Python runtime 和 UI 资源的能力分别按其实
   "format": 1,
   "plugins": [
     {
-      "id": "workflow",
-      "name": "workflow",
-      "description": "Workflow definitions and runs",
+      "id": "light-ocr",
+      "name": "light-ocr",
+      "description": "Local text recognition",
       "source": {
         "git": "https://github.com/arcships/dim.git",
         "ref": "<compatible-release-tag>",
-        "subdir": "runtime/plugins/workflow"
+        "subdir": "runtime/plugins/light-ocr"
       }
     }
   ]

@@ -1,4 +1,3 @@
-import './permission-policy.test.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -39,9 +38,6 @@ test('packed plugin service types compile the author guide and enforce the publi
   const permissionsFixture = path.join(directory, 'session-permissions.mts');
   writeFileSync(permissionsFixture, readFileSync(path.join(root, 'runtime/fixtures/session-permissions.ts'), 'utf8')
     .replace("'../../npm/plugin.js'", "'dimcode/plugin'"));
-  const workflowFixture = path.join(directory, 'workflow-files.mts');
-  writeFileSync(workflowFixture, readFileSync(path.join(root, 'runtime/fixtures/workflow-files.ts'), 'utf8')
-    .replace("'../../npm/plugin.js'", "'dimcode/plugin'"));
   const eventHubFixture = path.join(directory, 'event-hub-producer.mts');
   writeFileSync(eventHubFixture, readFileSync(path.join(root, 'runtime/fixtures/event-hub-producer.ts'), 'utf8')
     .replace("'../../npm/plugin.js'", "'dimcode/plugin'"));
@@ -59,7 +55,7 @@ test('packed plugin service types compile the author guide and enforce the publi
     .replaceAll("'../../npm/plugin.js'", "'dimcode/plugin'"));
   const calls = path.join(directory, 'calls.mts');
   writeFileSync(calls, `
-import type { Settings, SettingsResult, Sessions, WorkflowFiles, WorkflowFileEntry, WorkflowFilesErrorThrown, SessionPermissions, PermissionState, PermissionPolicy, SessionsErrorThrown, SessionMetadata, SessionMetadataResult, AuxiliaryModel, AuxiliaryReply, FileScope, FileResult, ToolRegistry, ToolExecute, ToolResult, SessionMethods, SessionMethodHandler, ManagementMethods, MethodHandler, MethodDeclaration, SessionConfig, SessionBroadcast, BranchEvent, Services, AgentErrorThrown, MethodReply, CallChannel, CallChannelError, EventHub, EventHubDeclaration, EventHubDelivery, EventHubErrorThrown, EventHubPublishReply } from 'dimcode/plugin';
+import type { Settings, SettingsResult, Sessions, SessionPermissions, PermissionState, PermissionPolicy, SessionsErrorThrown, SessionMetadata, SessionMetadataResult, AuxiliaryModel, AuxiliaryReply, FileScope, FileResult, ToolRegistry, ToolExecute, ToolResult, SessionMethods, SessionMethodHandler, ManagementMethods, MethodHandler, MethodDeclaration, SessionConfig, SessionBroadcast, BranchEvent, Services, AgentErrorThrown, MethodReply, CallChannel, CallChannelError, EventHub, EventHubDeclaration, EventHubDelivery, EventHubErrorThrown, EventHubPublishReply } from 'dimcode/plugin';
 import type { BridgeJsonValue, JsonValue, PromptEntry } from 'dimcode/plugin';
 import type { ConfigureUpdate, InitialPromptConfiguration } from 'dimcode/branch-services.js';
 declare const initial: InitialPromptConfiguration;
@@ -79,7 +75,6 @@ void [initialReply, entryReply, bridgeInteger, configuredReply, invalidReply, cl
 declare const settings: Settings;
 declare const sessions: Sessions;
 declare const permissions: SessionPermissions;
-declare const workflowFiles: WorkflowFiles;
 declare const metadata: SessionMetadata;
 declare const auxiliary: AuxiliaryModel;
 declare const files: FileScope;
@@ -145,19 +140,6 @@ void permissions.permission({ sessionId: 'session' });
 const permissionEnvelope: { ok: boolean } = await permissions.permission(at);
 // @ts-expect-error generated permission versions preserve number | bigint.
 const lossyPermissionVersion: number = permission.version;
-const definitionBytes: Uint8Array = await workflowFiles.read({ root: { package: 'installed' }, path: 'example.yaml' });
-const definitions: WorkflowFileEntry[] = await workflowFiles.list({ root: { project: '/workspace' } });
-const created: void = await workflowFiles.createDirectory({ root: { project: '/workspace' } });
-const replaced: void = await workflowFiles.replace({ root: { project: '/workspace' }, path: 'example.yaml', bytes: definitionBytes });
-declare const fileError: WorkflowFilesErrorThrown;
-const fileCode: string = fileError.code;
-void definitions; void created; void replaced; void fileCode;
-// @ts-expect-error raw FileStorage root indices are not exposed.
-void workflowFiles.read({ root: 0, path: 'example.yaml' });
-// @ts-expect-error replacement uses native Bytes, not JSON text or a storage envelope.
-void workflowFiles.replace({ root: { project: '/workspace' }, path: 'example.yaml', bytes: 'text' });
-// @ts-expect-error original caller context is supplied by the generator.
-void workflowFiles.list({}, { root: { project: '/workspace' } });
 void settings.read({ source: 'web', scope: 'user' });
 void settings.update({ source: 'web', scope: { project: 1 }, expectedRevision: 'opaque', document: { maxResults: 10 } });
 const projects: SettingsResult<{ projects: { root: number; cwd: string }[] }> = settings.projects({});
@@ -376,6 +358,6 @@ void panel;
   assert.equal(declarations.status, 0, declarations.stdout + declarations.stderr);
   const checked = spawnSync(process.execPath, [compiler,
     '--strict', '--noEmit', '--target', 'ES2022', '--module', 'NodeNext', '--moduleResolution', 'NodeNext',
-    ...files, ...promptFixtures, routed, calls, branchFixture, partRow, permissionsFixture, workflowFixture, eventHubFixture, uiFixture], { encoding: 'utf8' });
+    ...files, ...promptFixtures, routed, calls, branchFixture, partRow, permissionsFixture, eventHubFixture, uiFixture], { encoding: 'utf8' });
   assert.equal(checked.status, 0, checked.stdout + checked.stderr);
 });

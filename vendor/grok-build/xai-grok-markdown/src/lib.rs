@@ -1,3 +1,5 @@
+// Modified by dim-agent: export the incremental fence highlighter and the
+// per-line plain-link scanner the transcript's streaming path uses (see PATCHES.md).
 //! Streaming markdown renderer for terminal UIs.
 //!
 //! This crate provides incremental/streaming markdown rendering optimized for displaying LLM responses in terminal UIs.
@@ -30,6 +32,7 @@
 mod buffers;
 pub mod checkpoint;
 mod colors;
+mod fence_lines;
 mod hyperlinks;
 mod latex;
 mod latex_delimiters;
@@ -53,13 +56,15 @@ pub use colors::{
     ColorLevel, adapt_color, adapt_style, detect_color_level, get_color_level,
     polarity_safe_syntax, polarity_safe_syntax_ansi, set_color_level_cap, set_polarity_safe_syntax,
 };
+pub use fence_lines::FenceLines;
 pub use latex_delimiters::{LatexDelimiterNormalizer, normalize_latex_delimiters};
 pub use output::{CodeBlockSpan, HyperlinkTarget, MarkdownRenderOutput, MarkdownRenderView};
 pub use parse::{MarkdownParser, ParsedMarkdown};
 pub use source_map::SourceMap;
 pub use streaming::StreamingMarkdownRenderer;
-pub use style::{MarkdownStyle, TableBorders};
+pub use style::{MarkdownStyle, TableBorders, merge_styles};
 pub use syntax::Syntect;
+pub use url_scan::plain_links_in_line;
 
 #[cfg(fuzzing)]
 pub use syntax::test_syntect;

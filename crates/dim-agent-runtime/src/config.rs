@@ -45,6 +45,12 @@ pub struct SessionConfig {
     /// out of a Session whose client cannot read child batches.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub excluded_tools: Vec<String>,
+    /// The Skills this Session offers, by name, fixed at creation; absent:
+    /// every Skill its `cwd` resolves. A selection narrows what the Session's
+    /// Skill list shows and what its `skill` tool loads; a name the catalog
+    /// does not hold is not offered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skills: Option<Vec<String>>,
     /// Fixed at creation; only the collaboration host creates members.
     #[serde(default)]
     pub collaboration_role: CollaborationRole,
@@ -202,6 +208,7 @@ impl Default for SessionConfig {
             system_prompt: String::new(),
             tools: Some(vec!["echo".into(), "wait".into(), "branch".into()]),
             excluded_tools: Vec::new(),
+            skills: None,
             collaboration_role: CollaborationRole::Leader,
             interactive: default_interactive(),
             language: None,

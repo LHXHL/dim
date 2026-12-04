@@ -1043,7 +1043,7 @@ impl Owner {
                 .map_err(|error| AgentError::InvalidInput(error.into()))?;
             drafts.push(
                 EventDraft::new(EventKind::InputMessage(input))
-                    .with_id(uuid::Uuid::new_v4().to_string()),
+                    .with_id(uuid::Uuid::now_v7().to_string()),
             );
         }
         if let Some(business) = business.as_mut() {

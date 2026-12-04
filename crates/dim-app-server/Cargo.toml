@@ -45,6 +45,9 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 rusqlite = { version = "0.41.1", features = ["bundled", "functions", "hooks", "blob"] }
 sha2 = "0.10.9"
+deadpool-postgres = "0.14"
+tokio-postgres = "0.7"
+tokio-postgres-rustls = "0.13"
 foldhash = "0.2"
 getrandom = "0.3"
 flate2 = "1.1"

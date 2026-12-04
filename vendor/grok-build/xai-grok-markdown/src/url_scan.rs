@@ -1,3 +1,5 @@
+// Modified by dim-agent: expose the per-line shape of plain-link detection
+// for rows assembled line by line (see PATCHES.md).
 //! Plain-URL detection over rendered display ratatui Lines.
 
 use std::ops::Range;
@@ -492,4 +494,18 @@ mod tests {
         );
         assert_url_suffix_preserved(&before, &after, url);
     }
+}
+
+/// Plain URLs (and emails) found in one line of visible text, as
+/// `(column range in display cells, url)`. This is the per-line shape of the
+/// renderer's post-pass detection, exposed for consumers that assemble code
+/// rows line by line and must link the same text the batch render would.
+pub fn plain_links_in_line(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
+    let mut out = Vec::new();
+    for_each_plain_link(text, |range, url| {
+        let col_start = unicode_display_width(text.get(..range.start).unwrap_or(""));
+        let col_end = col_start + unicode_display_width(text.get(range.clone()).unwrap_or(""));
+        out.push((col_start..col_end, url));
+    });
+    out
 }

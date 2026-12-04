@@ -84,6 +84,8 @@ pub struct ServerConfig {
     pub pipe_name: Option<String>,
     pub websocket_address: Option<SocketAddr>,
     pub database_path: Option<PathBuf>,
+    /// Daemon-owned file containing the PostgreSQL connection URL for Session storage.
+    pub session_postgres_url_file: Option<PathBuf>,
     /// The root Session output directories join under, when it is not
     /// `<database directory>/command-output` (session files §3.1): a host
     /// whose command-output layout moves away from the database — the CLI's
@@ -162,6 +164,7 @@ impl Default for ServerConfig {
             pipe_name: None,
             websocket_address: Some(([127, 0, 0, 1], 0).into()),
             database_path: None,
+            session_postgres_url_file: None,
             output_root: None,
             target_home: None,
             product_home: None,
@@ -741,6 +744,11 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         config.file_roots.push(home.clone());
         config.target_home = Some(home);
     }
+    if config.session_postgres_url_file.is_some() && config.database_path.is_none() {
+        return Err(ServerError::Configuration(
+            "PostgreSQL Session storage requires a local database or target home".into(),
+        ));
+    }
     let mut file_roots = Vec::new();
     for root in &config.file_roots {
         let root = std::fs::canonicalize(root)?;
@@ -970,6 +978,11 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         )?);
     }
     if let (Some(path), Some(files_root)) = (&config.database_path, session_files_root) {
+        let postgres = match &config.session_postgres_url_file {
+            Some(file) => Some(storage::PostgresStorage::open_url_file(file).await?),
+            None => None,
+        };
+        let postgres_id = postgres.as_ref().map(|pg| pg.store_id().to_owned());
         let path = path.clone();
         let assembly_progress = assembly_progress.clone();
         let output_root = config.output_root.clone();
@@ -981,6 +994,10 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                     Some(output_root) => storage::SqliteStoragePlugin::new(path.clone())
                         .with_output_root(output_root.clone()),
                     None => storage::SqliteStoragePlugin::new(path.clone()),
+                };
+                let plugin = match &postgres_id {
+                    Some(id) => plugin.with_session_postgres_store(id.clone()),
+                    None => plugin,
                 };
                 Ok(Box::new(match &assembly_progress {
                     Some(assembly_progress) => {
@@ -997,9 +1014,9 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             &mut builtins,
             builder.catalog(),
             move |names| {
-                Ok(Box::new(storage::SessionStorePlugin::new(
-                    names, files_root,
-                )?))
+                let mut plugin = storage::SessionStorePlugin::new(names, files_root)?;
+                plugin.postgres = postgres.clone();
+                Ok(Box::new(plugin))
             },
         )?);
     }
@@ -1293,7 +1310,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     let session_parts = config
         .session_typescript
         .as_ref()
-        .map(|parts| session_typescript::Parts::new(parts, &mut builder, &config.file_roots))
+        .map(|parts| session_typescript::Parts::new(parts, &mut builder))
         .transpose()?;
     if let Some(state) = &plugins {
         let state = state.clone();

@@ -34,7 +34,7 @@ use ratatui::layout::{Position, Rect};
 
 use crate::ui::render::Frame;
 use crate::ui::render::panel::{clip, escape_len, strip_escapes};
-use crate::ui::render::screen::scrub;
+use crate::ui::render::screen::{ActivityChip, scrub};
 use crate::ui::terminal::{MouseEvent, MouseKind};
 use crate::ui::text::{MARGIN_MARKS, THINKING_BAR, display_width};
 use crate::ui::theme::Palette;
@@ -142,8 +142,7 @@ pub enum MouseOutcome {
     Overlay(isize),
     /// A click landed on a link: its target, to open.
     Open(String),
-    /// A click landed on a dock task row: its stable task id.
-    Task(String),
+    Activity(ActivityChip),
     /// A click landed on the composer's model label.
     Models,
     Composer {
@@ -340,7 +339,7 @@ pub struct FullScreen {
     cache: HashMap<usize, Vec<String>>,
     /// The live tail of the last frame (streaming answer, running tools).
     tail: Vec<String>,
-    task_rows: HashMap<usize, String>,
+    activity_chips: Vec<(usize, std::ops::Range<usize>, ActivityChip)>,
     thought_rows: HashMap<usize, PanelThought>,
     model_label: Option<(usize, std::ops::Range<usize>)>,
     composer: Option<(Rect, usize)>,
@@ -400,7 +399,7 @@ impl FullScreen {
             starts: vec![0],
             cache: HashMap::new(),
             tail: Vec::new(),
-            task_rows: HashMap::new(),
+            activity_chips: Vec::new(),
             thought_rows: HashMap::new(),
             model_label: None,
             composer: None,
@@ -440,7 +439,7 @@ impl FullScreen {
         self.selection = None;
         self.thumb_drag = None;
         self.clicks = None;
-        self.task_rows.clear();
+        self.activity_chips.clear();
         self.thought_rows.clear();
         self.model_label = None;
         self.composer = None;
@@ -935,10 +934,12 @@ impl FullScreen {
         {
             return Some(MouseOutcome::Models);
         }
-        if column < content_width(self.size.0 as usize)
-            && let Some(task) = self.task_rows.get(&row)
+        if let Some((_, _, chip)) = self
+            .activity_chips
+            .iter()
+            .find(|(y, cells, _)| *y == row && cells.contains(&column))
         {
-            return Some(MouseOutcome::Task(task.clone()));
+            return Some(MouseOutcome::Activity(*chip));
         }
         let (area, skipped_rows) = self.composer?;
         let dock_row = row.checked_sub(self.view_rows)? + skipped_rows;
@@ -1006,17 +1007,6 @@ impl FullScreen {
                     self.press = None;
                     return MouseOutcome::Overlay(1);
                 }
-                MouseKind::Press
-                    if column < content_width(self.size.0 as usize)
-                        && self.task_rows.contains_key(&row) => {}
-                MouseKind::Release
-                    if matches!(
-                        self.press,
-                        Some(Press {
-                            spot: MouseOutcome::Task(_),
-                            ..
-                        })
-                    ) => {}
                 MouseKind::Move => return MouseOutcome::Ignored,
                 _ => {
                     self.press = None;
@@ -1317,16 +1307,14 @@ impl FullScreen {
             let (x, y) = overlay_origin(panel, cols, rows, self.view_rows);
             (panel, x, y)
         });
-        let covered = overlay.map_or(0..0, |(panel, _, y)| y..y + panel.rows.len());
-        self.task_rows = frame
-            .task_rows
+        self.activity_chips = frame
+            .activity_chips
             .iter()
-            .filter_map(|(row, task)| {
+            .filter_map(|(row, cells, chip)| {
                 row.checked_sub(split + dock_skip)
-                    .filter(|row| *row < dock_rows)
-                    .map(|row| (self.view_rows + row, task.clone()))
+                    .filter(|row| *row < dock_rows && cells.end <= width)
+                    .map(|row| (self.view_rows + row, cells.clone(), *chip))
             })
-            .filter(|(row, _)| !covered.contains(row))
             .collect();
         let thought_rows: HashMap<usize, PanelThought> = frame
             .thought_rows
@@ -1385,10 +1373,7 @@ impl FullScreen {
         self.overlay_open = dim;
         if dim {
             self.cancel_click();
-            self.press = self
-                .press
-                .take()
-                .filter(|press| matches!(press.spot, MouseOutcome::Task(_)));
+            self.press = None;
             self.thumb_drag = None;
             self.clicks = None;
             self.clicked = None;
@@ -1401,7 +1386,7 @@ impl FullScreen {
             let (column, row) = press.cell;
             if matches!(
                 press.spot,
-                MouseOutcome::Task(_) | MouseOutcome::Composer { .. }
+                MouseOutcome::Activity(_) | MouseOutcome::Composer { .. }
             ) {
                 return self.dock_action(column, row).as_ref() != Some(&press.spot);
             }
@@ -3259,6 +3244,34 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn thinking_body_selection_keeps_a_literal_bar_inside_the_text() {
+        let (mut screen, mut emu) = setup();
+        let mut doc = Doc::thought();
+        doc.blocks[0].1[1] = " │ alpha │ beta".into();
+        draw(&mut screen, &mut emu, &frame(&[], &DOCK), &doc);
+        let at = |kind, column, row| MouseEvent { kind, column, row };
+        // The gesture sequence of the multi-click test above: a click, a
+        // press inside its window and release (the double click, selecting
+        // the word), then a third pair (the triple click). The line-wide
+        // selection starts at the copyable inset — dropping the rail — and
+        // keeps every character inside the text, a literal `│` with it.
+        screen.mouse(at(MouseKind::Press, 6, 3), &doc);
+        screen.mouse(at(MouseKind::Release, 6, 3), &doc);
+        assert!(screen.click_wait(Instant::now()).is_some());
+        screen.mouse(at(MouseKind::Press, 6, 3), &doc);
+        assert_eq!(screen.click_wait(Instant::now()), None);
+        screen.mouse(at(MouseKind::Release, 6, 3), &doc);
+        assert_eq!(
+            screen.pending_click(&doc, Instant::now() + MULTI_CLICK),
+            None
+        );
+        screen.mouse(at(MouseKind::Press, 6, 3), &doc);
+        let triple = screen.mouse(at(MouseKind::Release, 6, 3), &doc);
+        assert_eq!(triple, MouseOutcome::Copy(" alpha │ beta".into()));
+        assert_eq!(screen.click_wait(Instant::now()), None);
     }
 
     #[test]

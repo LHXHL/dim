@@ -249,21 +249,26 @@ const WebInlineSummary = defineComponent({
   props: { trace: { type: Object as PropType<TimelineToolTrace>, required: true } },
   setup(props, { attrs }) {
     const context = useWebTimeline()
-    return () => h(ToolCallInlineSummary as Component, {
-      ...attrs,
-      trace: {
-        rawToolName: props.trace.rawToolName,
-        rendererId: props.trace.rendererId,
-        labelText: props.trace.toolLabelText ?? toolTranslate(props.trace.toolLabelKey),
-        parameterText: parameterText(props.trace.primaryParameter),
-        parameterTitle: props.trace.primaryParameter?.title ?? null,
-      },
-      labels: context.labels.value.inline,
-      icons: inlineIcons,
-      ...tooltip,
-      providerIconComponent: Empty,
-      faviconComponent: Empty,
-    })
+    return () => {
+      const parameter = props.trace.primaryParameter
+      const displayTitle = props.trace.rendererId === "command" ? parameter?.title ?? null : null
+      return h(ToolCallInlineSummary as Component, {
+        ...attrs,
+        trace: {
+          rawToolName: props.trace.rawToolName,
+          rendererId: props.trace.rendererId,
+          labelText: props.trace.toolLabelText ?? toolTranslate(props.trace.toolLabelKey),
+          parameterText: parameterText(parameter),
+          parameterTitle: parameter?.title ?? null,
+          displayTitle,
+        },
+        labels: context.labels.value.inline,
+        icons: inlineIcons,
+        ...tooltip,
+        providerIconComponent: Empty,
+        faviconComponent: Empty,
+      })
+    }
   },
 })
 
@@ -314,6 +319,7 @@ const WebThinkingItem = defineComponent({
   },
   emits: ["toggle"],
   setup(props, { emit }) {
+    const context = useWebTimeline()
     const running = computed(() => props.block.status === "running")
     const excerpt = useThinkingExcerpt(() => props.block.content, () => running.value)
     const title = computed(() => !running.value && props.block.durationMs != null
@@ -327,6 +333,12 @@ const WebThinkingItem = defineComponent({
       titleText: title.value,
       excerpt: excerpt.text.value,
       excerptTruncated: excerpt.truncated.value,
+      markdownComponent: WebMarkdown,
+      isDark: context.isDark.value,
+      codeBlockLightTheme: codeTheme.light,
+      codeBlockDarkTheme: codeTheme.dark,
+      codeBlockProps: {},
+      codeBlockOptions: { fontSize: CODE_FONT_SIZE, lineHeight: 20 },
       onToggle: () => emit("toggle"),
     })
   },

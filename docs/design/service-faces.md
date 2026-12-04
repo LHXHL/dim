@@ -88,8 +88,8 @@ Preserve the owner's cancellation, ordering and lifecycle semantics when moving 
 
 | 名字 | 目标 | 备注 |
 | --- | --- | --- |
-| `scheduleJobs` | `scheduleJobs.call(JobRequest)` | 按 [Scheduler](plugins/Scheduler.md#a2-tool-schedule) 的 flat `JobRequest`/`JobReply`（[#1396](https://github.com/arcships/dim/pull/1396)）。 |
-| `loops` | `loops.start/next/list/stop` | 形状按 [Scheduler](plugins/Scheduler.md#126-interfaces) §12.6；`start`、`next`、`stop` 是迁改，`list` 是读取。投递 pass、恢复与 `settle_delivering` 不在此面。 |
+| `scheduleJobs` | `scheduleJobs.call(JobRequest)` | 按 [Scheduler](plugins/Scheduler.md#a2-tool-loop) 的 flat `JobRequest`/`JobReply`（[#1396](https://github.com/arcships/dim/pull/1396)）。 |
+| `loops` | `loops.start/update/list/stop` | 形状按 [Scheduler](plugins/Scheduler.md#126-interfaces) §12.6；`start`、`update`、`stop` 是变更，`list` 是读取。投递 pass、恢复与 `settle_delivering` 不在此面。 |
 | `sessionFiles` | `sessionFiles.put/import/read/size/register/owns/owned_paths` | 形状按 [Session files](appserver/session-files.md) §9.1，`SessionFiles` 是进程内绑定。 |
 | `commandRules` | `commandRules.read` | Session 命令规则读取，按 [命令规则](appserver/permission-command-rules.md#41-language-neutral-adr-002-d5) §4.1。 |
 | `managedSearch` | `managedSearch.search` | 凭据由实现持有，见 §4.6。 |
@@ -232,17 +232,21 @@ scheduleJobs.call(JobRequest)
   -> error {code, message}
 ```
 
-本地绑定与 wire 共用 flat `JobRequest` 的操作语义，保留调用者身份及取消。用 Scheduler 的 Session 工具流程验证。
+本地绑定与 wire 共用 flat `JobRequest` 的操作语义，保留调用者身份及取消。`loop` 的持久操作复用此 owner，按有效目标和 `schedule` 权限身份约束访问（Scheduler §7）。用 Scheduler 的 Session 工具流程验证。
 
 ### 4.4 `workflowRuns`：已经是数据面
 
-optional Workflow 包（`runtime/plugins/workflow`）已经提供 `workflowRuns`，`call: async`；`RunRequest`/`RunReply` 与 [Workflow](plugins/Workflow.md) 一致。本项不新增 provider，也不改 WorkflowSession 的注册；只核对形状：
+原生 Workflow owner（`crates/dim-workflow`，[Workflow](plugins/Workflow.md)）提供 `workflowRuns`，`call: async`；`RunRequest`/`RunReply` 与 Workflow 的工具动作一致。本项不新增 provider，也不改 `WorkflowSession` 的注册；只核对形状：
 
 ```text
 workflowRuns.call(RunRequest)
-  RunRequest = {action, name?, source?, params?, run_id?, caller: {sessionId, branchId, callId, cwd}}
+  RunRequest = {action, name?, source?, params?, script?, args?, run_id?, control?, cursor?, limit?,
+                caller: {sessionId, branchId, callId, cwd}}
   -> RunReply = {content, structured?}
   -> error {code, message}
+
+structured：start/submit 返回 {run_id, name, state}；status 返回 {run, activities}；
+control 返回运行摘要；list 返回 {scripts, invalid}。
 ```
 
 ### 4.5 `sessionFiles`
@@ -272,14 +276,14 @@ managedSearch.search {query, count}
 注册为 shared，在 `host_key("loops")` 提供 dispatcher，原生 `Loops` 在类型键继续提供。按 Scheduler §12.6：
 
 ```text
-loops.start {sessionId, branchId?, prompt, everySeconds?} -> {loopId, branchId, state, round, prompt, nextAt?, lastRoundAt?, expiresAt, stoppedReason?, settledAt?}
-loops.next {sessionId, loopId, delaySeconds?} -> 同一记录形状
+loops.start {sessionId, branchId?, prompt, schedule? | everySeconds?} -> {loopId, branchId, state, round, prompt, nextAt?, lastRoundAt?, expiresAt, stoppedReason?, settledAt?}
+loops.update {sessionId, branchId?, loopId, schedule?, prompt?} -> 同一记录形状
 loops.list {sessionId, branchId?} -> {loops: [记录…]}
 loops.stop {sessionId, loopId} -> 记录形状，未结算时另带 {settled: false}
   -> error {code: invalid_params | loop_not_found | loop_limit | loop_invalid | ..., message}
 ```
 
-`branchId` 默认 `main`；`delaySeconds` 缺省取工具的默认值。校验与 `session.loop.*` 共用同一个解析函数，所以两端对同一请求给出同一个错误码。投递 pass、恢复与 `settle_delivering` 是内部实现，不在此面。
+`branchId` 缺省使用 Session 的默认分支。`start` 的 `schedule` 和旧 `everySeconds` 互斥，两者省略时每十分钟重复。现有 v1 服务上的 `next` 在主体实现中退役。校验与 `session.loop.*` 共用同一个解析函数，所以两端对同一请求给出同一个错误码。投递 pass、恢复与 `settle_delivering` 是内部实现，不在此面。
 
 ### 4.8 旧主机端口：`sessionScope` 等五个
 

@@ -168,6 +168,28 @@ describe('ToolCallInlineSummary', () => {
     expect(host.querySelector('[data-testid="timeline-tool-file-icon"]')).toBeNull()
   })
 
+  it('leads a titled command summary and its hover text with the title', () => {
+    const host = mountSummary({
+      trace: {
+        rawToolName: 'exec',
+        rendererId: 'command',
+        labelText: 'Run',
+        parameterText: 'Run CLI tests',
+        displayTitle: 'Run CLI tests',
+      } satisfies ChatUiToolCallInlineTrace,
+      fileIconUrl: null,
+    })
+
+    expect(summaryIcon(host)).toBe('terminal')
+    expect(text(host, 'timeline-tool-summary-title')).toBe('Run CLI tests')
+    expect(text(host, 'timeline-tool-summary-label')).toBeNull()
+    expect(text(host, 'timeline-tool-primary-parameter')).toBeNull()
+    expect(host.querySelector('[data-testid="timeline-tool-summary"]')?.textContent?.trim())
+      .toBe('Run CLI tests')
+    expect(host.querySelector('[data-testid="timeline-tool-summary"]')?.getAttribute('title'))
+      .toBe('Run CLI tests')
+  })
+
   it('uses the files icon for glob listings and file-search for grep', () => {
     const listingHost = mountSummary({
       trace: {

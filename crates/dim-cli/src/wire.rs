@@ -138,120 +138,206 @@ pub struct Candidate {
     pub model_id: String,
 }
 
-/// A Workflow run as `workflow.status` and `workflow.stop` return it: the
-/// fields the task view reads. The run owner validates the whole record.
+/// A Workflow run summary as `workflow.status { run_id }` and
+/// `workflow.control` return it. The run archive validates the record; this
+/// is the part the client shows.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct WorkflowRun {
     pub run_id: String,
     pub name: String,
-    pub source: String,
+    pub state: WorkflowState,
+    pub cwd: String,
     #[serde(deserialize_with = "timestamp")]
     pub created_at: u64,
-    #[serde(default, deserialize_with = "optional_timestamp")]
+    #[serde(deserialize_with = "timestamp")]
+    pub updated_at: u64,
+    #[serde(deserialize_with = "optional_timestamp")]
     pub ended_at: Option<u64>,
-    pub state: WorkflowState,
-    pub stages: Vec<WorkflowStage>,
-    pub log: Vec<WorkflowLog>,
+    /// The last event the owner published for this run in this process; a
+    /// notice at or below it is already part of this record.
+    pub event_sequence: u64,
     pub report: WorkflowReport,
     #[serde(default)]
-    report_to: Option<WorkflowAddress>,
-    started_by: WorkflowStarter,
+    pub result: Option<WorkflowResult>,
+    #[serde(default)]
+    pub error: Option<WorkflowFailure>,
 }
 
-impl WorkflowRun {
-    /// The branch of `session_id` that started the run or receives its
-    /// report; `None` when the run belongs to no branch of that Session.
-    pub fn branch_of(&self, session_id: &str) -> Option<&str> {
-        match &self.started_by {
-            WorkflowStarter::Tool(starter) if starter.session_id == session_id => {
-                Some(&starter.branch_id)
-            }
-            _ => self
-                .report_to
-                .as_ref()
-                .filter(|to| to.session_id == session_id)
-                .map(|to| to.branch_id.as_str()),
-        }
-    }
+/// The final result as a bounded preview; the archive keeps the whole one.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct WorkflowResult {
+    pub preview: String,
+    pub truncated: bool,
+    pub bytes: u64,
+}
+
+/// Why a run or an activity failed, as the owner classifies it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct WorkflowFailure {
+    pub code: String,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WorkflowState {
     Running,
+    Paused,
     Stopping,
-    Completed,
-    Failed,
     Stopped,
-    Interrupted,
+    Failed,
+    Completed,
 }
 
 impl WorkflowState {
     pub fn unfinished(self) -> bool {
-        matches!(self, Self::Running | Self::Stopping)
+        matches!(self, Self::Running | Self::Paused | Self::Stopping)
+    }
+
+    /// The state a stored or published name denotes.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "running" => Self::Running,
+            "paused" => Self::Paused,
+            "stopping" => Self::Stopping,
+            "stopped" => Self::Stopped,
+            "failed" => Self::Failed,
+            "completed" => Self::Completed,
+            _ => return None,
+        })
     }
 }
 
+/// One page of a run's activities, from the status reply.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct WorkflowStage {
-    pub id: String,
-    pub step: u32,
-    pub state: StageState,
+pub struct WorkflowPage {
+    pub items: Vec<WorkflowActivity>,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+    pub total: u32,
+    pub truncated: bool,
+}
+
+/// One stage call of a run.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct WorkflowActivity {
+    pub call_index: u32,
+    pub attempt: u32,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub phase: Option<String>,
+    pub state: ActivityState,
     #[serde(default)]
     pub session_id: Option<String>,
+    pub output_preview: String,
+    pub output_truncated: bool,
     #[serde(default)]
-    pub result_text: Option<String>,
-    #[serde(default)]
-    pub reason: Option<String>,
+    pub error: Option<WorkflowFailure>,
+    #[serde(deserialize_with = "timestamp")]
+    pub started_at: u64,
+    #[serde(deserialize_with = "optional_timestamp")]
+    pub ended_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum StageState {
-    Waiting,
-    Launching,
+pub enum ActivityState {
+    Queued,
     Running,
     Completed,
     Failed,
-    Stopped,
-    Skipped,
+    Cancelled,
     Lost,
 }
 
+impl ActivityState {
+    /// The state a stored or published name denotes.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "queued" => Self::Queued,
+            "running" => Self::Running,
+            "completed" => Self::Completed,
+            "failed" => Self::Failed,
+            "cancelled" => Self::Cancelled,
+            "lost" => Self::Lost,
+            _ => return None,
+        })
+    }
+}
+
+/// The status reply for one run: its summary and one page of activities.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct WorkflowLog {
-    #[serde(deserialize_with = "timestamp")]
-    pub at: u64,
-    pub message: String,
+pub struct WorkflowStatus {
+    pub run: WorkflowRun,
+    pub activities: WorkflowPage,
+}
+
+/// The recent-runs form of `workflow.status` scoped to a Session: its runs
+/// without their activity pages.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct WorkflowRecent {
+    pub runs: Vec<WorkflowRun>,
 }
 
 /// Report settlement, apart from the run's own outcome.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(tag = "state", rename_all = "lowercase")]
-pub enum WorkflowReport {
-    None {},
-    Pending {},
-    Delivered {},
-    Undeliverable { reason: String },
+pub struct WorkflowReport {
+    pub state: ReportState,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-struct WorkflowAddress {
-    session_id: String,
-    branch_id: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(untagged)]
-enum WorkflowStarter {
-    Tool(WorkflowAddress),
-    Management(Management),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
-enum Management {
-    Management,
+pub enum ReportState {
+    None,
+    Pending,
+    Delivered,
+    Undeliverable,
+}
+
+impl ReportState {
+    /// The state a stored or published name denotes.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "none" => Self::None,
+            "pending" => Self::Pending,
+            "delivered" => Self::Delivered,
+            "undeliverable" => Self::Undeliverable,
+            _ => return None,
+        })
+    }
+}
+
+/// One change a run owner published as a `session.notice` of source
+/// `workflow`; the archive stays authoritative.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct WorkflowEvent {
+    pub run_id: String,
+    pub sequence: u64,
+    #[serde(rename = "type")]
+    pub kind: WorkflowEventKind,
+    /// The state of the run, the activity or the report the event is about.
+    pub state: String,
+    #[serde(default)]
+    pub call_index: Option<u32>,
+    #[serde(default)]
+    pub attempt: Option<u32>,
+    #[serde(default)]
+    pub preview: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum WorkflowEventKind {
+    #[serde(rename = "run.changed")]
+    RunChanged,
+    #[serde(rename = "activity.changed")]
+    ActivityChanged,
+    #[serde(rename = "progress.log")]
+    ProgressLog,
+    #[serde(rename = "progress.phase")]
+    ProgressPhase,
+    #[serde(rename = "report.changed")]
+    ReportChanged,
 }
 
 fn timestamp<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
@@ -263,11 +349,17 @@ fn timestamp<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u64, D
 fn optional_timestamp<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<u64>, D::Error> {
-    timestamp(deserializer).map(Some)
+    match Option::<String>::deserialize(deserializer)? {
+        Some(text) => crate::usage::parse_rfc3339_ms(&text)
+            .map(Some)
+            .ok_or_else(|| serde::de::Error::custom("Invalid Workflow timestamp")),
+        None => Ok(None),
+    }
 }
 
 /// The run a successful `workflow` tool result names and the state it saw:
-/// `start` returns `{run_id, status}`, `status` and `stop` the stored `{run}`.
+/// `start` and `submit` return `{run_id, name, state}`, `status` the stored
+/// `{run, activities}` and `control` the run summary itself.
 pub fn workflow_tool_run(result: &ToolResult) -> Option<(String, WorkflowState)> {
     #[derive(Deserialize)]
     struct Observed {
@@ -277,21 +369,16 @@ pub fn workflow_tool_run(result: &ToolResult) -> Option<(String, WorkflowState)>
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Reply {
-        Start {
-            run_id: String,
-            status: WorkflowState,
-        },
-        Record {
-            run: Observed,
-        },
+        Summary(Observed),
+        Status { run: Observed },
     }
     if result.is_error == Some(true) {
         return None;
     }
     let structured = serde_json::Value::Object(result.structured_content.clone()?);
     Some(match serde_json::from_value(structured).ok()? {
-        Reply::Start { run_id, status } => (run_id, status),
-        Reply::Record { run } => (run.run_id, run.state),
+        Reply::Summary(run) => (run.run_id, run.state),
+        Reply::Status { run } => (run.run_id, run.state),
     })
 }
 

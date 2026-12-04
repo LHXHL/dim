@@ -1019,16 +1019,14 @@ The interactive terminal UI has two modes over the same session. Scrollback (the
  user message
                           one normal separator row
  ◆ Thinking… · text
- ◐ Build the CLI                      1m12s
- ◐ Review changes · Code Reviewer       34s
+ ◐ 1 task · ◉ 1 subagent
  ╭─ · thinking… ─────────────────────────────╮
  │ › Ask anything... · Ctrl+J newline        │   composer stays anchored
  ╰──────────────────────────────────────────╯
 ```
 
-The task rows sit above the composer here as they do above the dock in fullscreen,
-so the released space of a closing menu still returns below it and the composer
-keeps its place.
+Activity chips sit above the composer in both modes; the released space of a
+closing menu still returns below it and the composer keeps its place.
 
 Both modes show `Ask anything... · Ctrl+J newline` in an empty composer,
 translated into the interface language. Typing replaces the placeholder;
@@ -1080,14 +1078,11 @@ notices cannot fit the card, the viewport can show a one-line DIM mark.
 Opening a Session removes the card. The card is local to the viewport and
 never enters the transcript or scrollback.
 
-Tasks running apart from the turn appear above the composer in both modes, one
-row per task, with the status mark, task title, member Agent name when applicable,
-and elapsed time. Tasks are never combined into a count-led horizontal strip or
-replaced by a hidden-task summary. Titles shorten to fit the terminal width.
-These rows use the same Session task list as `/tasks`; empty-composer `Enter`
-opens that list, subject to the existing shell and queue actions. See
-[task titles and composer rows](../../docs/design/background-task-list.md#task-titles-and-composer-rows)
-for title fallbacks, terminal-result fading and viewport behavior.
+Activity chips show counts for unfinished tasks and subagents in the Session,
+and live loops on the shown branch. Task titles, Agent names and elapsed times
+are in `/tasks`. Empty-composer `Enter` also opens that list when work in it is
+unfinished, subject to the existing shell and queue actions. See the
+[task presentation contract](../../docs/design/background-task-list.md#task-titles-and-composer-rows).
 
 Both modes show the current permission below the composer: cyan `⏵⏵ Read only`,
 purple `⏵⏵ Workspace write`, or yellow `⏵⏵ Full access`, followed by muted
@@ -1104,7 +1099,8 @@ transcript target retains Shift+Tab navigation. See the
 | Sending a message | Follow the bottom again |
 | Mouse drag | Select transcript text; release copies it (OSC 52, plus `pbcopy` locally on macOS; inside tmux OSC 52 goes through passthrough, which needs `set -g allow-passthrough on`) |
 | Click a link | Opens it in the system browser (OSC 8 links, or a bare `http(s)://` URL); over SSH the status row shows the URL instead |
-| Click a task row above the composer | Opens that command's output or member conversation directly; `Esc` returns with the composer draft preserved. Press and release must hit the same cell and task without dragging; resizing or an open overlay cancels or blocks the click. Scrollback keeps keyboard-only task entry |
+| Click a task or subagent chip | Opens the complete `/tasks` dialog, with an unfinished row from that category selected. `Enter` opens its detail; `Esc` closes the list with the draft preserved. Press and release must hit the same chip and cell without dragging; resizing or an open overlay cancels or blocks the click. Scrollback keeps keyboard-only task entry |
+| Click the loop chip | Prints the `/loop` report for the shown branch without changing the draft |
 | Click inside the composer | Places the insertion cursor at the clicked text cell. Press and release in the same cell without dragging. |
 | Click the model label | Opens `/models` without discarding the draft; `Esc` returns to it. See [model label interaction](../../docs/design/model-configuration.md#scrollback-interaction) |
 | Click a tool header or a thought's title | Immediately toggles only that batch, codemode or call (`▸` / `▾`), or opens/closes a settled thought. Parent collapse hides children without resetting their choices. Hover and press feedback affect only the title, not detail/body rows; release must hit the same valid target without dragging. Opening holds the view in place. Output and compare text remain selectable; links and the member-conversation entry are separate actions. `/tools` changes defaults for unchosen nodes, not manual choices; thinking has its own setting |
@@ -1129,22 +1125,31 @@ Expanded details still show each tool's full path and diff. Scrollback examples:
 ✓ Edited src/main.rs (+12 -3)
 ✓ Edited 2 files (+18 -5) · src/main.rs, src/config.rs
 ✓ Edited 5 files (+42 -16) · src/main.rs, … 4 more
+✓ check the CLI builds · cargo
 ✓ Ran 1 command, edited src/main.rs (+12 -3) · python
 ✓ Ran 2 commands, ran 1 search · python ×2, rg
 ```
 
 Collapsed headers also show shell program names, as defined by the
 [transcript detail settings contract](../../docs/design/cli-commands.md#transcript-detail-settings).
+A single command call with a nonblank `title` leads with the title's first line
+and keeps the program name after it on the collapsed row; its expanded header
+shows the title alone, and the command row below it keeps the real command.
+Several calls, or a batch that mixes a command with other tools, keep the
+aggregate phrase and the program-name list.
 
 Summary keeps the group header and adds one row per call in its original order,
-with the tool name and command, path or primary input. Each call takes at most
+with the tool name and command, path or primary input. A shell call with a
+nonblank `title` names the title's first line instead of the command preview.
+Each call takes at most
 one terminal row, even for a long command. Multiline commands show only the first
 nonblank line followed by `…`; output, diff bodies and script bodies stay hidden
-until expanded. Member summary rows still open their conversations.
+until expanded. Expanded still shows the real command and its output. Member
+summary rows still open their conversations.
 
 ```text
 ✓ Ran 1 command, read 1 file, edited src/main.rs (+12 -3)
-  ✓ Exec · cargo check -p dim-cli
+  ✓ Exec · check the CLI builds
   ✓ Read · docs/INDEX.md
   ✓ Edited src/main.rs (+12 -3)
 ```
@@ -1460,14 +1465,14 @@ whole array while the panel is closed. One status read is outstanding at a time.
 +----------------------------------------------------------------+
 ```
 
-`x` sends `workflow.stop` for a `running` run and is disabled while that request
-is pending or the run is `stopping`; only the owner's returned run changes the
-row. Ctrl+X adds known running runs after the command and member stops, because
+`x` sends `workflow.control` with `action: "stop"` for a `running` run and is
+disabled while that request is pending or the run is `stopping`; only the owner's
+returned run changes the row. Ctrl+X adds known running runs after the command and member stops, because
 a Workflow stop waits for its stages. A read sent before a stop reply cannot
 replace that reply's run. While discovery is loading or failed, stop-all is
 unavailable; a failure keeps the last observed rows and stops automatic reads
 until `/tasks` is reopened. Without `workflow.status` the panel shows no Workflow
-rows; without `workflow.stop` the runs are read-only. The contract is the
+rows; without `workflow.control` the runs are read-only. The contract is the
 [Workflow task view](../../docs/design/workflow-task-view.md).
 
 Native App Server flows verify restored child/nested branch discovery, local
@@ -1664,7 +1669,7 @@ The areas below use it, over the same kinds:
 
 - MCP (`/mcp`, `dimcode mcp ...`) lists the effective catalog with `mcp.set_enabled`, reads each entry's `mcp.configuration` for its detail and its patch, writes `mcp.update`, creates with `mcp.save`, deletes with `mcp.remove`, and shows `mcp.test` and `mcp.inspect` as details. Its subcommands are `dimcode mcp list`, `add PATH`, `edit ID`, `set ID PATH`, `remove ID`, `test ID` and `inspect ID`.
 - Command rules (`/permissions`'s Command rules row, `dimcode permissions ...`) is a rule per entry from `permission.rules` with `Ctrl+R`, `Ctrl+N` and `Ctrl+X`, writing through `permission.set_rules`; its subcommands are `dimcode permissions list`, `add PATH` and `remove 'DECISION MATCH COMMAND'`.
-- Workflow (`/workflow`, `dimcode workflow ...`) lists the workspace's definitions with their source and state, toggles a project definition through the user document that holds its enablement, edits and adds user definitions over `workflow.save`, starts a definition with its parameters and inspects its recent runs. Its subcommands are `dimcode workflow list`, `enable NAME`, `disable NAME`, `edit NAME`, `set NAME PATH`, `add PATH`, `start NAME [PATH]` and `history NAME`; `/workflow:save` opens the panel in its create editor.
+- Workflow (`/workflow`, `dimcode workflow ...`) lists the workspace's scripts with their source and state, toggles a project script's per-workspace enablement through `workflow.enable`, edits and adds user scripts over `workflow.save`, starts a script with its arguments and inspects its recent runs. Its subcommands are `dimcode workflow list`, `enable NAME`, `disable NAME`, `edit NAME`, `set NAME PATH`, `add PATH`, `start NAME [PATH]` and `history NAME`; `/workflow:save` opens the panel in its create editor.
 
 The external editor is `$VISUAL`, then `$EDITOR`, then `vi` (`notepad` on Windows), run on Unix
 through `sh -c '<editor> "$@"' <editor> <file>` as git does, so a quoted path with a space

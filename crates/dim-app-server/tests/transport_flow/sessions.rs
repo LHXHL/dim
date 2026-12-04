@@ -27,9 +27,6 @@ async fn guarded<T>(what: &str, wait: impl std::future::Future<Output = T>) -> T
         .unwrap_or_else(|_| panic!("deadline: {what}"))
 }
 
-#[path = "workflow_reports.rs"]
-mod workflow_reports;
-
 #[path = "sessions_launch_worktree.rs"]
 mod managed_launch;
 

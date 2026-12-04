@@ -254,9 +254,6 @@ mod web_entry;
 mod prompt_suggestion;
 #[path = "transport_flow/protocol_version.rs"]
 mod protocol_version;
-#[path = "transport_flow/workflow.rs"]
-mod workflow;
-
 #[path = "transport_flow/questions.rs"]
 mod questions;
 

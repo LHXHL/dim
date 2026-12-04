@@ -3,18 +3,17 @@
 //! definitions, and the row lists the names those parts provide in their
 //! instances (`instanceNames`), which the catalog needs before the runtime
 //! starts (rutis usage §2).
-use crate::{Result, ServerError, methods::ManagementMethods, settings::WorkflowPackages};
+use crate::{Result, ServerError, methods::ManagementMethods};
 use dim_agent_capabilities::{
     methods::SessionMethods, prompt_guide::GuideEntries, tool_registry::ToolRegistry,
 };
 use dim_agent_runtime::{AgentBuilder, BRANCH_GROUP, PartRegistry, SESSION_GROUP, names::name_of};
-use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, FiberState, Key, PluginFactory, TypeKey};
+use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, FiberState, Key, TypeKey};
 use rutis::{Ctx, Error};
 use rutis_bridge::{
     PeerId, Session,
     pipe::Processes,
     runtime::{Launcher, Stdio},
-    session::host_key,
 };
 use rutis_loader::resolve::Resolved;
 use rutis_loader::runtime::SessionResolver;
@@ -194,17 +193,12 @@ pub(crate) struct Parts {
     pub node: ForeignRuntime,
     pub python: Option<ForeignRuntime>,
     snapshots: HashMap<String, Map<String, Value>>,
-    file_roots: Arc<[PathBuf]>,
     /// The rows, without the host's fields.
     pub rows: Vec<Value>,
 }
 
 impl Parts {
-    pub fn new(
-        config: &SessionTypeScriptConfig,
-        builder: &mut AgentBuilder,
-        file_roots: &[PathBuf],
-    ) -> Result<Self> {
+    pub fn new(config: &SessionTypeScriptConfig, builder: &mut AgentBuilder) -> Result<Self> {
         let invalid = |message: &str| ServerError::Configuration(message.into());
         if [&config.node, &config.js_runtime, &config.anchor]
             .into_iter()
@@ -332,7 +326,6 @@ impl Parts {
             node,
             python,
             snapshots,
-            file_roots: file_roots.to_vec().into(),
             rows,
         })
     }
@@ -347,7 +340,6 @@ impl Parts {
         let snapshots = Arc::new(SnapshotResolver {
             sessions: sessions.clone(),
             snapshots: self.snapshots.clone(),
-            file_roots: self.file_roots.clone(),
         });
         (sessions, snapshots)
     }
@@ -596,11 +588,10 @@ impl DynPlugin for RuntimeConnection {
 }
 
 /// Dim's wrapper around the rows' resolver: it checks each row's
-/// `provides` snapshot and hands `workflowFiles` rows their packages.
+/// `provides` snapshot against its structural declaration.
 pub(crate) struct SnapshotResolver {
     sessions: SessionResolver,
     snapshots: HashMap<String, Map<String, Value>>,
-    file_roots: Arc<[PathBuf]>,
 }
 impl Resolver for SnapshotResolver {
     fn resolve<'a>(
@@ -624,88 +615,19 @@ impl Resolver for SnapshotResolver {
                     });
                 }
             }
-            let bound = |inner| -> Arc<dyn PluginFactory<Value>> {
-                Arc::new(BoundFactory {
-                    inner,
-                    file_roots: self.file_roots.clone(),
-                })
-            };
-            let mut resolved = Resolved::new(bound(original.factory.clone()))
+            let mut resolved = Resolved::new(original.factory.clone())
                 .with_schema(original.schema.clone())
                 .with_meta(original.meta.clone());
             if original.foreign_scope {
                 resolved = resolved.with_foreign_scope();
             }
             if let Some(scoped) = original.scoped.clone() {
-                let file_roots = self.file_roots.clone();
-                resolved = resolved.with_scoped(Arc::new(move |build| {
-                    let factory: Arc<dyn PluginFactory<Value>> = Arc::new(BoundFactory {
-                        inner: scoped(build)?,
-                        file_roots: file_roots.clone(),
-                    });
-                    Ok(factory)
-                }));
+                resolved = resolved.with_scoped(scoped);
             }
             if let Some(declares) = &original.declares {
                 resolved = resolved.with_declarations(declares.clone());
             }
             Ok(Arc::new(resolved))
-        })
-    }
-}
-
-/// A row of another language: one that uses `workflowFiles` is handed its
-/// own Workflow packages.
-struct BoundFactory {
-    inner: Arc<dyn PluginFactory<Value>>,
-    file_roots: Arc<[PathBuf]>,
-}
-impl PluginFactory<Value> for BoundFactory {
-    fn name(&self) -> &str {
-        self.inner.name()
-    }
-    fn injects(&self) -> Vec<TypeKey> {
-        self.inner.injects()
-    }
-    fn validate_config(&self, config: &Value) -> std::result::Result<(), Error> {
-        self.inner.validate_config(config)
-    }
-    fn build(&self, config: &Value) -> std::result::Result<Box<dyn DynPlugin>, Error> {
-        let packages = self
-            .injects()
-            .contains(&host_key("workflowFiles").erase())
-            .then(|| WorkflowPackages::from_config(config, &self.file_roots).map(Arc::new))
-            .transpose()?;
-        Ok(Box::new(BoundRow {
-            inner: self.inner.build(config)?,
-            packages,
-        }))
-    }
-}
-
-struct BoundRow {
-    inner: Box<dyn DynPlugin>,
-    packages: Option<Arc<WorkflowPackages>>,
-}
-impl DynPlugin for BoundRow {
-    fn name(&self) -> &str {
-        self.inner.name()
-    }
-    fn injects(&self) -> Vec<TypeKey> {
-        self.inner.injects()
-    }
-    fn validate(&self) -> std::result::Result<(), Error> {
-        self.inner.validate()
-    }
-    fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, std::result::Result<Effect, Error>> {
-        Box::pin(async move {
-            if let Some(packages) = &self.packages {
-                ctx.provide_at(
-                    Key::<WorkflowPackages>::of().instance(ctx.instance()),
-                    packages.clone(),
-                )?;
-            }
-            self.inner.apply(ctx).await
         })
     }
 }
@@ -738,13 +660,9 @@ mod tests {
             assert_eq!(grouped(builder.catalog()).as_deref(), Some(group), "{name}");
             assert!(builder.catalog().is_shared(&name), "{name}");
         }
-        for name in [
-            name_of::<crate::agents::SessionPermissions>(),
-            name_of::<crate::settings::WorkflowFiles>(),
-        ] {
-            assert!(builder.catalog().is_shared(&name), "{name}");
-            assert!(builder.catalog().key(&name).is_some(), "{name}");
-        }
+        let name = name_of::<crate::agents::SessionPermissions>();
+        assert!(builder.catalog().is_shared(&name), "{name}");
+        assert!(builder.catalog().key(&name).is_some(), "{name}");
     }
 
     /// A runtime whose launch command cannot start is down with the launch
@@ -792,7 +710,7 @@ mod tests {
                 "provides": {"toolContribution:ask_user": {}},
             })],
         };
-        let error = match Parts::new(&config, &mut builder, &[]) {
+        let error = match Parts::new(&config, &mut builder) {
             Ok(_) => panic!("a removed contribution family must be refused"),
             Err(error) => error,
         };

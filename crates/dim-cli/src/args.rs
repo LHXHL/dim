@@ -147,6 +147,7 @@ Commands:
                                   or from stdin for -
   workflow start NAME [PATH]      Start a definition with parameters from PATH
   workflow history NAME           List a definition's recent runs
+  workflow control RUN_ID ACTION  Pause, resume or stop one run
 
   modality                        List every Modality category and
                                   operation with its availability, its
@@ -489,6 +490,11 @@ pub enum Action {
         area: crate::model::session::Area,
         id: String,
         path: Option<std::path::PathBuf>,
+    },
+    /// `workflow control RUN_ID ACTION`: pause, resume or stop one run.
+    WorkflowControl {
+        run_id: String,
+        action: String,
     },
     /// `recording [on|off]`: the daemon's model request record.
     Recording {
@@ -1544,9 +1550,13 @@ impl Options {
                                 source: None,
                             },
                         }),
+                        "control" => Action::WorkflowControl {
+                            run_id: value(&mut args)?,
+                            action: value(&mut args)?,
+                        },
                         _ => {
                             return Err(
-                                "Use workflow list, enable NAME, disable NAME, edit NAME, set NAME PATH, add PATH, start NAME [PATH] or history NAME"
+                                "Use workflow list, enable NAME, disable NAME, edit NAME, set NAME PATH, add PATH, start NAME [PATH], history NAME or control RUN_ID pause|resume|stop"
                                     .into(),
                             );
                         }
@@ -2273,6 +2283,7 @@ impl Options {
             Action::Modality(_)
             | Action::Prompt(_)
             | Action::Settings(_)
+            | Action::WorkflowControl { .. }
             | Action::Realtime { .. }
             | Action::Migration(_)
             | Action::Acp { .. }

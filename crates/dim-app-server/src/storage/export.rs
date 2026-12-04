@@ -59,6 +59,7 @@ async fn write(
     session: &str,
     out: &mut impl Write,
 ) -> Result<()> {
+    super::binding::needs_binding(&db.path.canonicalize().map_err(error)?, None)?;
     let id = session.to_owned();
     let exists = db
         .run(move |connection| {

@@ -366,7 +366,7 @@ impl Output {
     }
     fn text(&mut self, delta: String) -> Result<(), HostError> {
         if self.text_part_id.is_none() {
-            self.text_part_id = Some(uuid::Uuid::new_v4().to_string());
+            self.text_part_id = Some(uuid::Uuid::now_v7().to_string());
             self.text_part_committed = false;
         }
         let pending = std::mem::take(&mut self.thinking_pending);
@@ -430,7 +430,7 @@ impl Output {
     /// Opens the current thinking block, or returns the one already open.
     fn open_thinking(&mut self) -> Option<u64> {
         if self.thinking_part_id.is_none() {
-            self.thinking_part_id = Some(uuid::Uuid::new_v4().to_string());
+            self.thinking_part_id = Some(uuid::Uuid::now_v7().to_string());
             self.thinking_part_committed = false;
             self.thinking_started_at = Some(unix_millis());
         }

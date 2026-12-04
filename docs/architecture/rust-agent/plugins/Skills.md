@@ -98,6 +98,7 @@ adapter persists missing identities on legacy records before publishing its snap
 | `preview(root, id, cwd)` | Scans an acquired source tree, digests each Skill directory, and reports the user-root Skills a selection would conflict with and the plugin Skills, and the `cwd` project's Skills, it would hide. Writes nothing. |
 | `install(id, source, root, operation_dir, selection, replace)` | Digests the selected Skills and refuses a changed one (`StalePreview`), then replaces only what `replace` names: `Create` refuses a recorded id, `Recorded` replaces it, `Expected(record)` and `Conditional(record)` update exactly the captured record. A conditional instance mismatch returns `StaleInstallation` under the placement lock. A directory no record owns is reported as `UnmanagedDirectory` and never replaced. It copies the selection into `<operation_dir>/place`, swaps it into place, commits the record, then rescans the user root and advances the version. |
 | `uninstall(id)`, `uninstall_if(id, expected_instance_id)` | Checks any supplied identity under the operating lock. Deletes `<user root>/<id>` after a directory and link check, then the record, then rescans. A failed deletion keeps the record, the only proof of what the installation owns. |
+| `set_enabled_if(id, enabled, cwd, expected_instance_id)` | When an identity is supplied, checks it against the installation that selected this catalog Skill and commits per-Skill enablement under the operating lock. A missing or mismatched owner returns `StaleInstallation`. |
 | `installation(id)`, `installations()` | The record, after a query. |
 | `matching_installation(id, expected_instance_id)` | Captures a fresh record and checks any supplied identity before update acquires a source or remove touches the directory. |
 
@@ -189,6 +190,15 @@ provided by the App Server's execution-root assembly. The part declares it only
 where its name is registered, reads it while applying, and keeps the built-in
 text when it is absent or fails; the factory `SkillsConfig` outranks it
 ([prompt overrides](../../../design/appserver/prompt-overrides.md)).
+
+### Session selection
+
+`SessionConfig.skills` narrows what the Session offers, by Skill name, fixed at creation. The
+part keeps the selection and applies it to every catalog query for that Session, so a name outside
+it is neither listed nor loadable (the `skill` tool answers "Skill <name> is not offered by this
+Session"). A selected name the catalog holds nothing for is not offered; the selection is not a
+promise that every name resolves. `sessions.launch` sets it for the stage Sessions a workflow run
+creates; a Session created without it offers every Skill its cwd resolves.
 
 ### Content instances
 

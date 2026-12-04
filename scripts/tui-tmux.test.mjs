@@ -53,7 +53,6 @@ const IGNORED_CLI_FLOWS = [
   'permission::real_daemon_exec_presets_decide_process_tools_without_automatic_approval',
   'project_mcp_entries_start_disabled_and_the_user_enables_them',
   'real_daemon_profile_conflicts_preserve_the_running_daemon_and_endpoint',
-  'workflow::workflow_commands_write_and_enable_against_the_real_owner',
 ];
 
 // The `cli_flow --ignored` selections of a script as word lists. A bare

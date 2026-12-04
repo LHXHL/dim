@@ -102,8 +102,8 @@
   </div>
   <p>只有想去掉上面那条「alpha 必须低于 beta」的限制时，才需要在 TS 仓库改 <code>packages/cli/src/core/upgrade/update-version.ts</code>，让预发布轨道只选同一标识的版本，然后发一版 beta。这个改动只对升级到新 beta 的用户生效，没升级的老版本仍按旧逻辑选。</p>
 
-  <h2>GitHub 托管 runner 构建和发布</h2>
-  <p>手动从 <code>main</code> 准备下一个 GitHub alpha。预检读取入口两标签，并校验 Web、六平台 tarball 的完整性、源提交、账号构建以及入口的精确依赖；只有 Git tag 或 Web 源提交匹配不够。若选定的 main SHA 已有完整 nightly，普通构建请求会停止并提示，不会直接宣称跳过成功。否则它自动取号，由 GitHub 托管 runner 按目标系统和架构构建六个平台，并在 Ubuntu 构建 Web，把原始压缩包、清单和校验和上传到 prerelease 草稿。</p>
+  <h2>在 GitHub Actions 构建和发布 alpha</h2>
+  <p>手动从 <code>main</code> 准备下一个 GitHub alpha。预检读取入口两标签，并校验 Web、六平台 tarball 的完整性、源提交、账号构建以及入口的精确依赖；只有 Git tag 或 Web 源提交匹配不够。若选定的 main SHA 已有完整 nightly，普通构建请求会停止并提示，不会直接宣称跳过成功。否则预检自动取号。自托管 Apple Silicon 构建两个 macOS 包，GitHub 官方 Intel Mac 运行 x64 包验收。Linux 和 Windows 的 x64 包在自托管机器构建，ARM64 包在 GitHub 官方机器原生构建。六个平台和 Intel 验收通过后，自托管 Linux x64 构建 Web、汇总压缩包、清单和校验和，并创建 prerelease 草稿。详见<a href="README.md#runner-setup">发布 runner 配置</a>。</p>
   <pre><code>gh workflow run release.yml --ref main</code></pre>
   <p>若已授权标签修复、镜像同步和安装验收，可加 <code>-f repair_nightly=true</code>：完整 nightly 会复用而不重建，通过验收后才报告无需构建。新构建仍须检查附件并在 GitHub 发布 prerelease，然后用它的真实 tag 运行 npm 工作流。GitHub 托管 runner 通过 OIDC 发布 Release 附件，验证完整性和来源后让入口 <code>latest</code> / <code>alpha</code> 同指新 nightly；平台包和 Web 仍只更新 <code>alpha</code>。不会发布 <code>dimcode</code> 或改动其任何标签。验收使用全新 prefix/cache 分别安装默认入口和 <code>@alpha</code>，在官方源及同步后的阿里镜像上核对包版本和 <code>dima --version</code>；镜像滞后也算失败。见<a href="README.md#alpha-npm-publication">发布配置与重试说明</a>。</p>
   <pre><code>gh workflow run npm-publish.yml --ref main -f release_tag=vX.Y.Z-alpha.N -f publish=true</code></pre>

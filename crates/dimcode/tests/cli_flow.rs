@@ -24,8 +24,6 @@ mod permission;
 mod settings;
 #[path = "cli_flow/staged_update.rs"]
 mod staged_update;
-#[path = "cli_flow/workflow.rs"]
-mod workflow;
 
 #[test]
 #[ignore = "requires DIM_TEST_NPM_WRAPPER pointing to npm/bin/dimcode.mjs"]

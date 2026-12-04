@@ -461,7 +461,7 @@ impl Timeline {
         create_at: Option<u64>,
         register: impl FnOnce(&[Arc<AgentEvent>]) -> Result<()>,
     ) -> Result<Vec<Arc<AgentEvent>>> {
-        if let Some(error @ AgentError::Storage(_)) = self.0.faults.failure() {
+        if let Some(error) = self.0.faults.failure().filter(AgentError::is_storage) {
             return Err(error);
         }
         let first_sequence = {
@@ -496,7 +496,7 @@ impl Timeline {
             };
             let event_id = draft.id.clone().or_else(|| original.id.clone());
             let event = Arc::new(AgentEvent {
-                id: event_id.unwrap_or_else(|| Uuid::new_v4().to_string()),
+                id: event_id.unwrap_or_else(|| Uuid::now_v7().to_string()),
                 sequence: first_sequence + events.len() as u64,
                 create_at: create_at.unwrap_or_else(unix_millis),
                 tags: draft.tags,
@@ -593,12 +593,13 @@ impl Timeline {
     }
     #[service(skip)]
     pub fn failure(&self) -> Option<AgentError> {
-        self.0.data.lock().unwrap().failure.clone().or_else(|| {
-            self.0
-                .faults
-                .failure()
-                .filter(|error| matches!(error, AgentError::Storage(_)))
-        })
+        self.0
+            .data
+            .lock()
+            .unwrap()
+            .failure
+            .clone()
+            .or_else(|| self.0.faults.failure().filter(AgentError::is_storage))
     }
     fn through(&self, through: Option<u64>) -> Result<u64> {
         through.map_or_else(|| Ok(self.committed()), |through| self.bound(through))

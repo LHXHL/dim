@@ -1234,6 +1234,9 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
             )
             .await
         }
+        Action::WorkflowControl { run_id, action } => {
+            management_command::control(&mut client, run_id, action).await
+        }
         Action::Recording { enabled } => recording::run(&mut client, &options, *enabled).await,
         Action::Realtime { operation } => {
             realtime_command::run(

@@ -23,9 +23,12 @@ use crate::model::view::{
     CompactionState, CompactionView, Dispatch, FailureDetail, LineCut, LineState, LineView,
     MemberCard, MemberConversationState, MemberTarget, QueuedInput, RetryView, RowKind, RowTone,
     TaskFinish, TaskKind, TaskOutcome, TaskTarget, TaskView, TurnEnd, ViewRow, ViewSnapshot,
-    WorkflowView,
+    WorkflowAction, WorkflowView,
 };
-use crate::wire::{Event, EventContent, Progress, WorkflowRun, WorkflowState};
+use crate::wire::{
+    ActivityState, Event, EventContent, Progress, ReportState, WorkflowEvent, WorkflowEventKind,
+    WorkflowPage, WorkflowRun, WorkflowState, WorkflowStatus,
+};
 
 mod thinking;
 
@@ -550,7 +553,7 @@ impl Projection {
                 let excerpt = thought.excerpt.text();
                 let text = thought.written.clone();
                 let row = self.row(index);
-                row.text = text;
+                Self::write_text(row, text);
                 row.display = Some(excerpt);
                 if first {
                     row.provisional_id = Some(std::mem::replace(
@@ -1357,7 +1360,7 @@ impl Projection {
                     RowKind::AssistantMessage | RowKind::StreamingAssistant
                 ) {
                     let existing = Arc::make_mut(existing);
-                    existing.text = format!("{}{}", row.text, existing.text);
+                    Self::write_text(existing, format!("{}{}", row.text, existing.text));
                 } else if row.kind == RowKind::ToolCall && row.batch == existing.batch {
                     let existing = Arc::make_mut(existing);
                     existing.tool_lookup_done |= row.tool_lookup_done;
@@ -1572,26 +1575,38 @@ impl Projection {
         })
     }
 
-    /// Adopts a stored run of this Session from `branch_id`. Every caller
-    /// reads the run's own record, so a run that already ended is history.
-    pub fn set_workflow(&mut self, branch_id: &str, run: WorkflowRun) {
-        let finished = (!run.state.unfinished()).then(|| {
-            let (status, outcome) = match run.state {
-                WorkflowState::Completed => ("Completed", TaskOutcome::Completed),
-                WorkflowState::Failed => ("Failed", TaskOutcome::Failed),
-                WorkflowState::Stopped => ("Stopped", TaskOutcome::Stopped),
-                WorkflowState::Interrupted => ("Interrupted", TaskOutcome::Failed),
-                WorkflowState::Running | WorkflowState::Stopping => unreachable!("terminal"),
-            };
-            TaskFinish {
-                at: run.ended_at.unwrap_or(run.created_at),
-                status,
-                outcome,
-                replayed: true,
-                text: String::new(),
-                exit_code: None,
-            }
-        });
+    /// Adopts a status read of a run of this Session from `branch_id`. The
+    /// archive answers the whole record, so a run that already ended is
+    /// history and its row keeps the read's state.
+    pub fn set_workflow(&mut self, branch_id: &str, status: WorkflowStatus) {
+        self.adopt_workflow(branch_id, status.run, Some(status.activities));
+    }
+
+    /// Adopts a run summary without an activity page: the control reply.
+    pub fn apply_workflow_run(&mut self, branch_id: &str, run: WorkflowRun) {
+        self.adopt_workflow(branch_id, run, None);
+    }
+
+    fn adopt_workflow(
+        &mut self,
+        branch_id: &str,
+        run: WorkflowRun,
+        activities: Option<WorkflowPage>,
+    ) {
+        let pending = self.workflow(&run.run_id).and_then(|view| view.pending);
+        let unfinished = run.state.unfinished();
+        let (activities, activities_truncated, activities_total) = match activities {
+            Some(page) => (page.items, page.truncated, page.total),
+            None => self
+                .workflow(&run.run_id)
+                .map_or((Vec::new(), false, 0), |view| {
+                    (
+                        view.activities.clone(),
+                        view.activities_truncated,
+                        view.activities_total,
+                    )
+                }),
+        };
         let task = TaskView {
             id: run.run_id.clone(),
             branch_id: branch_id.to_owned(),
@@ -1601,13 +1616,17 @@ impl Projection {
             agent_id: None,
             started_at: run.created_at,
             dispatch: None,
-            finished,
+            finished: run_finish(&run),
             kind: TaskKind::Workflow(Box::new(WorkflowView {
-                stop_pending: self
-                    .workflow(&run.run_id)
-                    .is_some_and(|view| view.stop_pending),
-                unavailable: false,
                 run,
+                activities,
+                activities_truncated,
+                activities_total,
+                unavailable: false,
+                // A read after a control request answers the state the
+                // request produced, so a run it still reports as moving is
+                // no longer pending.
+                pending: pending.filter(|_| unfinished),
             })),
         };
         match self
@@ -1621,15 +1640,41 @@ impl Projection {
         self.retain_tasks();
     }
 
-    /// A complete discovery: runs it no longer returns leave the list.
-    pub fn reconcile_workflows(&mut self, runs: Vec<(String, WorkflowRun)>) {
-        self.tasks.retain(|task| {
-            !matches!(task.kind, TaskKind::Workflow(_))
-                || runs.iter().any(|(_, run)| run.run_id == task.id)
-        });
-        for (branch_id, run) in runs {
-            self.set_workflow(&branch_id, run);
+    /// Applies one published change to a run's row. An activity the row does
+    /// not show yet, a run it does not hold and a progress annotation change
+    /// no row; the next status read carries them.
+    pub fn workflow_event(&mut self, event: &WorkflowEvent) {
+        let Some(view) = self.workflow_mut(&event.run_id) else {
+            return;
+        };
+        match event.kind {
+            WorkflowEventKind::RunChanged => {
+                if let Some(state) = WorkflowState::from_name(&event.state) {
+                    view.run.state = state;
+                    view.run.event_sequence = view.run.event_sequence.max(event.sequence);
+                    // The archive holds the state before the event is
+                    // published, so this run changed under the request.
+                    view.pending = None;
+                }
+            }
+            WorkflowEventKind::ActivityChanged => {
+                if let Some(state) = ActivityState::from_name(&event.state)
+                    && let Some(activity) = view.activities.iter_mut().find(|activity| {
+                        Some(activity.call_index) == event.call_index
+                            && Some(activity.attempt) == event.attempt
+                    })
+                {
+                    activity.state = state;
+                }
+            }
+            WorkflowEventKind::ReportChanged => {
+                if let Some(state) = ReportState::from_name(&event.state) {
+                    view.run.report.state = state;
+                }
+            }
+            WorkflowEventKind::ProgressLog | WorkflowEventKind::ProgressPhase => {}
         }
+        self.retain_tasks();
     }
 
     pub fn workflow_unavailable(&mut self, run_id: &str) {
@@ -1638,9 +1683,9 @@ impl Projection {
         }
     }
 
-    pub fn workflow_stop_pending(&mut self, run_id: &str, pending: bool) {
+    pub fn workflow_control_pending(&mut self, run_id: &str, action: Option<WorkflowAction>) {
         if let Some(view) = self.workflow_mut(run_id) {
-            view.stop_pending = pending;
+            view.pending = action;
         }
     }
 
@@ -1876,12 +1921,23 @@ impl Projection {
         Arc::make_mut(&mut self.rows[index])
     }
 
+    /// Writes a row's streaming text: appends keep the revision stable, any
+    /// other change bumps it, so a consumer feeding the text incrementally
+    /// can tell a retraction or replacement from growth (#2301).
+    fn write_text(row: &mut ViewRow, text: String) {
+        if !text.starts_with(&row.text) {
+            row.text_revision += 1;
+        }
+        row.text = text;
+    }
+
     fn push(&mut self, row_id: String, kind: RowKind, text: String) -> usize {
         self.rows.push(Arc::new(ViewRow {
             row_id,
             provisional_id: None,
             kind,
             text,
+            text_revision: 0,
             display: None,
             streaming: false,
             elapsed_ms: None,
@@ -1994,7 +2050,7 @@ impl Projection {
         let mut excerpt = thought.excerpt.clone();
         excerpt.push(&progress.thinking);
         let row = self.row(index);
-        row.text = text;
+        Self::write_text(row, text);
         row.display = Some(excerpt.text());
     }
 
@@ -2088,7 +2144,7 @@ impl Projection {
             thought.excerpt.finish();
             let row = self.row(thought.index);
             row.streaming = false;
-            row.text = thought.written;
+            Self::write_text(row, thought.written);
             row.display = Some(thought.excerpt.text());
             row.elapsed_ms = thought
                 .started_at
@@ -2581,6 +2637,24 @@ pub(crate) fn retry_seconds(retry_at_ms: u64) -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_millis() as u64);
     retry_at_ms.saturating_sub(now).div_ceil(1000)
+}
+
+/// How a run that no longer moves ends the row.
+fn run_finish(run: &crate::wire::WorkflowRun) -> Option<TaskFinish> {
+    let (status, outcome) = match run.state {
+        WorkflowState::Completed => ("Completed", TaskOutcome::Completed),
+        WorkflowState::Failed => ("Failed", TaskOutcome::Failed),
+        WorkflowState::Stopped => ("Stopped", TaskOutcome::Stopped),
+        WorkflowState::Running | WorkflowState::Paused | WorkflowState::Stopping => return None,
+    };
+    Some(TaskFinish {
+        at: run.ended_at.unwrap_or(run.updated_at),
+        status,
+        outcome,
+        replayed: true,
+        text: String::new(),
+        exit_code: None,
+    })
 }
 
 fn failure_detail(failure: &ModelFailure) -> FailureDetail {

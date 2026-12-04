@@ -180,11 +180,12 @@ pub enum Effect {
         session_id: String,
         projection_id: u64,
     },
-    /// Ask Workflow to stop this run.
-    StopWorkflow {
+    /// Pause, resume or stop one Workflow run.
+    WorkflowControl {
         session_id: String,
         projection_id: u64,
         run_id: String,
+        action: crate::model::view::WorkflowAction,
     },
     SetPermission(dim_agent_types::PermissionPreset),
     /// Paint with this theme without saving it.

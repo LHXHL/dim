@@ -219,7 +219,7 @@ test('the default list stages its content and optional plugins and runs no npm c
   const record=JSON.parse(readFileSync(path.join(output,'.stage-plugins.json'),'utf8'));
   assert.equal(record.schemaVersion,1);
   assert.deepEqual(Object.keys(record.plugins),['plugin-authoring','light-ocr']);
-  for (const name of ['goal','workflow']) {
+  for (const name of ['scheduler']) {
     assert.equal(existsSync(path.join(output,'plugins',name)),false,name);
   }
   assert(existsSync(path.join(output,'plugins/plugin-authoring/dim-plugin.json')));
@@ -939,7 +939,7 @@ test('stages the default plugins beside bin/ in the native archive and the npm p
   assert(entries(npm).includes('package/plugins/plugin-authoring/skills/plugin-authoring/SKILL.md'));
   assert(entries(native).includes(`dimcode-${manifest.platform}/default-plugins.json`));
   for (const archive of [native,npm]) {
-    for (const name of ['goal','workflow']) {
+    for (const name of ['scheduler']) {
       assert.equal(entries(archive).some(file=>file.includes(`/plugins/${name}/`)),false,name);
     }
     assert(entries(archive).some(file=>file.includes('/plugins/plugin-authoring/')));

@@ -4679,28 +4679,51 @@ fn acp_stdio_runs_against_the_production_daemon_and_a_local_model() {
             .any(|session| session["sessionId"] == id),
         "{listed}"
     );
-    manager.send(3, "session/delete", json!({"sessionId":id}));
-    let deleted = manager.response(3);
+    let tail = || -> rusqlite::Result<Vec<(i64, i64, String, String)>> {
+        let database = rusqlite::Connection::open_with_flags(
+            home.0.join("rust/dimcode.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        database.busy_timeout(Duration::ZERO)?;
+        let mut statement = database.prepare(
+            "SELECT sequence, last_sequence, kind, body FROM timeline_events \
+             WHERE session_id=?1 AND branch_id='main' ORDER BY sequence DESC LIMIT 32",
+        )?;
+        statement
+            .query_map([&id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
+            .collect()
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut delete_id = 6;
+    let deleted = loop {
+        manager.send(delete_id, "session/delete", json!({"sessionId":id}));
+        let deleted = manager.response(delete_id);
+        if deleted.get("error").is_none() {
+            break deleted;
+        }
+        assert_eq!(
+            deleted["error"]["data"]["nativeAppError"],
+            "session_active",
+            "a delete may only be refused as session_active and must eventually succeed: {deleted}; \
+             persisted main tail read after delete rejection: {:?}",
+            tail()
+        );
+        assert!(
+            Instant::now() < deadline,
+            "session/delete never stopped answering session_active within 10 seconds: {deleted}; \
+             persisted main tail read after delete rejection: {:?}",
+            tail()
+        );
+        delete_id += 1;
+        thread::sleep(Duration::from_millis(10));
+    };
     assert_eq!(
         deleted["result"],
         json!({}),
         "{deleted}; persisted main tail read after delete rejection: {:?}",
-        (|| -> rusqlite::Result<Vec<(i64, i64, String, String)>> {
-            let database = rusqlite::Connection::open_with_flags(
-                home.0.join("rust/dimcode.sqlite"),
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            )?;
-            database.busy_timeout(Duration::ZERO)?;
-            let mut statement = database.prepare(
-                "SELECT sequence, last_sequence, kind, body FROM timeline_events \
-                 WHERE session_id=?1 AND branch_id='main' ORDER BY sequence DESC LIMIT 32",
-            )?;
-            statement
-                .query_map([&id], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-                })?
-                .collect()
-        })()
+        tail()
     );
     manager.send(4, "session/list", json!({}));
     let listed = manager.response(4);

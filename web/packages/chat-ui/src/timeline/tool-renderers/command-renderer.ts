@@ -2,6 +2,7 @@ import type { ToolCallRenderer, TimelineToolInlineParameter, TimelineToolDetailS
 import { classifyTimelineToolCategory, getTimelineToolLabelKey } from '../tool-summary'
 import {
   readCommandText,
+  readString,
   readStructuredRecord,
   readParamsRecord,
   resultText,
@@ -27,6 +28,8 @@ export const commandRenderer: ToolCallRenderer = {
 
   getPrimaryParameter(block): TimelineToolInlineParameter | null {
     const params = readParamsRecord(block)
+    const title = readString(params, ['title'])?.split(/\r?\n/)[0]?.trim()
+    if (title) return { kind: 'text', text: title, title }
     const result = readStructuredRecord(block.toolResult)
     const command = readCommandText(params, result)
     if (!command) return null

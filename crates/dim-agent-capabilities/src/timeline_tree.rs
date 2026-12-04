@@ -1088,7 +1088,7 @@ impl TimelineTree {
         };
         let sequence = head + 1;
         let event = Arc::new(AgentEvent {
-            id: uuid::Uuid::new_v4().to_string(),
+            id: uuid::Uuid::now_v7().to_string(),
             sequence,
             create_at: dim_agent_runtime::core::unix_millis(),
             tags: None,

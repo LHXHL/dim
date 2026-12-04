@@ -6,13 +6,15 @@
 
 Status: Base design approved. Overall design: [overview §4](../overview.md#4-plugin-catalog); scope: [ADR 002](../../adr/002-plugin-scope.md) (process + Session). Phase: P2. Language: Rust, native, with no Node dependency ([overview Appendix C](../overview.md#appendix-c-implementation-language)). The TypeScript package it replaces is removed with the migration; [Appendix G](#appendix-g-rust-binding) is the Rust binding.
 
-**A job is a delivery.** A job names a target and, on each due window, writes its saved prompt to that target as one ordinary branch input. The target is an existing Session and branch by default — the one that saved the job — or a new Session the job launches, a route only a management client can choose. Scheduler reads no Timeline and keeps no run outcome: it records what it delivered and what failed, and nothing else. The process part owns the jobs, the timer and the delivery records; the Session part offers the `schedule` and `loop` tools and the `session.loop` methods.
+The shipped Rust binding exposes `schedule` and `loop` to models (§1.1 and [Appendix G](#appendix-g-rust-binding)). The target contract in this document follows the [#2388 decision](https://github.com/arcships/dim/issues/2388#issuecomment-7352771597) and exposes a single model tool, `loop`. The first implementation delivers §5, §7, §10, §12 and A.2. A second implementation delivers the job pending-input check in §12.5. Both are needed to close the issue.
+
+**A job is a delivery.** A job names a target and, on each due window, writes its saved prompt to that target as one ordinary branch input. The target is an existing Session and branch by default — the one that saved the job — or a new Session the job launches, a route only a management client can choose. Scheduler reads no Timeline and keeps no run outcome: it records what it delivered and what failed, and nothing else. The process part owns the jobs, the timer and the delivery records; the Session part offers the `loop` tool and the `session.loop` methods.
 
 **Run reporting.** Scheduler owns its delivery history; `schedule.history` is the durable read path. A run's outcome is its record. Scheduler writes no report input to any Session, and no notification path is required (A.6).
 
 A loop is the second record kind (§12), a session-scoped rhythm whose rounds are ordinary queued inputs, bounded to seven days.
 
-Scheduler keeps scheduled jobs, which are user-written configuration, in its Settings business source `schedule`, and its delivery records in [`pluginFiles`](../../../crates/dim-app-server/README.md#trusted-plugin-storage). For each due window the process part writes the job prompt as one input through `timelineContext.input` ([session-access](../contracts/session-access.md)), with its own source marker, to the job's target: the branch that saved the job, or a Session this job launched. `queue` is the default wiring; a job may store `steer` or `append`. The Session part declares the `schedule` and `loop` tools (risk `persistent_configuration`) in every Session; only interactive leader Sessions can use them. Operators use the specified `schedule.*` management methods. All contracts are language-neutral ([ADR 002 D5](../../adr/002-plugin-scope.md#d5-contracts-are-language-neutral)); the Rust binding limits are in [Appendix G](#appendix-g-rust-binding). Scheduler writes no Timeline event of its own: its deliveries are ordinary inputs to other owners' branches, and its records live in its own stores.
+Scheduler keeps scheduled jobs, which are user-written configuration, in its Settings business source `schedule`, and its delivery records in [`pluginFiles`](../../../crates/dim-app-server/README.md#trusted-plugin-storage). For each due window the process part writes the job prompt as one input through `timelineContext.input` ([session-access](../contracts/session-access.md)), with its own source marker, to the job's target: the branch that saved the job, or a Session this job launched. `queue` is the default wiring; a job may store `steer` or `append`. The Session part offers `loop` (risk `persistent_configuration`) to interactive leaders. Its permission identity depends on the operation (§7). Operators use the specified `schedule.*` management methods. All contracts are language-neutral ([ADR 002 D5](../../adr/002-plugin-scope.md#d5-contracts-are-language-neutral)); the Rust binding limits are in [Appendix G](#appendix-g-rust-binding). Scheduler writes no Timeline event of its own: its deliveries are ordinary inputs to other owners' branches, and its records live in its own stores.
 
 Scheduler also declares the process-scoped data service
 [`processActivity`](../../../crates/dim-app-server/README.md#process-activity).
@@ -36,6 +38,8 @@ unloading while waiting finishes the owned tasks without spending an attempt.
 
 ## 1. Structure
 
+The diagram and part table show the target assembly for #2388. §1.1 records the existing binding.
+
 ```mermaid
 flowchart LR
   subgraph PROC["Process (control node)"]
@@ -47,7 +51,7 @@ flowchart LR
     Set["Settings: business source schedule (jobs)"]
   end
   subgraph SESS["Interactive leader Session"]
-    Tool["SchedulerSession: tools schedule and loop"]
+    Tool["SchedulerSession: tool loop"]
   end
   subgraph TGT["Target branch"]
     TL["branch Timeline: input/message, input/consumed"]
@@ -72,9 +76,9 @@ Jobs and windows span Sessions, so they belong to the process ([ADR 002](../../a
 | Part | Scope | Depends on | Provides |
 | --- | --- | --- | --- |
 | `Scheduler` | Process (control node) | Stable `sessions`, `settings`, `pluginFiles`, `managementMethods`; `processActivity` | Job access, timer, delivery records; `scheduleJobs` and `loops` services and management namespace `schedule` |
-| `SchedulerSession` | Session, installed when Scheduler is enabled | Existing C4 tool contract; creation configuration; declared `scheduleJobs` and `loops` dependencies (§1.1, §12.6) | Registers `schedule` and `loop` with `toolRegistry` and `session.loop` with `sessionMethods`; tool handlers refuse when `interactive === false` or the Session is a Collaboration member |
+| `SchedulerSession` | Session, installed when Scheduler is enabled | Existing C4 tool contract; creation configuration; declared `scheduleJobs` and `loops` dependencies (§1.1, §12.6) | Registers `loop` with `toolRegistry` and `session.loop` with `sessionMethods`; tool handlers refuse when `interactive === false` or the Session is a Collaboration member |
 
-**Contracts depended on:** [C4 tools](../session-typescript.md), [Settings](../appserver/settings-service.md), [S2 sessions](../appserver/sessions-service.md), [method admission](../contracts/session-boundary.md) and [pluginFiles](../../../crates/dim-app-server/README.md#trusted-plugin-storage). **Plugin-owned contracts specified here:** job and delivery data, the `schedule` and `loop` tools, `scheduleJobs.call`, management namespace `schedule`, the `session.loop` namespace, source `schedule`, marker `dim-scheduler` and submission ids `scheduler:<run_id>`. The risk `persistent_configuration` remains unclassified under Permission; no category is added.
+**Contracts depended on:** [C4 tools](../session-typescript.md), [Settings](../appserver/settings-service.md), [S2 sessions](../appserver/sessions-service.md), [method admission](../contracts/session-boundary.md) and [pluginFiles](../../../crates/dim-app-server/README.md#trusted-plugin-storage). **Plugin-owned contracts specified here:** job and delivery data, the `loop` tool, `scheduleJobs.call`, management namespace `schedule`, the `session.loop` namespace, source `schedule`, marker `dim-scheduler` and submission ids `scheduler:<run_id>`. The risk `persistent_configuration` remains unclassified under Permission; no category is added.
 
 ### 1.1 Existing bindings and delivery requirements
 
@@ -116,7 +120,7 @@ The row fields below are the dependency, method-kind and Settings contract that 
 | `provides` | `scheduleJobs`, `loops`; apply registers `schedule` with `managementMethods` and the `SchedulerSession` part with `partRegistry` |
 | `settings` | The complete `schedule` source in §7.1, including its schema |
 
-The `SchedulerSession` part injects `scheduleJobs`, `loops`, `toolRegistry`, `sessionMethods`, the guide entries, `SessionConfig` and `SessionIdentity`, provides nothing, and registers `schedule`, `loop`, `session.loop` and the §5.2 guide entry from its apply.
+The `SchedulerSession` part injects `scheduleJobs`, `loops`, `toolRegistry`, `sessionMethods`, the guide entries, `SessionConfig` and `SessionIdentity`, provides nothing, and registers `loop`, `session.loop` and the §5.2 guide entry from its apply.
 
 **Failed-owner reporting.** The coordinated [rutis 0.16 upgrade](../rutis-0.16-upgrade.md) and its later versions supply the loader failure reporting required by Appendix C and Appendix D. An unreadable or invalid delivery store fails the process row; `schedule.*` then returns `service_unavailable`, preserving the original bytes.
 
@@ -188,7 +192,7 @@ A job's `target` is one of two shapes, and the shape decides what a window does.
 | `session` | `session_id`, `branch_id` (`"main"` when a stored row omits it), `input_mode?` (`queue` \| `steer` \| `append`; default `queue`) | Writes one input to that branch. No Session is created, configured or deleted. |
 | `launch` | `cwd`, `agent_id?` (the Agent profile the new Session runs as; absent, the default profile), `policy?` (optional preset), `max_run_minutes?` (default 60) | Launches a non-interactive Session, writes one input to its `main` branch, and stops it at the stop time (§3.2). |
 
-The `session` target is what the `schedule` tool saves, and it is the only shape the tool can save: the calling Session and branch are its target. A management save that omits `branch_id` records the Session's current default branch at save time (timeline branches §20.22); an existing stored row that omits it was written before that rule and keeps meaning `main` (§2.3). The `launch` target exists for work that must run with no live Session; only `schedule.save` sets it (A.2, A.3), and a management create names its target because it has no Session to default to. A job stores exactly one target, and a save replaces it whole.
+The `session` target is what `loop start` with `persist: true` saves, and it is the only shape the tool can save: the calling Session and branch are its target. A management save that omits `branch_id` records the Session's current default branch at save time (timeline branches §20.22); an existing stored row that omits it was written before that rule and keeps meaning `main` (§2.3). The `launch` target exists for work that must run with no live Session; only `schedule.save` sets it (A.2, A.3), and a management create names its target because it has no Session to default to. A job stores exactly one target, and a save replaces it whole.
 
 A delivery never changes the target's name, branch or identity. The target of a job is fixed until a save replaces it; a save never rewrites a delivery already recorded.
 
@@ -272,7 +276,7 @@ The `delivering` record is persisted before any external effect, so a restart se
 
 **Bound.** A lookup answer settles a `delivering` record only when it carries a fact. `accepted` settles it `delivered` at any attempt, with no second input. `unknown`, `reloading`, `ambiguous` and a transport failure leave it `delivering`; each counts as one attempt toward the five, and the count is persisted as `attempts` before the lookup (A.1). The fifth such answer settles it `lost`, and `detail` names that answer. `unknown` cannot settle a record because it is final only for a write that returned before the lookup began ([sessions service §6.3](../appserver/sessions-service.md#63-lookup)), and a write whose reply was lost keeps running to its own outcome ([§6.2](../appserver/sessions-service.md#62-input)), so `unknown` may mean not committed yet. A window whose write never committed is therefore `lost` after five passes instead of `failed`, and the job's windows are skipped meanwhile. Recovery settles an exhausted budget without another lookup: a stored `delivering` record whose `attempts` is already at the bound settles `lost` with `detail: lookup_budget_exhausted` before any lookup is sent. That crash cannot tell whether the fifth write was accepted, so an input the branch in fact accepted is recorded `lost`; no second write is attempted and nothing is resent, so the cost is one record that understates a delivery, never a duplicate. A `lost` record is terminal and prunable (A.7), so no record stays unsettled for ever and the skip rule cannot outlast those five attempts.
 
-**Queued inputs.** Scheduler bounds its own writes: one input per window per job, and none while the job has an unsettled delivery. How many inputs a target branch holds is that branch's InputQueue's concern, not Scheduler's. InputQueue has no bound today ([input_queue.rs](../../../crates/dim-agent-capabilities/src/input_queue.rs)), so a `queue` job whose target stays busy adds one queued input per window until the branch consumes them. A queue bound would apply to every producer that writes to a branch, so it belongs to an InputQueue design, not to this one.
+**Queued inputs.** Today a busy target can accumulate an input from the same job each window. D5 (§12.5) skips the next window while the last accepted input for that job and effective target is pending. The target's InputQueue continues to own consumption.
 
 ### 3.2 Completion and timeout
 
@@ -333,27 +337,25 @@ Full table: Appendix B.
 
 | Where | What the model sees | Form | Placement and survival |
 | --- | --- | --- | --- |
-| Calling Session | `schedule` declaration | Tool declaration in adopted configuration (every Session; usable only in interactive leaders) | Configuration; survives compaction |
 | Calling Session | `loop` declaration | Tool declaration in adopted configuration (every Session; usable only in interactive leaders) | Configuration; survives compaction |
-| Calling Session | `schedule` result | `ToolResult.content` | Batch result position; summary only after compaction |
+| Calling Session | `loop` result | `ToolResult.content` | Batch result position; summary only after compaction |
 | Target branch | `<dim-scheduler kind="scheduled-run" job="..." run="...">job name</dim-scheduler>`, then the prompt as user content | Raw marker block + user text of one input | At its consumed position; unkeyed, so only via summary after compaction; child branches inherit it if consumed before the cut |
 | Loop's branch | `<dim-scheduler kind="loop" loop="..." round="N"></dim-scheduler>`, then the prompt as user content | Raw marker block + user text of one input | At its consumed position; unkeyed, so only via summary after compaction (§12) |
 
-A launched Session is non-interactive: `ask_user`, `schedule` and `loop` stay declared, and their handlers refuse with an error result. Job and delivery records reach a calling model through `ToolResult.content`; there is no automatic context injection of the store, timers or diagnostics.
+A launched Session is non-interactive: the Scheduler handler refuses model management calls. Job and delivery records reach a calling model through `ToolResult.content`; there is no automatic context injection of the store, timers or diagnostics.
 
 ### 5.1 Model-facing texts
 
-A text is protocol or policy as [model-facing prompts §4](../model-prompts.md#4-protocol-and-policy) decides. Classify each sentence as it is written: the `schedule` declaration carries protocol only, so a change to it ships with its flow test and no §8.1 evaluation ([model-facing prompts §8.2](../model-prompts.md#82-harnesses)).
+The tool declaration and input guide include both protocol and policy. Evaluate their behavioral instructions together under [model-facing prompts §8.1](../model-prompts.md#81-the-rule).
 
 | Text | Class and sentences |
 | --- | --- |
-| `schedule` declaration, schema | Protocol: the action set, `job_id`, `enabled`, `limit` and the `job` object with its fields |
-| `schedule` declaration, description | Protocol: "Manage scheduled jobs across this host, including other workspaces." states the tool's reach; "A job delivers its saved prompt to the branch that saved it, on its schedule." states where a delivery goes; "A job saved by a client may launch a new Session instead." states the other target; "A Session may save at most 16 jobs." states the save bound. No policy sentence |
-| `schedule` result | Protocol: the `schedule: <code>` first line and its message, `schedule is available only in interactive leader Sessions.`, `schedule: cancelled before handover`, and the two unloading notices. The codes are `schedule_invalid`, `schedule_not_found`, `schedule_conflict`, `service_unavailable`, `service_reloading` and `invalid_data`; the model reads them and acts on them |
+| `loop` declaration and result | Protocol. `start`, `update`, `stop`, `list`, schedule shapes, persistence, caller scope, next due time and expiry or completion (§12, A.2). |
+| Choice and stopping | Policy. Use `wait` for a background command the Session started. Schedule an external check with `loop`. Stop a recurring check when the requested work finishes. A user-set Goal continues work on turn completion. |
 | Run markers | Protocol: `dim-scheduler` identifies a job delivery with `scheduled-run` or a loop round with `loop`. Both carry the prompt as user content after the marker. |
 | Delivery record | Protocol: the states `delivering`, `delivered`, `failed`, `lost` and `missed`, the window, the target Session and branch, and `detail` |
 
-The description is a factory member: `description` replaces the declaration's description (Appendix G); the product sets nothing, so the built-in text is in force. The flow tests pin every protocol sentence. A profile that wants a policy sentence adds one and takes the §8.1 evaluation that comes with it; the built-in text has none, so the shipped declaration is never a policy change.
+Run the published two-tool baseline and the candidate through their shipped assemblies. Fix the clock, external outcomes, model, reasoning, budget and judge in advance. Judge the same user outcomes in both arms. A delivers one check in ten minutes. B checks every ten minutes until build completion on round three, reports it, and leaves no further check armed (baseline `next` is valid). C continues every ten minutes beyond the bounded lifetime and appears in management. Also test a 15:00 reminder with an explicit zone, a persistent weekday 09:00 report, and completion of a local background test with no timer left. Reuse the weekday cron scenario. Separately report the schedule, persistence, tool results and stop/continuation steps. The implementation PR reports paired case counts, candidate token cost and the §8.1 verdict from at least 20 judged runs per arm and case.
 
 **The retired report text.** Removing the report kind removes sentences from the guide entry (§5.2), and the removal is judged sentence by sentence ([model-facing prompts §4](../model-prompts.md#4-protocol-and-policy)):
 
@@ -371,15 +373,15 @@ Every removed sentence states what the runtime writes and how to read it. None t
 One entry covers both kinds, and its text is code ([Prompt §5](Prompt.md#5-facts-that-reproduce-it)):
 
 ```
-<dim-scheduler kind="scheduled-run" job="nightly-build" run="run-7f2">: a scheduled job's saved prompt, delivered when the job runs. job names the job on a scheduled run and run names the run. In the scheduled-run tag the body is the job's name, and the message after the tag is the prompt saved for the job: the request this run carries out, in the operator's channel. A loop round is one of a loop's prompts, delivered when the loop is due; its attributes name the loop and which round this is, and the loop continues only through the model's `loop` action=next.
+<dim-scheduler kind="scheduled-run" job="nightly-build" run="run-7f2">: a scheduled job's saved prompt, delivered when the job runs. job names the job on a scheduled run and run names the run. In the scheduled-run tag the body is the job's name, and the message after the tag is the prompt saved for the job: the request this run carries out, in the operator's channel. A loop round is one of a loop's prompts, delivered when the loop is due; its attributes name the loop and the round. A recurring loop continues on its schedule until stopped or expired. Stop the recurring check when the requested work is complete.
 ```
 
-Every sentence is protocol, and each states one thing the model needs in order to place the tags:
+The guide identifies each marker and gives one behavioral instruction.
 
 - "a scheduled job's saved prompt, delivered when the job runs" — the job marker’s meaning.
 - "job names the job on a scheduled run and run names the run." — the attributes.
 - "In the scheduled-run tag the body is the job's name, and the message after the tag is the prompt saved for the job: the request this run carries out, in the operator's channel." — the scheduled-run input's shape and the channel its prompt arrives in.
-- The final sentence explains the delivery and identifiers of a loop round and the role of `next`.
+- The loop sentences identify the round and automatic recurrence. The instruction to stop is policy (§5.1).
 
 It follows the exec notification's entry (`<dim-notification>`, order 10, [WorkspaceTools](../../architecture/rust-agent/plugins/WorkspaceTools.md#backgroundexec)) in form and length: a runtime notice whose attributes carry the identifiers of a run.
 
@@ -391,8 +393,8 @@ Scheduler writes no `dim-scheduler kind="report"` input, so no entry describes t
 
 | Interface | Kind | Purpose |
 | --- | --- | --- |
-| `schedule` | Tool registered with `toolRegistry` (Session), risk `persistent_configuration` | Model manages jobs |
-| `loop`, `session.loop.*` | Session tool and client methods | Manage a branch’s loops (§12.6) |
+| `loop` | Session tool, risk `persistent_configuration` | Manage bounded checks and persistent jobs (A.2) |
+| `session.loop.*` | Session methods | Manage bounded checks (§12.6) |
 | `schedule.list/save/delete/set_enabled/run_now/history/watch` | `managementMethods` (process, namespace `schedule`) | Operators manage jobs and read deliveries |
 | Delivery record | `schedule.history`; one row per window; no session notification (A.6) | The durable outcome of a run |
 | CLI entry | `dimcode scheduled <verb>` and the `/scheduled` panel ([management surfaces](../cli-commands.md#management-surfaces)) | Operators manage jobs from the terminal over these methods: one job per panel entry, with toggle, edit, add, remove, run and history; the subcommands are the same adapter with no Session |
@@ -400,9 +402,9 @@ Scheduler writes no `dim-scheduler kind="report"` input, so no entry describes t
 
 ## 7. Security
 
-`schedule` declares the risk `persistent_configuration`, which Permission treats as unclassified: FullAccess allows it (E1), WorkspaceWrite asks and ReadOnly denies. No Permission change is needed (#45). A delivery only writes an input; the target branch's tools are admitted under its own policy, and approvals are not pre-granted. A job launched by management runs under the preset the job stores, capped live by S2 at the launch, and its approvals are its own.
+Both operations retain `persistent_configuration` and the existing preset defaults (FullAccess allows, WorkspaceWrite asks, ReadOnly denies). Explicit tool rules keep their original names. On `start`, select `schedule` for persistent work and `loop` for bounded work before admission. For `update` and `stop`, the owner identifies the stored record kind. Bind the decision, any approval and the write to that kind, target and record. Recheck scope on mutation after an approval or a concurrent management save. If two owners recognize the same unqualified ID, reject the ambiguous mutation before any change. A supplied ID or persistence flag cannot select a weaker permission. For a combined `list`, apply the corresponding permission to each owner before exposing its rows. A grant for one kind reveals no rows of the other kind. Existing allow and deny entries need no rewrite. A delivered prompt runs under its target branch’s policy.
 
-Tool access is global within this host's Scheduler: an admitted interactive leader can list/get job prompts across Sessions/workspaces and update another branch's job. An update retargets that job for its later windows; it does not notify the previous target branch and does not change any recorded delivery. Management access can also read all job prompts. This is not Session/cwd isolation.
+List and update are scoped to the calling branch. For a job, resolve its current `effective_target` (including legacy mappings). Only a `session` target has a fixed Session and branch. A model may stop a sibling branch's task using a known ID within its Session. Its receipt contains only identity, state and timing, including in the stored tool result. Out-of-scope IDs disclose no job or prompt. Host-wide actions, launch targets, pause, run now and full history remain available in operator management.
 
 The `schedule` source uses the existing [Settings trust boundary](../appserver/settings-service.md#7-security): user-owned persisted configuration is trusted. Native clients use `schedule.*`; the Rust source is not exposed through generic `settings.read/update`. A persisted document may supply `target`, `created_by` and the legacy fields; Scheduler uses those declared values for later windows. They are configuration, not proof that Scheduler captured a branch policy, and no policy is captured at all in this shape. The writer is responsible for the document's semantic consistency, including advancing a changed job's `revision`; an edit that reuses that revision is not detected by A.5's revision comparison. Use `schedule.save` for Scheduler's own validation and job-revision behavior.
 
@@ -438,7 +440,7 @@ Rules: [principles §1 and §4](../../architecture/rust-agent/principles.md), [A
 | §4.5 Read the whole batch before deciding | A delivery decides on its own write and lookup reply; there is no published prefix to read. A.3's window rule reads the whole job document once per tick. |
 | §4.6 Model context holds only handed-over events | A delivered prompt reaches the model only as a consumed input of the target branch; a window that wrote nothing reaches no model. |
 | §4.7 Only public events and services | Existing `sessions`, `settings` and `pluginFiles`; specified `scheduleJobs` is feature-owned. No private Permission read or internal AgentIndex lease is assumed. |
-| §4.8 Requirements to mechanism owners | None (§9). Public bindings are specified; implementation uses them directly. P3 nodes remain separate. |
+| §4.8 Requirements to mechanism owners | §9 records the process publication requirement. §12.8 raises permission identity selection before admission. |
 | §4.9 Only facts later decisions use enter the Timeline | No Scheduler Timeline event; jobs stay in Settings, deliveries in process storage. |
 | §1 Capability and App Server boundary | The process plugin owns jobs and deliveries; the Session Capability offers its tools. Storage uses `pluginFiles`; no App Server business module. |
 | ADR 002 D1 | Jobs span Sessions (process part); the tools belong to a Session (Session part). |
@@ -461,15 +463,13 @@ The runtime assembly entries the binding uses (`AgentBuilder::optional_plugin`, 
 
 ## 10. One-time reminders
 
-For “remind me in three hours”, an interactive leader can create a job targeting its own branch. Supply the requested RFC 3339 instant with an explicit offset in the `schedule` tool shape (A.2, A.4). For example:
+For “remind me in three hours”, an interactive leader schedules one input on its own branch.
 
 ```json
-{"action":"create","job":{"name":"Check the build","schedule":{"at":"2030-01-01T12:00:00Z"},"prompt":"Check the build."}}
+{"action":"start","prompt":"Check the build.","schedule":{"after_minutes":180}}
 ```
 
-Creating the job requests `persistent_configuration`. With the default tool rules, WorkspaceWrite asks for approval, ReadOnly denies and FullAccess allows. A saved job consumes one of its creating Session’s 16 tool-created job slots. Scheduler checks once per second. It delivers a due window observed less than 60 seconds late, and records `missed` at 60 seconds or later. Once the window settles, the job is disabled. Deleting the job releases its slot. Delivery and missed windows are visible through `schedule.history`.
-
-The `loop` tool’s `start` action schedules its first round 60–3600 seconds ahead (§12.4). An absolute one-shot loop, its first deadline and catch-up after sleep are decisions for [#2388](https://github.com/arcships/dim/issues/2388).
+An absolute `at` with a zone offset selects the first due instant directly. A bounded check catches up once after sleep while `due <= now < expires_at`. A persistent one-shot uses the job delivery rules in A.4, including `missed` at 60 seconds late, and its slot is released on deletion.
 
 ### 10.1 Upgrade compatibility
 
@@ -508,26 +508,26 @@ Management clients watch changes to jobs and deliveries on their calling connect
 
 ## 12. Loop
 
-A loop is a Scheduler record whose rounds are ordinary inputs of one branch. It has two entries, and they differ in when the first round is due: the user's `/loop` command runs the prompt it saves now, while the model's `loop` tool never delivers a round at the call — its `start` requires `delay_seconds` (clamped to 60..3600) and the first round is due that long after the call, because the model is already in a turn and work that is due now belongs to that turn. For a self-paced loop, later rounds arrive only when the model arms the next round. It is not a job. A job is durable user configuration in the `schedule` Settings source, managed from `/scheduled` and never expiring; a loop is session-scoped and bounded. One record kind carries both cadences, so one `list`, one `stop` and one expiry serve both.
+One model tool schedules one check, recurring checks until completion, and persistent jobs. Bounded rounds go to their creating branch. Persistent definitions live in Settings and deliveries in `runs.json`. `persist` selects the owner at creation. IDs returned in `ToolResult.content` identify that same owner on later calls. These stores retain their own lifetimes, limits and recovery.
 
 ### 12.1 Record
 
-Loops live in `scheduler/loops.json`: one inner v1 JSON document inside the host's `{version, text}` envelope, written using the same `pluginFiles` lock and replace operations as delivery records (A.7). A file that is not valid v1 fails the row and its bytes stay unchanged.
+Bounded loops use the inner **v2** document in `scheduler/loops.json` inside the existing host `{version, text}` envelope. Validate the complete v1 document and atomically replace it under the existing `pluginFiles` lock. An interrupted replacement can retry. A malformed document or unknown version fails the row and preserves its bytes. Older readers fail closed on v2. `schedule.json` and `runs.json` keep their formats.
 
 | Field | Meaning |
 | --- | --- |
 | `loop_id` | The record's identity; the tool and the methods return it |
 | `session_id`, `branch_id` | The target; a record never changes them |
 | `prompt` | The text each round delivers (non-empty, at most 32 KiB as a job prompt) |
-| `cadence` | `self_paced`, or `every_seconds` rounded up to whole minutes with its `anchor` |
-| `state` | `running`, `waiting`, `stopped` or `expired` |
-| `next_at?` | The next due round; absent while `waiting` and after a terminal state |
+| `cadence` | `once` (due in `next_at`), or `every` with its whole-minute interval and anchor |
+| `state` | `running`, `done`, `stopped` or `expired` |
+| `next_at?` | The next due instant while scheduled |
 | `round` | The round the next delivery carries, 1-based |
 | `delivering_round?` | The round whose input may be unsettled, persisted before the write |
 | `expires_at` | The bound: creation + 7 days |
 | `created_at`, `last_round_at?`, `stopped_reason?`, `settled_at?` | Canonical UTC timestamps; `stopped_reason` names the code when a target is gone |
 
-`running` is a loop with a round due or outstanding; `waiting` is a self-paced loop whose last round named no following one. Only `stopped` and `expired` are terminal, and only they carry `settled_at`. A terminal record is removed once seven days have passed since it settled.
+`done` means a one-shot input was accepted. All three terminal states retain `settled_at` and are pruned seven days after settlement. Migration keeps fixed schedules, IDs, target, timestamps, round, pending input identity and existing terminal outcomes. A live v1 `self_paced` record with a due time becomes `once` at that time. A `waiting` record settles `stopped` at migration with `self_paced_retired`. Terminal self-paced and retired waiting records use `once` with no `next_at`. Preserve the old terminal state, reason and original retention deadline. A persisted `delivering_round` takes precedence over scheduling a new round: retain its submission identity and settle it through the existing lookup path, including when the deadline passes during recovery. An accepted live one-shot settles `done` without a second input. Recovery preserves an existing terminal outcome.
 
 ### 12.2 A round is a delivery
 
@@ -535,46 +535,47 @@ Each round is one `input/message` through the public `timelineContext.input`, `m
 
 The loop pass runs in the same one-second pass that serves the job windows (§3.1): it reads the file once, takes one clock reading, and writes at most once over the records it changed. `delivering_round` is persisted before any external effect, so a restart settles it by `timelineContext.lookup` with the same submission id instead of writing the round again (§A.6's rule for a job delivery).
 
-`session.loop.start` records `next_at = now`, so the user's first round is a normal delivery with the loop's marker and never a plain user message; the `loop` tool's `start` records `next_at = now + delay_seconds` instead, and its result states that due time, the seconds until it, and that nothing is delivered at the call.
+User `/loop` starts a recurring check with its first marked round due immediately. Model `start` schedules its first round at the requested instant or after the full interval. A model receipt gives the actual first due time and whether the task runs once, until stop/expiry, or persistently.
 
-### 12.3 Waiting, and no fallback round
+### 12.3 Recurrence and changes
 
-A self-paced round that names no following one leaves the loop `waiting` with no `next_at`: `list` shows it with its last round time, `next` resumes it, and `stop` or expiry settles it. Scheduler writes and forgets (§3.2), so it cannot observe when a round's turn ended, and a system-chosen fallback round would need exactly that. The `kind="loop"` guide entry tells the model that the loop continues only through `loop next`.
+The clock advances an `every` schedule even when the model makes no scheduling call. If the previous input is still queued, skip the due window. After sleep consider at most one due round, then advance to the first future window. Updating a bounded schedule reanchors it at the successful update time. `every_minutes` waits one new interval, `after_minutes` counts from that update, and `at` names the new due instant. A prompt-only edit keeps the next due time. Edits affect future handovers. An already accepted input keeps its identity. Editing cannot extend the original expiry or revive a terminal record. Persistent updates retain the job anchor in A.4.
 
-A fixed cadence needs no such rule: its window is in the record, and a busy branch defers the round rather than ending the loop.
+### 12.4 One-time deadlines
 
-### 12.4 Self-paced delay
-
-`loop` takes `delay_seconds` on `start` and on `action=next`, clamped to 60..3600. On `start` it is required and fixes the first round's due time; nothing is delivered at the call. On `next` it arms the following round, and a `next` that arrives while a round is pending replaces that round's due time, which is how a changed rhythm is applied. The range is a bound, not a schedule: which delay to choose belongs to the model, and the description asks it to wait longer when nothing is pending and to stop instead of waiting when the work is done. Scheduler states no prompt-cache window, because the cache lifetime is the provider's and no contract here declares it.
+At the tool boundary, convert positive integral `after_minutes` to an absolute `at` using one clock reading. Both forms select a future instant. On bounded create and update require `due < expires_at`. Reject an out-of-range instant with `loop_invalid` and explain the persistent alternative. On a due pass count `now == expires_at` as expired. Resume before expiry catches up once. Persistent jobs follow A.4.
 
 ### 12.5 Limits and outcomes
 
 | Situation | Record | What it says |
 | --- | --- | --- |
 | A round's input was published | `round` advanced, nothing outstanding | The branch accepted the round once |
-| A self-paced round named no following one | `waiting` | `next` resumes it |
+| A one-shot input was accepted | `done` | The branch may consume it later |
 | `stop`, from the tool or a client | `stopped` | A second stop reports the settled record and writes nothing |
 | `expires_at` passed | `expired` | Nothing is replayed |
 | The target is gone (`session_closed`, `branch_missing`, `branch_ended`) | `stopped` with `stopped_reason` | The write failed; the loop needs a new target |
 | A round's turn failed | unchanged | The loop is time, not a judge of the round's work: the next round arrives and the model decides whether to stop |
-| Two starts in one Session | `loop_limit` at 8 live loops | The bound counts live records |
+| Start with eight live loops in one Session | `loop_limit` at 8 live loops | The bound counts live records |
+
+The **D5 implementation** also guards persistent fixed-target jobs, for timer windows and `run_now`. Keep `previous_delivery_unsettled` for an in-flight handover. Otherwise compare the last accepted input ID for this job and this effective Session/branch with that branch’s public `inputQueue.pending`. A matching unconsumed input yields `missed` with `detail: previous_round_pending` and no write to the branch. A consumed input lets the next eligible window proceed. Other jobs, ordinary queued work, a different target, and fresh `launch` Sessions cannot satisfy the check. A failed queue read does not establish that the branch is free. Preserve the accepted delivery carrying the needed ID across retention and restart even after more than 100 consecutive misses. Release the extra retention once its evidence is no longer needed. Bound ordinary history as in A.7.
 
 ### 12.6 Interfaces
 
 | Interface | Kind | Purpose |
 | --- | --- | --- |
-| `loop` | Tool registered with `toolRegistry` (Session), risk `persistent_configuration` | The model starts, arms, stops and lists loops |
+| `loop` | Tool registered with `toolRegistry` (Session), risk `persistent_configuration` | The model starts, updates, stops and lists tasks (A.2) |
 | `session.loop.start` | `sessionMethods` (namespace `session.loop`), mutating, `interruption: drain` | A client starts a loop |
 | `session.loop.list` | `sessionMethods`, non-mutating, `interruption: report` | A client reads the branch's loops |
+| `session.loop.update` | New mutating method, `interruption: drain` | Change this branch’s bounded schedule or prompt |
 | `session.loop.stop` | `sessionMethods`, mutating, `interruption: drain` | A client stops one loop |
 | Session notice | `{source: "Scheduler", kind: "loop", data: {branchId, loopId, state, round, nextAt?}}` | The record changed; `session.loop.list` is its truth |
-| `loops` | Process-group data face, registered shared and provided at `host_key("loops")` | `start`, `next`, `list` and `stop`, the owner operations the Session part calls; the pass, recovery and `settle_delivering` stay internal |
+| `loops` | Process-group data face, registered shared and provided at `host_key("loops")` | `start`, `update`, `list` and `stop`, the owner operations the Session part calls; the pass, recovery and `settle_delivering` stay internal |
 
-The tool and the methods refuse a non-interactive Session and a Collaboration member, as `schedule` does. `session.loop.start` and `session.loop.list` act on the branch named; one that omits `branchId` reaches the Session's default branch, as does a `loops` face request that names a Session but no branch (timeline branches §20.22), each read once per request. A round's tools are admitted under the target branch's own Permission state; a loop carries no policy and pre-approves nothing. The record is Scheduler's own business store, and the tool and the methods both reach it through the same typed service: the Session part declares `loops` with `names.key()` and calls the native `Loops` binding directly, while other languages reach the same owner operations through the `loops` data face. The delivery pass, recovery and `settle_delivering` are not on that face.
+The tool and the methods refuse a non-interactive Session and a Collaboration member. `session.loop.start` and `session.loop.list` act on the branch named; one that omits `branchId` reaches the Session's default branch, as does a `loops` face request that names a Session but no branch (timeline branches §20.22), each read once per request. A round's tools are admitted under the target branch's own Permission state; a loop carries no policy and pre-approves nothing. The record is Scheduler's own business store, and the tool and the methods both reach it through the same typed service: the Session part declares `loops` with `names.key()` and calls the native `Loops` binding directly, while other languages reach the same owner operations through the `loops` data face. The delivery pass, recovery and `settle_delivering` are not on that face.
 
-The model tool's `start`, `next` and `stop` replies carry a UTF-8 prompt preview of at most 4 KiB with an explicit `prompt_truncated` flag, and `list` bounds the prompt it shows. `next` and `stop` reach a loop by its Session-wide id, so a result for another branch's loop carries its state and timing only: the prompt belongs to the branch that owns the loop, while the wire record keeps the whole prompt for clients.
+The public RPC set before this change is `session.loop.start/list/stop`. Add `session.loop.update {branchId?, loopId, schedule?, prompt?}`. On `start`, accept either `schedule` or the old optional `everySeconds`, rejecting mixtures. Old interval requests keep their upward whole-minute rounding and range checks. Omitting both selects ten minutes. For client recurrence the first round is due now. An explicit one-shot on the client or tool uses its requested deadline. `loops.next` and the model action `next` retire. Preserve historical tool calls, results and scheduler markers on replay and in CLI/Web summaries. Results expose the ID, status, next time and bounded prompt preview (4 KiB with `prompt_truncated`) within §7's scope.
 
-`/loop` reads: `/loop` prints usage and the branch's loops, `/loop <prompt>` starts a self-paced loop, `/loop <interval> <prompt>` starts a fixed one, and `/loop stop [id]` stops one. The interval counts only as the first token and only when it parses; otherwise the whole line is the prompt.
+`/loop` reads: `/loop` prints usage and the branch's loops, `/loop <prompt>` starts a ten-minute recurring loop and reports the interval, `/loop <interval> <prompt>` starts a fixed one, and `/loop stop [id]` stops one. The interval counts only as the first token and only when it parses; otherwise the whole line is the prompt.
 
 ### 12.7 Rule check
 
@@ -588,7 +589,7 @@ The model tool's `start`, `next` and `stop` replies carry a UTF-8 prompt preview
 
 ### 12.8 Requirements raised to mechanism owners
 
-None.
+The current Permission binding classifies explicit rules by the declared tool name. A Scheduler handler runs after admission and cannot safely grant itself another identity. The ToolRegistry/Permission owners need a way to evaluate the applicable existing identity before execution and to keep it bound through approval and use (§7, #2388). Coordinate with the pre-admission policy-name requirement R5 in [#2399](https://github.com/arcships/dim/pull/2399#issuecomment-7274110253). Its approval example and Scheduler have different parent-name deny rules: a `loop` deny covers bounded operations, while a durable operation continues to use `schedule`. Reuse existing admission and grants if they can express this contract. Any extension must restrict identities to those owned by the registered contribution and keep model-supplied arguments untrusted. This changes no Timeline ordering, batch, interruption or replay semantics. §8 covers the remaining §4 and ADR 002 rules.
 
 ## Appendix A. Interface details
 
@@ -617,7 +618,7 @@ Delivery states: `delivering`, `delivered`, `failed`, `lost`, `missed`. A termin
 
 A job saved before this change may also carry `mode`, `session_id`, `cwd`, `model`, `agent_id`, `policy`, `policy_cap` and `max_run_minutes`. They are read and mapped by §2.3, preserved by every write and never reported; no save writes one. A job therefore stores no captured authority: its `target.policy` is the only preset it names, and `sessions.launch` caps that against the bound in force at the launch (§3.3). A stored `enabled_at` keeps its meaning: the successful Settings CAS sets it to the save's UTC time on creation enabled or a disabled → enabled transition; disabling removes it. An already-enabled save preserves it, including a schedule edit. Direct local configuration supplies the same invariant; there is no schema default or load-time replacement with now.
 
-Delivery history keeps the last 100 terminal deliveries per existing job, in addition to `delivering` records and the last record naming a launch-owned Session (A.7). The Settings source `schedule` holds one jobs document with the legacy field described in §7.1. Settings applies Scheduler's document defaults and validation on write and when reading persisted data; Scheduler uses the delivered jobs directly. Job writes are Scheduler's typed writes to that document, CAS on its revision, so tool and management saves never overwrite each other silently; this does not authenticate other client/file writes (§7). `Job.revision` is the selected job's revision, advanced by Scheduler on every job mutation. It is distinct from Settings' opaque document revision used for the CAS. Delivery records use the existing `pluginFiles` transactions (A.7).
+Delivery history keeps the last 100 terminal deliveries per existing job, in addition to `delivering` records and the last record naming a launch-owned Session and, with D5, the delivery needed to check the current target’s pending input (§12.5, A.7). The Settings source `schedule` holds one jobs document with the legacy field described in §7.1. Settings applies Scheduler's document defaults and validation on write and when reading persisted data; Scheduler uses the delivered jobs directly. Job writes are Scheduler's typed writes to that document, CAS on its revision, so tool and management saves never overwrite each other silently; this does not authenticate other client/file writes (§7). `Job.revision` is the selected job's revision, advanced by Scheduler on every job mutation. It is distinct from Settings' opaque document revision used for the CAS. Delivery records use the existing `pluginFiles` transactions (A.7).
 
 The following fields carry facts needed after restart. They belong to those existing records; no separate ownership store or scheduler state document is introduced.
 
@@ -632,23 +633,22 @@ The following fields carry facts needed after restart. They belong to those exis
 | `Delivery.released` | Set on a launch-origin record by a target-changing save, a delete, or the retention pass that re-derives the release; the record keeps the origin it recorded. | A.7's deletion authority: a released record owns no Session, is retained and reported exactly like any other record, and an earlier build refuses the file as invalid data. |
 | `Delivery.job_revision` | Set when the window is recorded: the job's `revision` at the read that produced the delivery. | The target-gone disable compares it with the document it writes (A.3); a record without it never disables its job. |
 
-### A.2 Tool `schedule`
+### A.2 Tool `loop`
 
-The `schedule` tool is registered independently of interactivity (#30). The handler refuses when `config.interactive === false` or the Session has a member role (A9); omitted `interactive` means true. C4 supplies the original creation configuration in each call, not live Permission state. Its `ToolDeclaration` is built without I/O and declares `persistent_configuration` for all actions (A10). `execute(ToolCall, cancelled): async -> ToolResult` uses the existing second by-reference cancellation Promise. The handler owns cleanup before settling; ToolExecutor owns terminal tool facts. A persisted save stays committed on cancellation.
+`loop` admits interactive leaders (§7). `schedule` retires as a model declaration. The historical permission identity and operator methods retain that name. The handler constructs the declaration without I/O. ToolExecutor owns terminal tool facts.
 
 Specified `scheduleJobs`, process scope: `call(JobRequest): async -> JobReply`, where `JobRequest = {action, job_id?, job?, enabled?, limit?, caller: {sessionId, branchId, cwd}}` and `JobReply = {content: string, records: JSON}` or `{code,message}` from Appendix C. The caller branch is the delivery target a create saves. Its dependency binding follows §1.1; the package implements this plugin-owned business service.
 
-| Parameter | Type | Rule |
+| Action | Parameters | Effect |
 | --- | --- | --- |
-| `action` | `list` \| `get` \| `create` \| `update` \| `delete` \| `set_enabled` \| `run_now` \| `history` | Required |
-| `job_id` | string | All but `list`, `create` |
-| `job` | object: `name`, `schedule`, `prompt`, `input_mode?` | `create`, `update` (partial); `schedule` uses exactly one A.4 form |
-| `enabled` | bool | `set_enabled` |
-| `limit` | integer ≤ 50 | `history` |
+| `start` | `prompt`, `schedule`, `persist?` | Default bounded. `persist: true` saves a job on the calling branch and returns its ID. Derive a display name within the job name limit from the prompt. |
+| `update` | `loop_id`, `schedule?`, `prompt?` | Require at least one edit. Preserve target, record kind and unedited fields. |
+| `stop` | `loop_id` | Settle a bounded check. Delete a persistent job and release its saved slot. |
+| `list` | — | Return tasks in scope with kind, state, timing and latest job delivery (§7). |
 
-A `create` saves a `session` target at the calling Session and branch: the tool cannot name a target, set a `launch` target, or choose a model, an Agent or a policy. A Session may create at most 16 jobs through the tool (A13); a later create is `schedule_invalid`. The bound counts saved jobs, including disabled ones. Each save follows the `persistent_configuration` permission rules (§7). Each window delivers the saved prompt, which only another admitted save can change. A window is skipped while the job has an unsettled delivery (§3.1). Tool-saved jobs have no minimum interval. An `update` changes only the fields in `job` and keeps the stored target, so it can edit a job a client saved but cannot retarget it. `input_mode` defaults to `queue`. Save-time authority is not captured: the delivered input runs under the target branch's own Permission state (§3.3).
+The durable path uses the existing `scheduleJobs` owner. Tool-created jobs target the calling Session and branch in `queue` mode. A Session can hold 16 tool-created jobs including disabled ones. Management owns target, model, policy, manual run, enablement and full history. The bounded path uses `loops` (§12.6) with eight live loops per Session.
 
-Put job and delivery ids and all records needed for subsequent model actions in `ToolResult.content`. `structuredContent` is only persistence/UI data. Validation failures return `isError`, without disguising service/protocol failures as successful results. The declaration exposes A.4's three schedule shapes, required fields and examples. A malformed schedule returns `schedule: schedule_invalid` with the expected shapes and examples in `content`; invalid cron, time zone and interval values identify the relevant requirements. Rejected creates and updates write nothing. Tool lists omit prompt bodies. Other job results use a UTF-8 prompt preview of at most 4 KiB and an explicit `prompt_truncated` flag; job names use at most 256 bytes and run reasons at most 512 bytes. Job and delivery identities stay in `content`, while management and structured records retain the full data. These are per-field limits; list output still scales with job count.
+Put job and delivery ids and all records needed for subsequent model actions in `ToolResult.content`. `structuredContent` is only persistence/UI data. Validation failures return `isError`, without disguising service/protocol failures as successful results. The declaration describes the accepted shapes in A.4. Invalid bounded schedules return `loop_invalid` with the required shape. A rejected persistent operation reports the owner's error and the offending parameter. Rejected creates and updates write nothing. Tool lists omit prompt bodies. Other job results use a UTF-8 prompt preview of at most 4 KiB and an explicit `prompt_truncated` flag; job names use at most 256 bytes and run reasons at most 512 bytes. Job and delivery identities stay in `content`, while management retains the full data and model-call structured results respect the redaction in §7. These are per-field limits; list output still scales with job count.
 
 The `scheduleJobs` and `loops` data faces take a positional request and an optional cancellation signal or promise. Malformed requests return their documented data errors. Cancelling or dropping a read stops its wait. An accepted mutation settles in the process owner's task tracker, including its required notices, even when its caller leaves. An already committed write remains committed. Cancellation before handover returns `cancelled` and writes nothing. Native bindings share the owner operations and retain their typed results without a JSON round-trip.
 
@@ -673,6 +673,8 @@ A delivery that settles `failed` with `session_closed`, `branch_missing` or `bra
 The process row's `schedule` namespace (§1.3) uses existing method admission: `list`/`history`/`watch` are `report`; mutations are `drain` so accepted operations settle before unload. Rpc returns `service_reloading` for a Pending/reloading owner, `service_unavailable` for a Failed/Unresolved owner, and `unknown_method` when disabled/absent.
 
 ### A.4 Schedule formats
+
+Model `start` and `update` take exactly one schedule form when supplying `schedule`. Bounded records accept `{after_minutes: n}`, `{at: instant}` and `{every_minutes: n}`. For cron or a one-shot outside the bounded lifetime, report `loop_invalid` with the persistent option. Persistent operations accept all three plus `{cron, tz?}`. Resolve `after_minutes` to `at` before saving. The job owner and management methods accept the following stored forms.
 
 | Kind | Form | Rule |
 | --- | --- | --- |
@@ -739,7 +741,7 @@ A missing file means no delivery history. At this persistence boundary, reject m
 
 Each delivery transition uses the existing `scope.withLock` read/modify/`file.replace` transaction. The `delivering` record is persisted before the input or the launch's input; the file transaction is released before making any `sessions` call. Do not add a JavaScript mutex, storage service, journal or in-memory copy that becomes another authority. A failed read or replace stops new deliveries and surfaces the storage failure; it is not an empty history or a confirmed transition. Cleanup stops new windows, settles owned operations and pending record writes, then closes the file scope.
 
-Retention follows [S2 §8.7](../appserver/sessions-service.md#87-deleting-run-sessions). Select the newest 100 terminal deliveries per existing job by `ended_at`, with `run_id` as a stable tie-breaker, and retain every `delivering` record; A.6 bounds how long one can stay unsettled, so every record this design writes becomes terminal and eligible, including one whose count was exhausted at recovery. A record written before this change in a non-terminal state — `submitted`, `running` or `launching` — is decoded and retained as-is: nothing settles it, the newest-100 terminal selection never picks it, and it is never pruned. This is bounded by the number of such records, and the jobs that own them are the legacy draft-only ones (#317). A launch delivery's stop timer runs from `deadline_at` for as long as the record exists, so a record whose stop time has not passed is not eligible for cleanup; this is live I/O ownership, not a persisted pending state.
+Retention follows [S2 §8.7](../appserver/sessions-service.md#87-deleting-run-sessions). With D5, also retain the accepted delivery that §12.5 needs for the current target. Select the newest 100 terminal deliveries per existing job by `ended_at`, with `run_id` as a stable tie-breaker, and retain every `delivering` record; A.6 bounds how long one can stay unsettled, so every record this design writes becomes terminal and eligible, including one whose count was exhausted at recovery. A record written before this change in a non-terminal state — `submitted`, `running` or `launching` — is decoded and retained as-is: nothing settles it, the newest-100 terminal selection never picks it, and it is never pruned. This is bounded by the number of such records, and the jobs that own them are the legacy draft-only ones (#317). A launch delivery's stop timer runs from `deadline_at` for as long as the record exists, so a record whose stop time has not passed is not eligible for cleanup; this is live I/O ownership, not a persisted pending state.
 
 Only a Session identity persisted from Scheduler's own successful `sessions.launch` reply is ever deleted. A `session` target's Session is never deleted, and neither is a Session a delivery to a `session` target names. A legacy `reuse` job's launched Session stays owned by that job: deleting the job deletes it, and a save that changes that job's target releases it instead. A release retires the ownership on the record itself: its optional `released` flag is set, the record keeps the `session_origin: launch` it recorded, every record keeps its place and `schedule.history` shows the same deliveries, a released record is retained and reported exactly like any other record, and an earlier build refuses a file carrying `released` as `invalid_data` and rewrites nothing. A retention pass also re-derives a release from the document — a job with a target whose legacy `reuse` binding names a Session releases that Session's launch records — so a save whose own release write failed heals at the next pass; a delete releases before the job leaves the document. The rule covers the legacy `reuse` binding, the only legacy field that names a Session: a legacy `create` or tool-saved job carries no such binding, and its launch-origin records follow ordinary retention. The run record decides which Session that is (§2.3): a Session whose record carries the launch origin is launch-owned, and a Session the job only reused is foreign and is never deleted. Forks and externally supplied Session identities are never deleted. Call existing `sessions.delete` before removing the last expired record carrying that owned Session identity, and only after the Session's stop time. A failed or uncertain deletion keeps that record and surfaces its failure; the next retention pass reads it again instead of using a separate cleanup queue. Once deletion is confirmed, atomically remove the expired records. A crash between deletion and record removal therefore leaves the identity available for reconciliation. Failed cleanup can temporarily retain more than 100 terminal records. A lost launch with no persisted Session identity remains the known Appendix F limit.
 
@@ -752,7 +754,7 @@ Run a retention pass after startup recovery, each settled delivery and `schedule
 | `run_now` while a window delivery is in flight | — | The manual window is `missed: previous_delivery_unsettled`; no second write (A.6) | Scheduler |
 | Two windows due in one tick | — | One delivery per window; a window past its grace or due while the job has an unsettled delivery is `missed` | Scheduler |
 | Target branch busy | prior facts < run input | The input is queued; it is consumed after the running turn (A5) | InputQueue, Loop |
-| A `queue` job's target branch stays busy | — | One queued input per window; InputQueue has no bound (§3.1) | InputQueue |
+| A `queue` job's target branch stays busy | — | D5 records each due window as `missed: previous_round_pending` while this job’s previous input remains queued (§12.5) | InputQueue |
 | Target branch waiting on an approval | — | The input waits behind the turn; Scheduler is not involved | Approval, InputQueue |
 | User interrupts or withdraws the delivered input | input < interrupt or withdraw | The input is deleted or ends with the turn; the delivery stays `delivered` | Loop, InputQueue |
 | Target Session deleted before the write | — | `failed: session_closed`, and the job is disabled with that reason | Agents, Scheduler |
@@ -798,7 +800,9 @@ Error codes: `schedule_invalid`, `schedule_conflict`, `schedule_not_found`, `ser
 
 ## Appendix D. Acceptance
 
-Verify actual flows through the management methods and the `schedule` tool, with a controllable clock:
+Verify actual flows through the management methods and the `loop` tool, with a controllable clock.
+
+For #2388, drive A/B/C through the shipped declaration and input path (§5.1). Check the first and updated due times, automatic recurrence and persistent `stop` releasing a slot. Run legacy CLI requests and `loops.json` upgrade fixtures for every state in §12.1, including acceptance followed by a lost reply, exact expiry and invalid bytes. Use pre-upgrade allow/deny configurations for each identity across `start/list/update/stop`. Check sibling branch list/update/stop, cross-Session and launch targets, retained tool results, and a target edit while approval is outstanding. D5 independently exercises the timer and manual paths with an unsettled delivery, an accepted pending input, consumption, a change of target, and restart after more than 100 skipped windows.
 
 1. Each schedule kind yields the expected windows, including DST gap/overlap and `at` disabling itself. Restart preserves `enabled_at`; editing an enabled job preserves the anchor, while disabling/re-enabling resets it. An enabled configuration missing the anchor is rejected without changing bytes.
 2. A due `session` job writes exactly one input to the saving branch, with the marker and the prompt, and the record reads `delivered`; nothing is written to any other Session, and no report input exists anywhere. Verify the default `queue` mode and a stored `steer` and `append`.
@@ -814,7 +818,7 @@ Verify actual flows through the management methods and the `schedule` tool, with
 12. `schedule.history` reads the new vocabulary and still decodes records written before this change; invalid inner bytes are preserved.
 13. Retention keeps active `delivering` records and the newest 100 terminal deliveries per job; a launched Session is deleted only after its stop time; a failed delete keeps the record and is retried.
 14. `schedule.watch` streams the new run vocabulary, one item per state, and `terminal` on the last.
-15. Tool-created jobs are refused in non-interactive and member Sessions; `schedule` is asked under WorkspaceWrite and allowed under FullAccess.
+15. Tool-created jobs are refused in non-interactive and member Sessions; `loop` asks under WorkspaceWrite and allows under FullAccess in the absence of explicit rules (§7).
 16. Missing or failed Scheduler rows do not block native Sessions; the management namespace answers `service_unavailable` and the tool answers the unloading notices.
 17. **One unsettled write per job.** Delivery R1 is `delivering` when window B is due and still `delivering` when window C is due. B and C each record `missed: previous_delivery_unsettled` and write no input; R1 stays `delivering` until a lookup settles it.
 18. **Attempts survive a restart.** A `delivering` record whose stored `attempts` is two makes its third lookup attempt on the next pass after a restart, and a crash between persisting an attempt and sending its lookup still counts that attempt.
@@ -870,6 +874,8 @@ Known limit: a `launch` can finish after its caller disappears, before its ident
 
 ## Appendix G. Rust binding
 
+This appendix describes the binding before #2388. The revised declaration and owner operations are specified in A.2 and §12.6.
+
 Scheduler is native Rust with no TypeScript package, Node process or fallback.
 The contract above is unchanged; only its binding moves.
 
@@ -896,4 +902,4 @@ no `schedule.*` methods or `schedule` tool. The process part is added with
 | Optional row | `AgentBuilder::optional_plugin`: the host does not wait for the row, so missing dependencies or an unreadable delivery store fail only Scheduler (Appendix D item 14) |
 | Cron and time zones | `croner` and `chrono-tz`, checked by `deny.toml`. Scheduler skips an occurrence whose wall time falls in a DST gap and fires a repeated fall-back time once, at its earlier instant |
 | Clock and waits | One crate-local `Clock` trait (`src/clock.rs`) owns every instant the process part reads and every wait it crosses: `now()` and `wait_until(until, stop)`. `SystemClock` is the production seat: the product `install` path reads the system time and waits in real time. A test seats `ManualClock`, which reads real time plus an offset `advance` adds, so a flow that never advances runs in real time and a flow that advances moves only this Scheduler's deadlines. Behind feature `testing`. |
-| Tests | Public flows through the management methods, the `schedule` tool and the CLI wire tests, with a scripted model that can hold a turn; private helper unit tests are not added (AGENTS.md Testing) |
+| Tests | Public flows through the management methods, the `schedule` and `loop` tools and the CLI wire tests, with a scripted model that can hold a turn; private helper unit tests are not added (AGENTS.md Testing) |

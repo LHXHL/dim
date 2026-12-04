@@ -203,6 +203,12 @@ async fn producer_preassigned_event_id_is_the_first_delta_part_id() {
         .append(input("first part").with_id("part-1"))
         .unwrap();
     assert_eq!(event.id, "part-1");
+    let next = timeline.append(input("next part")).unwrap();
+    assert_eq!(
+        uuid::Uuid::parse_str(&next.id).unwrap().get_version_num(),
+        7
+    );
+    assert_eq!(next.sequence, event.sequence + 1);
 }
 
 #[tokio::test]

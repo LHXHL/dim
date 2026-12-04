@@ -323,9 +323,8 @@ an optional lookup API or a hard dependency from every Session to its owner.
 P7 A17 already uses the first actual `sessions.launch` reply's policy.
 
 The accepted [native access contract](p6-p7-bindings.md) supplies generated
-`sessionPermissions` for current branch policy and host defaults, and
-`workflowFiles` from Settings for fixed project directories and the calling row’s
-read-only packages. Both use the current Rust export generator. Native
+`sessionPermissions` for current branch policy and host defaults, through the
+current Rust export generator. Native
 `timelineContext.input` retains admitted work, and the destination branch accepts each
 `submissionId` once, so a replacement row resubmits instead of waiting for it. These bindings do not establish
 P6/P7 business acceptance or full Ready.
@@ -354,7 +353,7 @@ native Session use follows the existing optional-row rules. Business Settings
 edits still do not reload either row. A structural owner reload may retire its
 real dependents, as ADR 002 D3 permits.
 
-The process dependencies specified by [Scheduler §1](plugins/Scheduler.md#1-structure) and [Workflow §1](plugins/Workflow.md#1-structure) share `sessions`, `settings`, `pluginFiles` and `managementMethods`; Workflow also injects `workflowFiles`. The stable `AgentDirectory` provides `sessions` rather than the reloading Agents index. `workflowFiles` belongs to the Settings generation the Workflow row already injects, so it adds no independent reload source. `settings` and `pluginFiles` do not depend on Provider or the Agents index. Provider and Agents-index reloads therefore do not reach these owners through the old dependency chain in #35. Structural reloads of their declared
+The process dependencies specified by [Scheduler §1](plugins/Scheduler.md#1-structure) and [Workflow §1](plugins/Workflow.md#1-structure) share `sessions`, `settings`, `pluginFiles` and `managementMethods`. The stable `AgentDirectory` provides `sessions` rather than the reloading Agents index. `settings` and `pluginFiles` do not depend on Provider or the Agents index. Provider and Agents-index reloads therefore do not reach these owners through the old dependency chain in #35. Structural reloads of their declared
 dependencies still propagate. The owner rows must keep this stable dependency
 boundary: adding a frequently reloading dependency needs a new availability
 decision. If an owner also injects a reloading service such
@@ -389,9 +388,9 @@ Session recovery does not undo accepted work. For example, check Scheduler job
 state or Workflow run history before repeating a start; a fresh binding alone is
 not proof that the earlier operation failed.
 
-The real Scheduler and Workflow packages must also reject calls once their own
-cleanup begins; the host's retained-generation guard does not replace that
-package contract.
+The real Scheduler package and the native Workflow owner must also reject calls
+once their own cleanup begins; the host's retained-generation guard does not
+replace that owner contract.
 
 **Recovery.** No Session reload is needed: once the owner and the dependent tool row
 are active again, the next request uses the current provider. Calls rejected or

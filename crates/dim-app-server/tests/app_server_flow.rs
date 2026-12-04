@@ -19,6 +19,7 @@ mod model_catalog_flow;
 mod named_pipe_flow;
 #[cfg(any(unix, windows))]
 mod plugin_files_flow;
+mod postgres_timeline_flow;
 mod prompt_settings_flow;
 #[path = "provider_flow.rs"]
 mod provider_flow;

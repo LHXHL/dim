@@ -100,6 +100,9 @@ This index is navigation. Delivery status lives in issues, not here.
 - [CLI background command output](design/background-task-output.md) (#324)
 - [Commands and members in the background-task list](design/background-task-list.md) (#324)
 - [Workflows in the CLI task view](design/workflow-task-view.md) (#264)
+- [Workflow: script-only decision](design/research/workflow-script-only-decision.md)（中文，已接受）：删除 steps、v1/v2 兼容和 DSL；script 直接执行 + 快照 + activity journal
+- [Workflow script module design](design/research/workflow-script-module-design.md)（中文，设计草案）：脚本管理、运行、运行档案三块模块，技术选型、取舍和持久化文件结构
+- [Workflow script implementation contract](design/research/workflow-script-implementation-contract.md)（中文，设计草案）：工具和管理接口、脚本格式、运行协议、文件写入与崩溃恢复、控制、下游、提示词、审批和删除 steps 计划
 - [App Server and public provider bridge](../crates/dim-app-server/README.md)
 - [TypeScript plugin authoring and named-service types](typescript-plugin-authoring.md)
 - [Upgrading to rutis 0.19.3](design/rutis-0.19-upgrade.md): host, runtimes, leaf and TypeScript plugins in one step, runtimes as connection rows, the leaf as a session（[中文](zh/design/rutis-0.19-upgrade.md)）
@@ -133,13 +136,17 @@ This index is navigation. Delivery status lives in issues, not here.
 - [Session broadcast notices](design/appserver/session-notices.md)（[中文](zh/design/appserver/session-notices.md)）
 - [Bounded latest-turn history window](design/appserver/session-history-window.md) (#712)
 - [Keyed blocks: the session.keys read](design/appserver/keyed-blocks.md) (#958)（[中文](zh/design/appserver/keyed-blocks.md)）
+- [PostgreSQL Session storage and SQLite import](design/appserver/postgres-session-storage.md) (#2415)
 - [SessionStore title metadata](design/appserver/session-title-metadata.md)（[中文](zh/design/appserver/session-title-metadata.md)）
+- [Thread overview inventories](design/appserver/thread-overview-inventories.md) (#2514): bounded source/output and finished delegation reads
 - [Restore-scoped shared history read](design/appserver/restore-shared-read.md) (#193)（[中文](zh/design/appserver/restore-shared-read.md)）
 - [Native Session restore read boundary](design/appserver/restore-validation.md) (#1320): directory admission and validation of selected content
 - [Cold first session.attach](design/appserver/cold-attach-profile.md) (#713)
 - [Idle Session unload](design/appserver/idle-unload.md) (#126, #331)（[中文](zh/design/appserver/idle-unload.md)）
 - [Request delta storage](design/appserver/request-delta-storage.md) (#193)（[中文](zh/design/appserver/request-delta-storage.md)）
 - [Timeline export](design/appserver/timeline-export.md) (ADR 005 D3, #275)（[中文](zh/design/appserver/timeline-export.md)）
+- [Badcase 评测流水线](eval/usercases-pipeline.md)（中文，#1701）：用户提交、dogfood 与公开 issue 三个来源的证据包与授权、分诊去向、区分度证明、按根案例读结果、闭环与撤回
+- [证据包打包](eval/evidence-pack.md)（中文，#1701）：Timeline 进证据包之前在本机的分级披露、标识替换与输出校验
 - [Release packaging and self-hosted workflows](release/README.md)
 - [Container image release](release/docker-image.md) (Draft): the proposed ghcr.io image for the Linux executable, its volumes, clients, build from original release archives and security boundary
 - [Tool origin read](design/tool-origin-read.md) — point lookup for tool arguments outside a transcript window.

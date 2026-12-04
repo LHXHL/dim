@@ -5,7 +5,7 @@ use crate::{
     settings::SettingsService,
     storage::{
         LaunchKeyInput, LaunchKeyRecord, PreparedWorktree, SessionMetadataService, SessionStore,
-        SqliteStorage, Store,
+        Store,
     },
     worktrees::{CreatedWorktree, ManagedWorktrees, WorktreeError},
 };
@@ -586,7 +586,7 @@ pub struct AgentIndex {
     /// created from.
     loader: OnceLock<(Loader, Ctx)>,
     startup_timeout: Duration,
-    records: Option<Arc<SqliteStorage>>,
+    records: Option<Arc<SessionStore>>,
     session_store: Option<Arc<Store>>,
     session_metadata: Option<Arc<SessionMetadataService>>,
     settings: Option<Arc<SettingsService>>,
@@ -2552,7 +2552,7 @@ impl AgentIndex {
     }
     /// Removes what a delegation cannot leave behind: an owned Agent with no
     /// member Session, and one whose owner Session is gone with its members.
-    async fn remove_unfinished(&self, records: &Arc<SqliteStorage>) {
+    async fn remove_unfinished(&self, records: &SessionStore) {
         let unfinished = match records.unfinished_owned().await {
             Ok(unfinished) => unfinished,
             Err(error) => {
@@ -2637,7 +2637,7 @@ impl AgentIndex {
                 branch_id: ROOT_BRANCH_ID.into(),
                 sequence: at,
             };
-            check_configuration(session, &config, &line, expected).await?;
+            check_configuration(session, &config, &line, expected, RpcError::from).await?;
         }
         if let Some((provider, scope)) = scope {
             let adopted = session
@@ -2912,12 +2912,7 @@ impl AgentIndex {
     }
 }
 
-type StoredKeys = (
-    Key<Store>,
-    Key<SessionStore>,
-    Key<SqliteStorage>,
-    Key<SessionMetadataService>,
-);
+type StoredKeys = (Key<Store>, Key<SessionStore>, Key<SessionMetadataService>);
 
 /// Owns every Agent subtree: the process assembly entry.
 pub(crate) struct AgentsPlugin {
@@ -2945,7 +2940,7 @@ impl AgentsPlugin {
             stored: config
                 .database_path
                 .is_some()
-                .then(|| Ok::<_, Error>((names.key()?, names.key()?, names.key()?, names.key()?)))
+                .then(|| Ok::<_, Error>((names.key()?, names.key()?, names.key()?)))
                 .transpose()?,
             settings: config
                 .local_execution()
@@ -2967,10 +2962,9 @@ impl DynPlugin for AgentsPlugin {
     }
     fn injects(&self) -> Vec<TypeKey> {
         let mut injects = Vec::new();
-        if let Some((store, native, storage, metadata)) = &self.stored {
+        if let Some((store, native, metadata)) = &self.stored {
             injects.push(store.erase());
             injects.push(native.erase());
-            injects.push(storage.erase());
             injects.push(metadata.erase());
         }
         if let Some(settings) = &self.settings {
@@ -2985,10 +2979,9 @@ impl DynPlugin for AgentsPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let stored = match &self.stored {
-                Some((store, native, storage, metadata)) => Some((
+                Some((store, native, metadata)) => Some((
                     ctx.require_at(store)?,
                     ctx.require_at(native)?,
-                    ctx.require_at(storage)?,
                     ctx.require_at(metadata)?,
                 )),
                 None => None,
@@ -3041,9 +3034,9 @@ impl DynPlugin for AgentsPlugin {
             )?;
             let mut builder = self.builder.clone();
             let (records, session_store, session_metadata) = match stored {
-                Some((store, native, storage, metadata)) => {
+                Some((store, native, metadata)) => {
                     builder.timeline_store(native.timeline_store());
-                    (Some(storage), Some(store), Some(metadata))
+                    (Some(native), Some(store), Some(metadata))
                 }
                 None => (None, None, None),
             };

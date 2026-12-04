@@ -20,7 +20,7 @@ env:
 jobs:
   build:
     if: github.repository == 'arcships/dim'
-    runs-on: ubuntu-22.04
+    runs-on: [self-hosted, Linux, X64, node-1]
     timeout-minutes: 60
     environment: image-release
     permissions:
@@ -30,6 +30,22 @@ jobs:
       digest: ${{ steps.image.outputs.digest }}
       sha: ${{ steps.release.outputs.sha }}
     steps:
+      - name: Provision GitHub CLI
+        shell: bash
+        run: |
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_WORKFLOW_SHA/scripts/ci-linux-gh.sh" -o "$RUNNER_TEMP/ci-linux-gh.sh"
+          bash "$RUNNER_TEMP/ci-linux-gh.sh"
+      - name: Isolate Docker credentials and builder state
+        shell: bash
+        run: |
+          config=$(mktemp -d "$RUNNER_TEMP/dim-docker.XXXXXXXX")
+          echo "DOCKER_CONFIG=$config" >> "$GITHUB_ENV"
+      - name: Clear stale git config lock
+        shell: bash
+        run: |
+          script=$(mktemp "$RUNNER_TEMP/ci-clear-git-lock.XXXXXXXX")
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_WORKFLOW_SHA/scripts/ci-clear-git-lock.sh" -o "$script"
+          bash "$script"
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: refs/tags/${{ inputs.release_tag }}
@@ -92,11 +108,23 @@ jobs:
           done
       - if: ${{ inputs.publish }}
         uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+      - name: Read Docker Hub mirrors from the release runner
+        id: registry
+        shell: bash
+        run: |
+          docker info --format '{{json .RegistryConfig.Mirrors}}' |
+            jq -cr '"mirrors=" + ((. // [] | map(select(startswith("https://")) | ltrimstr("https://") | rtrimstr("/"))) | tojson)' >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@f7ce87c1d6bead3e36075b2ce75da1f6cc28aaca # v3.9.0
+        with:
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ${{ steps.registry.outputs.mirrors }}
       - name: Log in to GHCR
         if: ${{ inputs.publish }}
         shell: bash
-        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: printf '%s\n' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
       - name: Refuse an existing version tag
         if: ${{ inputs.publish }}
         shell: bash
@@ -155,7 +183,7 @@ jobs:
       matrix:
         include:
           - arch: amd64
-            runner: ubuntu-22.04
+            runner: [self-hosted, Linux, X64, node-1]
           - arch: arm64
             runner: ubuntu-22.04-arm
     runs-on: ${{ matrix.runner }}
@@ -166,9 +194,16 @@ jobs:
       DIGEST: ${{ needs.build.outputs.digest }}
       SOURCE_SHA: ${{ needs.build.outputs.sha }}
     steps:
+      - name: Isolate Docker credentials and builder state
+        shell: bash
+        run: |
+          config=$(mktemp -d "$RUNNER_TEMP/dim-docker.XXXXXXXX")
+          echo "DOCKER_CONFIG=$config" >> "$GITHUB_ENV"
       - name: Log in to GHCR
         shell: bash
-        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: printf '%s\n' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
       - name: Pull and run the published image
         shell: bash
         run: |
@@ -193,7 +228,7 @@ jobs:
   alpha:
     needs: [build, accept]
     if: ${{ inputs.publish && github.repository == 'arcships/dim' }}
-    runs-on: ubuntu-22.04
+    runs-on: [self-hosted, Linux, X64, node-1]
     timeout-minutes: 10
     environment: image-release
     permissions:
@@ -203,10 +238,17 @@ jobs:
       RELEASE_TAG: ${{ inputs.release_tag }}
       DIGEST: ${{ needs.build.outputs.digest }}
     steps:
+      - name: Isolate Docker credentials and builder state
+        shell: bash
+        run: |
+          config=$(mktemp -d "$RUNNER_TEMP/dim-docker.XXXXXXXX")
+          echo "DOCKER_CONFIG=$config" >> "$GITHUB_ENV"
       - uses: docker/setup-buildx-action@f7ce87c1d6bead3e36075b2ce75da1f6cc28aaca # v3.9.0
       - name: Log in to GHCR
         shell: bash
-        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: printf '%s\n' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
       - name: Move the accepted index to alpha
         shell: bash
         run: |

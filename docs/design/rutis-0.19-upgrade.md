@@ -275,7 +275,7 @@ that state itself. Dim links no `rutis-host` and copies none of `SpawnPlugin`.
   - `runtime(handle)` is not called. It only lists a `RuntimeHandle` under
     `Loader::status().runtimes`; RuntimeManager reads the connection's `RuntimeStatus` instead.
   - Dim's own wrapper is renamed (`SnapshotResolver`). It keeps checking each row's `provides`
-    snapshot and adding `workflowFiles`, and it no longer routes `py:` names.
+    snapshot, and it no longer routes `py:` names.
   - A runtime that is not running is recognised the way the loader recognises it: no schema, and a
     `meta.schema` text. The wording of that text is not matched.
 - **Gate.** Admission waits for `SessionRows::key(name)` where it waited for `RuntimeRows`. These go:
@@ -701,8 +701,7 @@ The upgrade adds no part, event or fact.
   need one. It is a host there, not a placement mode of the Agent (M6).
 - `git diff --exit-code -- npm/branch-services.d.ts` is not added to CI: `xtask check` already fails
   on a stale file.
-- Dim keeps its own resolver wrapper only for what rutis does not do: the `provides` snapshot check
-  and `workflowFiles`.
+- Dim keeps its own resolver wrapper only for what rutis does not do: the `provides` snapshot check.
 - No compatibility shim and no host application. A runtime is a connection row, the form rutis
   documents for a host's own connection, built from rutis-bridge's public parts. The only runtime
   state is the connection plugin's own `RuntimeStatus`. The `rutis-host` crate is not linked, and its

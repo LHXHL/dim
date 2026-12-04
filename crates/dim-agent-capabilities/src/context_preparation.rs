@@ -187,7 +187,7 @@ impl ConfigurationPublisher {
                         mode: Some(InputMode::Append),
                         ..Default::default()
                     }))
-                    .with_id(Uuid::new_v4().to_string())
+                    .with_id(Uuid::now_v7().to_string())
                 })
                 .collect();
             let data = PromptChangedData {

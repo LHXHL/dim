@@ -647,7 +647,7 @@ impl Worker {
         }
     }
 
-    pub(super) fn earlier_member(&mut self) -> bool {
+    pub(super) fn earlier_member(&mut self, report_start: bool) -> bool {
         let Some((_, id)) = &self.members.selected else {
             return false;
         };
@@ -660,7 +660,9 @@ impl Worker {
             return true;
         }
         if observation.window.before.is_none() {
-            self.send(Update::Notice("Beginning of conversation".into()));
+            if report_start {
+                self.send(Update::Notice("Beginning of conversation".into()));
+            }
             return true;
         }
         observation.earlier = if observation.pending.is_some() {
@@ -800,6 +802,48 @@ mod tests {
             .insert("member".into(), observation);
     }
 
+    #[tokio::test]
+    async fn earlier_commands_at_the_start_report_only_explicit_requests() {
+        for member in [false, true] {
+            let (mut worker, receiver, _sent) =
+                crate::session_host::test_worker(&crate::session_host::TEST_FEATURES).await;
+            worker.session_id = "s1".into();
+            worker.discover_branch("main");
+            worker.task_history.get_mut("main").unwrap().done = true;
+            if member {
+                select(&mut worker, observation(None, None));
+            }
+            assert_eq!(worker.earlier_view(), Earlier::AtStart);
+            receiver.try_iter().for_each(drop);
+            for report_start in [false, false, true, false] {
+                worker
+                    .command(Command::Earlier {
+                        line: "main".into(),
+                        session: Origin::Session("s1".into()),
+                        report_start,
+                    })
+                    .await
+                    .unwrap();
+                let notices: Vec<_> = receiver
+                    .try_iter()
+                    .filter_map(|update| match update {
+                        Update::Notice(message) => Some(message),
+                        _ => None,
+                    })
+                    .collect();
+                let expected = if report_start {
+                    vec!["Beginning of conversation"]
+                } else {
+                    Vec::new()
+                };
+                assert_eq!(
+                    notices, expected,
+                    "member={member}, explicit={report_start}"
+                );
+            }
+        }
+    }
+
     /// A complete history is at its start whatever else the member runs.
     /// `pending` covers every request the observation makes, and none of them
     /// is an earlier read.
@@ -823,7 +867,7 @@ mod tests {
         let (mut worker, _receiver, _sent) =
             crate::session_host::test_worker(&crate::session_host::TEST_FEATURES).await;
         select(&mut worker, observation(Some(7), Some(Pending::Goal(1))));
-        worker.earlier_member();
+        worker.earlier_member(false);
         assert_eq!(
             worker.earlier_view(),
             Earlier::Reading,
@@ -882,7 +926,7 @@ mod tests {
         let (mut worker, _receiver, _sent) =
             crate::session_host::test_worker(&crate::session_host::TEST_FEATURES).await;
         select(&mut worker, observation(Some(7), None));
-        worker.earlier_member();
+        worker.earlier_member(false);
         assert_eq!(
             worker.earlier_view(),
             Earlier::Reading,

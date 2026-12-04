@@ -366,7 +366,7 @@ impl SessionStore {
         session_id: &str,
     ) -> dim_agent_runtime::Result<Option<SessionConfig>> {
         use dim_agent_runtime::TimelineStore;
-        self.timeline.session_config(session_id).await
+        self.timeline_store().session_config(session_id).await
     }
     pub async fn query(
         &self,
@@ -375,7 +375,7 @@ impl SessionStore {
         page: Option<&dim_agent_runtime::QueryPage>,
     ) -> dim_agent_runtime::Result<dim_agent_runtime::QueryResult> {
         use dim_agent_runtime::TimelineStore;
-        self.timeline.query(scope, query, page).await
+        self.timeline_store().query(scope, query, page).await
     }
 }
 

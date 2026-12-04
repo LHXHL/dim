@@ -1,0 +1,350 @@
+//! Offline, one-time import of the current native SQLite Session store.
+use super::{PostgresStorage, append_batch, db_error, insert_root, save_snapshot};
+use crate::storage::{
+    STORE_FORMAT, SqliteStorage, SqliteTimelineStore, backup::lock_database, binding,
+    sqlite::error, timeline::read_sequence,
+};
+use dim_agent_runtime::{Result, TimelineKey, TimelineStore};
+use dim_agent_types::RecoverySnapshot;
+use rusqlite::{Connection, Row, types::ValueRef};
+use sha2::{Digest, Sha256};
+use std::{collections::BTreeMap, path::Path, sync::Arc};
+use tokio_postgres::{Transaction, types::ToSql};
+
+type Parameters = Vec<Box<dyn ToSql + Send + Sync>>;
+struct Table {
+    name: &'static str,
+    key: &'static str,
+    columns: &'static [&'static str],
+    values: fn(&Row<'_>) -> rusqlite::Result<Parameters>,
+}
+
+// The two formats share these record fields. Keep the mapping explicit, including
+// SQLite integers which become PostgreSQL booleans or protocol versions (int4).
+macro_rules! table {
+    ($name:ident, $key:literal, $($field:ident : $ty:ty $(=> $convert:path)?),+) => {
+        Table {
+            name: stringify!($name), key: $key, columns: &[$(stringify!($field)),+],
+            values: |row| Ok(vec![$(
+                Box::new(row.get::<_, $ty>(stringify!($field))?$(.map($convert))?)
+            ),+]),
+        }
+    };
+}
+const TABLES: &[Table] = &[
+    table!(agent_sessions, "session_id",
+        session_id: String, config: String, created_at_ms: i64,
+        leader_session_id: Option<String>, origin: String, is_member: bool),
+    table!(agents, "agent_id",
+        agent_id: String, profile: String, is_default: bool, owner_session_id: Option<String>),
+    table!(session_owners, "session_id",
+        session_id: String, agent_id: String, protocol_version: i32),
+    table!(session_launch_keys, "launch_id",
+        launch_id: String, fingerprint: String, session_id: Option<String>,
+        policy: Option<String>, worktree: Option<String>, published: bool, created_at_ms: i64),
+    table!(worktree_directories, "repository,root",
+        repository: String, root: String, last_used_at_ms: Option<i64>),
+    table!(session_worktrees, "session_id,repository,root",
+        session_id: String, repository: String, root: String, subtree: String, source_cwd: Option<String>),
+    table!(session_grants, "session_id,path",
+        session_id: String, path: String, kind: String, mode: String),
+    table!(session_files, "file_id", file_id: String, node: Option<String>, writer: Option<String>),
+    table!(session_file_owners, "session_id,file_id", session_id: String, file_id: String),
+    table!(session_output_owners, "session_id,path", session_id: String, path: String),
+    table!(session_metadata, "session_id",
+        session_id: String, revision: i64, title: Option<String> => String::into_bytes,
+        title_source: Option<String>),
+];
+const CATALOG: Table = table!(session_catalog, "session_id",
+    session_id: String, updated_at_ms: i64, preview: Option<String> => String::into_bytes, cwd: String);
+
+/// Computes the retry identity over the same pinned read snapshot the import uses.
+/// Native content and snapshots are included. Settings, providers, SQLite page layout
+/// and rebuildable search indexes have no bearing on the completed Session import.
+fn fingerprint(connection: &mut Connection) -> Result<String> {
+    let mut hash = Sha256::new();
+    let timelines = [
+        ("timeline_branches", "session_id,branch_id"),
+        ("timeline_content", "session_id,hash"),
+        ("timeline_events", "session_id,branch_id,sequence"),
+        (
+            "timeline_snapshots",
+            "session_id,branch_id,interpreter,sequence",
+        ),
+    ];
+    let records = TABLES.iter().chain([&CATALOG]).map(|t| (t.name, t.key));
+    for (table, key) in records.chain(timelines) {
+        hash.update([0xfc]);
+        hash.update(table.as_bytes());
+        let mut query = connection
+            .prepare(&format!("SELECT * FROM {table} ORDER BY {key}"))
+            .map_err(error)?;
+        let count = query.column_count();
+        let mut rows = query.query([]).map_err(error)?;
+        while let Some(row) = rows.next().map_err(error)? {
+            hash.update([0xfd]);
+            for i in 0..count {
+                match row.get_ref(i).map_err(error)? {
+                    ValueRef::Null => hash.update([0]),
+                    ValueRef::Integer(integer) => {
+                        hash.update([1]);
+                        hash.update(integer.to_be_bytes());
+                    }
+                    ValueRef::Text(text) => {
+                        hash.update([2]);
+                        hash.update((text.len() as u64).to_be_bytes());
+                        hash.update(text);
+                    }
+                    _ => return Err(error("Unexpected SQLite field type in the Session import")),
+                }
+            }
+        }
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+/// Copies one explicitly mapped record type in bounded pages from the immutable read snapshot.
+async fn copy_table(
+    db: &Arc<SqliteStorage>,
+    tx: &Transaction<'_>,
+    table: &'static Table,
+) -> Result<()> {
+    let columns = table.columns.join(",");
+    let derived = if table.name == "agent_sessions" {
+        ", coalesce(CASE WHEN json_valid(config) THEN json_extract(config,'$.collaborationRole')='member' END,0) AS is_member"
+    } else {
+        ""
+    };
+    let source_sql = format!(
+        "SELECT rowid,*{derived} FROM {} WHERE rowid>=?1 ORDER BY rowid LIMIT 128",
+        table.name
+    );
+    let parameters = (1..=table.columns.len())
+        .map(|i| format!("${i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let insert = tx
+        .prepare(&format!(
+            "INSERT INTO {}({columns}) VALUES({parameters})",
+            table.name
+        ))
+        .await
+        .map_err(db_error)?;
+    let mut next = Some(i64::MIN);
+    while let Some(first) = next {
+        let sql = source_sql.clone();
+        let page = db
+            .run_read(move |connection| {
+                connection
+                    .prepare(&sql)
+                    .and_then(|mut statement| {
+                        statement
+                            .query_map([first], |row| {
+                                Ok((row.get::<_, i64>(0)?, (table.values)(row)?))
+                            })?
+                            .collect::<rusqlite::Result<Vec<_>>>()
+                    })
+                    .map_err(error)
+            })
+            .await?;
+        next = page.last().and_then(|(id, _)| id.checked_add(1));
+        for (_, fields) in &page {
+            let args: Vec<&(dyn ToSql + Sync)> =
+                fields.iter().map(|f| &**f as &(dyn ToSql + Sync)).collect();
+            tx.execute(&insert, &args).await.map_err(db_error)?;
+        }
+    }
+    Ok(())
+}
+
+async fn copy_timeline(
+    db: &Arc<SqliteStorage>,
+    timeline: &SqliteTimelineStore,
+    tx: &Transaction<'_>,
+    session: &str,
+) -> Result<()> {
+    insert_root(tx, session).await?;
+    let branches = timeline.branches(session).await?;
+    let count = branches.len();
+    let mut by_parent = BTreeMap::new();
+    for branch in branches {
+        by_parent
+            .entry(branch.info.parent.clone())
+            .or_insert_with(Vec::new)
+            .push(branch);
+    }
+    // A parent's branch/create facts insert each child's directory, including empty branches.
+    let mut pending = by_parent.remove(&None).unwrap_or_default();
+    while let Some(branch) = pending.pop() {
+        let key = TimelineKey {
+            session_id: session.into(),
+            branch_id: branch.info.id.clone(),
+        };
+        let mut after = 0;
+        while after < branch.sequence {
+            let records = timeline
+                .read_page(&key, after, 128, branch.sequence)
+                .await?;
+            after = records
+                .last()
+                .ok_or_else(|| error("SQLite history ends before its recorded head"))?
+                .event
+                .sequence;
+            append_batch(tx, &key, &records).await?;
+        }
+        let target = tx
+            .query_one(
+                "SELECT parent,branch_point,create_anchor,sequence FROM timeline_branches
+             WHERE session_id=$1 AND branch_id=$2",
+                &[&session, &key.branch_id],
+            )
+            .await
+            .map_err(db_error)?;
+        if target.get::<_, Option<String>>(0) != branch.info.parent
+            || target.get::<_, Option<i64>>(1).map(|n| n as u64) != branch.info.branch_point
+            || target.get::<_, Option<i64>>(2).map(|n| n as u64) != branch.info.create_anchor
+            || target.get::<_, i64>(3) as u64 != branch.sequence
+        {
+            return Err(error(
+                "Imported branch directory disagrees with the source history",
+            ));
+        }
+        let snapshot_key = key.clone();
+        let anchors = db
+            .run_read(move |connection| {
+                let mut query = connection
+                    .prepare(
+                        "SELECT sequence,interpreter FROM timeline_snapshots
+                 WHERE session_id=?1 AND branch_id=?2 ORDER BY interpreter,sequence",
+                    )
+                    .map_err(error)?;
+                query
+                    .query_map([&snapshot_key.session_id, &snapshot_key.branch_id], |row| {
+                        Ok((read_sequence(row, 0)?, row.get::<_, String>(1)?))
+                    })
+                    .map_err(error)?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(error)
+            })
+            .await?;
+        for (sequence, interpreter) in anchors {
+            let snapshot: RecoverySnapshot = timeline
+                .latest_snapshot(&key, sequence, &interpreter)
+                .await?
+                .filter(|s| s.sequence == sequence)
+                .ok_or_else(|| error("SQLite snapshot is missing its anchor"))?;
+            save_snapshot(tx, &key, &snapshot).await?;
+        }
+        if let Some(children) = by_parent.remove(&Some(key.branch_id)) {
+            pending.extend(children);
+        }
+    }
+    let imported_count: i64 = tx
+        .query_one(
+            "SELECT count(*) FROM timeline_branches WHERE session_id=$1",
+            &[&session],
+        )
+        .await
+        .map_err(db_error)?
+        .get(0);
+    if imported_count as usize != count || !by_parent.is_empty() {
+        return Err(error("Imported branch directory size differs from SQLite"));
+    }
+    Ok(())
+}
+
+async fn transfer(db: &Arc<SqliteStorage>, pg: &PostgresStorage, path: &Path) -> Result<i64> {
+    let mut client = pg.client().await?;
+    let tx = client.transaction().await.map_err(db_error)?;
+    tx.batch_execute("LOCK TABLE agent_sessions, agents, worktree_directories, session_files, session_launch_keys IN ACCESS EXCLUSIVE MODE").await.map_err(db_error)?;
+    let previous = tx
+        .query_opt(
+            "SELECT source_path,fingerprint,session_count FROM sqlite_import WHERE singleton",
+            &[],
+        )
+        .await
+        .map_err(db_error)?;
+    let source = path.as_os_str().as_encoded_bytes();
+    if let Some(previous) = previous {
+        let digest = db.run_read(fingerprint).await?;
+        if previous.get::<_, &[u8]>(0) != source || previous.get::<_, &str>(1) != digest {
+            return Err(error(
+                "PostgreSQL already imported a different SQLite snapshot",
+            ));
+        }
+        binding::begin_import(path, pg.store_id())?;
+        return Ok(previous.get(2));
+    }
+    // The target lock waited for any previous import transaction. A missing receipt
+    // proves that it did not commit, so a failed retry may leave SQLite available.
+    binding::clear_pending_import(path)?;
+    let occupied: bool = tx
+        .query_one(
+            "SELECT EXISTS(SELECT 1 FROM agent_sessions) OR EXISTS(SELECT 1 FROM agents)
+             OR EXISTS(SELECT 1 FROM worktree_directories) OR EXISTS(SELECT 1 FROM session_files)
+             OR EXISTS(SELECT 1 FROM session_launch_keys)",
+            &[],
+        )
+        .await
+        .map_err(db_error)?
+        .get(0);
+    if occupied {
+        return Err(error(
+            "PostgreSQL already contains Session data; import requires an empty store",
+        ));
+    }
+    let digest = db.run_read(fingerprint).await?;
+    for table in TABLES {
+        copy_table(db, &tx, table).await?;
+    }
+    let sessions = db
+        .run_read(|connection| {
+            connection
+                .prepare("SELECT session_id FROM agent_sessions ORDER BY session_id")
+                .and_then(|mut q| {
+                    q.query_map([], |r| r.get::<_, String>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                })
+                .map_err(error)
+        })
+        .await?;
+    let timeline = SqliteTimelineStore::new(db.clone());
+    let histories = async {
+        for session in &sessions {
+            copy_timeline(db, &timeline, &tx, session).await?;
+        }
+        Ok(())
+    }
+    .await;
+    histories.and(timeline.close().await)?;
+    copy_table(db, &tx, &CATALOG).await?;
+    super::catalog::import_models(&tx).await?;
+    let count = sessions.len() as i64;
+    tx.execute("INSERT INTO sqlite_import(singleton,source_path,fingerprint,session_count) VALUES(TRUE,$1,$2,$3)", &[&source, &digest, &count]).await.map_err(db_error)?;
+    binding::begin_import(path, pg.store_id())?;
+    tx.commit().await.map_err(db_error)?;
+    Ok(count)
+}
+
+pub(crate) async fn import_postgres(database: &Path, pg: &PostgresStorage) -> Result<i64> {
+    let path = database.canonicalize().map_err(error)?;
+    let _lease = lock_database(&path)?;
+    let count = import_locked(&path, pg).await?;
+    binding::claim(&path, pg.store_id())?;
+    Ok(count)
+}
+
+/// Copies or confirms the target snapshot while the caller holds the source lease.
+/// The caller must finish the local binding before reporting a successful cutover.
+pub(in crate::storage) async fn import_locked(path: &Path, pg: &PostgresStorage) -> Result<i64> {
+    binding::check_import(path, pg.store_id())?;
+    let (db, format) = SqliteStorage::open_read_only(path.to_path_buf())?;
+    if format != STORE_FORMAT {
+        return Err(error(format!(
+            "SQLite format v{format} must be upgraded to v{STORE_FORMAT} before import"
+        )));
+    }
+    let result = transfer(&db, pg, path).await;
+    db.close().await?;
+    result
+}

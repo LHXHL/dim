@@ -130,7 +130,7 @@ The Timeline's points are its user messages. Tab walks them one at a time from t
 
 A resume draws up to 100 messages from the latest window. The paging hint appears only above the oldest drawn message. In scrollback, each `/earlier` reveals one preceding page above the messages already shown, using the [same-terminal redraw](cli-commands.md#loading-earlier-conversation). At the beginning the command reports that there is no older conversation instead of redrawing. Live output continues below. This does not reattach the Session or submit the draft.
 
-In fullscreen, `/earlier` reveals the preceding page at the join, using loaded messages before requesting older ones. Scrolling up or pressing PageUp at the drawn top loads another page. At the start, requesting another page reports that there is no older conversation.
+In fullscreen, `/earlier` reveals the preceding page at the join, using loaded messages before requesting older ones. Scrolling up or pressing PageUp at the drawn top loads another page. Feedback at the actual conversation start follows the [earlier-conversation controls](cli-commands.md#loading-earlier-conversation).
 
 ### 4.7 `/branch <prompt>` and the side panel
 
@@ -294,6 +294,6 @@ The notification shares the existing bottom border in both TUI modes. Narrow wid
 [CLI current activity](cli-current-activity.md) uses the live composer status on
 the bottom border in both TUI modes.
 The bottom-border place and unread label keep their existing priorities.
-Committed tool history keeps its existing detail and scrolling behavior. The
-background task strip continues to show task lifetimes independently of the
-selected branch’s foreground activity.
+Committed tool history keeps its existing detail and scrolling behavior.
+[Activity chips](background-task-list.md#task-titles-and-composer-rows) remain
+separate from the selected branch’s foreground activity.

@@ -65,7 +65,7 @@ pub(super) async fn creation_held(agent_id: &str, root: &Ctx) {
 
 const SUBMISSION: &str = "test:stored-owner";
 
-fn builder() -> AgentBuilder {
+pub(super) fn builder() -> AgentBuilder {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     dim_agent_capabilities::defaults::install(&mut builder);
     dim_agent_capabilities::defaults::mock_model_hosts(&mut builder);
@@ -173,7 +173,7 @@ async fn process_startup_and_restart_follow_rows_becoming_active() {
 }
 
 /// One `sessions` call as a process owner makes it: the reply envelope.
-async fn call(root: &Ctx, method: &str, request: Value) -> Value {
+pub(super) async fn call(root: &Ctx, method: &str, request: Value) -> Value {
     let service = root
         .get_at::<dyn HostDispatch>(&host_key("sessions"))
         .expect("the sessions service");
@@ -185,7 +185,7 @@ async fn call(root: &Ctx, method: &str, request: Value) -> Value {
     }
 }
 /// The routed call that asks the line for the input `SUBMISSION` names.
-fn lookup(session: &str) -> Value {
+pub(super) fn lookup(session: &str) -> Value {
     json!({
         "sessionId": session,
         "lineId": "main",
@@ -196,7 +196,7 @@ fn lookup(session: &str) -> Value {
 }
 
 /// The routed call that writes the stored input.
-fn stored_input(session: &str) -> Value {
+pub(super) fn stored_input(session: &str) -> Value {
     json!({
         "sessionId": session,
         "lineId": "main",
@@ -221,6 +221,8 @@ async fn launch(index: &Arc<AgentIndex>, agent: Option<String>, cwd: &Path) -> S
             starter: None,
             origin: None,
             title: None,
+            tools: None,
+            skills: None,
             worktree: None,
         })
         .await

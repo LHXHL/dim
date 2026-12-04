@@ -165,10 +165,8 @@ fn publish(staging: tempfile::TempDir, target: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Exports a closed native store and every owned Session file into a new archive directory.
-/// Refuses a running owner, a missing owned file, or an existing destination.
-pub fn backup_store(database: PathBuf, destination: PathBuf) -> Result<()> {
-    let database = database.canonicalize().map_err(error)?;
+/// Holds the existing native store's admission lock throughout offline maintenance.
+pub(super) fn lock_database(database: &Path) -> Result<fs::File> {
     let mut lock = database.as_os_str().to_os_string();
     lock.push(".lock");
     let lease = fs::OpenOptions::new()
@@ -178,7 +176,20 @@ pub fn backup_store(database: PathBuf, destination: PathBuf) -> Result<()> {
         .truncate(false)
         .open(lock)
         .map_err(error)?;
-    lease.try_lock().map_err(error)?;
+    lease.try_lock().map_err(|failure| {
+        error(format!(
+            "Could not acquire offline database lock: {failure}"
+        ))
+    })?;
+    Ok(lease)
+}
+
+/// Exports a closed native store and every owned Session file into a new archive directory.
+/// Refuses a running owner, a missing owned file, or an existing destination.
+pub fn backup_store(database: PathBuf, destination: PathBuf) -> Result<()> {
+    let database = database.canonicalize().map_err(error)?;
+    let _lease = lock_database(&database)?;
+    super::binding::needs_binding(&database, None)?;
     let connection = Connection::open(&database).map_err(error)?;
     validate(&connection)?;
     let staging = stage(&destination)?;

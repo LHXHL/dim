@@ -175,7 +175,7 @@ Channel 的认证在连接插件里：`dial` 支持 bearer token 或客户端证
 | `timeline`、`dispatcher` | branch | 否 | 实例内，即使有 dispatcher |
 | `toolRegistry`、`sessionMethods` | session | 否 | 实例内 |
 | `managementMethods` | process | 是 | 在 `host_key` 上提供了 `ForeignMethods` dispatcher（`crates/dim-app-server/src/methods.rs:109`） |
-| `sessions`、`settings`、`pluginFiles`、`sessionMetadata`、`workflowFiles`、`partRegistry` | process | 是 | 有 dispatcher |
+| `sessions`、`settings`、`pluginFiles`、`sessionMetadata`、`partRegistry` | process | 是 | 有 dispatcher |
 | `partRegistry` 的部件副本 | session/branch | 否 | 见 §1.5 |
 
 - `P:HostPlatform`、`P:FileStorage` 是进程级类型依赖，嵌入在 WorkspaceTools、ShellSession、Hooks、Modality 等部件里。把它们改成可跨的 wire 服务，改的是这些消费者的调用面，不只是 HostPlatform 本身。
@@ -313,7 +313,7 @@ B/C 里“资源节点”不是“远程插件”的自由市场：每个节点�
 | Session/branch 服务 | `sessionConfig`、`sessionIdentity`、`sessionLifecycle`、`timeline`、`dispatcher`、`toolRegistry`、`sessionMethods`、`timelineTree` | 跟实例一起搬 | 由实例的 SessionScope/BranchScope 提供，只能在实例所在内核解析 |
 | 宿主资源 | `hostPlatform`、`fileStorage`、`toolchainSourceHost`、`executionSettingsHost` | 节点本地 | 文件、进程、沙箱、本机配置就在节点；而且都是 Rust-only |
 | 其他 Rust-only 进程服务 | `sqliteStorage`、`sessionStore`、`loader`、`settingsService`、`skillsCatalog`、`mcpService`、`uiHost`、`uiExtensions`、`modelHost` | 节点本地，或改写成数据接口 | 跨链只认 `host_key` 上的 dispatcher；不改写就必须在节点挂 |
-| 可跨的进程服务 | `sessions`、`settings`、`pluginFiles`、`sessionMetadata`、`managementMethods`、`auxiliaryModel`、`workflowFiles` | 可留在控制节点，按调用取 | 进程作用域 + dispatcher |
+| 可跨的进程服务 | `sessions`、`settings`、`pluginFiles`、`sessionMetadata`、`managementMethods`、`auxiliaryModel` | 可留在控制节点，按调用取 | 进程作用域 + dispatcher |
 
 闭包会级联。以 WorkspaceTools 为例：它注入 `HostPlatform`（进程，Rust-only）和 `MentionIndex`（进程，由 WorkspaceToolsOwner 提供）；WorkspaceToolsOwner 又注入 `PartRegistry`；再往下是工具、模型、设置。所以“在节点上跑一个 Session”实际接近“在节点上跑一个 Dim daemon”，不是一个最小插件宿主。节点要挂什么，由闭包决定，不由偏好决定。
 

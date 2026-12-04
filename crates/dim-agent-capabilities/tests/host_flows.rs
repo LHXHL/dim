@@ -3162,6 +3162,9 @@ async fn model_output_is_committed_per_block_and_shown_as_progress_until_then() 
         let shown = session.get::<ModelProgress>("main").unwrap().unwrap();
         assert_eq!((shown.text_offset, shown.thinking_offset), (0, 12));
         let first_text_part = shown.text_part_id.clone().expect("first text part id");
+        for id in [&thinking_part, &first_text_part] {
+            assert_eq!(uuid::Uuid::parse_str(id).unwrap().get_version_num(), 7);
+        }
         assert!(shown.thinking_part_id.is_none());
         assert!(shown.thinking_started_at.is_none());
         assert_eq!(

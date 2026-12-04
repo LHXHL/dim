@@ -162,6 +162,8 @@ The frontend directory is fixed when the daemon starts (§2.4); a daemon started
 | Lines | Right detail panel with a Lines tree and one tab per opened line; each tab folds that line's own history and sends, stops, approves and ends on its `branchId` (§4.1) |
 | i18n | `en` and `zh-CN` |
 
+For a Scheduler tool call, the transcript summary identifies the recorded action and schedule form. A `loop start` shows one-shot or recurring timing and whether the task is persistent. Preserve the recorded `schedule`, `wakeup` and `loop next` names and results in historical rows. The Scheduled tasks page uses the operator methods. [Scheduler tool contract](plugins/Scheduler.md#a2-tool-loop)
+
 Session labels in the sidebar, chat header, browser title and archived-session
 list prefer the owner's title, then `preview`, then the surface's untitled
 fallback. Title metadata from `session.summaries` and SessionStore title notices

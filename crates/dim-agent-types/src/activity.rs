@@ -87,6 +87,34 @@ pub struct FinishedDelegation {
     pub result: Option<crate::CollaborationResultData>,
 }
 
+/// Display fields of a terminal delegation on the parent branch.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FinishedDelegationSummary {
+    pub request_event_id: String,
+    #[serde(with = "crate::safe_integer")]
+    pub started_at: u64,
+    #[serde(with = "crate::safe_integer")]
+    pub ended_at: u64,
+    pub status: FinishedDelegationStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub child_session_id: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FinishedDelegationStatus {
+    Completed,
+    Failed,
+    Cancelled,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ActiveOutput {

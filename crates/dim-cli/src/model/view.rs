@@ -68,6 +68,10 @@ pub struct ViewRow {
     /// Display-only message text or a bounded original thinking excerpt.
     pub display: Option<String>,
     pub text: String,
+    /// The revision of `text`: zero at creation, bumped by the projection
+    /// whenever a write is not a pure append, so a consumer feeding the
+    /// streaming renderers incrementally can tell a retraction from growth.
+    pub text_revision: u64,
     pub streaming: bool,
     /// A settled thought: how long it ran, in milliseconds.
     pub elapsed_ms: Option<u64>,
@@ -342,18 +346,6 @@ pub enum TaskOutcome {
     Stopped,
 }
 
-impl TaskOutcome {
-    /// The mark the task row draws before a finished task's label, one cell
-    /// each.
-    pub fn mark(self) -> &'static str {
-        match self {
-            Self::Completed => "\u{2713} ",
-            Self::Failed => "\u{2717} ",
-            Self::Stopped => "\u{2298} ",
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskFinish {
     pub at: u64,
@@ -435,14 +427,48 @@ pub enum MemberTarget {
     Provider,
 }
 
-/// The last stored run the owner returned for this Session.
+/// The task view's control request for one run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkflowAction {
+    Pause,
+    Resume,
+    Stop,
+}
+
+impl WorkflowAction {
+    /// The `workflow.control` action name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Pause => "pause",
+            Self::Resume => "resume",
+            Self::Stop => "stop",
+        }
+    }
+
+    /// The row's word while the request awaits its reply.
+    pub fn pending(self) -> &'static str {
+        match self {
+            Self::Pause => "Pausing",
+            Self::Resume => "Resuming",
+            Self::Stop => "Stopping",
+        }
+    }
+}
+
+/// The last stored run the owner returned for this Session, with the page of
+/// activities that read carried.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkflowView {
     pub run: crate::wire::WorkflowRun,
+    pub activities: Vec<crate::wire::WorkflowActivity>,
+    /// The run has more activities than this page holds.
+    pub activities_truncated: bool,
+    /// How many activities the run has.
+    pub activities_total: u32,
     /// The owner no longer returns the run; the record is the last observed.
     pub unavailable: bool,
-    /// A stop request awaits its reply.
-    pub stop_pending: bool,
+    /// A control request awaits its reply.
+    pub pending: Option<WorkflowAction>,
 }
 
 /// How far the Session's Workflow runs are known.
@@ -451,8 +477,6 @@ pub enum WorkflowInventory {
     /// The connection offers no `workflow.status`.
     #[default]
     Absent,
-    /// An explicit discovery has not replied yet.
-    Loading,
     Ready,
     /// Reads stopped after an error; `observed` when some read succeeded.
     Failed {
@@ -469,12 +493,25 @@ pub enum TurnEnd {
     Cancelled,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LoopCount {
+    #[default]
+    Hidden,
+    Known(usize),
+    Unavailable,
+}
+
 /// The session as the screen draws it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ViewSnapshot {
     pub session_id: String,
     /// Private attachment identity; reopening a panel keeps it.
     pub projection_id: u64,
+    /// Starts over when rows already shown stop being append-only: an
+    /// `/earlier` page prepending older history can extend the head of a row
+    /// a streaming planner already consumed, so the planner re-validates
+    /// instead of trusting the prefix (see `StreamPlanner::plan`).
+    pub stream_revision: u64,
     /// The shown line's history has loaded: its transcript can be laid out.
     pub history_complete: bool,
     /// The shown line's first window could not be read, with the reason; the
@@ -503,13 +540,15 @@ pub struct ViewSnapshot {
     pub queued: Vec<QueuedInput>,
     /// Unfinished tasks followed by the latest 50 terminal facts.
     pub tasks: Vec<TaskView>,
+    /// Running or waiting Scheduler loops on the shown branch.
+    pub active_loops: LoopCount,
     /// Native Agent identities whose shared name lookup has not settled.
     pub pending_agent_names: Vec<String>,
     pub task_history_loading: usize,
     pub task_history_errors: Vec<String>,
     pub workflow: WorkflowInventory,
-    /// The connection offers `workflow.stop`.
-    pub workflow_stop: bool,
+    /// The connection offers `workflow.control`.
+    pub workflow_control: bool,
     /// The newest turn that ended on main: its sequence and how it ended.
     pub ended: Option<(u64, TurnEnd)>,
     /// `main` followed by this Session's lines, as the lines panel lists them.

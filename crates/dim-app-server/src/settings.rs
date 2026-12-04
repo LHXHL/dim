@@ -3,9 +3,6 @@
 //! the plugin that owns it (settings-service design).
 mod declared;
 mod native;
-pub mod workflow_files;
-pub use workflow_files::WorkflowFiles;
-pub(crate) use workflow_files::WorkflowPackages;
 
 use crate::storage::SqliteStorage;
 use dim_agent_capabilities::file_storage::{FilePath, FileStorage, FileStorageError};
@@ -662,7 +659,6 @@ impl DynPlugin for SettingsPlugin {
                 Ok(())
             })?;
             declared::provide(ctx, &service)?;
-            ctx.provide_as::<WorkflowFiles>(Arc::new(WorkflowFiles(service.clone())))?;
             ctx.provide_as::<SettingsService>(service)?;
             Ok(Effect::Done)
         })

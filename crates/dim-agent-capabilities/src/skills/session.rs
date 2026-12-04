@@ -1,4 +1,7 @@
-use super::{CatalogChanged, SkillDefinition, SkillSummary, SkillView, SkillsCatalog, SkillsError};
+use super::{
+    CatalogChanged, CatalogView, SkillDefinition, SkillSummary, SkillView, SkillsCatalog,
+    SkillsError,
+};
 use crate::{
     host::{HostError, HostFuture, LoadPrompt, ToolExecutionContext},
     input_queue::{
@@ -38,9 +41,25 @@ fn view_version(view: &View) -> String {
     }
 }
 
+/// The catalog view as a Session that offers only `selection` names sees it.
+fn offered(
+    view: Result<CatalogView, SkillsError>,
+    selection: &Option<Vec<String>>,
+) -> Result<CatalogView, SkillsError> {
+    let mut view = view?;
+    if let Some(selection) = selection {
+        view.entries
+            .retain(|entry| selection.contains(&entry.definition.name));
+    }
+    Ok(view)
+}
+
 /// The Session's current Skill view, or why it is unavailable.
 struct SessionSkills {
     current: Mutex<View>,
+    /// The Skills this Session offers, by name; `None` offers every Skill its
+    /// cwd resolves.
+    selection: Option<Vec<String>>,
     /// The how-to-use text: [`super::INSTRUCTIONS`] or the factory
     /// configuration's replacement.
     instructions: Arc<str>,
@@ -48,12 +67,19 @@ struct SessionSkills {
     changed: watch::Sender<()>,
 }
 impl SessionSkills {
-    fn new(view: View, instructions: Arc<str>) -> Self {
+    fn new(view: View, selection: Option<Vec<String>>, instructions: Arc<str>) -> Self {
         Self {
             current: Mutex::new(view),
+            selection,
             instructions,
             changed: watch::Sender::new(()),
         }
+    }
+    /// Whether this Session offers `name`.
+    fn offers(&self, name: &str) -> bool {
+        self.selection
+            .as_ref()
+            .is_none_or(|selection| selection.iter().any(|selected| selected == name))
     }
     fn current(&self) -> View {
         self.current.lock().unwrap().clone()
@@ -232,12 +258,11 @@ impl DynPlugin for SkillsPlugin {
                         cwd.clone(),
                         lifecycle.clone(),
                     );
+                    let selection = config.skills.clone();
                     async move {
-                        contents
-                            .lock()
-                            .await
-                            .update(catalog.query(Some(&cwd)).await, &stopped)
-                            .await
+                        let view = catalog.query(Some(&cwd)).await;
+                        let view = offered(view, &selection);
+                        contents.lock().await.update(view, &stopped).await
                     }
                 })
                 .await?;
@@ -273,9 +298,14 @@ impl DynPlugin for SkillsPlugin {
                     }
                 }
             };
-            let skills = Arc::new(SessionSkills::new(initial, instructions));
+            let skills = Arc::new(SessionSkills::new(
+                initial,
+                config.skills.clone(),
+                instructions,
+            ));
             let owner = skills.clone();
             let stopped = lifecycle.clone();
+            let selection = config.skills.clone();
             tasks.spawn(async move {
                 tokio::select! {
                     _ = stopped.cancelled() => return,
@@ -291,6 +321,7 @@ impl DynPlugin for SkillsPlugin {
                     let cancel = stopped.child_token();
                     let update = async {
                         let view = catalog.query(Some(&cwd)).await;
+                        let view = offered(view, &selection);
                         contents.lock().await.update(view, &cancel).await
                     };
                     tokio::pin!(update);
@@ -551,6 +582,11 @@ impl ToolHandler for SkillTool {
             };
             let skill = match view.skills.get(name) {
                 Some(skill) => skill.clone(),
+                None if !self.skills.offers(name) => {
+                    return Ok(failure(format!(
+                        "Skill {name} is not offered by this Session"
+                    )));
+                }
                 None if view.disabled.contains(name) => {
                     return Ok(failure(format!("Skill is disabled: {name}")));
                 }

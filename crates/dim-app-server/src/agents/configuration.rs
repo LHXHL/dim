@@ -32,6 +32,7 @@ pub(crate) async fn check_configuration(
     initial: &SessionConfig,
     line: &BranchCursor,
     expected: &SessionConfigExpectation,
+    read_error: fn(dim_agent_runtime::AgentError) -> RpcError,
 ) -> Result<(), RpcError> {
     let mismatch = |field| {
         RpcError::app(
@@ -40,11 +41,14 @@ pub(crate) async fn check_configuration(
             format!("Session configuration differs: {field}"),
         )
     };
-    let tree = session.session_service::<TimelineTree>()?;
+    let tree = session
+        .session_service::<TimelineTree>()
+        .map_err(read_error)?;
     if expected.model_id.is_some() || expected.reasoning_effort.is_some() {
         let model = tree
             .adopted_configuration(line.branch_id.clone(), Some(line.sequence))
-            .await?
+            .await
+            .map_err(read_error)?
             .configuration;
         let (id, config, metadata, snapshot) = match &model {
             Some(model) => (
@@ -93,7 +97,9 @@ pub(crate) async fn check_configuration(
         // that change, not its creation configuration. The read stays at the
         // cursor the attach captured, in the tree's published history, so the
         // line may end while the check runs and still answer.
-        let event = published_permission_change(&tree, line).await?;
+        let event = published_permission_change(&tree, line)
+            .await
+            .map_err(read_error)?;
         let actual = match event.as_deref().map(|event| &event.kind) {
             Some(EventKind::PermissionChanged(changed)) => changed.policy.preset,
             _ => initial.permission_policy.preset,
@@ -111,7 +117,7 @@ pub(crate) async fn check_configuration(
 async fn published_permission_change(
     tree: &TimelineTree,
     line: &BranchCursor,
-) -> Result<Option<Arc<AgentEvent>>, RpcError> {
+) -> dim_agent_runtime::Result<Option<Arc<AgentEvent>>> {
     let reply = tree
         .read(
             line.branch_id.clone(),

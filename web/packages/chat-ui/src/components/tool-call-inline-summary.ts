@@ -20,6 +20,8 @@ export interface ChatUiToolCallInlineTrace {
   labelText: string
   parameterText: string
   parameterTitle?: string | null
+  /** The call's own title: leads the summary and the hover text in place of the label. */
+  displayTitle?: string | null
 }
 
 export interface ChatUiToolCallInlineLabels {
