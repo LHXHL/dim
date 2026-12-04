@@ -574,7 +574,8 @@ test("a queued paste steers by its original sequence live and after reconnect, o
       if (method === "session.turn.get") return read({ ...params, turn: null, output: null })
       assert.equal(method, "session.submit")
       calls.push(params)
-      return read({})
+      return read({ event: { id: `submitted-${calls.length}`, sequence: calls.length + 20, create_at: 1, type: "input", name: "message",
+        data: { user: params.user ?? { content: [{ type: "text", text: params.text }] } } } })
     } },
   }
   globalThis.chatInputStores = { connection, sessions }
@@ -627,10 +628,11 @@ test("a queued paste steers by its original sequence live and after reconnect, o
     { sessionId: "older-session", ...address, steer: user },
   ])
 
-  pending = [{ inputId: "after-reconnect", sequence: 7, user }]
+  pending = [{ inputId: "after-reconnect", sequence: 7, user, mode: "queue", applied: false }]
   await chat.resync()
   chat.receive({ method: "session.state", sessionId: "session", branchId: "main", running: true, stopping: false })
   await flush()
+  assert.equal(chat.views.session.status, "ready", chat.views.session.error)
   await click(button(root, "queue.steer"))
   await click(button(root, "queue.remove"))
   const restored = { sessionId: "session", branchId: "main", inputId: "after-reconnect" }

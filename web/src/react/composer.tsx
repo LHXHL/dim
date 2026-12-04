@@ -406,7 +406,8 @@ export function Composer({ session, connected, branchId, active = true, readOnly
   function withdraw(input: QueuedInput, steer: boolean) {
     if (!canWithdraw) return
     void operate(async () => {
-      const result = await chat.withdrawInput(session.sessionId, branchId, input.id, steer ? input.user : undefined)
+      const original = session.methods.includes("session.sources") ? { steerSequence: input.sequence } : { steer: input.user }
+      const result = await chat.withdrawInput(session.sessionId, branchId, input.id, steer ? original : undefined)
       if (result.status === "notHeld") reportComposerError(translate("queue.notHeld"))
     })
   }
@@ -581,10 +582,11 @@ export function Composer({ session, connected, branchId, active = true, readOnly
           <Button size="sm" variant="tertiary" isIconOnly isDisabled={busy} aria-label={`Remove pasted text ${index + 1}`}
             onPress={() => store.write({ pastes: pastes.filter((_, i) => i !== index) })}><X size={13} /></Button>
         </li>)}
-        {restored.map((image, index) => <li key={`${image.image.source.fileId}:${index}`}>
-          <DraftImage source={`/api/sessions/${encodeURIComponent(session.sessionId)}/files/${encodeURIComponent(image.image.source.fileId)}`}
-            label={translate("composer.imageAttachment")} />
-          <Button size="sm" variant="tertiary" isIconOnly aria-label={`Remove restored image ${index + 1}`} isDisabled={busy}
+        {restored.map((block, index) => <li key={`${"image" in block ? block.image.source.fileId : block.attachment.fileId}:${index}`}>
+          {"image" in block ? <DraftImage source={`/api/sessions/${encodeURIComponent(session.sessionId)}/files/${encodeURIComponent(block.image.source.fileId)}`}
+            label={translate("composer.imageAttachment")} /> : <><FileText size={19} aria-hidden="true" />
+            <span className="rw-draft-file">{block.attachment.name}</span></>}
+          <Button size="sm" variant="tertiary" isIconOnly aria-label={"image" in block ? `Remove restored image ${index + 1}` : `Remove ${block.attachment.name}`} isDisabled={busy}
             onPress={() => store.write({ restored: restored.filter((_, i) => i !== index) })}><X size={13} /></Button>
         </li>)}
       </ul>}

@@ -1,6 +1,6 @@
-import type { CitationRange, OperatorBlock, RestoredImage } from "../../rpc/protocol"
+import type { CitationRange, OperatorBlock, RestoredBlock } from "../../rpc/protocol"
 
-export type RecalledImage = RestoredImage & { batch: number }
+export type RecalledImage = RestoredBlock & { batch: number }
 
 /** Restores queued content at its original position, preserving image order between text runs. */
 export function restoreQueuedContent(
@@ -20,6 +20,9 @@ export function restoreQueuedContent(
   for (const block of blocks) {
     if (block.type === "image") {
       placements.push({ at: position + inserted.length, image: block, batch })
+      previousText = false
+    } else if (block.type === "attachment") {
+      placements.push({ at: position + inserted.length, attachment: block, batch })
       previousText = false
     } else {
       if (previousText) inserted += "\n"

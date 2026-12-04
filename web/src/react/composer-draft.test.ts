@@ -77,7 +77,7 @@ test("leaving and reopening a conversation keeps its complete draft until its ow
     })
     const recalled = { type: "image", source: { type: "file", mediaType: "image/png", fileId: "queued-file" } } as const
     session.running = true
-    session.queued = [{ id: "held", text: "queued", user: { content: [recalled] }, content: [{ type: "text", text: "queued" }, recalled] }]
+    session.queued = [{ id: "held", sequence: 1, text: "queued", user: { content: [recalled] }, content: [{ type: "text", text: "queued" }, recalled] }]
     vi.spyOn(chat, "withdrawInput").mockResolvedValue({ status: "deleted" })
     vi.spyOn(chat, "stop").mockRejectedValue(new Error("stop failed"))
     await show("first")
@@ -136,7 +136,7 @@ test("an operation failure stays in the toast stack until dismissed without chan
   const session: SessionView = { ...line, sessionId: "failing", defaultBranchId: "main", lines: [], branches: {},
     retry: undefined, sessionRunning: false, methods: ["session.input.withdraw"], approvals: [], questions: [],
     delegationRevision: 0, permission: undefined, permissionVersion: undefined, toolMode: undefined, goal: undefined }
-  const held = { id: "held", text: "queued", user: { content: [] }, content: [{ type: "text" as const, text: "queued" }] }
+  const held = { id: "held", sequence: 1, text: "queued", user: { content: [] }, content: [{ type: "text" as const, text: "queued" }] }
   vi.spyOn(chat, "withdrawInput").mockRejectedValue(new Error("withdraw failed"))
   const host = document.body.appendChild(document.createElement("div"))
   const root = createRoot(host)

@@ -71,8 +71,8 @@ test("a withdrawal failure keeps the recalled draft and never stops the run", as
     .mockResolvedValueOnce({ status: "deleted" })
     .mockRejectedValueOnce(new Error("withdraw failed"))
   const page = await show(sessionOf(view({ queued: [
-    { id: "first", text: "first message", user: { content: [] }, content: [{ type: "text", text: "first message" }] },
-    { id: "second", text: "second message", user: { content: [] }, content: [{ type: "text", text: "second message" }] },
+    { id: "first", sequence: 1, text: "first message", user: { content: [] }, content: [{ type: "text", text: "first message" }] },
+    { id: "second", sequence: 2, text: "second message", user: { content: [] }, content: [{ type: "text", text: "second message" }] },
   ] }), ["session.input.withdraw"], "withdrawing"))
   try {
     await act(async () => page.sendMenu().click())
@@ -95,7 +95,7 @@ test("a queue the run already adopted never stops the run", async () => {
   const stop = vi.spyOn(chat, "stop").mockResolvedValue()
   vi.spyOn(chat, "withdrawInput").mockResolvedValue({ status: "notHeld" })
   const page = await show(sessionOf(view({ queued: [
-    { id: "adopted", text: "adopted message", user: { content: [] }, content: [{ type: "text", text: "adopted message" }] },
+    { id: "adopted", sequence: 1, text: "adopted message", user: { content: [] }, content: [{ type: "text", text: "adopted message" }] },
   ] }), ["session.input.withdraw"], "adopted"))
   try {
     await page.sendNow()
@@ -119,7 +119,7 @@ test("interrupt and send now sends a slash draft as a message and keeps recalled
   const prefix = `${quote}\n\n`
   const text = `${prefix}${quote}\n\nComment: Keep the limit.`
   const citation = { sourceId: "source", start: prefix.length, quoteEnd: prefix.length + quote.length, end: text.length }
-  const page = await show(sessionOf(view({ queued: [{ id: "held", text, user: { content: [] },
+  const page = await show(sessionOf(view({ queued: [{ id: "held", sequence: 1, text, user: { content: [] },
     content: [{ type: "text", text, citations: [citation] }] }] }), ["session.context.usage", "session.input.withdraw"], "slashes"))
   try {
     await page.type("/usage")
@@ -177,7 +177,7 @@ test("the send menu dismisses without sending and queues a draft without a dupli
     expect(send).toHaveBeenCalledExactlyOnceWith("notices", "main", "follow up", expect.anything(), "queue")
     expect(page.host.querySelector('button[type="submit"]')?.textContent).toBe("Steer")
     await page.render(sessionOf(view({ running: true, queued: [
-      { id: "held", text: "follow up", user: { content: [] }, content: [{ type: "text", text: "follow up" }] },
+      { id: "held", sequence: 1, text: "follow up", user: { content: [] }, content: [{ type: "text", text: "follow up" }] },
     ] }), [], "notices"))
     const chip = page.host.querySelector<HTMLElement>("summary")!
     expect(chip.textContent).toMatch(/Queued messages\s+1/)

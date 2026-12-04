@@ -28,7 +28,7 @@ const event = (sequence, content) => ({ id: `e${sequence}`, sequence, createAt: 
 const input = (sequence, text) => event(sequence, { kind: "input", text, content: [{ type: "text", text }], blocks: [] })
 const goalInput = (sequence, text) => event(sequence, { kind: "input", text, content: [{ type: "text", text }], blocks: [{ type: "raw", text, key: "goal:1", retire: false }] })
 const page = (events, through, nextAfter = through, done = true) => ({ events, through, nextAfter, done })
-const pendingInput = (inputId, text, mode = "queue", applied = false, hasRawBlocks = false) => ({ inputId, user: { content: [{ type: "text", text }] }, mode, applied, hasRawBlocks })
+const pendingInput = (inputId, sequence, text, mode = "queue", applied = false, hasRawBlocks = false) => ({ inputId, sequence, user: { content: [{ type: "text", text }] }, mode, applied, hasRawBlocks })
 const flush = () => new Promise(resolve => setTimeout(resolve, 25))
 /** Waits for a publish the store schedules on its own timer, rather than guessing how long it takes. */
 const until = async (condition, timeout = 2000) => {
@@ -796,7 +796,7 @@ test("initial reads stop at four raw pages, preserve invisible cursors and load 
 test("a window keeps an oversized wire page whole and restores controls from owner reads", async t => {
   let questions = 0
   const chat = session(t, () => ({ ...page(Array.from({ length: 350 }, (_, n) => input(2000 + n, `row ${n}`)), 3000), nextBefore: 2000 }), {
-    "session.input.pending": p => ({ ...p, inputs: [pendingInput("old-input", "queued before window")], next: null }),
+    "session.input.pending": p => ({ ...p, inputs: [pendingInput("old-input", 15, "queued before window")], next: null }),
     "session.question.pending": p => {
       questions++
       return { ...p, asks: p.branchId === "worker" ? [{ requestId: "old-request", callId: "old-call", questions: [{ id: "q", question: "Still waiting?", options: [], multiSelect: false, allowCustom: true }] }] : [], next: null }
@@ -867,8 +867,8 @@ test("only held operator Queue messages are actionable, while applied input wait
   const chat = session(t, () => page([input(3, "Held follow-up"), steer(8, "applied-steer", "Applied steer").event], 10), {
     "session.input.pending": p => {
       assert.equal(p.includeBlockPresence, true)
-      return { ...p, inputs: [pendingInput("e3", "Held follow-up"), pendingInput("applied-steer", "Applied steer", "steer", true),
-        pendingInput("steer-in-flight", "Steer in flight", "steer"), pendingInput("scheduled", "Scheduled message", "queue", false, true)], next: null }
+      return { ...p, inputs: [pendingInput("e3", 3, "Held follow-up"), pendingInput("applied-steer", 8, "Applied steer", "steer", true),
+        pendingInput("steer-in-flight", 9, "Steer in flight", "steer"), pendingInput("scheduled", 10, "Scheduled message", "queue", false, true)], next: null }
     },
   })
   const view = () => chat.views.session

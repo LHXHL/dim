@@ -1773,6 +1773,7 @@ mod tests {
         };
         let message = dim_agent_types::UserInput {
             content: vec![attachment.clone()],
+            ..dim_agent_types::UserInput::default()
         };
         let mut appended = Composer::new(Vec::new());
         appended.restore(message.clone());
