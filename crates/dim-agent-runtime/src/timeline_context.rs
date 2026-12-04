@@ -849,6 +849,25 @@ impl BranchRuntime {
             tokio::time::sleep(LOOP_RETURN_POLL).await;
         }
     }
+    /// Waits until dispatch reached everything committed. Closing a line
+    /// settles its queued inputs from facts appended while `branch/end`,
+    /// `turn/end` and the close's own interrupt dispatch; `await_settled`
+    /// may capture its committed cutoff before that settlement batch lands,
+    /// so the close drains once more before the driver stops.
+    async fn drain_dispatched(&self) {
+        let mut dispatch = self.dispatcher.watch();
+        loop {
+            if self.dispatcher.failure().is_some() {
+                return;
+            }
+            if self.dispatcher.sequence() >= self.timeline.committed() {
+                return;
+            }
+            if dispatch.changed().await.is_err() {
+                return;
+            }
+        }
+    }
     /// Whether this line has work going on: a turn running, or accepted work
     /// dispatch has not reached yet. A line that is closing or failed has
     /// none: nothing runs on it, and its own close settles what it holds.
@@ -924,6 +943,9 @@ impl BranchRuntime {
                 stopped => stopped,
             };
             errors.extend(stopped.err());
+            if !unloading {
+                this.drain_dispatched().await;
+            }
             this.stop.cancel();
             let tasks = this.tasks.lock().unwrap().take();
             if let Some((driver, monitor)) = tasks {

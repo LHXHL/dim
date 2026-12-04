@@ -267,6 +267,7 @@ impl Window {
                 .extend(events.extract_if(.., |event| match &event.content {
                     EventContent::InputApplied(data) => !written.contains(&data.input_id),
                     EventContent::InputConsumed(data) => !written.contains(&data.input_id),
+                    EventContent::InputDeleted(data) => !written.contains(&data.input_id),
                     _ => false,
                 }));
         }

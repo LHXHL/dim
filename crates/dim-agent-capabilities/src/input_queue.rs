@@ -1,6 +1,7 @@
 mod face;
 mod pending;
 mod recovery;
+pub(crate) use recovery::settle_stored_line;
 
 use crate::{
     host::{HostFuture, SessionFiles},
@@ -82,27 +83,48 @@ struct QueueState {
     /// `stop/interrupt` ends the wait, since inputs applied before it no
     /// longer start a turn.
     starting: bool,
+    /// This line consumed `branch/end`: nothing more is released, and the
+    /// entries left once no turn runs settle as `input/deleted`.
+    ending: bool,
 }
 impl QueueState {
     fn step(&mut self, event: &AgentEvent) -> Vec<Decision> {
         match &event.kind {
-            EventKind::InputMessage(data) => self.input(
-                &event.id,
-                data.effective_mode(),
-                data.handover
-                    .as_ref()
-                    .map(|handover| handover.turn_id.as_str()),
-            ),
+            EventKind::InputMessage(data) => {
+                let mut decisions = self.input(
+                    &event.id,
+                    data.effective_mode(),
+                    data.handover
+                        .as_ref()
+                        .map(|handover| handover.turn_id.as_str()),
+                );
+                decisions.extend(self.settle());
+                decisions
+            }
             EventKind::TurnStart(data) => {
                 self.turn = Some(data.turn_id.clone());
                 self.starting = false;
                 Vec::new()
             }
+            EventKind::BranchEnd(_) => {
+                self.ending = true;
+                self.settle()
+            }
             EventKind::StopInterrupt(_) => {
                 self.starting = false;
-                Vec::new()
+                self.settle()
             }
-            EventKind::TurnEnd(data) => self.end_turn(&data.turn_id),
+            EventKind::TurnEnd(data) => {
+                self.turn = None;
+                let mut decisions = self.end_turn(&data.turn_id);
+                if self.ending {
+                    // No turn starts on an ending line, so the input this turn
+                    // released settles with everything still held.
+                    self.starting = false;
+                    decisions.extend(self.settle());
+                }
+                decisions
+            }
             EventKind::InputConsumed(data) => {
                 if let Some(index) = self
                     .entries
@@ -139,6 +161,9 @@ impl QueueState {
                 released: false,
             },
         });
+        if self.ending {
+            return Vec::new();
+        }
         let held_queue = self.entries.iter().any(|entry| {
             matches!(
                 entry.kind,
@@ -152,6 +177,18 @@ impl QueueState {
             InputMode::Queue if self.turn.is_some() || self.starting || held_queue => Vec::new(),
             _ => self.release(id),
         }
+    }
+    /// Settles every entry this queue still holds once the line is ending and
+    /// no turn runs or is about to start.
+    fn settle(&mut self) -> Vec<Decision> {
+        if !self.ending || self.turn.is_some() || self.starting {
+            return Vec::new();
+        }
+        self.queued = 0;
+        self.entries
+            .drain(..)
+            .map(|entry| Decision::Delete(entry.id, None))
+            .collect()
     }
     fn end_turn(&mut self, turn: &str) -> Vec<Decision> {
         self.turn = None;
@@ -231,6 +268,11 @@ pub struct PendingReply {
 /// through `turn/start`, `turn/end` and `stop/interrupt`; Loop decides how
 /// to consume what is applied. Consumes `input/withdraw` in order and
 /// writes `input/deleted` for an input it still holds unapplied.
+///
+/// Consumes `branch/end` too: once the line is ending it releases no input
+/// except the one the last turn end settles, and it writes one atomic
+/// `input/deleted` batch for everything it still holds once no turn runs or
+/// is about to start. That batch is the close settlement.
 pub struct InputQueue {
     state: Mutex<QueueState>,
     observable: Arc<StateCell<InputSnapshot>>,
@@ -543,6 +585,7 @@ impl DynPlugin for InputQueuePlugin {
                         "input/withdraw",
                         "turn/start",
                         "turn/end",
+                        "branch/end",
                         "stop/interrupt",
                         "input/applied",
                         "input/deleted",

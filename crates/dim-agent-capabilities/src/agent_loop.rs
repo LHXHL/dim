@@ -24,7 +24,7 @@ use std::num::NonZeroU64;
 use std::panic::AssertUnwindSafe;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
@@ -133,6 +133,10 @@ pub struct AgentLoop {
     /// were not consumed no longer drive a turn by themselves; they join the
     /// next turn that a later input starts.
     interrupted_at: AtomicU64,
+    /// This generation consumed `branch/end`: it starts no new turn and no
+    /// steer replacement. `scope: branch` interrupts mark it too, because the
+    /// Session close writes them as well.
+    ending: AtomicBool,
     /// Applied inputs not yet consumed, in order. Folded from this Loop's
     /// own events.
     pending: Mutex<Vec<Applied>>,
@@ -180,6 +184,9 @@ impl AgentLoop {
     /// input applied after the last interrupt. Append inputs never drive;
     /// they join whatever request is built next.
     fn driven(&self) -> bool {
+        if self.ending.load(Ordering::Acquire) {
+            return false;
+        }
         let interrupted_at = self.interrupted_at.load(Ordering::Acquire);
         let claimed = self.claimed.lock().unwrap();
         self.pending.lock().unwrap().iter().any(|input| {
@@ -724,7 +731,14 @@ impl AgentLoop {
             .expect("control queries are paged")
             .after = None;
         query.query.pick = Some(QueryPick::Last);
-        query.query.filter = Some(equal("kind", "stop/interrupt".into()));
+        query.query.filter = Some(QueryFilter::And {
+            conditions: vec![
+                equal("kind", "stop/interrupt".into()),
+                QueryFilter::Not {
+                    condition: Box::new(equal("data.scope", "Branch".into())),
+                },
+            ],
+        });
         query.query.select = QuerySelect::Fields {
             fields: vec!["position.sequence".into()],
         };
@@ -748,6 +762,17 @@ impl AgentLoop {
                 Ordering::Release,
             );
         }
+        let mut ending = query.clone();
+        ending.query.pick = Some(QueryPick::Last);
+        ending.query.filter = Some(equal("kind", "branch/end".into()));
+        ending.query.select = QuerySelect::Fields {
+            fields: vec!["position.sequence".into()],
+        };
+        let reply = self.timeline.query(ending).await?;
+        let QueryOutput::Rows { rows } = reply.result else {
+            unreachable!("Loop selects the branch end position")
+        };
+        let ending = !rows.is_empty();
         query.query.pick = None;
         query.query.select = QuerySelect::Fields {
             fields: [
@@ -1159,6 +1184,7 @@ impl AgentLoop {
         }
         let mut slot = self.turn.lock().unwrap();
         *slot = restored;
+        self.ending.store(ending, Ordering::Release);
         self.publish(&slot);
         match slot.as_mut() {
             None => self.try_start(&mut slot)?,
@@ -1411,16 +1437,33 @@ impl AgentLoop {
                 }
                 return Ok(());
             }
-            EventKind::InputConsumed(data) => {
+            EventKind::InputConsumed(InputConsumedData { input_id })
+            | EventKind::InputDeleted(InputDeletedData { input_id }) => {
                 self.pending
                     .lock()
                     .unwrap()
-                    .retain(|input| input.id != data.input_id);
-                self.claimed.lock().unwrap().remove(&data.input_id);
+                    .retain(|input| &input.id != input_id);
+                self.claimed.lock().unwrap().remove(input_id);
+                return Ok(());
+            }
+            EventKind::BranchEnd(data) => {
+                self.ending.store(true, Ordering::Release);
+                if !matches!(data.source, BranchSource::Tool { .. })
+                    && let Some(turn) = slot.as_mut().filter(|turn| turn.opened_at.is_none())
+                {
+                    turn.interrupted = Some("timeline closed".into());
+                }
                 return Ok(());
             }
             EventKind::StopInterrupt(data) => {
-                self.interrupted_at.store(event.sequence, Ordering::Release);
+                match data.scope {
+                    InterruptScope::Branch => {
+                        self.ending.store(true, Ordering::Release);
+                    }
+                    InterruptScope::Turn => {
+                        self.interrupted_at.store(event.sequence, Ordering::Release);
+                    }
+                }
                 {
                     let mut compaction = self.compaction.lock().unwrap();
                     match compaction.command.as_ref() {
@@ -1888,6 +1931,7 @@ impl DynPlugin for LoopPlugin {
                 observable: Arc::new(StateCell::new(LoopSnapshot::default())),
                 timeline,
                 interrupted_at: AtomicU64::new(0),
+                ending: AtomicBool::new(false),
                 pending: Mutex::new(Vec::new()),
                 claimed: Mutex::new(HashSet::new()),
                 prepare,
@@ -1918,6 +1962,8 @@ impl DynPlugin for LoopPlugin {
                     [
                         "input/applied",
                         "input/consumed",
+                        "input/deleted",
+                        "branch/end",
                         "stop/interrupt",
                         "turn/start",
                         "turn/end",

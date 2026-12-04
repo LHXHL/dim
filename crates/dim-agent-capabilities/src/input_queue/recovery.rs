@@ -1,7 +1,8 @@
 use super::*;
 use dim_agent_runtime::{
     QueryComparison, QueryFilter, QueryOperand, QueryOutput, QueryPage, QueryPick, QuerySelect,
-    QuerySpec, QueryValue, TimelineQuery, TimelineQueryScope,
+    QuerySpec, QueryValue, StoredEvent, TimelineKey, TimelineQuery, TimelineQueryScope,
+    TimelineReadScope, TimelineReadSegment, TimelineStore,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -153,6 +154,10 @@ impl InputQueue {
         let through = self.timeline.committed();
         self.await_publication(through).await?;
         let mut state = QueueState::default();
+        state.ending = self
+            .last(query(through, &["branch/end"], &["position.sequence"]))
+            .await?
+            .is_some();
         let mut boundary = 0;
         for kind in ["turn/start", "turn/end"] {
             if let Some(row) = self
@@ -469,14 +474,157 @@ impl InputQueue {
         for (_, decision) in decisions {
             (published, _) = self.write(vec![decision], published)?;
         }
-        let releases = release
-            .into_iter()
-            .flat_map(|id| state.release(&id))
-            .collect();
-        let (published, _) = self.write(releases, published)?;
+        if state.ending {
+            if state.turn.is_none() {
+                state.starting = false;
+                let settlement = state.settle();
+                (published, _) = self.write(settlement, published)?;
+            }
+        } else {
+            let releases = release
+                .into_iter()
+                .flat_map(|id| state.release(&id))
+                .collect();
+            (published, _) = self.write(releases, published)?;
+        }
         self.await_publication(published).await?;
         self.publish(published, state.queued);
         *self.state.lock().unwrap() = state;
         Ok(through)
     }
+}
+
+/// Settles the inputs a stored line left without a terminal fact, for a
+/// restore that keeps that line closed, and answers its new head.
+///
+/// The selection is the same "current input" rule recovery folds, read from
+/// the store by fields only: no range read and no input body. With nothing to
+/// settle the head does not move.
+pub(crate) async fn settle_stored_line(
+    store: &Arc<dyn TimelineStore>,
+    session_id: &str,
+    branch: &str,
+    head: u64,
+) -> Result<u64> {
+    if head == 0 {
+        return Ok(0);
+    }
+    let key = TimelineKey {
+        session_id: session_id.to_owned(),
+        branch_id: branch.to_owned(),
+    };
+    let scope = TimelineReadScope {
+        key: key.clone(),
+        through: head,
+        segments: vec![TimelineReadSegment {
+            branch_id: branch.to_owned(),
+            from: 1,
+            through: head,
+            stored_through: head,
+            tail: Vec::new(),
+        }],
+    };
+    let request = QuerySpec {
+        filter: Some(QueryFilter::And {
+            conditions: vec![
+                field("kind", vec![json!("input/message")]),
+                QueryFilter::Not {
+                    condition: Box::new(QueryFilter::Exists {
+                        condition: Box::new(QueryFilter::And {
+                            conditions: vec![
+                                field(
+                                    "kind",
+                                    vec![json!("input/consumed"), json!("input/deleted")],
+                                ),
+                                QueryFilter::Compare {
+                                    left: QueryOperand::Field {
+                                        path: "data.input_id".into(),
+                                    },
+                                    comparison: QueryComparison::Eq,
+                                    right: QueryOperand::Outer { path: "id".into() },
+                                },
+                            ],
+                        }),
+                    }),
+                },
+            ],
+        }),
+        select: QuerySelect::Fields {
+            fields: vec!["id".into(), "position.sequence".into()],
+        },
+        group_by: Vec::new(),
+        pick: None,
+        order_by: Vec::new(),
+    };
+    let mut after = None;
+    let mut unsettled = Vec::new();
+    loop {
+        let page = QueryPage {
+            limit: NonZeroU64::new(256).unwrap(),
+            after,
+        };
+        let reply = store.query(&scope, &request, Some(&page)).await?;
+        let QueryOutput::Rows { rows } = reply.result else {
+            unreachable!("field selection returns rows")
+        };
+        for row in rows {
+            let [id, sequence] = <[_; 2]>::try_from(row.values).expect("input identity fields");
+            let QueryValue::Value { value: id } = id else {
+                return Err(AgentError::fault(
+                    "InputQueue",
+                    "missing current input identity",
+                ));
+            };
+            let QueryValue::Value { value: sequence } = sequence else {
+                return Err(AgentError::fault(
+                    "InputQueue",
+                    "missing current input sequence",
+                ));
+            };
+            unsettled.push((
+                sequence
+                    .as_u64()
+                    .expect("input sequences are unsigned integers"),
+                id.as_str()
+                    .expect("an input identity is a string")
+                    .to_owned(),
+            ));
+        }
+        let Some(next) = reply.next else {
+            break;
+        };
+        after = Some(next);
+    }
+    if unsettled.is_empty() {
+        return Ok(head);
+    }
+    unsettled.sort_by_key(|(sequence, _)| *sequence);
+    let last = head + unsettled.len() as u64;
+    let create_at = dim_agent_runtime::core::unix_millis();
+    let events = unsettled
+        .into_iter()
+        .enumerate()
+        .map(|(index, (_, input_id))| StoredEvent {
+            event: Arc::new(AgentEvent {
+                id: uuid::Uuid::now_v7().to_string(),
+                sequence: head + index as u64 + 1,
+                create_at,
+                tags: None,
+                parent_call_id: None,
+                kind: EventKind::InputDeleted(InputDeletedData { input_id }),
+            }),
+            trace: None,
+            batch_end: last,
+        })
+        .collect();
+    let (published, wait) = tokio::sync::oneshot::channel();
+    store.append(
+        key,
+        events,
+        Box::new(move |result| {
+            let _ = published.send(result);
+        }),
+    )?;
+    wait.await.expect("the store publishes each append once")?;
+    Ok(last)
 }

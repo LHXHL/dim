@@ -1156,6 +1156,18 @@ impl TimelineTree {
             let Some((end_event, data)) = own_end else {
                 continue;
             };
+            let head = crate::input_queue::settle_stored_line(
+                &self.store,
+                &self.session_id,
+                &id,
+                stored[&id].sequence,
+            )
+            .await?;
+            self.step_finished().await;
+            stored
+                .get_mut(&id)
+                .expect("the descendant is stored")
+                .sequence = head;
             let parent_head = stored[&parent].sequence;
             let head = self
                 .append_stored(
@@ -3289,10 +3301,18 @@ impl TimelineLifecycle for TimelineTree {
                             self.lifecycle(&next.id, stored.sequence).await?;
                         self.step_finished().await;
                         if opening.is_some() {
+                            let head = crate::input_queue::settle_stored_line(
+                                &self.store,
+                                &self.session_id,
+                                &next.id,
+                                stored.sequence,
+                            )
+                            .await?;
+                            self.step_finished().await;
                             self.state.lock().unwrap().ended.insert(
                                 next.id.clone(),
                                 EndedLine {
-                                    head: stored.sequence,
+                                    head,
                                     info: next.clone(),
                                     end_event,
                                 },
@@ -3319,6 +3339,18 @@ impl TimelineLifecycle for TimelineTree {
                 if let Some((end_event, data)) = own_end {
                     self.complete_stored_ends(&next, &mut remaining).await?;
                     self.step_finished().await;
+                    let settled = crate::input_queue::settle_stored_line(
+                        &self.store,
+                        &self.session_id,
+                        &next.id,
+                        remaining[&next.id].sequence,
+                    )
+                    .await?;
+                    self.step_finished().await;
+                    remaining
+                        .get_mut(&next.id)
+                        .expect("the owned line is stored")
+                        .sequence = settled;
                     if let (Some(message), Some(parent)) =
                         (&data.final_message, next.parent.as_deref())
                         && self.owned_context(parent).is_some()
