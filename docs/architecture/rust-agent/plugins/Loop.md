@@ -47,8 +47,8 @@ steer replacement, so a turn end cannot race the close's settlement with a
 second turn. A `stop/interrupt` with `scope: branch` only marks this generation;
 it is the Session or line close, not a durable interrupt for later generations.
 Recovery folds `branch/end` the same way, so a reloaded Loop on an ending line
-starts nothing, and for a non-tool source it marks a turn that has not opened
-interrupted. `input/deleted` clears an input like `input/consumed`.
+starts nothing. On the live path a non-tool source marks a turn that has not
+opened interrupted. `input/deleted` clears an input like `input/consumed`.
 
 `AgentLoop::stop_turn` is the branch-local way to stop one turn: under the lock
 that opens and closes turns it checks that the named turn is the open one and

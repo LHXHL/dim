@@ -139,14 +139,14 @@ to start a new turn from previously unapplied input.
 Consuming `branch/end` marks the line ending: the queue releases nothing
 beyond the input its last turn end settles. When the line has no open turn
 and no input about to start one (`ending && turn.is_none() && !starting`),
-checked at the new state, it writes one atomic `input/deleted` batch for every
-entry it still holds, applied or not. That batch is the close settlement and
-lands before `branch/ended`; it is the only deletion that may follow an
-application. A `stop/interrupt` with `scope: branch` alone settles nothing:
-the Session close writes it too. Recovery folds `branch/end`, so a reload of
-an ending line writes the same batch and releases nothing; a stored line that
-restore keeps closed is settled through the same selection query without
-being opened.
+checked after `branch/end`, `turn/end` and `stop/interrupt`, it writes one
+atomic `input/deleted` batch for every entry it still holds, applied or not.
+That batch is the close settlement and lands before `branch/ended`; it is the
+only deletion that may follow an application. A `stop/interrupt` with
+`scope: branch` alone settles nothing: the Session close writes it too.
+Recovery folds `branch/end`, so a reload of an ending line writes the same
+batch; a stored line that restore keeps closed is settled through the same
+selection query without being opened.
 
 For an accepted queued-input Steer, the replacement `input/message` precedes
 the original input's `input/deleted` in one atomic result batch. A `notHeld`
