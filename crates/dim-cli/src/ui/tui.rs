@@ -2012,6 +2012,7 @@ impl App {
         } else {
             composer.set_root(PathBuf::from(&cwd_key));
         }
+        let tool_mode = crate::configure::saved_tool_mode(&home).unwrap_or_else(|| "normal".into());
         let mut app = Self {
             devices: None,
             target,
@@ -2085,9 +2086,9 @@ impl App {
             initial: None,
             unsent: None,
             send_now: None,
-            tool_mode: "normal".into(),
-            tool_mode_effective: "normal".into(),
-            tool_mode_available: vec!["normal".into()],
+            tool_mode: tool_mode.clone(),
+            tool_mode_effective: tool_mode,
+            tool_mode_available: Vec::new(),
             permission_policy: Some(dim_agent_types::PermissionPolicy {
                 preset: dim_agent_types::PermissionPreset::WorkspaceWrite,
                 ..Default::default()
@@ -2638,9 +2639,6 @@ impl App {
             panel.set_policy(None);
         }
         self.permission_policy = None;
-        self.tool_mode = "normal".into();
-        self.tool_mode_effective = "normal".into();
-        self.tool_mode_available = vec!["normal".into()];
         if let Some(Prompt::Settings(panel)) = &self.prompt {
             self.open_settings(panel.selected());
         }
@@ -3400,19 +3398,18 @@ impl App {
                 available,
                 saved,
             } => {
-                self.tool_mode = mode.clone();
-                self.tool_mode_effective = effective.clone();
-                self.tool_mode_available = available;
-                if saved
-                    && let Some(error) =
-                        crate::ui::config::write(&self.home, "tool_mode", mode.clone().into())
-                {
-                    self.notices.push(error);
+                if saved && let Some(error) = crate::configure::save_tool_mode(&self.home, &mode) {
+                    self.notices.push(format!("Tool mode not saved: {error}"));
                 }
+                self.tool_mode = mode;
+                self.tool_mode_effective = effective;
+                self.tool_mode_available = available;
                 if let Some(Prompt::Settings(panel)) = &mut self.prompt {
+                    let effective =
+                        (!self.session_id.is_empty()).then_some(self.tool_mode_effective.as_str());
                     panel.set_tool_mode(&tool_mode_row(
-                        &mode,
-                        &effective,
+                        &self.tool_mode,
+                        effective,
                         &self.tool_mode_available,
                     ));
                 }
@@ -6287,7 +6284,7 @@ impl App {
             prompts: self.prompt_origins(),
             tool_mode: tool_mode_row(
                 &self.tool_mode,
-                &self.tool_mode_effective,
+                (!self.session_id.is_empty()).then_some(self.tool_mode_effective.as_str()),
                 &self.tool_mode_available,
             ),
             permission: self.permission_policy.as_ref().map_or_else(
@@ -6361,13 +6358,11 @@ impl App {
                 self.open_prompt(Prompt::Approvals(panel));
             }
             Setting::ToolMode => {
-                if !self.session_id.is_empty() {
-                    let next = next_tool_mode(&self.tool_mode);
-                    self.tool_mode = next.to_owned();
-                    self.host.send(Command::SetToolMode {
-                        mode: next.to_owned(),
-                    });
-                }
+                let next = next_tool_mode(&self.tool_mode);
+                self.host.send(Command::SetToolMode {
+                    mode: next.to_owned(),
+                    session: self.target_session(),
+                });
                 self.settings_return = None;
                 self.open_settings(setting);
             }
@@ -9282,6 +9277,11 @@ impl App {
         {
             label.effort = None;
         }
+        if session_id.is_empty() {
+            self.tool_mode =
+                crate::configure::saved_tool_mode(&self.home).unwrap_or_else(|| "normal".into());
+            self.tool_mode_effective = self.tool_mode.clone();
+        }
         self.session_id = session_id;
         self.planner.reset();
         self.thoughts.clear();
@@ -11652,14 +11652,17 @@ fn next_tool_mode(mode: &str) -> &'static str {
     }
 }
 
-fn tool_mode_row(chosen: &str, effective: &str, available: &[String]) -> String {
-    let unavailable = effective != chosen && !available.iter().any(|mode| mode.as_str() == chosen);
+fn tool_mode_row(chosen: &str, effective: Option<&str>, available: &[String]) -> String {
+    let unavailable =
+        !available.is_empty() && !available.iter().any(|mode| mode.as_str() == chosen);
     let chosen = tool_mode_label(chosen);
-    let effective = tool_mode_label(effective);
-    match (unavailable, chosen == effective) {
-        (true, _) => format!("{chosen} (unavailable) → {effective}"),
-        (false, true) => chosen,
-        (false, false) => format!("{chosen} → {effective}"),
+    let effective = effective.map(tool_mode_label);
+    let fallback = effective.filter(|effective| effective != &chosen);
+    match (unavailable, fallback) {
+        (true, Some(effective)) => format!("{chosen} (unavailable) → {effective}"),
+        (true, None) => format!("{chosen} (unavailable)"),
+        (false, Some(effective)) => format!("{chosen} → {effective}"),
+        (false, None) => chosen,
     }
 }
 
@@ -25218,6 +25221,258 @@ mod tests {
                 "the saved queue applies to both an idle and a running draft"
             );
         }
+    }
+
+    /// Home has no Session for `session.tool_mode.update`: the row shows and
+    /// edits the mode the client remembers for the next Session.
+    #[test]
+    fn home_tool_mode_row_edits_the_mode_remembered_for_new_sessions() {
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(
+            crate::ui::config::write(home.path(), "tool_mode", "codemode".into()),
+            None
+        );
+        let theme = test_theme();
+        let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut app = App::new(
+            Box::new(Recorder(sent.clone())),
+            MarkdownRenderer::new(&theme),
+            theme.palette.clone(),
+            home.path().to_path_buf(),
+            "/work".into(),
+        );
+        assert!(app.session_id.is_empty(), "Home has no Session");
+        assert_eq!(
+            app.tool_mode, "codemode",
+            "the row starts from the saved mode"
+        );
+
+        app.open_settings(Setting::ToolMode);
+        let row = |app: &mut App| {
+            app.frame((110, 40))
+                .live
+                .into_iter()
+                .find(|row| row.contains("Tool mode"))
+                .unwrap_or_else(|| panic!("no tool mode row"))
+        };
+        let shown = row(&mut app);
+        assert!(
+            shown.contains("Code Mode") && !shown.contains("(unavailable)"),
+            "the saved mode shows before availability is known: {shown}"
+        );
+
+        press(&mut app, KeyCode::Enter);
+        match sent.borrow().last() {
+            Some(Command::SetToolMode { mode, session }) => {
+                assert_eq!(mode.as_str(), "shell");
+                assert_eq!(session, &Origin::Home);
+            }
+            _ => panic!("Home's tool mode switch reaches the host"),
+        }
+        assert_eq!(
+            crate::ui::config::read(home.path(), "tool_mode"),
+            Some("codemode".into()),
+            "the host saves the Home choice, not the UI"
+        );
+        assert_eq!(crate::configure::save_tool_mode(home.path(), "shell"), None);
+        app.apply(Update::ToolMode {
+            mode: "shell".into(),
+            effective: "shell".into(),
+            available: vec!["normal".into(), "codemode".into(), "shell".into()],
+            saved: false,
+        });
+        assert_eq!(
+            crate::ui::config::read(home.path(), "tool_mode"),
+            Some("shell".into()),
+            "the choice is remembered for the next Session"
+        );
+        assert!(
+            row(&mut app).contains("Shell"),
+            "the row shows the remembered choice"
+        );
+    }
+
+    /// A saved mode the daemon cannot serve is marked unavailable at Home;
+    /// an unknown permission policy leaves that remembered choice alone.
+    #[test]
+    fn home_tool_mode_marks_a_saved_mode_the_daemon_cannot_serve() {
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(
+            crate::ui::config::write(home.path(), "tool_mode", "shell".into()),
+            None
+        );
+        let theme = test_theme();
+        let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut app = App::new(
+            Box::new(Recorder(sent.clone())),
+            MarkdownRenderer::new(&theme),
+            theme.palette.clone(),
+            home.path().to_path_buf(),
+            "/work".into(),
+        );
+        app.open_settings(Setting::ToolMode);
+        let row = |app: &mut App| {
+            app.frame((110, 40))
+                .live
+                .into_iter()
+                .find(|row| row.contains("Tool mode"))
+                .unwrap_or_else(|| panic!("no tool mode row"))
+        };
+        app.apply(Update::ToolMode {
+            mode: "shell".into(),
+            effective: "shell".into(),
+            available: vec!["normal".into()],
+            saved: false,
+        });
+        assert!(
+            row(&mut app).contains("Shell (unavailable)"),
+            "the daemon's advertised modes mark the saved choice"
+        );
+
+        app.apply(Update::PermissionsUnknown);
+        assert!(
+            row(&mut app).contains("Shell (unavailable)"),
+            "an unknown permission policy keeps the remembered choice"
+        );
+
+        press(&mut app, KeyCode::Enter);
+        match sent.borrow().last() {
+            Some(Command::SetToolMode { mode, session }) => {
+                assert_eq!(mode.as_str(), "normal");
+                assert_eq!(session, &Origin::Home);
+            }
+            _ => panic!("the Home switch reaches the host"),
+        }
+        assert_eq!(
+            crate::configure::save_tool_mode(home.path(), "normal"),
+            None
+        );
+        app.apply(Update::ToolMode {
+            mode: "normal".into(),
+            effective: "normal".into(),
+            available: vec!["normal".into()],
+            saved: false,
+        });
+
+        let restarted = App::new(
+            Box::new(Idle),
+            MarkdownRenderer::new(&theme),
+            theme.palette.clone(),
+            home.path().to_path_buf(),
+            "/work".into(),
+        );
+        assert_eq!(
+            restarted.tool_mode, "normal",
+            "the Home choice survives a restart"
+        );
+    }
+
+    /// A Session's row keeps its last successful `{mode, effective}` pair
+    /// until an update succeeds, so a refused update cannot look applied.
+    #[test]
+    fn a_tool_mode_update_shows_nothing_new_until_it_succeeds() {
+        let home = tempfile::tempdir().unwrap();
+        let theme = test_theme();
+        let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut app = App::new(
+            Box::new(Recorder(sent.clone())),
+            MarkdownRenderer::new(&theme),
+            theme.palette.clone(),
+            home.path().to_path_buf(),
+            "/work".into(),
+        );
+        app.session_id = "s1".into();
+        app.apply(Update::ToolMode {
+            mode: "codemode".into(),
+            effective: "normal".into(),
+            available: vec!["normal".into()],
+            saved: false,
+        });
+        app.open_settings(Setting::ToolMode);
+        press(&mut app, KeyCode::Enter);
+        match sent.borrow().last() {
+            Some(Command::SetToolMode { mode, session }) => {
+                assert_eq!(mode.as_str(), "shell");
+                assert_eq!(session, &Origin::Session("s1".into()));
+            }
+            _ => panic!("the Session switch reaches the host"),
+        }
+        let row = |app: &mut App| {
+            app.frame((110, 40))
+                .live
+                .into_iter()
+                .find(|row| row.contains("Tool mode"))
+                .unwrap_or_else(|| panic!("no tool mode row"))
+        };
+        assert!(
+            row(&mut app).contains("Code Mode (unavailable) → Normal"),
+            "the row still shows the last successful pair"
+        );
+        app.apply(Update::Notice("tool mode: the daemon refused".into()));
+        assert!(
+            row(&mut app).contains("Code Mode (unavailable) → Normal"),
+            "a refused update leaves the pair as it was"
+        );
+    }
+
+    /// Returning Home starts the row from the saved default, not from the
+    /// Session that was just left.
+    #[test]
+    fn returning_home_starts_the_tool_mode_row_from_the_saved_default() {
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(
+            crate::ui::config::write(home.path(), "tool_mode", "normal".into()),
+            None
+        );
+        let theme = test_theme();
+        let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut app = App::new(
+            Box::new(Recorder(sent.clone())),
+            MarkdownRenderer::new(&theme),
+            theme.palette.clone(),
+            home.path().to_path_buf(),
+            "/work".into(),
+        );
+        app.session_id = "s1".into();
+        app.apply(Update::ToolMode {
+            mode: "shell".into(),
+            effective: "shell".into(),
+            available: vec!["normal".into(), "shell".into()],
+            saved: false,
+        });
+        assert_eq!(app.tool_mode, "shell");
+
+        app.switch_session(String::new(), SwitchKind::New);
+        assert_eq!(
+            app.tool_mode, "normal",
+            "Home starts from the saved default"
+        );
+        assert_eq!(app.tool_mode_effective, "normal");
+
+        app.open_settings(Setting::ToolMode);
+        let row = app
+            .frame((110, 40))
+            .live
+            .into_iter()
+            .find(|row| row.contains("Tool mode"))
+            .unwrap_or_else(|| panic!("no tool mode row"));
+        assert!(
+            row.contains("Normal") && !row.contains("Shell"),
+            "the first Home frame shows the saved default: {row}"
+        );
+        press(&mut app, KeyCode::Enter);
+        match sent.borrow().last() {
+            Some(Command::SetToolMode { mode, session }) => {
+                assert_eq!(mode.as_str(), "codemode");
+                assert_eq!(session, &Origin::Home);
+            }
+            _ => panic!("the Home switch starts from the saved default"),
+        }
+        assert_eq!(
+            crate::ui::config::read(home.path(), "tool_mode"),
+            Some("normal".into()),
+            "the UI only sends the Home choice; the host saves it"
+        );
     }
 
     /// `/keys` fills an ordinary terminal, and a followed view draws the end of

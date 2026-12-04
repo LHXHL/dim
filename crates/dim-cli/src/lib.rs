@@ -1,9 +1,11 @@
 mod args;
+mod atomic;
 mod attachments;
 mod browser;
 mod client;
 mod clipboard;
 mod composer;
+mod config;
 mod configure;
 mod devices;
 mod display;

@@ -240,11 +240,10 @@ pub enum Command {
         line: String,
         session: Origin,
     },
-    /// Reads the Session's tool mode for the `/settings` row.
     ReadToolMode,
-    /// Writes the Session's tool mode.
     SetToolMode {
         mode: String,
+        session: Origin,
     },
     /// Interrupt the run on the line the key was pressed on, unless the
     /// Session has changed since (design §14).
@@ -1420,7 +1419,6 @@ pub enum Update {
     Stopped {
         error: Option<String>,
     },
-    /// The Session's tool mode, chosen and in force.
     ToolMode {
         mode: String,
         effective: String,

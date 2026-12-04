@@ -940,7 +940,19 @@ impl Worker {
     }
 
     async fn read_tool_mode(&mut self) {
-        if self.session_id.is_empty() || !self.client.supports(&["session.tool_mode"]) {
+        if self.session_id.is_empty() {
+            let mode = configure::saved_tool_mode(&self.options.home)
+                .unwrap_or_else(|| "normal".to_owned());
+            let available = self.tool_modes();
+            self.send(Update::ToolMode {
+                effective: mode.clone(),
+                mode,
+                available,
+                saved: false,
+            });
+            return;
+        }
+        if !self.client.supports(&["session.tool_mode"]) {
             return;
         }
         let params = json!({"sessionId": self.session_id});
@@ -1899,6 +1911,12 @@ impl Worker {
                 None,
                 "The session or line moved before the permission change ran; nothing was changed",
             ),
+            Command::SetToolMode { session, .. } => (
+                session,
+                None,
+                None,
+                "The session moved before the tool mode change ran; nothing was changed",
+            ),
             Command::Stop { session, .. } => (
                 session,
                 None,
@@ -2458,8 +2476,23 @@ impl Worker {
                 self.send_models(query, after, 1).await;
             }
             Command::ReadToolMode => self.read_tool_mode().await,
-            Command::SetToolMode { mode } => {
-                if !self.session_id.is_empty() && self.client.supports(&["session.tool_mode"]) {
+            Command::SetToolMode { mode, .. } => {
+                if self.session_id.is_empty() {
+                    match configure::save_tool_mode(&self.options.home, &mode) {
+                        None => {
+                            let available = self.tool_modes();
+                            self.send(Update::ToolMode {
+                                effective: mode.clone(),
+                                mode,
+                                available,
+                                saved: false,
+                            });
+                        }
+                        Some(error) => {
+                            self.send(Update::Notice(format!("Tool mode not saved: {error}")));
+                        }
+                    }
+                } else if self.client.supports(&["session.tool_mode"]) {
                     let params = json!({"sessionId": self.session_id, "mode": mode});
                     match self
                         .client
@@ -8128,5 +8161,132 @@ mod tests {
             Some(json!(["/repo/app"]))
         );
         assert_eq!(scope_cwd("/repo/app", &SessionsScope::All), None);
+    }
+
+    /// Home reads the mode the client saved for new Sessions, not a Session's.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_home_tool_mode_read_reports_the_saved_choice() {
+        let features: Vec<&str> = TEST_FEATURES
+            .iter()
+            .copied()
+            .chain(["session.tool_mode.codemode"])
+            .collect();
+        let (mut worker, updates, _sent) = test_worker(&features).await;
+        assert_eq!(
+            crate::ui::config::write(&worker.options.home, "tool_mode", "codemode".into()),
+            None
+        );
+        worker
+            .command(Command::ReadToolMode)
+            .await
+            .expect("the command is handled");
+        match updates.recv().expect("an update") {
+            Update::ToolMode {
+                mode,
+                effective,
+                available,
+                saved,
+            } => {
+                assert_eq!(mode, "codemode");
+                assert_eq!(effective, "codemode");
+                assert_eq!(available, vec!["normal".to_owned(), "codemode".to_owned()]);
+                assert!(!saved, "a read does not rewrite the client's memory");
+            }
+            _ => panic!("the tool mode is reported"),
+        }
+    }
+
+    /// A Home selection is saved before the host acknowledges it; no
+    /// `session.tool_mode` request is sent.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_home_tool_mode_command_saves_before_acknowledging() {
+        let (mut worker, updates, sent) = test_worker(&TEST_FEATURES).await;
+        worker
+            .command(Command::SetToolMode {
+                mode: "shell".into(),
+                session: Origin::Home,
+            })
+            .await
+            .expect("the command is handled");
+        assert_eq!(
+            crate::configure::saved_tool_mode(&worker.options.home),
+            Some("shell".to_owned()),
+            "the command saves before it acknowledges"
+        );
+        match updates.recv().expect("an update") {
+            Update::ToolMode {
+                mode,
+                effective,
+                available,
+                saved,
+            } => {
+                assert_eq!(mode, "shell");
+                assert_eq!(effective, "shell");
+                assert_eq!(available, vec!["normal".to_owned()]);
+                assert!(!saved, "the host already saved the choice");
+            }
+            _ => panic!("the tool mode is echoed"),
+        }
+        assert!(
+            sent.lock().unwrap().is_empty(),
+            "no Session means no session.tool_mode request"
+        );
+    }
+
+    /// A Home save failure is reported and not acknowledged, so the row keeps
+    /// the old choice.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_home_tool_mode_save_failure_is_not_acknowledged() {
+        let (mut worker, updates, sent) = test_worker(&TEST_FEATURES).await;
+        std::fs::write(worker.options.home.join("config.json"), "{").unwrap();
+        worker
+            .command(Command::SetToolMode {
+                mode: "shell".into(),
+                session: Origin::Home,
+            })
+            .await
+            .expect("the command is handled");
+        match updates.recv().expect("a notice") {
+            Update::Notice(text) => assert!(
+                text.contains("Tool mode not saved"),
+                "the failure is named: {text}"
+            ),
+            _ => panic!("the failure is reported as a notice"),
+        }
+        assert!(
+            sent.lock().unwrap().is_empty(),
+            "no Session means no session.tool_mode request"
+        );
+    }
+
+    /// A Home keypress that waited while a Session attached is cancelled at
+    /// the origin check instead of writing that Session.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_home_tool_mode_command_does_not_reach_a_just_attached_session() {
+        let (mut worker, updates, sent) = test_worker(&TEST_FEATURES).await;
+        worker.session_id = "s2".into();
+        let command = Command::SetToolMode {
+            mode: "codemode".into(),
+            session: Origin::Home,
+        };
+        assert!(
+            worker.typed_command(command).is_none(),
+            "the stale Home command is cancelled"
+        );
+        match updates.recv().expect("a notice") {
+            Update::Notice(text) => assert!(
+                text.contains("session moved before the tool mode change"),
+                "the cancellation is named: {text}"
+            ),
+            _ => panic!("the cancellation is reported as a notice"),
+        }
+        assert!(
+            sent.lock().unwrap().is_empty(),
+            "no session.tool_mode.update reaches the attached Session"
+        );
     }
 }

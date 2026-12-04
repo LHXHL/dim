@@ -260,7 +260,7 @@ impl DynPlugin for SkillsPlugin {
                     );
                     let selection = config.skills.clone();
                     async move {
-                        let view = catalog.query(Some(&cwd)).await;
+                        let view = catalog.first_view(Some(&cwd)).await;
                         let view = offered(view, &selection);
                         contents.lock().await.update(view, &stopped).await
                     }
@@ -590,7 +590,7 @@ impl ToolHandler for SkillTool {
                 None if view.disabled.contains(name) => {
                     return Ok(failure(format!("Skill is disabled: {name}")));
                 }
-                None => return Ok(failure(format!("Unknown skill: {name}"))),
+                None => return Ok(failure(unknown_skill(name))),
             };
             if !skill.model_invocable {
                 return Ok(failure(format!(
@@ -619,6 +619,12 @@ fn failure(message: String) -> ToolResult {
         structured_content: structured.as_object().cloned(),
         ..ToolResult::error(message)
     }
+}
+
+/// The refusal for a name the Session's view does not hold; a Skill installed
+/// during the Session's life becomes visible after `/reload-skills`.
+fn unknown_skill(name: &str) -> String {
+    format!("Unknown skill: {name}. Run /reload-skills and retry.")
 }
 
 /// Branch part: while the branch is loaded, has Prompt adopt the Skill list

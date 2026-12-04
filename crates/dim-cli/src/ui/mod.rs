@@ -59,7 +59,6 @@ pub(crate) fn tilde(path: &str) -> String {
 }
 
 pub mod approvals_panel;
-mod atomic;
 pub mod commands;
 pub mod composer;
 pub mod config;

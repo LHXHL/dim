@@ -22,7 +22,7 @@ pub(crate) enum RootKind {
 }
 
 /// One scanned root: parsed skills in traversal order and per-file issues.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct RootSnapshot {
     pub skills: Vec<Arc<SkillDefinition>>,
     pub issues: Vec<SkillIssue>,

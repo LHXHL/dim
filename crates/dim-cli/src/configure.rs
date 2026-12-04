@@ -11,11 +11,15 @@ use serde::Deserialize;
 use serde_json::json;
 
 /// The tool mode the interface last saved for new Sessions, read from the
-/// interface's `config.json` (the Session host carries no UI dependency).
+/// interface's `config.json`.
 pub(crate) fn saved_tool_mode(home: &std::path::Path) -> Option<String> {
-    let text = std::fs::read_to_string(home.join("config.json")).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    value.get("tool_mode")?.as_str().map(str::to_owned)
+    crate::config::read(home, "tool_mode").and_then(|value| value.as_str().map(str::to_owned))
+}
+
+/// Saves the tool mode the interface remembers for new Sessions; the error
+/// text on failure.
+pub(crate) fn save_tool_mode(home: &std::path::Path, mode: &str) -> Option<String> {
+    crate::config::write(home, "tool_mode", mode.into())
 }
 
 #[derive(Deserialize)]

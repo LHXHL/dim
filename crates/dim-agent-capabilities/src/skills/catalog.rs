@@ -53,6 +53,15 @@ struct CatalogState {
     version: CatalogVersion,
 }
 
+/// How a view treats the project root of its `cwd`.
+#[derive(Clone, Copy)]
+enum ProjectRoot {
+    /// Scan it only when the catalog holds no snapshot of it yet.
+    Cached,
+    /// Rescan it and announce a snapshot whose content changed.
+    Rescan,
+}
+
 /// Process-wide Skill discovery and global enablement.
 pub struct SkillsCatalog {
     user_root: PathBuf,
@@ -116,12 +125,27 @@ impl SkillsCatalog {
     pub async fn query(&self, cwd: Option<&Path>) -> Result<CatalogView, SkillsError> {
         self.check_open()?;
         let _operating = self.operating.lock().await;
-        self.view(cwd).await
+        self.view(cwd, ProjectRoot::Cached).await
+    }
+
+    /// The view a Session takes when it starts: the project root of `cwd` is
+    /// rescanned and replaces the cached snapshot when its content differs, so
+    /// a Skill installed while the process runs is listed by the next Session.
+    /// A root that cannot be read keeps the cached snapshot, or is recorded as
+    /// an issue when there is none; the Session still assembles.
+    pub(crate) async fn first_view(&self, cwd: Option<&Path>) -> Result<CatalogView, SkillsError> {
+        self.check_open()?;
+        let _operating = self.operating.lock().await;
+        self.view(cwd, ProjectRoot::Rescan).await
     }
 
     /// The assembled view; the caller holds the operating lock (or is the
     /// query that took it).
-    async fn view(&self, cwd: Option<&Path>) -> Result<CatalogView, SkillsError> {
+    async fn view(
+        &self,
+        cwd: Option<&Path>,
+        project: ProjectRoot,
+    ) -> Result<CatalogView, SkillsError> {
         if self.state.lock().await.settings.is_err() {
             self.reload_settings().await?;
         }
@@ -145,11 +169,31 @@ impl SkillsCatalog {
             }
         }
         let project_root = cwd.and_then(|cwd| self.project_root(cwd));
-        if let Some(root) = &project_root
-            && !state.projects.contains_key(root)
-        {
-            let snapshot = Self::first_scan(root.clone(), RootKind::Project).await;
-            state.projects.insert(root.clone(), snapshot);
+        if let Some(root) = &project_root {
+            match project {
+                ProjectRoot::Cached if !state.projects.contains_key(root) => {
+                    let snapshot = Self::first_scan(root.clone(), RootKind::Project).await;
+                    state.projects.insert(root.clone(), snapshot);
+                }
+                ProjectRoot::Cached => {}
+                ProjectRoot::Rescan => match scan(root.clone(), RootKind::Project).await {
+                    Ok(scanned) => {
+                        let scanned = Arc::new(scanned);
+                        let previous = state.projects.insert(root.clone(), scanned.clone());
+                        if previous.is_some_and(|previous| previous != scanned) {
+                            self.advance(&mut state);
+                        }
+                    }
+                    // A root unreadable now keeps what the process serves; a
+                    // cwd without a snapshot records the issue its first scan does.
+                    Err(_) => {
+                        if !state.projects.contains_key(root) {
+                            let snapshot = Self::first_scan(root.clone(), RootKind::Project).await;
+                            state.projects.insert(root.clone(), snapshot);
+                        }
+                    }
+                },
+            }
         }
         let roots =
             std::iter::once((
@@ -256,7 +300,7 @@ impl SkillsCatalog {
     ) -> Result<(CatalogEntry, CatalogVersion), SkillsError> {
         self.check_open()?;
         let operating = self.operating.lock().await;
-        let view = self.view(cwd).await?;
+        let view = self.view(cwd, ProjectRoot::Cached).await?;
         if !view.entries.iter().any(|entry| entry.definition.id == id) {
             return Err(if expected_instance_id.is_some() {
                 SkillsError::StaleInstallation(id.into())
@@ -307,7 +351,7 @@ impl SkillsCatalog {
             None => self.operating.lock().await,
         };
         self.check_open()?;
-        let view = self.view(cwd).await?;
+        let view = self.view(cwd, ProjectRoot::Cached).await?;
         let entry = view
             .entries
             .into_iter()
@@ -425,7 +469,7 @@ impl SkillsCatalog {
         self.check_open()?;
         let view = {
             let _operating = self.operating.lock().await;
-            self.view(cwd).await?
+            self.view(cwd, ProjectRoot::Cached).await?
         };
         let snapshot = scan(root.to_owned(), RootKind::Preview)
             .await
@@ -532,7 +576,7 @@ impl SkillsCatalog {
                 (expected.instance_id, expected.extra)
             }
         };
-        let view = self.view(None).await?;
+        let view = self.view(None, ProjectRoot::Cached).await?;
         if previous.is_none() && install::occupied(&self.user_root, id)? {
             return Err(unmanaged(id, &self.user_root, &view));
         }

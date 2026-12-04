@@ -1129,6 +1129,12 @@ advertise is marked `(unavailable)` and keeps the choice while running
 `normal` (design
 [agent-tool-modes §5](agent-tool-modes.md#5-configuration-creation-and-switching)).
 
+With no Session shown (Home), the row edits the client's remembered mode
+instead: it shows the mode saved for new Sessions and no `effective` mode, and
+a change writes only that memory, so the next Session created starts with it.
+Availability still comes from `hello.features`. Once a Session is shown, the
+row reads `session.tool_mode.get` and shows its `{mode, effective}` pair.
+
 ```text
 Tools
 Tool mode              Code Mode >
