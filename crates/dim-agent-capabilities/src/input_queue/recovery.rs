@@ -153,11 +153,13 @@ impl InputQueue {
     pub(super) async fn rebuild(&self, context: &rutis::Ctx) -> Result<u64> {
         let through = self.timeline.committed();
         self.await_publication(through).await?;
-        let mut state = QueueState::default();
-        state.ending = self
-            .last(query(through, &["branch/end"], &["position.sequence"]))
-            .await?
-            .is_some();
+        let mut state = QueueState {
+            ending: self
+                .last(query(through, &["branch/end"], &["position.sequence"]))
+                .await?
+                .is_some(),
+            ..QueueState::default()
+        };
         let mut boundary = 0;
         for kind in ["turn/start", "turn/end"] {
             if let Some(row) = self
