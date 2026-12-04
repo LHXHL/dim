@@ -1488,7 +1488,8 @@ pub struct StoredSessionFile {
 }
 /// The `sessionFiles` error codes: `not_found`, `invalid`, `too_large`,
 /// `node_unavailable`, `cancelled` and `storage`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SessionFileErrorCode {
     NotFound,
     Invalid,
