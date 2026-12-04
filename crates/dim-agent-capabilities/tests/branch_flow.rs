@@ -490,6 +490,46 @@ fn calls_model(calls: Vec<(&str, JsonObject)>) -> ModelStream {
     }));
     Box::pin(futures_util::stream::iter(chunks))
 }
+/// [`FlowModel`] that calls the branch tool's `end` once released, so a test
+/// can keep a turn open while it writes another input.
+#[derive(Default)]
+struct EndWithHeldModel {
+    entered: Notify,
+    release: Notify,
+}
+impl ModelDriver for EndWithHeldModel {
+    fn invoke(
+        &self,
+        request: Arc<ModelRequest>,
+        connection: ModelConnection,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        let end = request
+            .messages
+            .iter()
+            .rev()
+            .map(|message| said(message))
+            .find(|text| !text.starts_with("<dim-branch-"))
+            .is_some_and(|text| text == "END-WITH-HELD-INPUT");
+        if !end {
+            return FlowModel.invoke(request, connection, cancel);
+        }
+        Box::pin(async move {
+            self.entered.notify_one();
+            tokio::select! {
+                _ = self.release.notified() => {}
+                _ = cancel.cancelled() => {
+                    return Err(HostError::Cancelled("gated model cancelled".into()));
+                }
+            }
+            let input = serde_json::json!({"action": "end", "content": "done"});
+            Ok(calls_model(vec![(
+                "branch",
+                input.as_object().cloned().unwrap_or_default(),
+            )]) as ModelStream)
+        })
+    }
+}
 /// [`FlowModel`] that scripts the two tool calls a test needs from `main`: an
 /// `echo` call in the step after the result of a `branch` create (a later step
 /// of the same turn, after the line exists), and an `echo` call in answer to a
@@ -999,7 +1039,7 @@ async fn a_restart_completes_an_end_without_its_result() {
             .into(),
         )
         .unwrap();
-    child
+    let ended_input = child
         .append(
             EventKind::InputMessage(InputMessageData::text(
                 "work on the parser",
@@ -1100,24 +1140,31 @@ async fn a_restart_completes_an_end_without_its_result() {
     assert_eq!(results[0].source, source);
     assert_eq!(results[0].end_event, end.sequence);
     assert!(results[0].ancestor.is_none());
-    assert_eq!(session.ended_head("ended"), Some(end.sequence));
+    assert_eq!(session.ended_head("ended"), Some(end.sequence + 1));
     let page = line_events(&session, "ended").await.unwrap();
     assert!(
         page.iter()
             .any(|event| matches!(&event.kind, EventKind::BranchEnd(_)))
     );
     assert!(matches!(
+        page.last().map(|event| &event.kind),
+        Some(EventKind::InputDeleted(data)) if data.input_id == ended_input.id
+    ));
+    assert!(matches!(
         soon(session.end_branch("ended", source.clone())).await,
         Err(AgentError::BranchEnded(line)) if line == "ended"
     ));
-    assert_eq!(session.ended_head("grand"), Some(grand_first.sequence));
+    assert_eq!(session.ended_head("grand"), Some(grand_first.sequence + 1));
+    let grand_events = line_events(&session, "grand").await.unwrap();
     assert!(
-        line_events(&session, "grand")
-            .await
-            .unwrap()
+        grand_events
             .iter()
             .any(|event| matches!(&event.kind, EventKind::BranchStart(_)))
     );
+    assert!(matches!(
+        grand_events.last().map(|event| &event.kind),
+        Some(EventKind::InputDeleted(data)) if data.input_id == grand_first.id
+    ));
     assert!(matches!(
         soon(session.end_branch("grand", source.clone())).await,
         Err(AgentError::BranchEnded(line)) if line == "grand"
@@ -1183,14 +1230,15 @@ async fn a_restart_completes_an_interrupted_descendants_end_first() {
         .into(),
     )
     .unwrap();
-    line.append(
-        EventKind::InputMessage(InputMessageData::text(
-            "work on the line",
-            Some(InputMode::Queue),
-        ))
-        .into(),
-    )
-    .unwrap();
+    let line_input = line
+        .append(
+            EventKind::InputMessage(InputMessageData::text(
+                "work on the line",
+                Some(InputMode::Queue),
+            ))
+            .into(),
+        )
+        .unwrap();
     let child_create = line
         .append(
             EventKind::BranchCreate(BranchCreateData {
@@ -1220,7 +1268,7 @@ async fn a_restart_completes_an_interrupted_descendants_end_first() {
             .into(),
         )
         .unwrap();
-    child
+    let child_input = child
         .append(
             EventKind::InputMessage(InputMessageData::text(
                 "work on the child",
@@ -1272,13 +1320,25 @@ async fn a_restart_completes_an_interrupted_descendants_end_first() {
             .collect::<Vec<_>>(),
         ["main"]
     );
-    assert_eq!(session.ended_head("C"), Some(child_end.sequence));
+    assert_eq!(session.ended_head("C"), Some(child_end.sequence + 1));
     assert_eq!(
         session.ended_head("X"),
-        Some(end.sequence + 1),
-        "the child's result extends the line"
+        Some(end.sequence + 2),
+        "the child's result and input settlement extend the line"
     );
+    let child_events = line_events(&session, "C").await.unwrap();
+    assert!(matches!(
+        child_events.last().map(|event| &event.kind),
+        Some(EventKind::InputDeleted(data)) if data.input_id == child_input.id
+    ));
     let events = line_events(&session, "X").await.unwrap();
+    assert!(matches!(
+        events
+            .iter()
+            .find(|event| event.sequence == end.sequence + 2)
+            .map(|event| &event.kind),
+        Some(EventKind::InputDeleted(data)) if data.input_id == line_input.id
+    ));
     let result = events
         .iter()
         .find(|event| matches!(&event.kind, EventKind::BranchEnded(data) if data.branch == "C"))
@@ -1311,6 +1371,289 @@ async fn a_restart_completes_an_interrupted_descendants_end_first() {
             ancestor: None,
         }]
     );
+    soon(agent.close()).await.unwrap();
+}
+
+/// #2146: a tool end settles every input the line did not consume before
+/// `branch/ended`; a consumed input keeps its own terminal and a held queue
+/// input starts no new turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tool_end_settles_a_held_input_without_starting_a_turn() {
+    let probe = Arc::new(Probe::default());
+    let model = Arc::new(EndWithHeldModel::default());
+    let agent = MinimalHost::start(&builder_with_model(&probe, model.clone()))
+        .await
+        .unwrap();
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
+        .await
+        .unwrap();
+    let line = open_line(&session, "end with a held input").await;
+    soon(session.idle(&line)).await.unwrap();
+    let driving = patient(session.submit("END-WITH-HELD-INPUT".into(), InputMode::Queue, &line))
+        .await
+        .unwrap();
+    patient(model.entered.notified()).await;
+    let held = patient(session.submit("queued while ending".into(), InputMode::Queue, &line))
+        .await
+        .unwrap();
+    model.release.notify_one();
+    patient_for("the line's end", async {
+        loop {
+            if session.ended_head(&line).is_some() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+
+    let events = line_events(&session, &line).await.unwrap();
+    let applied = |input: &str| {
+        events.iter().find(
+            |event| matches!(&event.kind, EventKind::InputApplied(data) if data.input_id == input),
+        )
+    };
+    let consumed = |input: &str| {
+        events.iter().find(
+            |event| matches!(&event.kind, EventKind::InputConsumed(data) if data.input_id == input),
+        )
+    };
+    let deleted = |input: &str| {
+        events.iter().find(
+            |event| matches!(&event.kind, EventKind::InputDeleted(data) if data.input_id == input),
+        )
+    };
+    assert!(applied(&driving.id).is_some(), "the driving input applied");
+    assert!(consumed(&driving.id).is_some(), "and was consumed");
+    assert!(
+        deleted(&driving.id).is_none(),
+        "a consumed input is not settled again"
+    );
+    let held_applied = applied(&held.id).expect("the last turn end releases the held input");
+    assert!(consumed(&held.id).is_none());
+    let held_deleted = deleted(&held.id).expect("the held input settles as deleted");
+    assert!(held_applied.sequence < held_deleted.sequence);
+    let held_message = events
+        .iter()
+        .find(|event| event.id == held.id)
+        .expect("the held input was written");
+    assert!(held_message.sequence < held_deleted.sequence);
+    let end = events
+        .iter()
+        .find(|event| matches!(event.kind, EventKind::BranchEnd(_)))
+        .expect("the tool ended the line");
+    assert!(held_deleted.sequence > end.sequence);
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.sequence > end.sequence
+                && matches!(event.kind, EventKind::TurnStart(_))),
+        "a held input starts no turn after the end"
+    );
+    let ended = branch_events(&session, "main", ..)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|event| matches!(&event.kind, EventKind::BranchEnded(data) if data.branch == line))
+        .expect("the parent records the end");
+    assert!(matches!(
+        &ended.kind,
+        EventKind::BranchEnded(data) if data.end_event == end.sequence
+    ));
+    assert!(
+        session
+            .ended_head(&line)
+            .is_some_and(|head| head > held_deleted.sequence),
+        "the fixed head includes the settlement"
+    );
+    soon(agent.close()).await.unwrap();
+}
+
+/// #2146: a close settles an input it applied but did not consume after that
+/// application, and the settlement lands before the parent records the end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_close_settles_an_applied_input_before_the_line_records_its_end() {
+    let probe = Arc::new(Probe::default());
+    let gates = Arc::new(GateModel::default());
+    let agent = MinimalHost::start(&builder_with_gates(&probe, &gates))
+        .await
+        .unwrap();
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
+        .await
+        .unwrap();
+    let line = open_host_line(&session, "main", "watch the tests").await;
+    patient(session.submit("GATE-LINE".into(), InputMode::Queue, &line))
+        .await
+        .unwrap();
+    patient(gates.line_entered.notified()).await;
+    let applied = patient(session.submit("applied at close".into(), InputMode::Queue, &line))
+        .await
+        .unwrap();
+    let source = BranchSource::Host {
+        operation_id: "test-end".into(),
+    };
+    let ending = tokio::spawn({
+        let session = session.clone();
+        let line = line.clone();
+        async move { session.end_branch(&line, source).await }
+    });
+    patient_for("the close's interrupt", async {
+        loop {
+            if local_events(&session, &line).await.iter().any(|event| {
+                matches!(&event.kind, EventKind::StopInterrupt(data)
+                    if data.scope == InterruptScope::Branch)
+            }) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    gates.line_release.notify_one();
+    patient(ending).await.unwrap().unwrap();
+
+    let events = line_events(&session, &line).await.unwrap();
+    let message = events
+        .iter()
+        .find(|event| event.id == applied.id)
+        .expect("the input was written");
+    let applied_at = events
+        .iter()
+        .find(|event| {
+            matches!(&event.kind, EventKind::InputApplied(data) if data.input_id == applied.id)
+        })
+        .expect("the input really applied");
+    let consumed_at = events.iter().find(|event| {
+        matches!(&event.kind, EventKind::InputConsumed(data) if data.input_id == applied.id)
+    });
+    assert!(
+        consumed_at.is_none(),
+        "the close never consumed the applied input: {consumed_at:?}"
+    );
+    let deleted = events
+        .iter()
+        .find(|event| {
+            matches!(&event.kind, EventKind::InputDeleted(data) if data.input_id == applied.id)
+        })
+        .expect("the close settles the applied input");
+    let end = events
+        .iter()
+        .find(|event| matches!(event.kind, EventKind::BranchEnd(_)))
+        .expect("the line ended");
+    assert!(message.sequence < applied_at.sequence);
+    assert!(end.sequence < applied_at.sequence);
+    assert!(applied_at.sequence < deleted.sequence);
+    assert_eq!(session.ended_head(&line), Some(deleted.sequence));
+    let ended = chain_events(&session, "main", ..)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|event| matches!(&event.kind, EventKind::BranchEnded(data) if data.branch == line))
+        .expect("the parent records the end");
+    assert!(matches!(
+        &ended.kind,
+        EventKind::BranchEnded(data) if data.end_event == end.sequence
+    ));
+    soon(agent.close()).await.unwrap();
+}
+
+/// #2146: a restore completes an interrupted end by settling the line's
+/// unconsumed inputs first, so its fixed head includes that settlement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restore_settles_a_stored_ends_inputs_before_its_result() {
+    let store = Arc::new(MemoryTimelineStore::default());
+    store
+        .create_session("saved", &SessionConfig::default())
+        .await
+        .unwrap();
+    let root = || rutis::Ctx::root().unwrap();
+    let key = |branch: &str| TimelineKey {
+        session_id: "saved".into(),
+        branch_id: branch.into(),
+    };
+    let main = Timeline::new(root(), key("main"), vec![], store.clone());
+    let create = main
+        .append(
+            EventKind::BranchCreate(BranchCreateData {
+                at: BranchCreateAt::Create {},
+                source: options("end with input").source,
+                branch: "A".into(),
+                prompt: "end with input".into(),
+            })
+            .into(),
+        )
+        .unwrap();
+    let line = Timeline::new(
+        root(),
+        key("A"),
+        vec![("main".into(), create.sequence)],
+        store.clone(),
+    );
+    line.append(
+        EventKind::BranchStart(BranchStartData {
+            parent: Some("main".into()),
+            create_event: Some(create.sequence),
+        })
+        .into(),
+    )
+    .unwrap();
+    let input = line
+        .append(
+            EventKind::InputMessage(InputMessageData::text(
+                "work on the line",
+                Some(InputMode::Queue),
+            ))
+            .into(),
+        )
+        .unwrap();
+    let end = line
+        .append(
+            EventKind::BranchEnd(BranchEndData {
+                source: BranchSource::Host {
+                    operation_id: "op:end".into(),
+                },
+                ancestor: None,
+                final_message: None,
+            })
+            .into(),
+        )
+        .unwrap();
+    for timeline in [&line, &main] {
+        dim_agent_runtime::core::close_timeline(timeline)
+            .await
+            .unwrap();
+    }
+    let mut builder = builder(&Arc::new(Probe::default()));
+    builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store));
+    let agent = MinimalHost::start(&builder).await.unwrap();
+    let session = soon(agent.restore_session("saved".into(), Default::default()))
+        .await
+        .unwrap();
+    soon(session.idle("main")).await.unwrap();
+
+    let events = line_events(&session, "A").await.unwrap();
+    let deleted = events
+        .iter()
+        .find(|event| {
+            matches!(&event.kind, EventKind::InputDeleted(data) if data.input_id == input.id)
+        })
+        .expect("the restore settles the stored input");
+    assert!(matches!(
+        events.last().map(|event| &event.kind),
+        Some(EventKind::InputDeleted(data)) if data.input_id == input.id
+    ));
+    assert!(deleted.sequence > end.sequence);
+    assert_eq!(session.ended_head("A"), Some(end.sequence + 1));
+    let ended = chain_events(&session, "main", ..)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|event| matches!(&event.kind, EventKind::BranchEnded(data) if data.branch == "A"))
+        .expect("the result is completed on the parent");
+    assert!(matches!(
+        &ended.kind,
+        EventKind::BranchEnded(data) if data.end_event == end.sequence
+    ));
     soon(agent.close()).await.unwrap();
 }
 
@@ -1744,10 +2087,12 @@ async fn a_restore_reads_a_line_end_in_one_page_and_no_range() {
         .into(),
     )
     .unwrap();
-    a.append(
-        EventKind::InputMessage(InputMessageData::text("work on a", Some(InputMode::Queue))).into(),
-    )
-    .unwrap();
+    let a_input = a
+        .append(
+            EventKind::InputMessage(InputMessageData::text("work on a", Some(InputMode::Queue)))
+                .into(),
+        )
+        .unwrap();
     let a_end = a
         .append(
             EventKind::BranchEnd(BranchEndData {
@@ -1816,9 +2161,62 @@ async fn a_restore_reads_a_line_end_in_one_page_and_no_range() {
     assert_eq!(counting.range_reads(), 0, "a restore reads no stored range");
     assert_eq!(
         session.ended_head("A"),
-        Some(a_end.sequence),
-        "the interrupted end is resolved from the line itself"
+        Some(a_end.sequence + 1),
+        "the interrupted end and its input settlement are resolved from the line itself"
     );
+    let head = a_end.sequence + 1;
+    let reply = counting
+        .query(
+            &dim_agent_runtime::TimelineReadScope {
+                key: TimelineKey {
+                    session_id: "saved".into(),
+                    branch_id: "A".into(),
+                },
+                through: head,
+                segments: vec![dim_agent_runtime::TimelineReadSegment {
+                    branch_id: "A".into(),
+                    from: 1,
+                    through: head,
+                    stored_through: head,
+                    tail: Vec::new(),
+                }],
+            },
+            &dim_agent_runtime::QuerySpec {
+                filter: Some(dim_agent_runtime::QueryFilter::In {
+                    value: dim_agent_runtime::QueryOperand::Field {
+                        path: "kind".into(),
+                    },
+                    values: vec!["input/deleted".into()],
+                }),
+                select: dim_agent_runtime::QuerySelect::Fields {
+                    fields: vec!["data.input_id".into()],
+                },
+                group_by: Vec::new(),
+                pick: Some(dim_agent_runtime::QueryPick::Last),
+                order_by: Vec::new(),
+            },
+            Some(&dim_agent_runtime::QueryPage {
+                limit: std::num::NonZeroU64::MIN,
+                after: None,
+            }),
+        )
+        .await
+        .unwrap();
+    let dim_agent_runtime::QueryOutput::Rows { rows } = reply.result else {
+        unreachable!("field selection returns rows")
+    };
+    assert!(
+        matches!(
+            rows.as_slice(),
+            [row] if matches!(
+                row.values.as_slice(),
+                [dim_agent_runtime::QueryValue::Value { value }]
+                    if value.as_str() == Some(a_input.id.as_str())
+            )
+        ),
+        "the fixed head's extra event is the input's InputDeleted"
+    );
+    assert_eq!(counting.range_reads(), 0, "the read is a selection");
     let results: Vec<BranchEndedData> = chain_events(&session, "main", ..)
         .await
         .unwrap()
