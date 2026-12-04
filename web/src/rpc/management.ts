@@ -1,7 +1,7 @@
 import { ProtocolError } from "./read"
 
 type Json = Record<string, unknown>
-export type AccountIdentity = { issuer: string; subject: string; email?: string; name?: string }
+export type AccountIdentity = { issuer: string; subject: string; uid?: string; email?: string; name?: string }
 export type AccountState = { authenticated: boolean; recoveryRequired: boolean; identity?: AccountIdentity; preview?: string }
 export type StaticAuth = { type: string; headerName?: string; prefix?: string }
 export type ModelIdentification = {
@@ -74,7 +74,7 @@ export function readAccount(value: unknown): AccountState {
   if ("authenticated" in v) return { authenticated: boolean(v.authenticated), recoveryRequired: boolean(v.recoveryRequired), preview: optional(v.accountIdPreview, string) }
   const identity = optional(v.account, (item) => {
     const a = object(item)
-    return { issuer: string(a.issuer), subject: string(a.subject), email: optional(a.email, string), name: optional(a.name, string) }
+    return { issuer: string(a.issuer), subject: string(a.subject), uid: optional(a.uid, string), email: optional(a.email, string), name: optional(a.name, string) }
   })
   return { authenticated: identity !== undefined, recoveryRequired: false, identity }
 }

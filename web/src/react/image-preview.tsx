@@ -1,10 +1,18 @@
-import { ChevronLeft, ChevronRight, Download, Maximize2, Minus, Plus, RotateCcw, X } from "lucide-react"
+import { ChevronLeft, ChevronRight, Download, Image as ImageIcon, Maximize2, Minus, Plus, RotateCcw, X } from "lucide-react"
 import { useRef, useState } from "react"
 import { translate } from "./i18n"
 
-export function ImagePreview({ src, label, openLabel = label, className, lazy = false, gallery, start = 0 }: {
+export type PreviewImage = { src: string; label: string; filename?: string }
+
+function Thumbnail({ src }: { src: string }) {
+  const [failed, setFailed] = useState(false)
+  return failed ? <ImageIcon size={17} aria-hidden="true" />
+    : <img src={src} alt="" loading="lazy" decoding="async" onError={() => setFailed(true)} />
+}
+
+export function ImagePreview({ src, label, openLabel = label, className, lazy = false, gallery, start = 0, summary = false }: {
   src: string; label: string; openLabel?: string; className?: string; lazy?: boolean;
-  gallery?: readonly { src: string; label: string }[]; start?: number
+  gallery?: readonly PreviewImage[]; start?: number; summary?: boolean
 }) {
   const dialog = useRef<HTMLDialogElement>(null)
   const opener = useRef<HTMLButtonElement>(null)
@@ -13,25 +21,35 @@ export function ImagePreview({ src, label, openLabel = label, className, lazy = 
   const [zoom, setZoom] = useState(1)
   const [open, setOpen] = useState(false)
   const [index, setIndex] = useState(start)
+  const [failed, setFailed] = useState(false)
   const image = gallery?.[index] ?? { src, label }
   const canStep = (gallery?.length ?? 0) > 1
-  function step(offset: number) {
-    if (!gallery || !canStep) return
-    setIndex((index + offset + gallery.length) % gallery.length)
+  function select(next: number) {
+    setIndex(next)
+    setFailed(false)
     setZoom(1)
     viewport.current?.scrollTo(0, 0)
   }
+  function step(offset: number) {
+    if (!gallery || !canStep) return
+    select((index + offset + gallery.length) % gallery.length)
+  }
+  function show(next: number, button: HTMLButtonElement) {
+    opener.current = button
+    select(next)
+    setOpen(true)
+    dialog.current?.showModal()
+  }
   return <>
-    <button ref={opener} type="button" className={`rw-image-opener ${className ?? ""}`} aria-label={openLabel} onClick={() => {
-      setZoom(1)
-      setIndex(start)
-      setOpen(true)
-      dialog.current?.showModal()
-    }}>
-      <img src={src} alt={label} loading={lazy ? "lazy" : undefined} />
-      <Maximize2 size={14} aria-hidden="true" />
-    </button>
-    <dialog ref={dialog} className="rw-image-dialog" aria-label={image.label} onKeyDown={(event) => {
+    {summary && gallery ? <div className="rw-gallery-strip rw-gallery-inline" role="group" aria-label={openLabel}>
+      {gallery.map((item, position) => <button key={item.src} type="button" aria-label={item.label} title={item.label}
+        onClick={(event) => show(position, event.currentTarget)}><Thumbnail src={item.src} /></button>)}
+    </div> : <button type="button" className={`rw-image-opener ${className ?? ""}`} aria-label={openLabel}
+      onClick={(event) => show(start, event.currentTarget)}>
+        <img src={src} alt={label} loading={lazy ? "lazy" : undefined} />
+        <Maximize2 size={14} aria-hidden="true" />
+    </button>}
+    <dialog ref={dialog} className="rw-image-dialog" data-gallery={summary || undefined} aria-label={summary ? openLabel : image.label} onKeyDown={(event) => {
       if (!canStep || zoom !== 1 || (event.key !== "ArrowLeft" && event.key !== "ArrowRight")) return
       event.preventDefault()
       step(event.key === "ArrowLeft" ? -1 : 1)
@@ -46,9 +64,9 @@ export function ImagePreview({ src, label, openLabel = label, className, lazy = 
             <button type="button" aria-label={translate("chat.previousImage")} onClick={() => step(-1)}><ChevronLeft size={18} /></button>
             <button type="button" aria-label={translate("chat.nextImage")} onClick={() => step(1)}><ChevronRight size={18} /></button>
           </>}
-          {gallery && <a href={image.src} download aria-label={translate("chat.downloadImage")}><Download size={17} /></a>}
+          {gallery && !failed && <a href={image.src} download={image.filename ?? true} aria-label={translate("chat.downloadImage")}><Download size={17} /></a>}
           <button type="button" aria-label={translate("chat.mermaidZoomOut")} disabled={zoom === 1} onClick={() => setZoom(Math.max(1, zoom / 1.5))}><Minus size={18} /></button>
-          <button type="button" aria-label={translate("chat.mermaidZoomIn")} disabled={zoom >= 6} onClick={() => setZoom(Math.min(6, zoom * 1.5))}><Plus size={18} /></button>
+          <button type="button" aria-label={translate("chat.mermaidZoomIn")} disabled={failed || zoom >= 6} onClick={() => setZoom(Math.min(6, zoom * 1.5))}><Plus size={18} /></button>
           <button type="button" aria-label={translate("chat.mermaidReset")} onClick={() => { setZoom(1); viewport.current?.scrollTo(0, 0) }}><RotateCcw size={17} /></button>
           <button type="button" aria-label={translate("chat.previewClose")} onClick={() => dialog.current?.close()} autoFocus><X size={18} /></button>
         </div>
@@ -64,8 +82,17 @@ export function ImagePreview({ src, label, openLabel = label, className, lazy = 
             if (start) event.currentTarget.scrollTo(start.left + start.x - event.clientX, start.top + start.y - event.clientY)
           }}
           onLostPointerCapture={() => { drag.current = null }}>
-          <img src={image.src} alt={image.label} draggable={false} style={zoom === 1 ? undefined : { width: `${zoom * 100}%` }} />
+          {failed ? <p role="status" className="rw-muted">{translate("chat.imageUnavailable")}</p> :
+          <img key={image.src} src={image.src} alt={image.label} draggable={false} onError={() => setFailed(true)}
+            style={zoom === 1 ? undefined : { width: `${zoom * 100}%`, height: `${zoom * 100}%` }} />}
         </div>
+        {summary && canStep && <div className="rw-gallery-strip">
+          {gallery?.map((item, position) => <button key={item.src} type="button" aria-label={item.label}
+            aria-pressed={position === index} title={item.label} onClick={() => select(position)}>
+            <Thumbnail src={item.src} />
+            <small>{position + 1}</small>
+          </button>)}
+        </div>}
       </>}
     </dialog>
   </>

@@ -22,7 +22,7 @@ function identities(events: readonly SessionEvent[], visibleInputsOnly = false):
 function projectedRows(events: readonly SessionEvent[]) {
   const projection = new Projection()
   for (const event of events) projection.apply(event)
-  return projection.rows
+  return projection.rows.filter(row => row.kind !== "turn-start" && row.kind !== "turn-end")
 }
 
 /** Raw pages belong only to this load and are released after projection. */
@@ -60,6 +60,7 @@ export class HistoryWindow {
       const mayHydrateTool = page.events.some(({ content, parentCallId }) => parentCallId === undefined
         && (content.kind === "tool-completed" || (content.kind === "tool-result" && content.results.length > 0)))
       if (mayHydrateTool || projectedRows(page.events).length > 0) return this.abandonProbe()
+      if (page.events.some(({ content }) => content.kind === "turn-start" || content.kind === "turn-end")) this.pages.unshift(page)
       if (this.before === undefined) return page.done || page.nextBefore === 1 || this.abandonProbe()
       return --this.probeRemaining === 0 && this.abandonProbe()
     }

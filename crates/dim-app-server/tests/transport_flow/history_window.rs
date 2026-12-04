@@ -34,6 +34,25 @@ async fn display_windows_and_live_compaction_use_one_typed_detail_with_a_frame_b
     assert_eq!(unavailable["error"]["code"], -32601);
     drop(v2);
     turn(&mut reader, &model, id, "seed", Plan::Chunks(1)).await;
+    let transcript = reader
+        .rpc(
+            "session.history.display",
+            json!({"sessionId":id,"branchId":"main","tail":true,"transcript":true}),
+        )
+        .await;
+    assert_ok(&transcript);
+    let items = transcript["result"]["items"].as_array().unwrap();
+    let start = items
+        .iter()
+        .find(|event| event["type"] == "turn" && event["name"] == "start")
+        .expect("indexed transcript keeps the turn start");
+    let end = items
+        .iter()
+        .find(|event| event["type"] == "turn" && event["name"] == "end")
+        .expect("indexed transcript keeps the turn end");
+    assert!(start["data"]["turn_id"].is_string());
+    assert_eq!(start["data"]["turn_id"], end["data"]["turn_id"]);
+    assert!(start["sequence"].as_u64().unwrap() < end["sequence"].as_u64().unwrap());
     let timeline = probe.timeline.lock().unwrap().clone().unwrap();
     let input = timeline
         .append(

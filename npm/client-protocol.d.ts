@@ -141,7 +141,7 @@ export type RestoredBlock = RestoredImage | { at: number; attachment: Attachment
  * Local files and pasted text held until the message is accepted, plus the
  * stored files a withdrawn queue message carried, which retain their identities.
  */
-export type DraftAttachments = { images: File[]; pastes: string[]; restored?: RestoredBlock[]; citations?: CitationRange[]; onProgress?: (percent: number) => void }
+export type DraftAttachments = { images: File[]; files?: File[]; pastes: string[]; restored?: RestoredBlock[]; citations?: CitationRange[]; onProgress?: (percent: number) => void }
 
 /** `session.submit.mode`: held for the next turn, or steered into the running one. */
 export type SubmitMode = "queue" | "steer"
@@ -204,7 +204,8 @@ export type EventContent =
   | { kind: "branch-create-failed"; branchId: string; status: "failed" | "cancelled"; error: string }
   | { kind: "branch-end"; source: BranchSource; ancestor?: string }
   | { kind: "branch-ended"; branchId: string; source: BranchSource; ancestor?: string }
-  | { kind: "turn-end"; outcome: "completed" | "failed" | "cancelled"; error?: string }
+  | { kind: "turn-start"; turnId: string }
+  | { kind: "turn-end"; turnId?: string; outcome: "completed" | "failed" | "cancelled"; error?: string }
   | { kind: "model-start"; requestId: string }
   | { kind: "thinking"; requestId: string; delta: string }
   | { kind: "text"; requestId: string; delta: string }

@@ -988,6 +988,22 @@ test("indexed transcript pages use one fixed head for initial and earlier reads"
   assert.equal(chat.views.session.earlier, false)
 })
 
+test("an indexed probe can restore the current turn start without showing Load earlier", async t => {
+  const wire = (sequence, type, name, data) => ({ id: `e${sequence}`, sequence, create_at: sequence * 1000, type, name, data })
+  const chat = session(t, ({ before }) => readDisplayHistory(before === undefined
+    ? { items: [wire(90, "input", "message", { user: { content: [{ type: "text", text: "latest prompt" }] } }),
+      wire(94, "step", "text", { request_id: "final", delta: "final answer" }),
+      wire(100, "turn", "end", { turn_id: "turn-1", status: "completed" })], through: 100, nextAfter: 100, done: false, nextBefore: 90 }
+    : { items: [wire(87, "turn", "start", { turn_id: "turn-1" })], through: 100, nextAfter: 87, done: true, nextBefore: 87 }), {}, true, true)
+  await until(() => chat.views.session.status === "ready")
+  assert.equal(chat.views.session.earlier, false)
+  const rows = chat.views.session.rows
+  assert.deepEqual(rows.map(row => row.kind), ["turn-start", "user", "assistant", "turn-end"])
+  assert.equal(rows[0].turnId, rows[3].turnId)
+  assert.equal(rows[3].at - rows[0].at, 13000)
+  assert.equal(rows[2].turnEnd, 100)
+})
+
 test("an older terminal error still counts as earlier transcript", async t => {
   const chat = session(t, ({ before }) => before === undefined
     ? { ...page([input(90, "newest")], 100, 100, false), nextBefore: 90 }

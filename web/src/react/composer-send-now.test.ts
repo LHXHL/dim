@@ -162,7 +162,8 @@ test("the send menu dismisses without sending and queues a draft without a dupli
   try {
     await page.type("follow up")
     const trigger = page.sendMenu()
-    expect(page.host.querySelector('button[type="submit"]')?.textContent).toBe("Steer")
+    const sendButton = page.host.querySelector<HTMLButtonElement>('button[type="submit"][aria-label="Send"]')!
+    expect(sendButton).not.toBeNull()
     expect(page.host.querySelector(".rw-send-actions")?.textContent).not.toContain("Queue")
     await act(async () => { trigger.focus(); trigger.click() })
     const menu = document.querySelector<HTMLElement>('[role="menu"]')!
@@ -175,7 +176,9 @@ test("the send menu dismisses without sending and queues a draft without a dupli
     await act(async () => trigger.click())
     await page.chooseSendAction("Queue")
     expect(send).toHaveBeenCalledExactlyOnceWith("notices", "main", "follow up", expect.anything(), "queue")
-    expect(page.host.querySelector('button[type="submit"]')?.textContent).toBe("Steer")
+    await page.type("another follow up")
+    await act(async () => sendButton.click())
+    expect(send).toHaveBeenNthCalledWith(2, "notices", "main", "another follow up", expect.anything(), "steer")
     await page.render(sessionOf(view({ running: true, queued: [
       { id: "held", sequence: 1, text: "follow up", user: { content: [] }, content: [{ type: "text", text: "follow up" }] },
     ] }), [], "notices"))

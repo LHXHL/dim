@@ -742,11 +742,14 @@ function content(type: string, name: string, data: Json, at: string): EventConte
         source: branchSource(data.source, `${at}.source`),
         ...(data.ancestor === undefined || data.ancestor === null ? {} : { ancestor: str(data, "ancestor", at) }),
       }
+    case "turn/start":
+      return { kind: "turn-start", turnId: str(data, "turn_id", at) }
     case "turn/end": {
       const status = str(data, "status", at)
       if (status !== "completed" && status !== "failed" && status !== "cancelled") fail(`${at}.status`, "a turn outcome")
       const error = status === "failed" ? str(data, "error", at) : undefined
-      return { kind: "turn-end", outcome: status, ...(error === undefined ? {} : { error }) }
+      const turnId = data.turn_id === undefined ? undefined : str(data, "turn_id", at)
+      return { kind: "turn-end", outcome: status, ...(turnId === undefined ? {} : { turnId }), ...(error === undefined ? {} : { error }) }
     }
     case "step/model-start":
       return { kind: "model-start", requestId: str(data, "request_id", at) }

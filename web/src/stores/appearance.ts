@@ -23,10 +23,20 @@ export const useAppearanceStore = defineStore("appearance", () => {
 
   const resolvedTheme = ref<"light" | "dark">("light")
   const systemDark = matchMedia("(prefers-color-scheme: dark)")
+  let themeFrame = 0
   function apply(): void {
-    resolvedTheme.value = theme.value === "dark" || (theme.value === "system" && systemDark.matches) ? "dark" : "light"
-    document.documentElement.classList.toggle("dark", resolvedTheme.value === "dark")
-    document.documentElement.style.setProperty("--ui-font-size", String(fontSize.value))
+    const dark = theme.value === "dark" || (theme.value === "system" && systemDark.matches)
+    const root = document.documentElement
+    if (root.classList.contains("dark") !== dark) {
+      root.classList.add("theme-switching")
+      root.classList.toggle("dark", dark)
+      cancelAnimationFrame(themeFrame)
+      themeFrame = requestAnimationFrame(() => {
+        themeFrame = requestAnimationFrame(() => root.classList.remove("theme-switching"))
+      })
+    }
+    resolvedTheme.value = dark ? "dark" : "light"
+    root.style.setProperty("--ui-font-size", String(fontSize.value))
   }
   apply()
   systemDark.addEventListener("change", apply)

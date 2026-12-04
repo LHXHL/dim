@@ -1,6 +1,7 @@
 import { Button, Drawer, ListBox, Modal, Popover } from "@heroui/react"
-import { ArrowLeft, ArrowUp, Check, ChevronDown, ChevronRight, Folder, GitBranch, Menu, PanelLeftClose, Search, SquarePen, X } from "lucide-react"
+import { ArrowLeft, ArrowUp, Check, ChevronDown, ChevronRight, FileText, Folder, GitBranch, Menu, PanelLeftClose, Paperclip, Search, SquarePen, X } from "lucide-react"
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from "react"
+import { createPortal } from "react-dom"
 import { appLocale, translate } from "./i18n"
 import { dimMarkPath } from "../components/brand-mark"
 import { useNewSessionModel } from "../features/chat/new-session-model"
@@ -14,7 +15,7 @@ import { AccountSettings } from "./account-settings"
 import { AgentSettings } from "./agent-settings"
 import { AppearanceSettings } from "./appearance-settings"
 import { ArchiveSettings } from "./archive-settings"
-import { Composer, type ComposerHandle } from "./composer"
+import { Composer, DraftImage, type ComposerHandle } from "./composer"
 import { ModelPicker } from "./composer-controls"
 import { DiagnosticsSettings } from "./diagnostics-settings"
 import { readDelegationInventory, useDelegations, type TaskReference } from "./delegations"
@@ -106,6 +107,7 @@ export function WorkspaceApp() {
   const lastPath = useRef(location.pathname + location.search)
   const settingsReturn = useRef(workspaceReturnPath())
   const settingsHeading = useRef<HTMLElement>(null)
+  const [historySlot, setHistorySlot] = useState<HTMLDivElement | null>(null)
   const settingsOpen = route.kind === "settings"
   const [compactSettings, setCompactSettings] = useState(() => matchMedia("(max-width: 719px)").matches)
   const settingsIndex = route.kind === "settings" && route.page === "index"
@@ -466,6 +468,7 @@ export function WorkspaceApp() {
             {phase !== "connecting" && <Button size="sm" variant="tertiary"
               onPress={() => connection.client.retryNow()}>{text("Reconnect now", "立即重连")}</Button>}
           </div>}
+          <div ref={setHistorySlot} className="rw-workspace-history" />
           {newSessionButton}
         </header>
         <div className="rw-panes">
@@ -510,7 +513,7 @@ export function WorkspaceApp() {
             <Button variant="secondary" onPress={() => select(undefined)}>Open a new session</Button>
           </section>}
           {conversation.kind === "session" && <SessionPane key={conversation.id} id={conversation.id} active={!settingsOpen} branch={conversation.branchId}
-            readOnly={sessionReadOnly} memberParentId={memberParentId}
+            readOnly={sessionReadOnly} memberParentId={memberParentId} historySlot={historySlot}
             sessionDirectoryError={conversationSummary === undefined && memberParentId === undefined ? directoryError : ""}
             connected={phase === "connected"} openSession={select}
             openMember={(memberId, title) => openDelegatedMember(memberId, title, conversation.id)}
@@ -527,9 +530,9 @@ export function WorkspaceApp() {
         </div>
       </main>
       {newBranch && active === newBranch.sessionId && !sessionReadOnly && <ConversationActionDialog action={{ kind: "branch", cut: newBranch.cut, text: "" }}
-        close={() => setNewBranch(undefined)} run={async (action, prompt) => {
+        close={() => setNewBranch(undefined)} run={async (action, prompt, form) => {
           const id = await chat.createLine(newBranch.sessionId, newBranch.branchId, action.cut, prompt)
-          openBranch(newBranch.sessionId, id)
+          if (form.isConnected) openBranch(newBranch.sessionId, id)
           setNewBranch(undefined)
         }} />}
 
@@ -557,12 +560,13 @@ function ConversationLoading() {
   </p>
 }
 
-function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDirectoryError, connected, openSession, openMember, openBranch, newSession, scheduled, openSettings }: {
+function SessionPane({ id, active, branch, readOnly, memberParentId, historySlot, sessionDirectoryError, connected, openSession, openMember, openBranch, newSession, scheduled, openSettings }: {
   id: string
   active: boolean
   branch?: string
   readOnly: boolean
   memberParentId?: string
+  historySlot: HTMLDivElement | null
   sessionDirectoryError: string
   connected: boolean
   openSession: (id: string) => void
@@ -610,10 +614,11 @@ function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDire
     style={showExtension ? { "--rw-extension-width": `${width}px` } as CSSProperties : undefined}>
     {view !== undefined && view.status !== "closed"
       ? <>
+          {historySlot && delegations.history && createPortal(delegations.history, historySlot)}
           <div className="rw-conversation">
             <header className="rw-session-heading">
               {centerName && <p className="rw-centered-line" title={centerName}><GitBranch size={15} aria-hidden="true" /> <span>{centerName}</span></p>}
-              {(parent || readOnly || hasExtensions || delegations.history) && <div className="rw-conversation-header rw-conversation-tools">
+              {(parent || readOnly || hasExtensions) && <div className="rw-conversation-header rw-conversation-tools">
                 {parent && <ParentSessionLink {...parent} open={openSession} />}
                 {readOnly && <span className="rw-muted rw-member-readonly">{text("Read-only", "只读")}</span>}
                 {sessionDirectoryError && <span className="rw-extension-error">
@@ -628,7 +633,6 @@ function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDire
                     ui.detailOpen = true
                     ui.detailFocused = true
                   }} />}
-                {delegations.history}
               </div>}
             </header>
             <div className="rw-conversation-slot">
@@ -663,7 +667,9 @@ function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDire
   </div>
 }
 
-type ConversationAction = { kind: "fork" | "branch"; cut: number; text: string; afterTurn?: true; onApply?: () => void }
+type ConversationAction =
+  | { kind: "branch"; cut: number; text: string }
+  | { kind: "fork"; cut: number; scope: "before-message" | "after-turn" | "latest-turn"; onApply?: () => void }
 
 function BranchConversation({ session, branchId, active, sessionReadOnly, connected, openLine, openSession, newSession, scheduled, openSettings, taskChips, taskReference }: {
   session: SessionView
@@ -700,7 +706,8 @@ function BranchConversation({ session, branchId, active, sessionReadOnly, connec
 
   async function perform(selected: ConversationAction, prompt: string, form: HTMLFormElement) {
     if (selected.kind === "branch") {
-      openLine(await chat.createLine(session.sessionId, branchId, selected.cut, prompt))
+      const child = await chat.createLine(session.sessionId, branchId, selected.cut, prompt)
+      if (form.isConnected) openLine(child)
     } else {
       const forked = await chat.fork(session.sessionId, selected.cut)
       void sessions.refresh()
@@ -710,14 +717,14 @@ function BranchConversation({ session, branchId, active, sessionReadOnly, connec
   }
 
   return <><Timeline ref={timeline} sessionId={session.sessionId} active={active} rows={branch?.rows ?? []} queued={branch?.queued ?? []} earlier={branch?.earlier ?? false}
-    loadingEarlier={branch?.loadingEarlier ?? false} historyError={branch?.historyError ?? ""} connected={connected} retry={branch?.retry}
+    working={ready && branch?.running && !branch.stopping && !pending}
+    loadingEarlier={branch?.loadingEarlier ?? false} historyError={branch?.historyError ?? ""} connected={connected} readOnly={sessionReadOnly || readOnly} retry={branch?.retry}
     actions={{
-      taskReference,
+      taskReference, openLine,
       quote: canCompose ? (text, origin) => composer.current?.quote(text, origin) : undefined,
-      branch: canBranch
-        ? (row) => setAction({ kind: "branch", cut: row.cut, text: row.text }) : undefined,
-      fork: canForkMessage ? (row) => setAction({ kind: "fork", cut: row.cut, text: row.text }) : undefined,
-      forkTurn: canForkMessage ? (cut, text) => setAction({ kind: "fork", cut, text, afterTurn: true }) : undefined,
+      branch: canBranch ? (cut, text) => setAction({ kind: "branch", cut, text }) : undefined,
+      fork: canForkMessage ? (cut) => setAction({ kind: "fork", cut, scope: "before-message" }) : undefined,
+      forkTurn: canForkMessage ? (cut) => setAction({ kind: "fork", cut, scope: "after-turn" }) : undefined,
     }}
     loadEarlier={() => chat.loadEarlier(session.sessionId, branchId)}>
     {(failed || retrying) && <div className="rw-line-load-error">
@@ -736,7 +743,7 @@ function BranchConversation({ session, branchId, active, sessionReadOnly, connec
         openLine(await chat.createLine(session.sessionId, branchId, branch.lastTurnEnd, words))
       } : undefined,
       fork: forkCut !== undefined && branchId === ROOT_BRANCH_ID && connection.supports("session.fork")
-        ? (onApply) => setAction({ kind: "fork", cut: forkCut, text: "", onApply })
+        ? (onApply) => setAction({ kind: "fork", cut: forkCut, scope: "latest-turn", onApply })
         : undefined,
       settings: openSettings,
     }} />}
@@ -751,19 +758,20 @@ function ConversationActionDialog({ action, close, run }: {
   close: () => void
   run: (action: ConversationAction, prompt: string, form: HTMLFormElement) => Promise<void>
 }) {
-  const [prompt, setPrompt] = useState(action.kind === "branch" ? action.text : "")
+  const [draft, setDraft] = useState(action.kind === "branch" ? action.text : "")
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
   const branch = action.kind === "branch"
+  const prompt = draft.trim()
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (busy || (branch && !prompt.trim())) return
+    if (busy || (branch && !prompt)) return
     setBusy(true)
     setError("")
     try {
-      await run(action, prompt.trim(), event.currentTarget)
-      action.onApply?.()
+      await run(action, prompt, event.currentTarget)
+      if (action.kind === "fork") action.onApply?.()
     } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
     finally { setBusy(false) }
   }
@@ -773,23 +781,44 @@ function ConversationActionDialog({ action, close, run }: {
       <Modal.Container>
         <Modal.Dialog className="rw-conversation-action">
           <form onSubmit={(event) => { void submit(event) }}>
-            <Modal.Header><Modal.Heading>{branch ? "Start a line" : "Fork session"}</Modal.Heading></Modal.Header>
+            <Modal.Header><Modal.Heading>{branch ? "Create branch" : "Fork session"}</Modal.Heading></Modal.Header>
             <Modal.Body>
-              {!branch && action.text && <blockquote>{action.text}</blockquote>}
-              {branch ? <label>Line prompt<textarea required value={prompt} onChange={(event) => setPrompt(event.target.value)} /></label>
-                : <p>{action.afterTurn ? translate("chat.forkTurnDescription")
-                  : action.text ? "Copy the root conversation up to the point before this message." : "Copy the root conversation through its last finished turn."}</p>}
+              {branch ? <>
+                <p>{translate("chat.branchDescription")}</p>
+                <div className="rw-composer rw-new-composer">
+                  <OpeningPrompt value={draft} onChange={setDraft} readOnly={busy} autoFocus />
+                </div>
+              </>
+                : <p>{action.scope === "after-turn" ? translate("chat.forkTurnDescription")
+                  : action.scope === "before-message" ? "Copy the root conversation up to the point before this message into a new, independent session."
+                    : "Copy the root conversation through its last finished turn into a new, independent session."}</p>}
               {error && <p className="rw-error" role="alert">{error}</p>}
             </Modal.Body>
             <Modal.Footer>
               <Button variant="tertiary" isDisabled={busy} onPress={close}>Cancel</Button>
-              <Button type="submit" isPending={busy} isDisabled={branch && !prompt.trim()}>{branch ? "Start line" : "Fork"}</Button>
+              <Button type="submit" isPending={busy} isDisabled={branch && !prompt}>{branch ? "Create branch" : "Fork"}</Button>
             </Modal.Footer>
           </form>
         </Modal.Dialog>
       </Modal.Container>
     </Modal.Backdrop>
   </Modal>
+}
+
+function OpeningPrompt({ value, onChange, readOnly, autoFocus }: {
+  value: string
+  onChange: (value: string) => void
+  readOnly: boolean
+  autoFocus?: boolean
+}) {
+  return <textarea aria-label={translate("chat.composer")} placeholder={translate("composer.sendMessage")}
+    value={value} rows={4} readOnly={readOnly} autoFocus={autoFocus} onChange={(event) => onChange(event.target.value)}
+    onKeyDown={(event) => {
+      if (event.nativeEvent.isComposing || event.keyCode === 229) return
+      if (event.key !== "Enter" || event.shiftKey || event.altKey) return
+      event.preventDefault()
+      event.currentTarget.form?.requestSubmit()
+    }} />
 }
 
 const absoluteWorkspacePath = /^(?:\/|[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)/
@@ -802,12 +831,15 @@ function NewSession({ workspaces, preferredWorkspace, enabled, onCreated }: {
 }) {
   const [cwd, setCwd] = useState(preferredWorkspace ?? workspaces[0])
   const [draft, setDraft] = useState("")
-  const [created, setCreated] = useState<{ id: string; text: string; submissionId: string }>()
+  const [files, setFiles] = useState<File[]>([])
+  const [created, setCreated] = useState<{ id: string; text: string; files: File[]; submissionId: string }>()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
+  const [uploadProgress, setUploadProgress] = useState<number>()
   const [workspaceOpen, setWorkspaceOpen] = useState(false)
   const [workspaceQuery, setWorkspaceQuery] = useState("")
   const workspaceOptions = useRef<HTMLDivElement>(null)
+  const picker = useRef<HTMLInputElement>(null)
   const [modelChoice] = useState(() => useNewSessionModel(useModels().preview))
   const model = useStoreValue(useCallback(() => modelChoice.model, [modelChoice]))
   const resolution = useStoreValue(useCallback(() => modelChoice.resolution, [modelChoice]))
@@ -819,7 +851,7 @@ function NewSession({ workspaces, preferredWorkspace, enabled, onCreated }: {
     .filter(path => path.toLowerCase().includes(query))
   const customPath = absoluteWorkspacePath.test(queryPath) && !paths.includes(queryPath) ? queryPath : undefined
   const text = draft.trim()
-  const canSend = enabled && absolute && text !== ""
+  const canSend = enabled && absolute && (text !== "" || files.length > 0)
   const setupLocked = busy || created !== undefined
   const firstWorkspace = workspaces[0]
   useEffect(() => {
@@ -843,6 +875,12 @@ function NewSession({ workspaces, preferredWorkspace, enabled, onCreated }: {
     changeWorkspaceOpen(false)
   }
 
+  function addFiles(added: FileList | null) {
+    if (!enabled || busy || !added?.length) return
+    setFiles(current => [...current, ...Array.from(added)].slice(0, 20))
+    setError(files.length + added.length > 20 ? translate("composer.attachmentLimit") : "")
+  }
+
   async function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (busy || !canSend) return
@@ -851,13 +889,17 @@ function NewSession({ workspaces, preferredWorkspace, enabled, onCreated }: {
     setError("")
     try {
       const id = created?.id ?? await sessions.create(directory, modelChoice.override)
-      const submissionId = created?.text === text ? created.submissionId : crypto.randomUUID()
-      setCreated({ id, text, submissionId })
-      await chat.submit(id, ROOT_BRANCH_ID, text, undefined, "queue", submissionId)
+      const submissionId = created?.text === text && created.files === files ? created.submissionId : crypto.randomUUID()
+      setCreated({ id, text, files, submissionId })
+      await chat.submit(id, ROOT_BRANCH_ID, text, files.length ? {
+        images: files.filter(file => file.type.startsWith("image/")),
+        files: files.filter(file => !file.type.startsWith("image/")),
+        pastes: [], onProgress: setUploadProgress,
+      } : undefined, "queue", submissionId)
       if (form.isConnected) onCreated(id)
     }
     catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
-    finally { setBusy(false) }
+    finally { setBusy(false); setUploadProgress(undefined) }
   }
 
   return <section className="rw-new">
@@ -865,19 +907,35 @@ function NewSession({ workspaces, preferredWorkspace, enabled, onCreated }: {
       <svg viewBox="0 0 45 32" aria-hidden="true"><path fill="currentColor" d={dimMarkPath} /></svg>
       <span>{translate("composer.newSessionGreeting")}</span>
     </h1>
-    <form className="rw-composer rw-new-composer" onSubmit={(event) => { void send(event) }}>
-      <textarea aria-label={translate("chat.composer")} placeholder={translate("composer.sendMessage")}
-        value={draft} rows={4} readOnly={busy} onChange={(event) => setDraft(event.target.value)}
-        onKeyDown={(event) => {
-          if (event.nativeEvent.isComposing || event.keyCode === 229) return
-          if (event.key !== "Enter" || event.shiftKey || event.altKey) return
-          event.preventDefault()
-          event.currentTarget.form?.requestSubmit()
-        }} />
+    <form className="rw-composer rw-new-composer" onDragOver={(event) => {
+      if (!event.dataTransfer.types.includes("Files")) return
+      event.preventDefault()
+      event.dataTransfer.dropEffect = enabled && !busy ? "copy" : "none"
+    }} onDropCapture={(event) => {
+      if (!event.dataTransfer.types.includes("Files")) return
+      event.preventDefault()
+      addFiles(event.dataTransfer.files)
+    }} onSubmit={(event) => { void send(event) }}>
+      <OpeningPrompt value={draft} onChange={setDraft} readOnly={busy} />
+      {files.length > 0 && <ul className="rw-files" aria-label={translate("composer.attachFiles")}>
+        {files.map((file, index) => <li key={`${file.name}:${index}`}>
+          {file.type.startsWith("image/") ? <DraftImage source={file} label={file.name} />
+            : <><FileText size={19} aria-hidden="true" /><span className="rw-draft-file">{file.name}</span></>}
+          <Button type="button" size="sm" variant="tertiary" isIconOnly isDisabled={busy}
+            aria-label={translate("composer.removeFile", { name: file.name })} onPress={() => setFiles(current => current.filter((_, i) => i !== index))}><X size={13} /></Button>
+        </li>)}
+      </ul>}
+      {uploadProgress !== undefined && <progress className="rw-upload-progress" aria-label={translate("composer.uploadingFiles")} max={100} value={uploadProgress} />}
       {!absolute && <p className="rw-muted">{translate("newThread.workspaceRequired")}</p>}
       {resolution.state === "failed" && <p className="rw-muted">{resolution.message}</p>}
       {error && <p className="rw-error" role="alert">{error}</p>}
       <div className="rw-composer-bar rw-new-toolbar">
+        <input ref={picker} type="file" multiple hidden onChange={(event) => {
+          addFiles(event.target.files)
+          event.target.value = ""
+        }} />
+        <Button type="button" size="sm" variant="tertiary" isIconOnly aria-label={translate("composer.attachFiles")}
+          isDisabled={!enabled || busy} onPress={() => picker.current?.click()}><Paperclip size={17} /></Button>
         <Popover isOpen={workspaceOpen} onOpenChange={changeWorkspaceOpen}>
           <Button type="button" size="sm" variant="tertiary" className="rw-new-workspace" isDisabled={setupLocked}
             aria-label={directory ? `${translate("new.workspace")}: ${directory}` : translate("newThread.selectWorkspace")}>

@@ -1,6 +1,7 @@
 import React, { act, createElement } from "react"
 import { createRoot } from "react-dom/client"
 import { expect, test, vi } from "vitest"
+import { RpcError } from "../rpc/client"
 import type { ApprovalRequest, PendingQuestion } from "../rpc/protocol"
 import type { BranchView, SessionView } from "../stores/chat"
 import { Composer } from "./composer"
@@ -26,16 +27,18 @@ function sessionOf(id: string, overrides: Partial<SessionView> = {}): SessionVie
 async function mount(session: SessionView) {
   vi.stubGlobal("React", React)
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true)
+  vi.stubGlobal("CSS", { escape: (value: string) => value })
   HTMLElement.prototype.scrollIntoView = () => {}
-  vi.spyOn(connection, "supports").mockImplementation(() => false)
+  vi.spyOn(connection, "supports").mockImplementation((method) => session.methods.includes(method))
   const host = document.body.appendChild(document.createElement("div"))
   const root = createRoot(host)
-  await act(async () => root.render(createElement(Composer, {
-    key: session.sessionId, connected: true, session, branchId: "main",
+  const render = (next: SessionView) => act(async () => root.render(createElement(Composer, {
+    key: next.sessionId, connected: true, session: next, branchId: "main",
     actions: { newSession: vi.fn(), scheduled: vi.fn() },
   })))
+  await render(session)
   return {
-    host,
+    host, render,
     button: (label: string) => [...host.querySelectorAll("button")].find((element) => element.textContent === label),
     unmount: async () => {
       await act(async () => root.unmount())
@@ -87,6 +90,49 @@ test("the run behind a waiting prompt can still be stopped", async () => {
     expect(control.textContent).toBe("Stop response")
     await act(async () => control.click())
     expect(stop).toHaveBeenCalledExactlyOnceWith("stopping", "main")
+  } finally {
+    await page.unmount()
+  }
+})
+
+test("an arriving approval closes the permission menu and its Full access action saves before allowing", async () => {
+  const request: ApprovalRequest = { sessionId: "approval-permission", requestId: "approve-exec", branchId: "main",
+    reason: "Starting processes requires approval", call: { name: "exec", input: { command: "pwd; ls" } } }
+  const policy = { preset: "workspace-write" as const, allowedTools: [], disallowedTools: ["write"] }
+  const session = sessionOf(request.sessionId, { permission: policy, methods: ["session.permission.get", "session.permission.update"] })
+  const call = vi.spyOn(connection.client, "call").mockImplementation(async (method) => {
+    if (method === "session.permission.get") return { version: 3, policy }
+    if (method === "session.permission.update") throw new RpcError(-32000, "Policy changed", "permission_conflict")
+    throw new Error(`Unexpected RPC: ${method}`)
+  })
+  const page = await mount(session)
+  const press = (label: string) => act(async () => page.button(label)!.click())
+  const sent = () => call.mock.calls.map(([method, params]) => [method, params])
+  try {
+    const trigger = page.host.querySelector<HTMLButtonElement>('button[aria-label$=": Workspace write"]')!
+    await act(async () => trigger.click())
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Full access")
+    await page.render({ ...session, approvals: [request] })
+    expect(document.querySelector('[role="dialog"]')).toBeNull()
+    await press("Full access…")
+    await press("Cancel")
+    expect(sent()).toEqual([])
+    await press("Full access…")
+    await press("Enable Full access and allow")
+    expect(page.host.querySelector('[role="alert"]')).not.toBeNull()
+    const line = { sessionId: request.sessionId, branchId: "main" }
+    const get = ["session.permission.get", line]
+    const update = ["session.permission.update", { ...line, expectedVersion: 3, policy: { ...policy, preset: "full-access" } }]
+    expect(sent()).toEqual([get, update, get])
+    call.mockClear()
+    call.mockImplementation(async (method) => {
+      if (method === "session.permission.get") return { version: 3, policy }
+      if (method === "session.permission.update") return 4
+      if (method === "approval.respond") return
+      throw new Error(`Unexpected RPC: ${method}`)
+    })
+    await press("Enable Full access and allow")
+    expect(sent()).toEqual([get, update, ["approval.respond", { ...line, requestId: request.requestId, decision: "allow" }]])
   } finally {
     await page.unmount()
   }

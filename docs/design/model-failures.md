@@ -313,11 +313,23 @@ provider asked for, and the cause chain, one frame per line. The TUI details joi
 the `/tools` cycle and the click-to-expand of an error row; the Web opens them
 from a "Details" disclosure under the row. Both are collapsed by default.
 
-While a request waits to retry, the TUI's working line and the Web's working
-indicator read `Retrying 3/8 in 4 s · <meaning>: <reason> · <stop>`, counting
-down from `ModelProgress.retry.retryAtMs` on the client clock. Once that time
-passes before new progress arrives, they say `Waiting for the provider` with
-the kind's meaning instead of `in 0 s`. The visible countdown is not a live
+For managed Dim account chat requests, the connection's display policy maps the
+relay's structured plan codes to `presentation` (`source: dim_oauth_relay`,
+`action: view_plan`). A code-less quota failure gets the insufficient-balance
+hint; unknown explicit codes do not get a plan action. This does not change the
+failure kind or retry policy.
+
+While a request waits to retry, the TUI keeps the attempt, countdown, meaning,
+reason and stop action on its working line. The Web shows only the
+attempt, countdown and localized meaning above the composer. When the progress
+carries a provider reason, including any request ID embedded in it, a collapsed
+Details disclosure keeps the original text readable without expanding the
+status by default. The existing Stop response button is the only stop action
+there; the Web status does not repeat its label as text.
+
+Both count down from `ModelProgress.retry.retryAtMs` on the client clock. Once
+that time passes before new progress arrives, they say `Waiting for the provider`
+with the kind’s meaning instead of `in 0 s`. The visible countdown is not a live
 region: a screen reader hears `Retrying, attempt 3 of 8: <meaning>` when a wait
 starts or the attempt changes, never on each tick. The CLI line mode writes one
 line per attempt where it writes its other status lines; `exec` writes none. A

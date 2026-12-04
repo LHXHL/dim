@@ -209,6 +209,79 @@ pub(super) async fn download(
         .into_response()
 }
 
+#[derive(serde::Deserialize)]
+pub(super) struct WorkspaceImage {
+    path: String,
+}
+
+pub(super) async fn workspace_image(
+    State(site): State<Arc<Site>>,
+    Path(session): Path<String>,
+    headers: HeaderMap,
+    Query(image): Query<WorkspaceImage>,
+) -> Response {
+    if !site.authenticated(&headers) {
+        return error(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "Web authentication required",
+        );
+    }
+    if headers.contains_key(header::ORIGIN) && !site.origin_allowed(&headers) {
+        return error(
+            StatusCode::FORBIDDEN,
+            "origin_denied",
+            "Origin is not allowed",
+        );
+    }
+    let unavailable = || {
+        error(
+            StatusCode::NOT_FOUND,
+            "file_missing",
+            "Workspace image is unavailable",
+        )
+    };
+    let Ok(index) = site.hub.with_rpc(|rpc| rpc.index.clone()) else {
+        return unavailable();
+    };
+    let Ok(usage) = index.acquire(&session).await else {
+        return unavailable();
+    };
+    let Ok(_permit) = site.hub.uploads.try_acquire() else {
+        return error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "files_busy",
+            "File transfer limit reached",
+        );
+    };
+    let cwd = usage.session.config().cwd.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        use std::path::Path;
+        dim_agent_capabilities::workspace_tools::files::read_workspace_image(
+            Path::new(&cwd),
+            Path::new(&image.path),
+            crate::storage::MAX_SESSION_FILE_BYTES,
+        )
+    })
+    .await;
+    let Ok(Some((kind, bytes))) = result else {
+        return unavailable();
+    };
+    (
+        [
+            (header::CONTENT_TYPE, kind.media_type()),
+            (header::CACHE_CONTROL, "private, no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (
+                header::HeaderName::from_static("cross-origin-resource-policy"),
+                "same-origin",
+            ),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
 async fn management(
     site: &Site,
     method: &str,

@@ -1072,6 +1072,7 @@ export const useChatStore = defineStore("chat", () => {
   }
 
   const uploadedImages = new WeakMap<File, Map<string, ReturnType<typeof readUploadedImage>>>()
+  const uploadedFiles = new WeakMap<File, { sessionId: string; file: ReturnType<typeof readUploadedFile> }>()
 
 
 /** The server's own reason for a refused upload, when the reply carries one. */
@@ -1114,7 +1115,7 @@ function uploadReason(body: string): string {
 
   async function submit(sessionId: string, branchId: string, text: string, attachments: DraftAttachments = { images: [], pastes: [] }, mode: SubmitMode = "queue", submissionId: string = crypto.randomUUID()): Promise<string> {
     let body = text
-    const total = attachments.pastes.length + attachments.images.length
+    const total = attachments.pastes.length + attachments.images.length + (attachments.files?.length ?? 0)
     let completed = 0
     const progress = (percent: number) => attachments.onProgress?.(Math.floor((completed * 100 + percent) / total))
     const supportsSources = views[sessionId]?.methods.includes("session.sources") === true
@@ -1153,6 +1154,16 @@ function uploadReason(body: string): string {
     }
     appendText(body.length)
     content.push(...pastes)
+    for (const source of attachments.files ?? []) {
+      const cached = uploadedFiles.get(source)
+      const file = cached?.sessionId === sessionId ? cached.file
+        : readUploadedFile(await upload(sessionId, source, source.name, false, progress))
+      uploadedFiles.set(source, { sessionId, file })
+      progress(100)
+      completed++
+      content.push({ type: "attachment", text: `[Attached file: ${file.path}]`, fileId: file.fileId,
+        bytes: file.bytes, name: source.name, mediaType: source.type || undefined })
+    }
     for (const file of attachments.images) {
       let source = uploadedImages.get(file)?.get(sessionId)
       if (source === undefined) {

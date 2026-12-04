@@ -218,8 +218,9 @@ export function useDelegations({ sessionId, session, active, connected, openMemb
     return <DelegationPanel key={area} label={text[area]} closeLabel={text.close} open={open}
       change={(next) => setPanel((previous) => next ? { area } : (open ? undefined : previous))}
       placement={area === "history" ? "bottom end" : "top start"}
-      trigger={<Button className={count === undefined ? undefined : "rw-dock-chip"} size="sm" variant="tertiary">
-        <Icon size={15} aria-hidden="true" />{text[area]}{count !== undefined && <>
+      trigger={<Button className={count === undefined ? undefined : "rw-dock-chip"} size="sm" variant={area === "history" ? "ghost" : "tertiary"}
+        aria-label={area === "history" ? text.history : undefined}>
+        <Icon size={15} aria-hidden="true" />{area === "history" ? <span>{text.history}</span> : text[area]}{count !== undefined && <>
           <span className="rw-queue-count">{count}</span><span className="rw-dock-chip-caret" aria-hidden="true"><ChevronDown size={13} /></span>
         </>}
       </Button>}>

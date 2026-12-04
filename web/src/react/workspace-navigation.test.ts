@@ -1,6 +1,7 @@
 import React, { act, createElement } from "react"
 import { createRoot } from "react-dom/client"
 import { afterAll, beforeAll, expect, test, vi } from "vitest"
+import { Lines } from "../lines"
 import { RpcError } from "../rpc/client"
 import type { SessionSummary } from "../rpc/protocol"
 import { useArchiveStore } from "../stores/archive"
@@ -65,7 +66,7 @@ test("an unresolved Dim account reset guards navigation and can be retried with 
     account: { namespace, loginMethods: [], state: { authenticated: true, recoveryRequired: false } },
   })
   const firstReset = deferred()
-  const methods = ["provider.management.list", "account.usage", "account.apply_reset"]
+  const methods = ["provider.management.list", "account.usage", "account.reset_batches", "account.apply_reset"]
   vi.spyOn(connection, "supports").mockImplementation((method) => methods.includes(method))
   const call = vi.spyOn(connection.client, "call").mockImplementation(async (method, params, read) => {
     switch (method) {
@@ -74,7 +75,12 @@ test("an unresolved Dim account reset guards navigation and can be retried with 
       ], drivers: [], next: null, errors: [] })
       case "account.usage":
         expect(params).toEqual({ providerId: "dimcode-api-oauth" })
-        return read({ subscriptionId: 7, windows: [], features: [], resets: { window: { availableCount: 1 }, monthlyFull: { availableCount: 1 } } })
+        return read({ subscriptionId: 7, windows: [{ durationHours: 5, tokenUsed: 12, tokenCap: 40 }], features: [],
+          resets: { window: { availableCount: 1 }, monthlyFull: { availableCount: 1 } } })
+      case "account.reset_batches": return read({
+        window: [{ grantId: 1, remaining: 1, expiresAt: "2028-01-01", scopeType: "subscription", sourceType: "campaign" }],
+        monthlyFull: [{ grantId: 2, remaining: 1, expiresAt: "2028-02-01", scopeType: "subscription", sourceType: "admin_compensation" }],
+      })
       case "account.apply_reset": return read(call.mock.calls.filter(([method]) => method === "account.apply_reset").length === 1 ? await firstReset.promise : {})
       default: throw new Error(`Unexpected request: ${method}`)
     }
@@ -82,16 +88,19 @@ test("an unresolved Dim account reset guards navigation and can be retried with 
   const confirm = vi.spyOn(window, "confirm").mockReturnValue(false)
   await withSettings("/settings/account", async (host) => {
     expect(host.querySelector("h2")?.textContent).toBe("Dim Account")
-    confirm.mockReturnValueOnce(true)
-    await press(host, "Window reset")
+    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label^="Window reset,"]')!.click())
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Campaign")
+    expect(document.querySelector('[role="dialog"]')?.textContent).not.toContain("Admin credit")
+    expect(call.mock.calls.some(([method]) => method === "account.apply_reset")).toBe(false)
+    await press(document.body, "Use one credit")
     await openAppearance(host)
     expect(confirm).toHaveBeenLastCalledWith("Discard unsaved settings?")
     expect(location.pathname).toBe("/settings/account")
     await act(async () => firstReset.reject(new Error("Reply lost")))
     await openAppearance(host)
     expect(location.pathname).toBe("/settings/account")
-    confirm.mockReturnValueOnce(true)
-    await press(host, "Retry reset")
+    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Retry reset"]')!.click())
+    await press(document.body, "Retry request")
     const resets = call.mock.calls.filter(([method]) => method === "account.apply_reset").map(([, params]) => params)
     expect(resets).toHaveLength(2)
     expect(resets[0]).toMatchObject({ providerId: "dimcode-api-oauth", subscriptionId: 7, resetType: "window", idempotencyKey: expect.any(String) })
@@ -289,22 +298,101 @@ function readySession(sessionId: string): SessionView {
   }
 }
 
+test("the final reply can open a child branch with its first message on the existing server", async () => {
+  const id = "branch-opening-prompt"
+  const session = readySession(id)
+  sessions.summaries = [summary(id)]
+  chat.views[id] = { ...session, lastTurnEnd: 19, rows: [
+    { kind: "assistant", key: "partial", text: "Checking the output", streaming: false },
+    { kind: "assistant", key: "final", text: "The build passed", streaming: false, turnEnd: 19 },
+  ] }
+  vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(600)
+  vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(800)
+  vi.spyOn(sessions, "refresh").mockResolvedValue()
+  vi.spyOn(chat, "open").mockImplementation(() => {})
+  vi.spyOn(chat, "ensureLine").mockImplementation(() => {})
+  vi.spyOn(connection, "supports").mockImplementation(method => method === "session.branch_create")
+  const call = vi.spyOn(connection.client, "call").mockImplementation(async (method, _params, read) => {
+    if (method !== "session.branch_create") throw new Error(`Unexpected request: ${method}`)
+    return read({ branch: { branchId: "child" } })
+  })
+  try {
+    await withSettings(`/chat/${id}`, async (host) => {
+      const buttons = host.querySelectorAll<HTMLButtonElement>('button[aria-label="Branch at the end of this turn"]')
+      expect(buttons).toHaveLength(1)
+      await act(async () => buttons[0]!.click())
+      const draft = document.querySelector<HTMLTextAreaElement>('[role="dialog"] textarea')!
+      const enter = (options: KeyboardEventInit = {}) => act(async () => {
+        draft.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, ...options }))
+      })
+      expect(draft.value).toBe("")
+      await enter()
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(draft, " Review parser output\nCheck trailing lines ")
+        draft.dispatchEvent(new Event("input", { bubbles: true }))
+      })
+      await enter({ shiftKey: true })
+      await enter({ isComposing: true })
+      expect(call).not.toHaveBeenCalled()
+      await enter()
+      expect(call).toHaveBeenCalledExactlyOnceWith("session.branch_create", {
+        sessionId: id, parentBranchId: "main", at: 19, prompt: "Review parser output\nCheck trailing lines",
+      }, expect.any(Function))
+      expect(new URLSearchParams(location.search).get("branch")).toBe("child")
+    })
+  } finally {
+    delete chat.views[id]
+    sessions.summaries = []
+  }
+})
+
+test("a Line opened notice reopens its branch without changing the default", async () => {
+  const id = "line-notice"
+  const session = readySession(id)
+  chat.views[id] = { ...session, rows: [
+    { kind: "line", key: "opened", branchId: "child-42", purpose: "Review parser output" },
+    { kind: "line", key: "failed", branchId: "failed-17", purpose: "Failed branch", failed: true },
+  ] }
+  sessions.summaries = [summary(id)]
+  vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(600)
+  vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(800)
+  vi.spyOn(sessions, "refresh").mockResolvedValue()
+  vi.spyOn(chat, "open").mockImplementation(() => {})
+  vi.spyOn(chat, "ensureLine").mockImplementation(() => {})
+  try {
+    await withSettings(`/chat/${id}`, async (host) => {
+      expect(host.textContent).toContain("Line failed · Failed branch")
+      expect([...host.querySelectorAll("button")].some(button => button.textContent === "Failed branch")).toBe(false)
+      await press(host, "Review parser output")
+      expect(location.pathname + location.search).toBe(`/chat/${id}?branch=child-42`)
+      expect(chat.views[id]?.defaultBranchId).toBe("main")
+    })
+  } finally {
+    delete chat.views[id]
+    sessions.summaries = []
+  }
+})
+
 test("the session menu archives an idle session without hiding running work", async () => {
   const idle = { ...summary("idle-archive"), title: "Idle session" }
   const running = { ...summary("running-archive"), title: "Running session", running: true }
   sessions.summaries = [idle, running]
+  chat.views[idle.sessionId] = { ...readySession(idle.sessionId), lines: new Lines().views() }
   vi.spyOn(sessions, "refresh").mockResolvedValue()
+  vi.spyOn(chat, "open").mockImplementation(() => {})
+  vi.spyOn(chat, "ensureLine").mockImplementation(() => {})
+  vi.spyOn(connection, "supports").mockImplementation(method => method === "session.branch_create")
   const archive = useArchiveStore()
   try {
-    await withSettings("/chat/new", async (host) => {
+    await withSettings(`/chat/${idle.sessionId}`, async (host) => {
       const button = (name: string) => host.querySelector<HTMLButtonElement>(`button[aria-label="${name}"]`)
       expect(button("Archive Idle session")).toBeNull()
       expect(button("Actions for Running session")).toBeNull()
       expect(button("Running session")).not.toBeNull()
       await act(async () => button("Actions for Idle session")!.click())
-      const item = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((node) => node.textContent === "Archive")
-      expect(item).toBeDefined()
-      await act(async () => item!.click())
+      const items = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')]
+      expect(items.map(item => item.textContent)).toEqual(["Archive"])
+      await act(async () => items[0]!.click())
       expect(archive.hidden).toContain(idle.sessionId)
       expect(archive.hidden).not.toContain(running.sessionId)
       expect(button("Idle session")).toBeNull()
@@ -312,6 +400,7 @@ test("the session menu archives an idle session without hiding running work", as
     })
   } finally {
     archive.restore(idle.sessionId)
+    delete chat.views[idle.sessionId]
     sessions.summaries = []
   }
 })
@@ -414,6 +503,36 @@ test("choosing a custom workspace updates the first send without submitting the 
     expect(create).not.toHaveBeenCalled()
     await act(async () => enter(draft))
     expect(create.mock.calls).toEqual([["/tmp/another-project", undefined]])
+  })
+})
+
+test("dropping external files in the new session drafts an attachment-only first message", async () => {
+  const create = vi.spyOn(sessions, "create").mockResolvedValue("created")
+  vi.spyOn(chat, "open").mockImplementation(() => {})
+  const submit = vi.spyOn(chat, "submit").mockRejectedValueOnce(new Error("Reply lost")).mockResolvedValue("input")
+  const notes = new File(["notes"], "notes.txt", { type: "text/plain" })
+  const image = new File(["image"], "photo.png", { type: "image/png" })
+  await withSettings("/chat/new?cwd=%2Fwork%2Fproject", async (host) => {
+    const draft = host.querySelector("textarea")!
+    const send = host.querySelector<HTMLButtonElement>('button[aria-label="Send"]')!
+    const drop = new Event("drop", { bubbles: true, cancelable: true })
+    Object.defineProperty(drop, "dataTransfer", { value: { types: ["Files"], files: [notes, image] } })
+    await act(async () => { draft.dispatchEvent(drop) })
+    expect(drop.defaultPrevented).toBe(true)
+    expect(create).not.toHaveBeenCalled()
+    expect(draft.value).toBe("")
+    expect(host.querySelector('button[aria-label="Remove notes.txt"]')).not.toBeNull()
+    expect(host.querySelector('button[aria-label="Remove photo.png"]')).not.toBeNull()
+    expect(send.disabled).toBe(false)
+    await act(async () => send.click())
+    expect(host.querySelector('button[aria-label="Remove notes.txt"]')).not.toBeNull()
+    await act(async () => send.click())
+    expect(create).toHaveBeenCalledTimes(1)
+    expect(submit).toHaveBeenCalledWith("created", "main", "", {
+      files: [notes], images: [image], pastes: [], onProgress: expect.any(Function),
+    }, "queue", expect.any(String))
+    expect(submit.mock.calls[1]).toEqual(submit.mock.calls[0])
+    expect(location.pathname).toBe("/chat/created")
   })
 })
 
@@ -678,6 +797,25 @@ test("a direct branch link shows initial loading and retries a failed branch dir
     expect(slot().querySelector('[role="alert"]')).toBeNull()
     expect(slot().querySelector(":scope > div:not([hidden]) .rw-prompt-editor")?.getAttribute("contenteditable")).toBe("true")
     expect(location.pathname + location.search).toBe(path)
+
+    const branch = () => host.querySelector('button[aria-current="page"].rw-directory-member')
+    expect(branch()?.textContent).toBe("Untitled branch")
+    const state = { method: "session.state", sessionId: id, branchId: worker.branchId, stopping: false } as const
+    vi.useFakeTimers()
+    try {
+      const reportRunning = (running: boolean) => act(async () => {
+        chat.receive({ ...state, running })
+        await vi.runOnlyPendingTimersAsync()
+      })
+      await reportRunning(true)
+      expect(branch()?.getAttribute("aria-description")).toBe("Running")
+      expect(branch()?.textContent).toBe("Untitled branch")
+      await reportRunning(false)
+      expect(branch()?.getAttribute("aria-description")).toBeNull()
+      expect(branch()?.textContent).toBe("Untitled branch")
+    } finally {
+      vi.useRealTimers()
+    }
   } finally {
     await act(async () => root.unmount())
     host.remove()

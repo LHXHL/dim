@@ -156,6 +156,7 @@ export function createRowMapper(): (rows: readonly TimelineRow[], sessionId: str
       group = []
     }
     for (const row of rows) {
+      if (row.kind === "turn-start" || row.kind === "turn-end") continue
       if (row.kind === "user" || isNoticeRow(row)) flush()
       group.push(row)
       if (isNoticeRow(row) || row.kind === "error") flush()

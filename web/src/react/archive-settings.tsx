@@ -130,11 +130,11 @@ export function ArchiveSettings({ openSession }: { openSession: (id: string) => 
     {listingValid && visible.length === 0 && <p className="rw-muted" role="status">{archived.length === 0 ? text("No archived sessions", "没有已归档会话") : text("No matching sessions", "没有匹配的会话")}</p>}
     <ul>
       {visible.map((row) => <li key={row.sessionId} className="rw-archive-row">
-        <div>
-          <strong>{titleFor(row)}</strong>
-          {!row.title && !row.preview && <small>{row.sessionId}</small>}
-          {row.title && row.preview && row.preview !== row.title && <small>{row.preview}</small>}
-          <small>{row.cwd}</small>
+        <div className="rw-archive-summary">
+          <strong title={titleFor(row)}>{titleFor(row)}</strong>
+          {!row.title && !row.preview && <small title={row.sessionId}>{row.sessionId}</small>}
+          {row.title && row.preview && row.preview !== row.title && <small title={row.preview}>{row.preview}</small>}
+          <small title={row.cwd}>{row.cwd}</small>
           {row.running && <small>{text("Running", "正在运行")}</small>}
           {rowErrors[row.sessionId] && <p className="rw-error" role="alert">{rowErrors[row.sessionId]}</p>}
         </div>

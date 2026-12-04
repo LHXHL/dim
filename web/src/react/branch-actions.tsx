@@ -6,18 +6,6 @@ import { ROOT_BRANCH_ID } from "../rpc/protocol"
 import { chat, connection } from "./stores"
 import { translate } from "./i18n"
 
-export const branchStates: Record<LineView["state"]["kind"], string> = {
-  main: "Root branch",
-  working: "Running",
-  waiting: "Waiting",
-  ending: "Ending",
-  ended: "Ended",
-  "ended-itself": "Ended",
-  "ended-by-operation": "Ended",
-  "ended-with": "Ended with parent",
-  "creation-failed": "Could not start",
-}
-
 export function BranchActions({ sessionId, line, lines, defaultBranchId, connected, useDefault, refresh, create }: {
   sessionId: string
   line: LineView

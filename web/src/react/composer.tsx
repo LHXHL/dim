@@ -35,7 +35,7 @@ function reportComposerError(cause: unknown) {
 
 export type ComposerHandle = { quote: (text: string, origin?: CitationOrigin) => void }
 
-function DraftImage({ source, label }: { source: File | string; label: string }) {
+export function DraftImage({ source, label }: { source: File | string; label: string }) {
   const [url, setUrl] = useState("")
   const [failed, setFailed] = useState("")
   useEffect(() => {
@@ -475,7 +475,8 @@ export function Composer({ session, connected, branchId, active = true, readOnly
       </details>}
       {taskChips}
     </div>}
-    {approval && <Approval key={approval.requestId} request={approval} sessionId={session.sessionId} enabled={enabled && !readOnly} methods={session.methods} />}
+    {approval && <Approval key={approval.requestId} request={approval} sessionId={session.sessionId} enabled={enabled && !readOnly}
+      methods={session.methods} canEnableFullAccess={permission !== undefined && permission.preset !== "full-access"} />}
     {!approval && questions.map((question) => <Question key={`${question.requestId}:${question.callId}`} question={question} sessionId={session.sessionId} enabled={enabled && !readOnly} />)}
     {prompt && branch?.running && <div className="rw-prompt-stop">
       <Button size="sm" variant="tertiary" isDisabled={!enabled || stopping || branch.stopping} onPress={() => { void stopRun() }}>
@@ -599,7 +600,7 @@ export function Composer({ session, connected, branchId, active = true, readOnly
           }} />
           <Button size="sm" variant="tertiary" isIconOnly aria-label={translate("composer.attachImages")} isDisabled={!enabled || busy} onPress={() => picker.current?.click()}><Paperclip size={17} /></Button>
         </>}
-        {permission !== undefined &&
+        {!prompt && !readOnly && permission !== undefined &&
           <PermissionPicker ref={permissionPicker} policy={permission} disabled={!enabled} openSettings={actions.settings} choose={async (preset) => {
             if (await chat.setPermission(session.sessionId, preset) === "conflict") throw new Error(translate("permission.conflict"))
           }} />}
@@ -613,8 +614,8 @@ export function Composer({ session, connected, branchId, active = true, readOnly
           {branch?.running &&
             <Button size="sm" variant="ghost" isDisabled={!enabled || stopping || branch.stopping}
               onPress={() => { void stopRun() }}><Square size={13} />{translate(stopping || branch.stopping ? "composer.stoppingResponse" : "composer.stopResponse")}</Button>}
-          <Button type="submit" size="sm" variant="primary" isIconOnly={!branch?.running} aria-label={branch?.running ? undefined : translate("composer.send")}
-            isDisabled={!enabled || !hasDraft} isPending={busy}>{branch?.running ? translate(`composer.${sendMode}`) : <ArrowUp size={19} />}</Button>
+          <Button type="submit" size="sm" variant="primary" isIconOnly aria-label={translate("composer.send")}
+            isDisabled={!enabled || !hasDraft} isPending={busy}><ArrowUp size={19} aria-hidden="true" /></Button>
           {branch?.running && active && !prompt && !readOnly && <Dropdown>
             <Button type="button" size="sm" variant="ghost" isIconOnly isDisabled={!enabled}
               aria-label={translate("composer.moreSendActions")}><ChevronDown size={15} aria-hidden="true" /></Button>
@@ -631,9 +632,12 @@ export function Composer({ session, connected, branchId, active = true, readOnly
   </>
 }
 
-function Approval({ request, sessionId, enabled, methods }: { request: ApprovalRequest; sessionId: string; enabled: boolean; methods: readonly string[] }) {
+function Approval({ request, sessionId, enabled, methods, canEnableFullAccess }: {
+  request: ApprovalRequest; sessionId: string; enabled: boolean; methods: readonly string[]; canEnableFullAccess: boolean
+}) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
+  const [confirmFullAccess, setConfirmFullAccess] = useState(false)
   const [member, setMember] = useState<MemberApprovalDescriptor>()
   const [reading, setReading] = useState(false)
   const memberRequest = request.call.name === "member_approval_allow"
@@ -673,11 +677,18 @@ function Approval({ request, sessionId, enabled, methods }: { request: ApprovalR
     if (memberRequest && enabled) void loadMember()
   }, [memberRequest, enabled, loadMember])
 
-  async function decide(decision: "allow" | "deny" | "always" | "session") {
+  async function decide(decision: "allow" | "deny" | "always" | "session" | "full-access") {
     if (!enabled || busy || (decision === "allow" && memberRequest && (reading || member === undefined))) return
     setBusy(true)
     setError("")
     try {
+      if (decision === "full-access") {
+        if (!canEnableFullAccess || memberRequest) return
+        if (await chat.setPermission(sessionId, "full-access") === "conflict") throw new Error(translate("permission.conflict"))
+        setConfirmFullAccess(false)
+        await chat.respond(sessionId, request, "allow")
+        return
+      }
       if (decision === "allow" && memberRequest && !await loadMember()) return
       if (decision === "always") await chat.allowAlways(sessionId, request)
       else if (decision === "session") await chat.allowForSession(sessionId, request)
@@ -700,7 +711,15 @@ function Approval({ request, sessionId, enabled, methods }: { request: ApprovalR
       {(!memberRequest || member !== undefined) && <pre>{JSON.stringify(call.input, null, 2)}</pre>}
     </div>
     {error && <p className="rw-error" role="alert">{error}</p>}
-    <div>
+    {confirmFullAccess && canEnableFullAccess ? <>
+      <p>{translate("prompt.fullAccessConfirm")}</p>
+      <div>
+        <Button autoFocus size="sm" variant="tertiary" isDisabled={busy}
+          onPress={() => { setConfirmFullAccess(false); setError("") }}>{translate("common.cancel")}</Button>
+        <Button size="sm" isDisabled={!enabled || busy}
+          onPress={() => { void decide("full-access") }}>{translate("prompt.enableFullAccessAndAllow")}</Button>
+      </div>
+    </> : <div>
       {memberRequest && !member && !reading && !unsupported && <Button size="sm" variant="tertiary" isDisabled={!enabled || busy}
         onPress={() => { void loadMember() }}>Retry reading member action</Button>}
       <Button size="sm" variant="tertiary" isDisabled={!enabled || busy} onPress={() => { void decide("deny") }}>Deny</Button>
@@ -708,9 +727,11 @@ function Approval({ request, sessionId, enabled, methods }: { request: ApprovalR
         onPress={() => { void decide("session") }}>{translate("prompt.allowSession")}</Button>}
       {permanent && <Button size="sm" variant="secondary" isDisabled={!enabled || busy}
         onPress={() => { void decide("always") }}>{translate("prompt.allowAlways")}</Button>}
+      {!memberRequest && canEnableFullAccess && <Button size="sm" variant="secondary" isDisabled={!enabled || busy}
+        onPress={() => { setConfirmFullAccess(true); setError("") }}>{translate("prompt.fullAccess")}</Button>}
       <Button size="sm" isDisabled={!enabled || busy || (memberRequest && (reading || !member))}
         onPress={() => { void decide("allow") }}>{translate("prompt.allowOnce")}</Button>
-    </div>
+    </div>}
   </section>
 }
 

@@ -135,12 +135,13 @@ export function ProviderSettings({ detail, onDirty, open, text }: {
 
   const list = page?.providers.filter((provider) => configured(provider) !== add
     && `${provider.displayName} ${provider.providerId}`.toLowerCase().includes(query.trim().toLowerCase()))
+  const loadingLabel = text("Loading providers…", "正在加载供应商…")
   return <article className="rw-settings">
     {detail && <Button className="rw-settings-reload" size="sm" variant="tertiary" onPress={() => open(base)}>{text("Back to providers", "返回供应商列表")}</Button>}
     <h1>{add ? text("Add provider", "添加供应商") : provider?.displayName ?? text("Providers", "供应商")}</h1>
     {!online && <p role="status">{text("Disconnected. Changes cannot be saved.", "连接已断开，无法保存更改。")}</p>}
     {online && !supported && <p role="status">{text("Provider management is unavailable on this connection.", "当前连接无法管理供应商。")}</p>}
-    {loading && <p role="status">{text("Loading providers…", "正在加载供应商…")}</p>}
+    {providerId && loading && !provider && <p role="status">{loadingLabel}</p>}
     {notice && <p role="status">{notice}</p>}
     {error && <div className="rw-settings-card">
       <p role="alert" className="rw-error">{error}</p>
@@ -165,7 +166,8 @@ export function ProviderSettings({ detail, onDirty, open, text }: {
           {row.connection?.baseUrl && <p>{row.connection.baseUrl}</p>}
           <p>{row.account && <>OAuth · </>}{row.enabled === false ? text("Disabled", "已禁用") : configured(row) ? text("Configured", "已配置") : text("Available", "可用")}</p>
         </section>)}
-        {list?.length === 0 && <p>{query ? text("No matching providers.", "没有匹配的供应商。")
+        {loading && !list?.length ? <p role="status">{loadingLabel}</p>
+          : list?.length === 0 && <p>{query ? text("No matching providers.", "没有匹配的供应商。")
           : add ? text("No additional providers.", "没有其他供应商。") : text("No configured providers.", "没有已配置的供应商。")}</p>}
         {page?.next && <Button className="rw-settings-reload" size="sm" variant="secondary" isDisabled={!supported || loading}
           onPress={() => void load(true)}>{text("Load more providers", "加载更多供应商")}</Button>}

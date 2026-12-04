@@ -4,7 +4,7 @@ import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent } f
 import { sortKey } from "../components/sidebar-sort"
 import { ROOT_BRANCH_ID, type SessionSummary } from "../rpc/protocol"
 import type { LineView } from "../lines"
-import { BranchActions, branchStates } from "./branch-actions"
+import { BranchActions } from "./branch-actions"
 import type { ConnectionPhase } from "../rpc/client"
 import type { Workspace } from "../stores/sessions"
 import { useUiStore } from "../stores/ui"
@@ -180,29 +180,26 @@ function SessionGroup({ workspace, rows, active, filtered, phase, collapsedSessi
         <span>{workspace.name}</span>
         {activeWork && <span className="rw-live" role="img" aria-label="Running session" />}
       </button>
-      <button type="button" className="rw-sidebar-icon" aria-label={translate("sidebar.newInWorkspace", { name: workspace.name })}
-        onClick={() => newSession(workspace.cwd)}><Plus size={15} aria-hidden="true" /></button>
       {!open && <button type="button" className="rw-group-count" aria-label={`Expand ${workspace.name}, ${rows.length} ${rows.length === 1 ? "session" : "sessions"}`}
         aria-controls={listId} aria-expanded={false} onClick={() => ui.toggleWorkspace(workspace.cwd)}>{rows.length}</button>}
+      <button type="button" className="rw-sidebar-icon" aria-label={translate("sidebar.newInWorkspace", { name: workspace.name })}
+        onClick={() => newSession(workspace.cwd)}><Plus size={15} aria-hidden="true" /></button>
     </div>
     <div id={listId} className="rw-session-slide" data-open={open} inert={!open}>
       <div className="rw-session-clip">
         <ul>
         {visible.map(({ session, directory, branches }) => {
           const title = titleFor(session)
-          const preview = session.preview === title ? undefined : session.preview
           const sessionId = session.sessionId
           const childrenOpen = filtered || !collapsedSessions.has(sessionId)
           const hasChildren = branches.length > 0
           const discoveryError = directory === undefined ? branchErrors.get(sessionId) : undefined
-          const defaultLine = directory?.lines.find(({ id }) => id === directory.defaultBranchId)
-          const create = defaultLine && createBranch(sessionId, defaultLine.id)
           const actionsLabel = translate("sidebar.sessionActions", { name: title })
           return <li key={session.sessionId}>
             <div className="rw-directory-row-main">
               <button className="rw-directory-session" type="button" aria-label={title} aria-description={session.running ? "Running" : undefined}
                 aria-current={active === sessionId && activeBranch === undefined ? "page" : undefined} onClick={() => select(sessionId)}>
-                <span className="rw-session-copy"><span>{title}</span>{preview && <small>{preview}</small>}</span>
+                <span className="rw-session-copy">{title}</span>
                 {session.running && <span className="rw-live" aria-hidden="true" />}
               </button>
               <div className="rw-directory-row-actions">
@@ -211,14 +208,13 @@ function SessionGroup({ workspace, rows, active, filtered, phase, collapsedSessi
                   aria-controls={`${listId}-children-${sessionId}`} onClick={() => toggleSession(sessionId)}>
                   <ChevronRight size={14} aria-hidden="true" />
                 </button>}
-                {(create || !session.running) && <Dropdown>
+                {!session.running && <Dropdown>
                   <Dropdown.Trigger className="rw-sidebar-icon rw-row-menu" aria-label={actionsLabel}>
                     <Ellipsis size={15} aria-hidden="true" />
                   </Dropdown.Trigger>
                   <Dropdown.Popover placement="bottom end">
                     <Dropdown.Menu aria-label={actionsLabel}>
-                      {create && <Dropdown.Item onAction={create}>New branch</Dropdown.Item>}
-                      {!session.running && <Dropdown.Item onAction={() => archiveSession(sessionId)}>{translate("sidebar.archive")}</Dropdown.Item>}
+                      <Dropdown.Item onAction={() => archiveSession(sessionId)}>{translate("sidebar.archive")}</Dropdown.Item>
                     </Dropdown.Menu>
                   </Dropdown.Popover>
                 </Dropdown>}
@@ -228,12 +224,13 @@ function SessionGroup({ workspace, rows, active, filtered, phase, collapsedSessi
               {directory && branches.map((line) => {
                 const isRoot = line.id === ROOT_BRANCH_ID
                 const name = isRoot ? translate("lines.rootBranch") : line.purpose || translate("lines.untitledBranch")
+                const running = line.state.kind === "working"
                 return <li key={line.id} className="rw-branch-row" style={{ marginInlineStart: `${Math.max(0, Math.min(line.depth - 1, 3)) * .65}rem` }}>
-                  <button type="button" className="rw-directory-session rw-directory-member" aria-label={name}
+                  <button type="button" className="rw-directory-session rw-directory-member" aria-label={name} aria-description={running ? "Running" : undefined}
                     aria-current={active === sessionId && activeBranch === line.id ? "page" : undefined}
                     disabled={line.state.kind === "creation-failed"} onClick={() => openBranch(sessionId, line.id)}>
-                    <span className="rw-session-copy"><span>{name}</span>{!isRoot && <small>{line.id === directory.defaultBranchId ? "Current conversation" : branchStates[line.state.kind]}</small>}</span>
-                    {line.state.kind === "working" && <span className="rw-live" aria-hidden="true" />}
+                    <span className="rw-session-copy">{name}</span>
+                    <span className={running ? "rw-live rw-branch-breathing" : "rw-live invisible"} aria-hidden="true" />
                   </button>
                   {line.id !== directory.defaultBranchId && <BranchActions sessionId={sessionId} line={line} lines={directory.lines} defaultBranchId={directory.defaultBranchId}
                     connected={phase === "connected"} useDefault={() => select(sessionId)} refresh={() => loadBranches(sessionId)} create={createBranch(sessionId, line.id)} />}

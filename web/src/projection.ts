@@ -34,8 +34,10 @@ export type TimelineRow =
   | { kind: "source-idle"; key: string; branch: string; status: string }
   | { kind: "source-ended"; key: string; branch: string }
   | { kind: "hook-follow-up"; key: string; body: string; lines: number }
-  | { kind: "error"; key: string; text: string; details?: ModelFailure }
+  | { kind: "error"; key: string; text: string; details?: ModelFailure; presentation?: ProviderPresentation }
   | { kind: "stopped"; key: string }
+  | { kind: "turn-start"; key: string; turnId: string; at: number }
+  | { kind: "turn-end"; key: string; turnId: string; at: number; sequence: number; completed: boolean }
 
 /**
  * Where a user input is: held by the queue, applied and waiting for a request
@@ -326,14 +328,19 @@ export class Projection {
         this.discardedThoughts.delete(content.requestId)
         if (content.error !== undefined) {
           const failure = content.failure
-          const text = content.presentation !== undefined
+          const presentation = content.presentation?.source === "dim_oauth_relay" ? content.presentation : undefined
+          const text = content.presentation !== undefined && presentation === undefined
             ? presentationLine(content.presentation, content.error)
             : failure !== undefined ? failureLine(failure, incomplete) : content.error
-          this.push({ kind: "error", key: `error-${event.sequence}`, text, ...(failure === undefined ? {} : { details: failure }) })
+          this.push({ kind: "error", key: `error-${event.sequence}`, text, ...(failure === undefined ? {} : { details: failure }),
+            ...(presentation === undefined ? {} : { presentation }) })
           this.shownFailure = content.error
         }
         break
       }
+      case "turn-start":
+        this.push({ kind: "turn-start", key: `turn-start-${event.sequence}`, turnId: content.turnId, at: event.createAt })
+        break
       case "turn-end": {
         this.lastTurnEnd = event.sequence
         for (const [id, progress] of this.inputs) if (progress.kind === "consumed" && progress.at < event.sequence) this.inputs.set(id, { kind: "settled" })
@@ -343,6 +350,8 @@ export class Projection {
         const lastAnswer = this.lastAnswerKey === undefined ? -1 : this.rows.findIndex(row => row.key === this.lastAnswerKey)
         if (lastAnswer >= 0) this.update(lastAnswer, { turnEnd: event.sequence })
         this.lastAnswerKey = undefined
+        if (content.turnId !== undefined) this.push({ kind: "turn-end", key: `turn-end-${event.sequence}`, turnId: content.turnId,
+          at: event.createAt, sequence: event.sequence, completed: content.outcome === "completed" })
         // A request whose end this line applied never writes again, so what
         // ended stays ended; the counts only matter while it may still write.
         this.discardedThoughts.clear()
@@ -472,6 +481,18 @@ export class Projection {
     }
     const hydrated = new Set(this.rows.flatMap(row => row.kind === "tool" ? [row.callId] : []))
     const rows = earlier.rows.filter(row => row.kind !== "tool" || !hydrated.has(row.callId))
+    const boundary = this.rows.findIndex(row => row.kind === "turn-start" || row.kind === "turn-end")
+    const end = this.rows[boundary]
+    if (end?.kind === "turn-end" && !this.rows.slice(0, boundary).some(row => row.kind === "assistant")) {
+      for (let index = rows.length - 1; index >= 0; index--) {
+        const row = rows[index]!
+        if (row.kind === "turn-end" || row.kind === "turn-start") break
+        if (row.kind === "assistant") {
+          if (row.turnEnd === undefined) rows[index] = { ...row, turnEnd: end.sequence }
+          break
+        }
+      }
+    }
     const count = rows.length
     for (const stream of [...this.answers.values(), ...this.thoughts.values()]) stream.index += count
     for (const [key, index] of this.tools) this.tools.set(key, index + count)

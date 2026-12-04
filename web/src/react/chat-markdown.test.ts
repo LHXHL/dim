@@ -34,6 +34,20 @@ test("a turn preview shows readable text without adding links or loading embeds"
   expect(element.childElementCount).toBe(0)
 })
 
+test("reply previews fall back to inline paths and then to unique tool images", async () => {
+  const toolImage = { src: "/api/sessions/test/files/captured", label: "Captured image" }
+  const replyImages = { sessionId: "test", images: [toolImage, toolImage] }
+  const host = await render(
+    { text: "Compare `a/image.png` and `b/image.png` (both named `image.png`).", replyImages },
+    { text: "Capture complete.", replyImages },
+  )
+  expect([...host.querySelectorAll('.rw-gallery-inline')].map(gallery =>
+    [...gallery.querySelectorAll("img")].map(img => img.getAttribute("src")))).toEqual([
+    ["/api/sessions/test/workspace-image?path=a%2Fimage.png", "/api/sessions/test/workspace-image?path=b%2Fimage.png"],
+    [toolImage.src],
+  ])
+})
+
 test("known task references open from inline code without altering links or fenced examples", async () => {
   const open = vi.fn()
   const host = await render({

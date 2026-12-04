@@ -60,7 +60,7 @@ use dim_agent_capabilities::host::*;
 use dim_agent_runtime::{AgentError, Names};
 use dim_agent_types::{
     MessageContent, MessagePart, ModalityModelSnapshot, ModelCapabilitySnapshot, ModelConfig,
-    ModelId, ModelRequest, ModelSelection, in_word_family,
+    ModelFailureKind, ModelId, ModelRequest, ModelSelection, ProviderPresentation, in_word_family,
 };
 use futures_util::future::BoxFuture as SharedFuture;
 use reqwest::Client;
@@ -3472,6 +3472,9 @@ impl ProviderService {
         {
             return Err(failure("Managed account or model route changed"));
         }
+        let failure_policy = (provider_id == "dimcode-api-oauth"
+            && matches!(use_, ConnectionUse::Chat(_)))
+        .then(|| Arc::new(DimRelayPlanRecovery) as Arc<dyn ModelFailurePolicy>);
         let protocol = lease.protocol;
         let recovered = plugin_connection(
             self.clone(),
@@ -3482,10 +3485,46 @@ impl ProviderService {
             connection: ResolvedModelConnection {
                 connection: recovered.connection,
                 recovery: Some(recovered.recovery),
-                failure_policy: None,
+                failure_policy,
             },
             protocol,
             realtime,
+        })
+    }
+}
+
+struct DimRelayPlanRecovery;
+
+impl ModelFailurePolicy for DimRelayPlanRecovery {
+    fn presentation(&self, error: &HostError) -> Option<ProviderPresentation> {
+        let HostError::Failed {
+            kind: HostErrorKind::Http { code, .. },
+            model: Some(facts),
+            ..
+        } = error
+        else {
+            return None;
+        };
+        let reason = match code.as_deref() {
+            Some(
+                code @ ("quota_exhausted"
+                | "subscription_expired"
+                | "no_subscription"
+                | "insufficient_balance"
+                | "insufficient_subscription_credit"
+                | "feature_not_entitled"
+                | "feature_exhausted"
+                | "feature_quota_exhausted"),
+            ) => code,
+            None if facts.kind == ModelFailureKind::QuotaExhausted => "insufficient_balance",
+            _ => return None,
+        };
+        Some(ProviderPresentation {
+            source: "dim_oauth_relay".into(),
+            reason: reason.into(),
+            server_message: None,
+            request_id: None,
+            action: Some("view_plan".into()),
         })
     }
 }

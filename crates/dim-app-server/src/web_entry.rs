@@ -234,6 +234,10 @@ impl WebEntry {
                 "/api/sessions/{session_id}/files/{file_id}",
                 get(uploads::download),
             )
+            .route(
+                "/api/sessions/{session_id}/workspace-image",
+                get(uploads::workspace_image),
+            )
             .route("/api/auth/exchange", post(exchange))
             .route("/api/auth/session", get(session))
             .route("/api/auth/logout", post(logout))

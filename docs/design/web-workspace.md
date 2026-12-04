@@ -158,7 +158,7 @@ The frontend directory is fixed when the daemon starts (§2.4); a daemon started
 | `projection.ts` | Folds `session.history` pages, `session.event` and `session.model.progress` into timeline rows (user, assistant text, thinking, tool call and result, approval), following `crates/dim-cli/src/projection.rs`; also tracks the waiting `ask_user` calls of each branch (`step/tool-call` until its batch's `step/tool-result`) and applies owner reads for pending inputs/questions and current Goal state |
 | Sidebar | Workspaces group Session summaries by `cwd` after excluding rows with the [internal origin](appserver/session-classification.md#31-the-origin) and the [automation origin](appserver/session-classification.md#31-the-origin); new Session by `session.create {cwd}` with a typed path or a known workspace; a row can be hidden by the browser-local archive (§4.4) |
 | Chat | Virtualized React timeline with Markdown, code diff highlighting and a conversation outline that scrolls to loaded user messages and message actions: copy; quote into the composer; branch from a user message (the new-line dialog at the message's cut, `session.branch_create`; disabled with its reason while an approval or question waits, after the line has ended, while that message is queued or its turn runs (the Projection marks a user row settled once a turn end follows its `input/consumed`, and drops the row of an input that is withdrawn, whose only place is the queue strip), or when the connection does not serve the method); on `main` only, fork before a user message (`session.fork {at}` at its cut after a confirmation, then the new Session opens; disabled with its reason while that message is queued or its turn runs); retry and edit shown disabled with their reason; a tool result's images from `/api/sessions/{sessionId}/files/{fileId}`, also when the result has no text, composer (submit, steer or hold, interrupt and send now, stop, model menu and permission preset picker, below), approval prompt (`approval.request` → `approval.respond`; "Allow for this session" → `session.grants.add` and "Always allow" for a simple `exec` command → `permission.set_rules`, both before the allow), question prompt for `ask_user` (`step/tool-call` → `session.question.respond`, closed by `step/tool-result`); the approval and question prompts take the composer's place, and the composer they displace keeps its draft, its images and an in-flight send-now until it returns, because a failed stop writes its recalled message back into that draft after the prompt has already arrived; a run they hold still stops from beside the prompt, and each prompt control takes one answer, the one that sent it saying so; queued messages of the shown line above the composer (`input/message` until `input/consumed` or `input/deleted`; Steer and Remove → `session.input.withdraw`, Steer resends the message's content with the withdrawal); composer attachments: pasted or dropped images are sent as image content blocks (`session.submit` with `user.content`), up to 20 per message, and a file that is not an image is refused rather than attached; a paste longer than 16 KiB is stored with `attachment.put` when the Session serves it and its path is named in the message, as the TUI does (`crates/dim-cli/src/attachments.rs`); a message recalls into the draft with its own content in the order it was written, so an image recalled with it keeps its stored file reference and the place between the words it held; `@` file mentions: the composer offers the files of the Session's workspace from `session.files.search` (WorkspaceTools; the TUI picker's index and ranking), inserts a file as `@path` and sends it as a Markdown link to its absolute path (`[@path](/abs)`, as the TUI sends it); a search still on its way takes no Enter, so a half-typed mention stays in the draft, and only a whole word that follows a boundary is linked, so `foo@a.ts` stays text; a directory steps into `@dir/` |
-| Session permissions | The composer and `/permissions` select the `main` preset under [ADR 018](../adr/018-permission-is-the-preset.md) and the [Permission policy contract](../architecture/rust-agent/plugins/Permission.md#policy-contract). The client reads `session.permission.get` and `permission/changed`, displays the preset and tool lists, and preserves both lists in a versioned `session.permission.update`. Conflicts refresh without retrying. Choosing Full access requires confirmation. Process isolation links to its Settings control. |
+| Session permissions | The composer and `/permissions` select the `main` preset under [ADR 018](../adr/018-permission-is-the-preset.md) and the [Permission policy contract](../architecture/rust-agent/plugins/Permission.md#policy-contract). The client reads `session.permission.get` and `permission/changed`, displays the preset and tool lists, and preserves both lists in a versioned `session.permission.update`. Conflicts refresh without retrying. Choosing Full access requires confirmation. For the same line's ordinary approval, the card can also confirm Full access and then allow that request once the preset is saved. A policy conflict leaves the approval unanswered. Process isolation links to its Settings control. |
 | Branches | Session List nests branches under their owning Session. Selecting a branch shows its own history and controls in the main conversation (§4.1) |
 | i18n | `en` and `zh-CN` |
 
@@ -196,7 +196,9 @@ Words uses the workspace document's [WebAssembly policy](#23-http-surface). A br
 
 Only the last assistant reply of an ended turn shows a timestamp and message actions. Intermediate text remains readable and selectable without an action row between it and the following work group.
 
-The last assistant response of a finished turn on `main` can open a fork confirmation when the turn's end is present in the projection. It uses that turn end's sequence, not a text delta's sequence, and follows the existing [`session.fork` cut contract](appserver/session-deletion-and-fork.md#62-the-cut).
+The last assistant response of a finished turn offers separate Branch and Fork buttons when each action is available. Both use the turn end's sequence, not a text delta's sequence. Fork is only available on `main`, follows the [`session.fork` cut contract](appserver/session-deletion-and-fork.md#62-the-cut), and confirms the copy range without showing the message body.
+
+The Branch dialog shares New Session's multiline text field and keyboard behavior: Enter submits, Shift+Enter or Alt+Enter adds a line, and composing text with an IME does not submit. It sends the required opening text through [`session.branch_create`](timeline-branches.md#7-identity-and-context) and opens the resulting child Line in the same Session. Attachments are available in the Line's normal composer after creation. The dialog uses the same `session.branch_create` feature as `/branch <prompt>`.
 
 Verify the packaged Web entry in desktop and narrow layouts and in both themes. Replay the same transcript live and from history; include cross-block references, Chinese emphasis, a long code line, a wide table, Mermaid source/diagram/preview and parse failure, tool calls across a page boundary, attachment-only messages, message actions, and a switched Line that has received new output. Check that rendered content cannot execute script or load a diagram resource and that active prompts retain their draft and send/stop behavior.
 
@@ -234,7 +236,7 @@ Keep the sidebar tree for branches only. Split live work from history in the
 conversation:
 
 ```text
-Conversation header                                  [Delegation history]
+Session title bar                                     [Delegation history]
 Transcript: Started [Review cache] and [Run checks]
                    click either → its task details
 
@@ -263,8 +265,10 @@ Transcript: Started [Review cache] and [Run checks]
   a protocol operation. Refresh active tasks from the existing Timeline changes.
   Operational errors retain their toast behavior, not a chip.
 
-The conversation toolbar has a **Delegation history** entry when at least one
-task inventory is supported, with an empty state when neither has recent results.
+The existing Session title bar has a transparent **Delegation history** entry
+when at least one task inventory is supported. It does not reserve a separate
+transcript row, uses an icon on narrow screens, and opens an empty state when
+there are no recent results.
 
 The workspace sidebar tree contains only branches of each Session. Native
 member Sessions are not branches: they are opened from task details and do not
@@ -319,6 +323,14 @@ chat rows. Use the bounded-window contract's initial probe to decide whether
 the load-earlier action is needed; do not add earlier rows to the initial
 transcript as a side effect of that check.
 
+On the React timeline, a completed turn's intermediate output and execution
+steps start collapsed behind “Worked for …”. The duration comes from the
+matching turn start and end, including when history pages are joined. The final
+answer and its actions stay outside. A steer or persistent notice stays in
+place and separates independently collapsible sections. Incomplete windows and
+failed or cancelled turns remain itemized. Find and citation jumps open the
+section containing the target before scrolling to it.
+
 The main chat and every line share one timeline with two history controls:
 
 - While an earlier page exists, the first item of the scroll content, above the oldest row and in the message column, is a divider row: “Load earlier messages”, “Loading…” with a spinner, or the error with an inline Retry. It loads while it is in view and the reader has scrolled away from the end, whichever happens last, or on click; a history that fits the viewport and is still following waits for the click, and a failed read waits for Retry. One read runs at a time. When the page lands, the first visible row keeps its offset from the viewport top. The row disappears when nothing earlier is left.
@@ -349,7 +361,7 @@ Selecting a branch opens its transcript in the main conversation area.
 A Session title opens its current default conversation. If a child is the
 default, the Session also shows a Root branch row that opens the
 root without changing that default.
-The row menu offers available branch actions and keeps the end confirmation.
+The Session row menu offers Archive when idle; it does not create branches. A branch row's own menu offers available branch actions and keeps the end confirmation.
 
 ```text
 Session List                        Conversation
@@ -696,6 +708,19 @@ batches and confirmed application of those credits, and issuer-owned subscriptio
 and pricing links. The account owner must supply typed projections and operations
 for these features; the browser never calls the issuer directly. An unavailable
 optional account feature must not prevent identity or usage from loading.
+The signed-in page groups identity, plan and usage, and eligible referral benefits.
+Monthly credits and rolling windows share a group, separate from feature usage.
+Each reset opens the matching credit batches for confirmation before any write.
+An exhausted, unexpired plan offers a top-up on the subscription page before the
+secondary renewal or upgrade action on the pricing page.
+
+The chat uses the retained [model failure presentation](model-failures.md) from
+the branch Timeline, for both live events and history. Dim relay failures show a
+short summary and expandable details. Where the presentation offers `view_plan`,
+quota exhaustion, expiry and no subscription show distinct recovery cards; other
+reasons offer a pricing link. These actions use issuer URLs from `account.usage`
+and are not offered in read-only conversations. Plan recovery does not retry a
+model request or make an account write.
 
 | Other settings category | Required legacy functionality |
 | --- | --- |
@@ -1240,7 +1265,7 @@ switches it, so a missing or unknown stored value means `steer`.
 | Item | Contract |
 | --- | --- |
 | Default | `steer`: Enter submits the draft into the running turn at its next boundary. The alternate action holds it for the next turn. With `queue` the two swap |
-| Running toolbar | Stop and the default send action stay directly accessible on one row. A separate menu trigger beside the send button opens the other actions without sending or stopping. Escape dismisses it without changing the draft |
+| Running toolbar | Stop and the default send action stay directly accessible on one row. The main Send button uses the same up-arrow as when idle, regardless of the send mode. A separate menu trigger beside it opens the other actions without sending or stopping. Escape dismisses it without changing the draft |
 | Stop | Sent as its own request, not through the composer's busy state: the draft stays editable while the stop is out, and an upload in flight does not take the button away. It reads `Stopping…` from the moment it is pressed and while the line reports that it is stopping |
 | Alternate action | The first menu item is labelled with the other mode. Choosing it submits the same text and attachments once through `session.submit {mode}` without changing the default |
 | Interrupt and send now | `Ctrl+Enter` (`⌘+Enter` on macOS), or the second menu item. It withdraws every held message of the shown line oldest first (`session.input.withdraw`), waits for each reply, stops the run (`session.stop`), and submits the combined draft once that reply arrives. The withdrawals reach the session before the stop, and the submit only after it, because a submit written before the last interrupt cannot start a run after it |
@@ -1276,7 +1301,7 @@ and questions keep their own prompts.
 │   2  then fix the warnings              [Remove]         │
 ├──────────────────────────────────────────────────────────┤
 │ and then commit                                          │
-│ [Attach] [Permission] [Model]         [Stop] [Steer] [▾] │
+│ [Attach] [Permission] [Model]             [Stop] [↑] [▾] │
 └──────────────────────────────────────────────────────────┘
 ```
 
@@ -1335,6 +1360,11 @@ Model menu:
   (*) Follow defaults - Model name
   ( ) Another model
 ```
+
+The new-session composer accepts local files by drop or the attachment picker.
+Files stay in the draft until Send creates the Session and uploads them through
+the [Session file HTTP API](#session-file-http-api). The first message may contain
+only attachments. A failed upload or submission keeps the draft available for retry.
 
 `web/tests/new-session-model.mjs` drives these composer and menu states, and
 `crates/dim-app-server/tests/transport_flow/web_entry.rs` holds the entry's
@@ -1624,6 +1654,29 @@ submission is accepted. It displays upload progress, then submits returned image
 Failures retain the draft; removing an image, accepting a submission and unmounting
 release its preview URL. User and tool images in live or restored history use the
 authenticated file endpoint.
+
+### Reply image gallery
+
+The final answer shows a lazy-loaded thumbnail strip for local image links and
+image embeds in the answer. If there are none, it tries inline code paths, then
+file-backed tool images from the turn. Workspace `read` results stay in tool
+details rather than becoming fallback reply thumbnails. Each source deduplicates
+by URL; inline code also omits bare filenames already represented by a path.
+Clicking any thumbnail opens the shared image
+preview at that image, without opening the work disclosure. The answer's
+copy-path controls remain unchanged. The shared preview fits the full image
+within the available space on open, on image switch and on reset. The image
+viewport can be panned only after zooming in; the toolbar stays fixed.
+
+`GET /api/sessions/{sessionId}/workspace-image?path=…` is a separate Web-only
+read. It requires the Web cookie and checks Origin as the Session file reader
+does. It resolves relative paths against the Session's workspace and accepts
+absolute paths only beneath that same workspace. It refuses parent traversal,
+symlinks below the workspace root, non-regular files, files above 16 MiB and
+anything not identified by its bytes as PNG, JPEG, GIF or WebP. It fails closed
+on platforms without the descriptor-relative workspace reader. Responses are
+private and not cached. This read neither imports a path into Session storage
+nor grants access to other local files.
 
 ### Modality file HTTP API
 

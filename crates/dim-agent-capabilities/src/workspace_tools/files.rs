@@ -563,6 +563,51 @@ fn open_regular(path: &Path) -> std::io::Result<Result<std::fs::File, NotRegular
     })
 }
 
+/// Reads a bounded raster image without following symlinks below the workspace.
+/// Relative paths start at the workspace; absolute paths must name its descendants.
+pub fn read_workspace_image(
+    workspace: &Path,
+    path: &Path,
+    limit: usize,
+) -> Option<(crate::images::ImageKind, Vec<u8>)> {
+    use crate::images::{Sniffed, sniff};
+    use std::io::{BufRead, BufReader, Read};
+
+    let root = workspace.canonicalize().ok()?;
+    let relative = if path.is_absolute() {
+        path.strip_prefix(workspace)
+            .or_else(|_| path.strip_prefix(&root))
+            .ok()?
+    } else {
+        path
+    };
+    if relative.as_os_str().is_empty()
+        || relative
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
+    {
+        return None;
+    }
+    let file = Target::for_read(&root.join(relative), true)
+        .ok()?
+        .open_regular()
+        .ok()?
+        .ok()?;
+    if file.metadata().ok()?.len() > limit as u64 {
+        return None;
+    }
+    let mut reader = BufReader::new(file);
+    let Sniffed::Image(kind) = sniff(reader.fill_buf().ok()?)? else {
+        return None;
+    };
+    let mut bytes = Vec::new();
+    reader
+        .take((limit as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() <= limit).then_some((kind, bytes))
+}
+
 fn not_regular(display: &str) -> ToolResult {
     failed(
         format!("Not a regular file: {display}"),
