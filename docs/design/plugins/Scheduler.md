@@ -84,8 +84,8 @@ The [process assembly and management binding](../process-typescript.md) supports
 The shared declaration gate still permits a hung top-level module load to time
 out host startup; process modules follow the binding's author-guide rule.
 
-The [accepted feature dependency binding](../process-typescript.md#51-p6p7-access-through-declared-feature-dependencies)
-declares `scheduleJobs` and `toolRegistry` as this optional Session tool module's dependencies.
+Under the [accepted feature dependency binding](../process-typescript.md#51-p6p7-access-through-declared-feature-dependencies),
+the optional Session tool module declares `scheduleJobs`, `loops` and `toolRegistry` among its dependencies.
 Provider activation, retirement, retry and recovery follow that binding's current
 rules; Scheduler does not define another attachment policy or copy its error
 text. The stable process dependency boundary still applies. This settles the
