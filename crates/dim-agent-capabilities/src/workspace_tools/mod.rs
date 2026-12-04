@@ -254,8 +254,12 @@ impl WorkspaceTools {
             )));
         }
         owner
-            .register(self.session_id.clone(), path)
+            .register(crate::host::RegisterFileRequest {
+                session_id: self.session_id.clone(),
+                path: path.to_string_lossy().into_owned(),
+            })
             .await
+            .map(|_| ())
             .map_err(|failure| HostError::failed(failure.to_string()))
     }
 }

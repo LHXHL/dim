@@ -389,6 +389,101 @@ export interface ToolHost {
   execute(call: { id: string; name: string; input: { [key: string]: unknown } }, caller: ToolExecutionContext, cancelled: () => void | Promise<void>): Promise<import('./plugin.js').ToolResult>
 }
 
+export type PutFileRequest = {
+  sessionId: string
+  name: string
+  content: string
+}
+
+/**
+ * A Session file SessionStore stored. `path` is absolute on the Session's
+ * resource node and names the same bytes for the file's whole life.
+ */
+export type StoredSessionFile = {
+  fileId: string
+  path: string
+  bytes: number | bigint
+}
+
+/**
+ * The `sessionFiles` error codes: `not_found`, `invalid`, `too_large`,
+ * `node_unavailable`, `cancelled` and `storage`.
+ */
+export type SessionFileErrorCode = "not_found" | "invalid" | "too_large" | "node_unavailable" | "cancelled" | "storage"
+
+export type SessionFileError = {
+  code: SessionFileErrorCode
+  message: string
+}
+
+export type ImportFileRequest = {
+  sessionId: string
+  name: string
+  source: string
+}
+
+export type ReadFileRequest = {
+  sessionId: string
+  fileId: string
+  offset: number | bigint
+}
+
+export type ReadFileReply = {
+  data: string
+  eof: boolean
+}
+
+export type SizeFileRequest = {
+  sessionId: string
+  fileId: string
+}
+
+export type RegisterFileRequest = {
+  sessionId: string
+  path: string
+}
+
+export type RegisterFileReply = {
+}
+
+export type OwnsFileRequest = {
+  sessionId: string
+  path: string
+}
+
+export type OwnsFileReply = {
+  owned: boolean
+}
+
+export type OwnedPathsRequest = {
+  sessionId: string
+}
+
+export type OwnedPathsReply = {
+  paths: string[]
+}
+
+/**
+ * The process service `sessionFiles`, provided by SessionStore, so that its
+ * consumers name no App Server type.
+ */
+export interface SessionFilesHost {
+  /** @throws {SessionFileErrorThrown} */
+  put(request: PutFileRequest): Promise<StoredSessionFile>
+  /** @throws {SessionFileErrorThrown} */
+  import(request: ImportFileRequest): Promise<StoredSessionFile>
+  /** @throws {SessionFileErrorThrown} */
+  read(request: ReadFileRequest): Promise<ReadFileReply>
+  /** @throws {SessionFileErrorThrown} */
+  size(request: SizeFileRequest): Promise<number | bigint>
+  /** @throws {SessionFileErrorThrown} */
+  register(request: RegisterFileRequest): Promise<RegisterFileReply>
+  /** @throws {SessionFileErrorThrown} */
+  owns(request: OwnsFileRequest): Promise<OwnsFileReply>
+  /** @throws {SessionFileErrorThrown} */
+  ownedPaths(request: OwnedPathsRequest): Promise<OwnedPathsReply>
+}
+
 /** Byte limits for a configured command's two streams. */
 export type OutputLimits = {
   stdout: number | bigint
@@ -2808,6 +2903,9 @@ export type ResourceErrorThrown = RustError<"ResourceError", string, ResourceErr
 /** What a method returning `Err(RouteError)` throws. */
 export type RouteErrorThrown = RustError<"RouteError", "noSession" | "sessionClosing" | "sessionReloading" | "sessionUnavailable" | "noLine" | "lineEnded" | "noService" | "notDataFace" | "methodNotRoutable" | "wrongScope" | "owner", RouteError>
 
+/** What a method returning `Err(SessionFileError)` throws. */
+export type SessionFileErrorThrown = RustError<"SessionFileError", string, SessionFileError>
+
 /** What a method returning `Err(SessionInstanceError)` throws. */
 export type SessionInstanceErrorThrown = RustError<"SessionInstanceError", "Create" | "NotReady" | "Cleanup", undefined>
 
@@ -2845,6 +2943,7 @@ export interface Services {
   fsHost: FileStorage
   credentialVariablesHost: CredentialVariablesHost
   toolHost: ToolHost
+  sessionFiles: SessionFilesHost
   hostPlatform: HostPlatform
   execShellSettingsHost: ExecShellSettingsHost
   inputQueue: InputQueue

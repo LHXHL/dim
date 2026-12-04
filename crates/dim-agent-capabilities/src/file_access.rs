@@ -165,9 +165,13 @@ impl ReadFileAccessFacts for Facts {
                 .map_err(HostError::failed)?;
             let owned = self
                 .files
-                .owns(session_id, path.clone())
+                .owns(crate::host::OwnsFileRequest {
+                    session_id: session_id.to_owned(),
+                    path: path.to_string_lossy().into_owned(),
+                })
                 .await
-                .map_err(|error| HostError::failed(error.to_string()))?;
+                .map_err(|error| HostError::failed(error.to_string()))?
+                .owned;
             let info = self
                 .platform
                 .info()

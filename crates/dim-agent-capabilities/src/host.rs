@@ -1498,7 +1498,7 @@ pub enum SessionFileErrorCode {
     Cancelled,
     Storage,
 }
-#[derive(Debug, Clone, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error, serde::Serialize)]
 #[error("{message}")]
 pub struct SessionFileError {
     pub code: SessionFileErrorCode,
@@ -1603,7 +1603,7 @@ impl SessionFilesHost {
     pub fn new(port: Arc<dyn SessionFileHost>) -> Self {
         Self(port)
     }
-    pub async fn put(
+    async fn put_port(
         &self,
         session: String,
         name: String,
@@ -1612,7 +1612,7 @@ impl SessionFilesHost {
     ) -> Result<StoredSessionFile, SessionFileError> {
         self.0.put(session, name, content, cancel).await
     }
-    pub async fn import(
+    async fn import_port(
         &self,
         session: String,
         name: String,
@@ -1621,7 +1621,7 @@ impl SessionFilesHost {
     ) -> Result<StoredSessionFile, SessionFileError> {
         self.0.import(session, name, source, cancel).await
     }
-    pub async fn read(
+    async fn read_port(
         &self,
         session: String,
         file: String,
@@ -1630,7 +1630,7 @@ impl SessionFilesHost {
     ) -> Result<Vec<u8>, SessionFileError> {
         self.0.read(session, file, offset, cancel).await
     }
-    pub async fn size(
+    async fn size_port(
         &self,
         session: String,
         file: String,
@@ -1638,13 +1638,13 @@ impl SessionFilesHost {
     ) -> Result<u64, SessionFileError> {
         self.0.size(session, file, cancel).await
     }
-    pub async fn register(&self, session: String, path: PathBuf) -> Result<(), SessionFileError> {
+    async fn register_port(&self, session: String, path: PathBuf) -> Result<(), SessionFileError> {
         self.0.register(session, path).await
     }
-    pub async fn owns(&self, session: String, path: PathBuf) -> Result<bool, SessionFileError> {
+    async fn owns_port(&self, session: String, path: PathBuf) -> Result<bool, SessionFileError> {
         self.0.owns(session, path).await
     }
-    pub async fn owned_paths(&self, session: String) -> Result<Vec<PathBuf>, SessionFileError> {
+    async fn owned_paths_port(&self, session: String) -> Result<Vec<PathBuf>, SessionFileError> {
         self.0.owned_paths(session).await
     }
 }
@@ -1664,5 +1664,141 @@ impl PrepareContext for IdentityContext {
                 Ok(request)
             }
         })
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PutFileRequest {
+    pub session_id: String,
+    pub name: String,
+    pub content: String,
+}
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImportFileRequest {
+    pub session_id: String,
+    pub name: String,
+    pub source: String,
+}
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReadFileRequest {
+    pub session_id: String,
+    pub file_id: String,
+    pub offset: u64,
+}
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SizeFileRequest {
+    pub session_id: String,
+    pub file_id: String,
+}
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RegisterFileRequest {
+    pub session_id: String,
+    pub path: String,
+}
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OwnsFileRequest {
+    pub session_id: String,
+    pub path: String,
+}
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OwnedPathsRequest {
+    pub session_id: String,
+}
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadFileReply {
+    pub data: String,
+    pub eof: bool,
+}
+#[derive(serde::Serialize)]
+pub struct OwnsFileReply {
+    pub owned: bool,
+}
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OwnedPathsReply {
+    pub paths: Vec<String>,
+}
+#[derive(serde::Serialize)]
+pub struct RegisterFileReply {}
+
+#[rutis::service(name = "sessionFiles")]
+impl SessionFilesHost {
+    pub async fn put(
+        &self,
+        request: PutFileRequest,
+    ) -> Result<StoredSessionFile, SessionFileError> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let cancel = CancellationToken::new();
+        let _guard = cancel.clone().drop_guard();
+        let bytes = STANDARD
+            .decode(&request.content)
+            .map_err(|error| SessionFileError {
+                code: SessionFileErrorCode::Invalid,
+                message: error.to_string(),
+            })?;
+        self.put_port(request.session_id, request.name, bytes, cancel)
+            .await
+    }
+    pub async fn import(
+        &self,
+        request: ImportFileRequest,
+    ) -> Result<StoredSessionFile, SessionFileError> {
+        let cancel = CancellationToken::new();
+        let _guard = cancel.clone().drop_guard();
+        self.import_port(request.session_id, request.name, request.source, cancel)
+            .await
+    }
+    pub async fn read(&self, request: ReadFileRequest) -> Result<ReadFileReply, SessionFileError> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let cancel = CancellationToken::new();
+        let _guard = cancel.clone().drop_guard();
+        let bytes = self
+            .read_port(request.session_id, request.file_id, request.offset, cancel)
+            .await?;
+        Ok(ReadFileReply {
+            eof: bytes.is_empty(),
+            data: STANDARD.encode(bytes),
+        })
+    }
+    pub async fn size(&self, request: SizeFileRequest) -> Result<u64, SessionFileError> {
+        let cancel = CancellationToken::new();
+        let _guard = cancel.clone().drop_guard();
+        self.size_port(request.session_id, request.file_id, cancel)
+            .await
+    }
+    pub async fn register(
+        &self,
+        request: RegisterFileRequest,
+    ) -> Result<RegisterFileReply, SessionFileError> {
+        self.register_port(request.session_id, request.path.into())
+            .await?;
+        Ok(RegisterFileReply {})
+    }
+    pub async fn owns(&self, request: OwnsFileRequest) -> Result<OwnsFileReply, SessionFileError> {
+        Ok(OwnsFileReply {
+            owned: self
+                .owns_port(request.session_id, request.path.into())
+                .await?,
+        })
+    }
+    pub async fn owned_paths(
+        &self,
+        request: OwnedPathsRequest,
+    ) -> Result<OwnedPathsReply, SessionFileError> {
+        let paths = self
+            .owned_paths_port(request.session_id)
+            .await?
+            .into_iter()
+            .filter_map(|p| p.to_str().map(str::to_owned))
+            .collect();
+        Ok(OwnedPathsReply { paths })
     }
 }

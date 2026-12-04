@@ -24,13 +24,12 @@ pub async fn image(
     })?;
     let mut bytes = Vec::new();
     loop {
-        let chunk = files
-            .read(
-                session.to_owned(),
-                id.clone(),
-                bytes.len() as u64,
-                cancel.clone(),
-            )
+        let reply = files
+            .read(crate::host::ReadFileRequest {
+                session_id: session.to_owned(),
+                file_id: id.clone(),
+                offset: bytes.len() as u64,
+            })
             .await
             .map_err(|e| match e.code {
                 SessionFileErrorCode::Cancelled => HostError::Cancelled(e.message),
@@ -39,6 +38,9 @@ pub async fn image(
                 }
                 _ => HostError::failed(e.message),
             })?;
+        let chunk = STANDARD
+            .decode(reply.data)
+            .map_err(|e| HostError::failed(e.to_string()))?;
         if chunk.is_empty() {
             break;
         }
@@ -220,12 +222,11 @@ pub async fn store_result(
                 continue;
             };
             let stored = files
-                .put(
-                    session.to_owned(),
-                    "image".into(),
-                    accepted.bytes,
-                    cancel.clone(),
-                )
+                .put(crate::host::PutFileRequest {
+                    session_id: session.to_owned(),
+                    name: "image".into(),
+                    content: STANDARD.encode(accepted.bytes),
+                })
                 .await
                 .map_err(|e| HostError::failed(e.to_string()))?;
             *source = ImageSource {
@@ -270,130 +271,4 @@ fn decoded_len(data: &str) -> Result<u64, HostError> {
         decoded += written as u64;
     }
     Ok(decoded)
-}
-
-impl rutis_bridge::session::HostDispatch for SessionFilesHost {
-    fn methods(&self) -> Option<serde_json::Value> {
-        Some(
-            serde_json::json!({"put":"async", "import":"async", "read":"async", "size":"async", "register":"async", "owns":"async", "owned_paths":"async"}),
-        )
-    }
-    fn invoke(
-        &self,
-        method: &str,
-        args: rutis_bridge::session::Value,
-    ) -> rutis_bridge::session::Reply {
-        use base64::{Engine, engine::general_purpose::STANDARD};
-        use rutis_bridge::session::{Error, Value};
-        #[derive(serde::Deserialize)]
-        #[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
-        enum Operation {
-            Put {
-                #[serde(rename = "sessionId")]
-                session: String,
-                name: String,
-                content: String,
-            },
-            Import {
-                #[serde(rename = "sessionId")]
-                session: String,
-                name: String,
-                source: String,
-            },
-            Size {
-                #[serde(rename = "sessionId")]
-                session: String,
-                #[serde(rename = "fileId")]
-                file: String,
-            },
-            Read {
-                #[serde(rename = "sessionId")]
-                session: String,
-                #[serde(rename = "fileId")]
-                file: String,
-                offset: u64,
-            },
-            Register {
-                #[serde(rename = "sessionId")]
-                session: String,
-                path: String,
-            },
-            Owns {
-                #[serde(rename = "sessionId")]
-                session: String,
-                path: String,
-            },
-            OwnedPaths {
-                #[serde(rename = "sessionId")]
-                session: String,
-            },
-        }
-        let parameters = args.json()?;
-        let [mut object] = serde_json::from_value::<[serde_json::Value; 1]>(parameters)
-            .map_err(|e| Error::value(e.to_string()))?;
-        object
-            .as_object_mut()
-            .ok_or_else(|| Error::value("Expected one request object"))?
-            .insert("method".into(), method.into());
-        let operation: Operation =
-            serde_json::from_value(object).map_err(|e| Error::value(e.to_string()))?;
-        let files = self.0.clone();
-        Ok(Value::cancellable_future(async move {
-            let cancel = CancellationToken::new();
-            let _drop = cancel.clone().drop_guard();
-            let result: Result<serde_json::Value, SessionFileError> = async {
-                Ok(match operation {
-                    Operation::Put {
-                        session,
-                        name,
-                        content,
-                    } => {
-                        let bytes = STANDARD.decode(content).map_err(|e| SessionFileError {
-                            code: SessionFileErrorCode::Invalid,
-                            message: e.to_string(),
-                        })?;
-                        serde_json::json!(files.put(session, name, bytes, cancel).await?)
-                    }
-                    Operation::Import {
-                        session,
-                        name,
-                        source,
-                    } => serde_json::json!(files.import(session, name, source, cancel).await?),
-                    Operation::Size { session, file } => {
-                        files.size(session, file, cancel).await?.into()
-                    }
-                    Operation::Read {
-                        session,
-                        file,
-                        offset,
-                    } => {
-                        let bytes = files.read(session, file, offset, cancel).await?;
-                        serde_json::json!({"data":STANDARD.encode(&bytes),"eof":bytes.is_empty()})
-                    }
-                    Operation::Register { session, path } => {
-                        files.register(session, path.into()).await?;
-                        serde_json::json!({})
-                    }
-                    Operation::Owns { session, path } => {
-                        serde_json::json!({"owned":files.owns(session,path.into()).await?})
-                    }
-                    Operation::OwnedPaths { session } => {
-                        serde_json::json!({"paths":files.owned_paths(session).await?})
-                    }
-                })
-            }
-            .await;
-            result.map(Value::from).map_err(|error| {
-                let code = match error.code {
-                    SessionFileErrorCode::NotFound => "not_found",
-                    SessionFileErrorCode::Invalid => "invalid",
-                    SessionFileErrorCode::TooLarge => "too_large",
-                    SessionFileErrorCode::NodeUnavailable => "node_unavailable",
-                    SessionFileErrorCode::Cancelled => "cancelled",
-                    SessionFileErrorCode::Storage => "storage",
-                };
-                rutis_bridge::exports::failure("SessionFileError", code, error.message, None)
-            })
-        }))
-    }
 }

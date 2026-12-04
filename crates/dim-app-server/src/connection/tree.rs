@@ -141,11 +141,10 @@ impl Connection {
                         .get::<SessionFilesHost>()
                         .ok_or_else(|| RpcError::invalid("Session file service is unavailable"))?;
                     let bytes = files
-                        .size(
-                            params.session_id.clone(),
+                        .size(dim_agent_capabilities::host::SizeFileRequest {
+                            session_id: params.session_id.clone(),
                             file_id,
-                            rpc.unloading.child_token(),
-                        )
+                        })
                         .await
                         .map_err(|error| match error.code {
                             SessionFileErrorCode::Cancelled => interrupted(),

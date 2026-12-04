@@ -161,10 +161,16 @@ pub(super) async fn download(
     };
     let cancel = site.stopping.child_token();
     let first = match files
-        .read(session.clone(), file.clone(), 0, cancel.clone())
+        .read(dim_agent_capabilities::host::ReadFileRequest {
+            session_id: session.clone(),
+            file_id: file.clone(),
+            offset: 0,
+        })
         .await
     {
-        Ok(first) => first,
+        Ok(first) => base64::engine::general_purpose::STANDARD
+            .decode(first.data)
+            .unwrap_or_default(),
         Err(_) => {
             return error(
                 StatusCode::NOT_FOUND,
@@ -182,10 +188,19 @@ pub(super) async fn download(
         |(files, session, file, cancel, offset, first)| async move {
             let data = match first {
                 Some(data) => data,
-                None => files
-                    .read(session.clone(), file.clone(), offset, cancel.clone())
-                    .await
-                    .map_err(std::io::Error::other)?,
+                None => base64::engine::general_purpose::STANDARD
+                    .decode(
+                        files
+                            .read(dim_agent_capabilities::host::ReadFileRequest {
+                                session_id: session.clone(),
+                                file_id: file.clone(),
+                                offset,
+                            })
+                            .await
+                            .map_err(std::io::Error::other)?
+                            .data,
+                    )
+                    .unwrap_or_default(),
             };
             if data.is_empty() {
                 return Ok::<_, std::io::Error>(None);
