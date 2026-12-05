@@ -1158,3 +1158,194 @@ async fn a_gateway_load_keeps_the_default_line_apart_from_the_root() {
     root.shutdown().await.unwrap();
     server.await.unwrap();
 }
+
+/// An approval that carries structured MCP identity decodes at the gateway:
+/// it reaches the ACP client as a `session/request_permission` request whose
+/// answer goes back to the daemon, instead of failing the notice and ending
+/// the connection (#2600).
+#[tokio::test]
+async fn an_approval_with_mcp_identity_reaches_the_client_as_a_permission() {
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let endpoint = home.path().join("daemon.sock");
+    let cwd = home.path().to_str().unwrap().to_owned();
+    let listener = UnixListener::bind(&endpoint).unwrap();
+    std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let daemon_cwd = cwd.clone();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut read = BufReader::new(read);
+        let hello = frame(&mut read).await;
+        send(&mut write,json!({"jsonrpc":"2.0","id":hello["id"],"result":{"instanceId":"fixture","serverVersion":"fixture","protocolVersion":3,"daemonProfile":{"kind":"product"},"features":["session.create","session.attach","session.attach.expectedCwd","session.detach","session.history","session.history.latestTurn","session.input_lookup","session.submit","session.stop","session.branches","session.methods","session.input.pending","session.question.pending","session.turn.get","session.exec.pending"]}})).await;
+        let mut approval_sent = false;
+        while let Some(request) = read_frame(&mut read).await {
+            let method = request["method"].as_str().unwrap_or_default().to_owned();
+            let branch = request["params"]["branchId"]
+                .as_str()
+                .unwrap_or("main")
+                .to_owned();
+            let through = request["params"]["through"].as_u64().unwrap_or(2);
+            let id = request["id"].clone();
+            match method.as_str() {
+                "session.attach" => {
+                    send(
+                        &mut write,
+                        json!({"jsonrpc":"2.0","id":id,"result":{
+                        "sequence":2,"cwd":daemon_cwd,
+                        "model":{"providerId":"fixture","modelId":"fixture-model"}}}),
+                    )
+                    .await;
+                }
+                "session.branches" => {
+                    send(&mut write, json!({"jsonrpc":"2.0","id":id,"result":{
+                        "defaultBranchId":"main",
+                        "branches":[
+                            {"branchId":"main","state":"open","head":2},
+                            {"branchId":"line-1","parentBranchId":"main","branchPoint":1,"state":"open","head":2}]}})).await;
+                }
+                "session.history" => {
+                    send(
+                        &mut write,
+                        json!({"jsonrpc":"2.0","id":id,"result":{
+                        "events":[],"through":2,"nextBefore":null,"nextAfter":2}}),
+                    )
+                    .await;
+                }
+                "session.methods" => {
+                    let methods: Vec<_> = [
+                        "session.input.pending",
+                        "session.question.pending",
+                        "session.exec.pending",
+                        "session.turn.get",
+                    ]
+                    .into_iter()
+                    .map(|name| json!({"name":name,"mutating":false}))
+                    .collect();
+                    send(
+                        &mut write,
+                        json!({"jsonrpc":"2.0","id":id,"result":{"methods":methods}}),
+                    )
+                    .await;
+                    // A notice the daemon sends while the gateway is still
+                    // loading is buffered and replayed once the Session is
+                    // ready, so firing it here reaches the approval path.
+                    approval_sent = true;
+                    send(&mut write,json!({"jsonrpc":"2.0","method":"approval.request","params":{"sessionId":"session","branchId":"main","requestId":"read-approval","source":{"kind":"model"},"call":{"name":"mcp_docs_lookup","input":{"q":"x"},"mcp":{"serverId":"docs","toolName":"lookup/item"}},"reason":"needs approval"}})).await;
+                }
+                "session.input.pending" => {
+                    send(
+                        &mut write,
+                        json!({"jsonrpc":"2.0","id":id,"result":{
+                        "branchId":branch,"through":through,"inputs":[],"next":null}}),
+                    )
+                    .await;
+                }
+                "session.question.pending" => {
+                    send(
+                        &mut write,
+                        json!({"jsonrpc":"2.0","id":id,"result":{
+                        "branchId":branch,"through":through,"batches":[],"next":null}}),
+                    )
+                    .await;
+                }
+                "session.exec.pending" => {
+                    send(
+                        &mut write,
+                        json!({"jsonrpc":"2.0","id":id,"result":{
+                        "branchId":branch,"through":through,"tasks":[],"next":null}}),
+                    )
+                    .await;
+                }
+                "session.turn.get" => {
+                    send(
+                        &mut write,
+                        json!({"jsonrpc":"2.0","id":id,"result":{
+                        "branchId":branch,"through":through,"turn":null,"output":null}}),
+                    )
+                    .await;
+                }
+                "approval.respond" => {
+                    assert_eq!(
+                        request["params"],
+                        json!({"sessionId":"session","branchId":"main",
+                               "requestId":"read-approval","decision":"deny"}),
+                        "the rejected permission answers the approval: {request}"
+                    );
+                    send(&mut write, json!({"jsonrpc":"2.0","id":id,"result":{}})).await;
+                    break;
+                }
+                "session.detach" => {
+                    send(&mut write, json!({"jsonrpc":"2.0","id":id,"result":{}})).await;
+                    break;
+                }
+                other => panic!("unexpected {other}: {request}"),
+            }
+        }
+        assert!(approval_sent, "the daemon sent the approval");
+    });
+    let client = Client::connect(&ConnectionConfig {
+        endpoint,
+        server: Server {
+            program: "unused".into(),
+            embedded: false,
+        },
+        profile: Some(DaemonProfile::Product),
+        client_kind: "other",
+        client_name: "AcpGateway",
+        protocol_version: 3,
+    })
+    .await
+    .unwrap();
+    let (peer, transport) = tokio::io::duplex(64 * 1024);
+    let (reader, writer) = tokio::io::split(transport);
+    let (gateway, finished) = AcpGateway::new(
+        client,
+        Io {
+            reader: Box::new(reader),
+            writer: Box::new(writer),
+        },
+        None,
+        env!("CARGO_PKG_VERSION").to_owned(),
+    );
+    let root = rutis::Ctx::root().unwrap();
+    let mounted = root.plugin(gateway);
+    (&mounted).await.unwrap();
+    let (read, mut write) = tokio::io::split(peer);
+    let mut read = BufReader::new(read);
+    send(&mut write,json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}})).await;
+    let initialize = reply(&mut read, 1).await;
+    assert!(initialize["error"].is_null(), "{initialize}");
+    send(&mut write,json!({"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"session","cwd":cwd,"mcpServers":[]}})).await;
+    let loaded = reply(&mut read, 2).await;
+    assert!(loaded["error"].is_null(), "{loaded}");
+    // The approval asks the client, and the connection stays open.
+    let permission = loop {
+        let frame = frame(&mut read).await;
+        if frame["method"] == json!("session/request_permission") {
+            break frame;
+        }
+    };
+    assert_eq!(permission["params"]["sessionId"], json!("session"));
+    assert_eq!(
+        permission["params"]["toolCall"]["rawInput"],
+        json!({"q":"x"}),
+        "the approval's call input is the permission's raw input: {permission}"
+    );
+    assert_eq!(
+        permission["params"]["toolCall"]["title"],
+        json!("needs approval"),
+        "the approval's reason titles the permission: {permission}"
+    );
+    send(
+        &mut write,
+        json!({"jsonrpc":"2.0","id":permission["id"],"result":{
+            "outcome":{"outcome":"selected","optionId":"reject_once"}}}),
+    )
+    .await;
+    drop(read);
+    let _ = write.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), finished).await;
+    mounted.dispose().await.unwrap();
+    root.shutdown().await.unwrap();
+    server.await.unwrap();
+}

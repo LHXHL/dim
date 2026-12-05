@@ -1,7 +1,7 @@
 use crate::projection::tool_id;
 use agent_client_protocol::{Client, ConnectionTo, schema::v1 as acp};
 use dim_agent_types::{
-    ApprovalCallData, MEMBER_APPROVAL_ALLOW, MEMBER_APPROVAL_GET, MemberApprovalDetail,
+    ApprovalCallView, MEMBER_APPROVAL_ALLOW, MEMBER_APPROVAL_GET, MemberApprovalDetail,
 };
 use dim_client::question::{self, Answer, Call};
 use serde::Deserialize;
@@ -14,7 +14,7 @@ pub(crate) struct Approval {
     pub session_id: String,
     pub branch_id: String,
     pub request_id: String,
-    pub call: ApprovalCallData,
+    pub call: ApprovalCallView,
     pub reason: String,
 }
 
@@ -280,4 +280,48 @@ pub(crate) async fn question(
                 .collect()
         });
     Some(question::respond(session, call, answers.as_deref()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_approval_with_mcp_identity_decodes() {
+        let approval: Approval = serde_json::from_value(json!({
+            "sessionId": "session",
+            "branchId": "main",
+            "requestId": "read-approval",
+            "source": {"kind": "model"},
+            "call": {
+                "name": "mcp_docs_lookup",
+                "input": {"q": "x"},
+                "mcp": {"serverId": "docs", "toolName": "lookup/item"}
+            },
+            "reason": "needs approval"
+        }))
+        .expect("an approval with call.mcp decodes");
+        assert_eq!(approval.call.name, "mcp_docs_lookup");
+        assert_eq!(approval.call.input["q"], "x");
+        let call = serde_json::to_value(&approval.call).expect("the decoded call serializes");
+        assert_eq!(call["mcp"]["serverId"], "docs");
+        assert_eq!(call["mcp"]["toolName"], "lookup/item");
+    }
+
+    #[test]
+    fn an_approval_without_mcp_identity_still_decodes() {
+        let approval: Approval = serde_json::from_value(json!({
+            "sessionId": "session",
+            "branchId": "main",
+            "requestId": "read-approval",
+            "source": {"kind": "model"},
+            "call": {"name": "exec", "input": {"command": "printf hi"}},
+            "reason": "needs approval"
+        }))
+        .expect("an approval without call.mcp decodes");
+        assert_eq!(approval.call.name, "exec");
+        assert_eq!(approval.call.input["command"], "printf hi");
+        let call = serde_json::to_value(&approval.call).expect("the decoded call serializes");
+        assert!(call.get("mcp").is_none(), "no mcp was invented: {call}");
+    }
 }
