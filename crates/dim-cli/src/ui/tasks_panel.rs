@@ -571,6 +571,7 @@ impl TasksPanel {
         rows: usize,
         p: &Palette,
         markdown: &MarkdownRenderer,
+        issuer: Option<&str>,
     ) -> Vec<String> {
         let Some(detail) = &self.detail else {
             return self.list.render(width, rows, p);
@@ -684,7 +685,7 @@ impl TasksPanel {
                     if row.kind == RowKind::ToolCall && !opens_group(&snapshot.rows, index) {
                         continue;
                     }
-                    let block = project_row(&snapshot.rows, index, ToolDetail::Expanded);
+                    let block = project_row(&snapshot.rows, index, ToolDetail::Expanded, issuer);
                     lines.extend(crate::ui::transcript::blocks::render_block(
                         &block, inner, p, markdown, false,
                     ));

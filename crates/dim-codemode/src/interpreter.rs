@@ -31,7 +31,7 @@ const TOOLS_FACTORY: &str = r#"
     if (typeof content === "string") return content;
     if (Array.isArray(content)) {
       return content
-        .map((block) => (block && block.type === "text" ? block.text : ""))
+        .map((block) => (block && (block.type === "text" || block.type === "attachment") ? block.text : ""))
         .join("\n");
     }
     return "";

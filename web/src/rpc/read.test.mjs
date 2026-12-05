@@ -15,7 +15,7 @@ registerHooks({
   },
 })
 
-const { ProtocolError, readAccountProviders, readBranchCreate, readHistory, readDisplayHistory, readMemberApproval, readModelPreview, readNotification, readPermissionState, readProviderCatalog } = await import("./read.ts")
+const { ProtocolError, readAccountProviders, readBranchCreate, readHistory, readDisplayHistory, readMemberApproval, readModelPreview, readNotification, readPermissionState, readProviderCatalog, readTool } = await import("./read.ts")
 
 test("model preview reads the model creation would adopt, and an empty pair is no usable model", () => {
   assert.deepEqual(readModelPreview({ model: { providerId: "p", modelId: "alpha" } }), { providerId: "p", modelId: "alpha" })
@@ -280,4 +280,76 @@ test("model-end reads the retry boundary and a steer cancellation", () => {
   })
   assert.equal(plain.event.content.failure.retried, undefined)
   assert.equal(plain.event.content.failure.thinkingPartId, undefined)
+})
+
+test("structured MCP identity is read strictly from v3 projections", () => {
+  const mcp = { serverId: "docs", toolName: "lookup/item" }
+  const notice = (name, data) => readNotification("session.event", {
+    sessionId: "s", branchId: "main", event: event("step", name, data),
+  })
+  assert.deepEqual(notice("tool-use-start", {
+    turn_id: "t", request_id: "r", call_id: "c", name: "mcp_x", mcp,
+  }).event.content.mcp, mcp)
+  assert.deepEqual(notice("tool-use", {
+    turn_id: "t", request_id: "r", call: { id: "c", name: "mcp_x", input: {}, mcp },
+  }).event.content.mcp, mcp)
+  assert.throws(() => notice("tool-use-start", {
+    turn_id: "t", request_id: "r", call_id: "c", name: "mcp_x", mcp: { serverId: "docs" },
+  }), ProtocolError)
+  assert.throws(() => notice("tool-use", {
+    turn_id: "t", request_id: "r", call: { id: "c", name: "mcp_x", input: {}, mcp: "docs" },
+  }), ProtocolError)
+
+  const configured = readNotification("session.event", {
+    sessionId: "s", branchId: "main",
+    event: event("context", "configured", {
+      timeline: "main", revision: "r", provider_id: "p", model_id: "m",
+      tools: [{ name: "mcp_x", source: "dynamic", mcp }],
+    }),
+  })
+  assert.deepEqual(configured.event.content.tools, [{ name: "mcp_x", source: "dynamic", mcp }])
+  assert.throws(() => readNotification("session.event", {
+    sessionId: "s", branchId: "main",
+    event: event("context", "configured", {
+      timeline: "main", revision: "r", provider_id: "p", model_id: "m",
+      tools: [{ name: "mcp_x", source: "dynamic", mcp: {} }],
+    }),
+  }), ProtocolError)
+
+  const approval = readNotification("approval.request", {
+    sessionId: "s", branchId: "main", requestId: "a",
+    source: { kind: "host", operation_id: "o" },
+    call: { name: "mcp_x", input: {}, mcp }, reason: "r",
+  })
+  assert.deepEqual(approval.request.call.mcp, mcp)
+  assert.throws(() => readNotification("approval.request", {
+    sessionId: "s", branchId: "main", requestId: "a",
+    source: { kind: "host", operation_id: "o" },
+    call: { name: "mcp_x", input: {}, mcp: { toolName: "lookup/item" } }, reason: "r",
+  }), ProtocolError)
+
+  const member = readMemberApproval({
+    state: "pending", approvalId: "a",
+    descriptor: {
+      delegationId: "d", member: { agentId: "a", sessionId: "s", branchId: "main" },
+      requestId: "r", call: { name: "mcp_x", input: {}, mcp }, reason: "r",
+    },
+  })
+  assert.deepEqual(member.descriptor.call.mcp, mcp)
+
+  const progress = readNotification("session.model.progress", {
+    sessionId: "s", branchId: "main", text: "", textOffset: 0, thinking: "", thinkingOffset: 0,
+    tools: [{ callId: "c", name: "mcp_x", arguments: "{}", mcp }],
+  })
+  assert.deepEqual(progress.progress.tools, [{ callId: "c", name: "mcp_x", arguments: "{}", mcp }])
+  assert.throws(() => readNotification("session.model.progress", {
+    sessionId: "s", branchId: "main", text: "", textOffset: 0, thinking: "", thinkingOffset: 0,
+    tools: [{ callId: "c", name: "mcp_x", arguments: "{}", mcp: [] }],
+  }), ProtocolError)
+
+  const read = readTool({
+    branchId: "main", through: 1,
+    call: { turn_id: "t", request_id: "r", call: { id: "c", name: "mcp_x", input: {}, mcp } },
+  })
+  assert.deepEqual(read.mcp, mcp)
 })

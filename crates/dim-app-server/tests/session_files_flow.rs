@@ -642,10 +642,10 @@ async fn model_materializes_user_and_tool_images_without_mutating_history() {
                 MessagePart::ToolResult {
                     tool_use_id: "tool-1".into(),
                     content: ToolContent::Blocks(vec![
-                        ContentBlock::Text {
+                        ToolContentBlock::Text {
                             text: "caption".into(),
                         },
-                        ContentBlock::Image { source },
+                        ToolContentBlock::Image { source },
                     ]),
                     structured_content: None,
                     is_error: None,
@@ -879,7 +879,7 @@ async fn model_file_budget_rejects_combined_user_and_tool_images() {
                 },
                 MessagePart::ToolResult {
                     tool_use_id: "tool".into(),
-                    content: ToolContent::Blocks(vec![ContentBlock::Image { source }]),
+                    content: ToolContent::Blocks(vec![ToolContentBlock::Image { source }]),
                     structured_content: None,
                     is_error: None,
                 },

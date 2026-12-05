@@ -4,6 +4,7 @@ import { createPinia, setActivePinia, type Pinia } from "pinia"
 import { createMemoryHistory, createRouter, type Router } from "vue-router"
 import type { ChatUiHost } from "@dimcode/chat-ui"
 import type { WebChatActions } from "./web-host"
+import ErrorReportHost, { type ErrorReportTarget } from "../features/chat/ErrorReportHost.vue"
 import { i18n } from "../i18n"
 import { Projection } from "../projection"
 import type { ApprovalRequest, ModelRetryProgress, PendingQuestion, SessionEvent } from "../rpc/protocol"
@@ -11,6 +12,8 @@ import { useChatStore } from "../stores/chat"
 import { useConnectionStore } from "../stores/connection"
 import { useSessionsStore } from "../stores/sessions"
 import { readHistory, readNotification } from "../rpc/read"
+import { RpcError } from "../rpc/client"
+import { version as clientVersion } from "../../../npm/package.json"
 import { createRowMapper } from "./rows"
 import { createWebChatUiHost } from "./web-host"
 import WebChatTimeline from "./WebChatTimeline.vue"
@@ -40,7 +43,7 @@ const UButton = defineComponent({ name: "UButton", props: { label: String }, set
 const UModal = defineComponent({
   name: "UModal",
   props: { open: Boolean },
-  setup: (props, { slots }) => () => props.open ? h("div", { "data-testid": "modal" }, [slots.header?.(), slots.footer?.()]) : null,
+  setup: (props, { slots }) => () => props.open ? h("div", { "data-testid": "modal" }, [slots.header?.(), slots.body?.(), slots.footer?.()]) : null,
 })
 
 /**
@@ -91,13 +94,21 @@ function stores(features: readonly string[] | undefined, view: Record<string, un
 
 type Mounted = { root: HTMLElement; pinia: Pinia; router: Router }
 
-function mountWith(rows: Projection["rows"], options: { features?: readonly string[]; view?: null; props?: Record<string, unknown> } = {}): Mounted {
+function mountWith(rows: Projection["rows"], options: { features?: readonly string[]; view?: Record<string, unknown> | null; props?: Record<string, unknown> } = {}): Mounted {
   const container = document.createElement("div")
   document.body.append(container)
   const pinia = stores(options.features, options.view)
   const router = testRouter()
+  const reportHost = ref<InstanceType<typeof ErrorReportHost>>()
   const app = createApp({
-    render: () => h(WebChatTimeline, { sessionId: "s-1", branchId: "main", rows, running: false, quotable: true, ...options.props }),
+    render: () => {
+      const sessionId = (options.props?.sessionId as string | undefined) ?? "s-1"
+      const branchId = (options.props?.branchId as string | undefined) ?? "main"
+      return [
+        h(WebChatTimeline, { sessionId, branchId, rows, running: false, quotable: true, ...options.props, onReportError: (target: ErrorReportTarget) => reportHost.value?.open(target) }),
+        h(ErrorReportHost, { ref: reportHost, sessionId, branchId }),
+      ]
+    },
   })
   app.use(pinia).use(router).use(i18n).component("UIcon", UIcon).component("UButton", UButton).component("UModal", UModal)
   app.mount(container)
@@ -516,7 +527,7 @@ describe("WebChatTimeline history and following", () => {
   }
 
   it("draws Load earlier messages above the oldest row inside the scroll content, with its loading and error states", async () => {
-    const state = shallowReactive<Record<string, unknown>>({ rows: project(turns(3, 1)).rows, earlier: true, loadingEarlier: false, historyError: "", onEarlier: vi.fn() })
+    const state = shallowReactive<Record<string, unknown>>({ rows: project(turns(3, 1)).rows, earlier: true, loadingEarlier: false, historyError: undefined, onEarlier: vi.fn() })
     const { root } = mountWith([], { props: state })
     await idle()
 
@@ -534,7 +545,7 @@ describe("WebChatTimeline history and following", () => {
     expect(earlier()!.querySelector("button")).toBeNull()
 
     state.loadingEarlier = false
-    state.historyError = "connection lost"
+    state.historyError = { message: "connection lost", at: Date.now() }
     await settle()
     const alert = earlier()!.querySelector("[role='alert']")!
     expect(alert.textContent).toContain("connection lost")
@@ -662,7 +673,7 @@ describe("WebChatTimeline history and following", () => {
     expect(onEarlier).toHaveBeenCalledTimes(1)
 
     state.loadingEarlier = false
-    state.historyError = "connection lost"
+    state.historyError = { message: "connection lost", at: Date.now() }
     await idle()
     intersect(root.querySelector("[data-testid='web-chat-earlier']")!)
     await scrollTo(root, end - 350)
@@ -917,6 +928,124 @@ describe("WebChatTimeline history and following", () => {
     state.rows = [...projection.rows]
     await idle()
     expect(viewport.scrollTop, "a reader who scrolled up from the rail stays where they are").toBe(top)
+  })
+})
+
+describe("reports from the timeline", () => {
+  const files = { "report.md": "<b>redacted report</b>", "diagnostics.json": '{"version":1}' }
+  const plan = { planId: "preview-1", generation: { kind: "local" }, files }
+  const methods = ["session.report.prepare", "session.report.plan", "session.report.generate", "session.report.cancel"]
+  function button(root: HTMLElement, label: string): HTMLButtonElement | undefined {
+    return [...root.querySelectorAll("button")].find(item => item.textContent?.trim() === label)
+  }
+
+  it("previews a selected model failure, regenerates a stale plan on request and downloads the received bytes", async () => {
+    const { root, pinia } = mountWith(project(recorded).rows, { view: { methods } })
+    const connection = useConnectionStore(pinia)
+    connection.phase = "connected"
+    let generated = false
+    const rpc = vi.spyOn(connection.client, "call").mockImplementation(async (method, _params, read) => {
+      if (method === "session.report.prepare") return read({ reportId: "draft-1", plan })
+      if (method === "session.report.plan") return read({ ...plan, planId: "preview-2" })
+      if (method === "session.report.generate" && !generated) { generated = true; throw new RpcError(-32001, "Preview is stale", "report_plan_stale") }
+      if (method === "session.report.generate") return read({ body: "<i>result</i>", files, archive: { filename: "report.zip", base64: "UEsDBA==" } })
+      throw new Error(`Unexpected ${method}`)
+    })
+    const createObjectURL = vi.fn((_blob: Blob) => "blob:report")
+    const revokeObjectURL = vi.fn()
+    vi.stubGlobal("URL", class extends URL { static createObjectURL = createObjectURL; static revokeObjectURL = revokeObjectURL })
+    await settle()
+    button(root, "Create an error report")!.click()
+    await settle()
+    expect(rpc.mock.calls.map(([method, params]) => [method, params])).toEqual([["session.report.prepare", { sessionId: "s-1", error: {
+      kind: "timeline", branchId: "main", sequence: 10,
+      observed: { operation: "model_generation", observedAt: new Date(recorded[9]!.createAt).toISOString(), clientVersion },
+    } }]])
+    expect([...root.querySelectorAll("summary")].map(node => node.textContent)).toEqual(Object.keys(files))
+    expect(root.querySelector("pre")?.textContent).toBe(files["report.md"])
+    expect(root.querySelector("pre b")).toBeNull()
+    button(root, "Generate locally")!.click()
+    await settle()
+    expect(root.querySelector("[role='alert']")?.textContent).toContain("Preview is stale")
+    expect(root.querySelector("pre")).toBeNull()
+    button(root, "Refresh preview")!.click()
+    await settle()
+    button(root, "Generate locally")!.click()
+    await settle()
+    expect(rpc.mock.calls.at(-1)?.slice(0, 2)).toEqual(["session.report.generate", { sessionId: "s-1", reportId: "draft-1", planId: "preview-2" }])
+    const blob = createObjectURL.mock.calls[0]![0]
+    const bytes = await new Promise<ArrayBuffer>((resolve, reject) => {
+      const reader = new FileReader()
+      reader.onload = () => resolve(reader.result as ArrayBuffer)
+      reader.onerror = reject
+      reader.readAsArrayBuffer(blob)
+    })
+    expect([...new Uint8Array(bytes)]).toEqual([80, 75, 3, 4])
+    connection.phase = "reconnecting"
+    await settle()
+    expect(root.querySelector("a[download='report.zip']")?.getAttribute("href")).toBe("blob:report")
+    button(root, "Close")!.click()
+    await settle()
+    expect(revokeObjectURL).toHaveBeenCalledWith("blob:report")
+    expect(rpc.mock.calls.map(([method]) => method)).toEqual([methods[0], methods[2], methods[1], methods[2]])
+  })
+
+  it("binds failed line creation to its parent and cancels a late response after switching transcripts", async () => {
+    const events = [
+      event(1, { kind: "branch-create", branchId: "child", at: 0, prompt: "check parser", source: { kind: "host", operationId: "op1" } }),
+      event(2, { kind: "branch-create-failed", branchId: "child", status: "failed", error: "sensitive text" }),
+      event(3, { kind: "branch-create", branchId: "other", at: 0, prompt: "other", source: { kind: "host", operationId: "op2" } }),
+      event(4, { kind: "branch-create-failed", branchId: "other", status: "cancelled", error: "stopped" }),
+      event(5, { kind: "turn-end", outcome: "failed", error: "unclassified" }),
+    ]
+    const props = shallowReactive<Record<string, unknown>>({ branchId: "parent", sessionId: "s-1" })
+    const { root, pinia } = mountWith(project(events).rows, { props, view: { methods } })
+    const connection = useConnectionStore(pinia)
+    connection.phase = "connected"
+    let finish!: () => void
+    const pending = new Promise<void>(resolve => { finish = resolve })
+    const rpc = vi.spyOn(connection.client, "call").mockImplementation(async (method, _params, read) => {
+      if (method === "session.report.prepare") { await pending; return read({ reportId: "old", plan }) }
+      if (method === "session.report.cancel") return read({ cancelled: true })
+      throw new Error(`Unexpected ${method}`)
+    })
+    await settle()
+    const buttons = [...root.querySelectorAll("button")].filter(item => item.textContent?.trim() === "Create an error report")
+    expect(buttons).toHaveLength(1)
+    buttons[0]!.click()
+    await settle()
+    expect(root.querySelector("[data-testid='modal']")?.textContent).toContain("sensitive text")
+    expect(rpc.mock.calls[0]?.[1]).toEqual({ sessionId: "s-1", error: { kind: "timeline", branchId: "parent", sequence: 2, observed: {
+      operation: "branch_create", observedAt: new Date(events[1]!.createAt).toISOString(), clientVersion,
+    } } })
+    props.sessionId = "s-2"
+    props.branchId = "other"
+    await settle()
+    finish()
+    await settle()
+    expect(rpc.mock.calls.at(-1)?.slice(0, 2)).toEqual(["session.report.cancel", { sessionId: "s-1", reportId: "old", target: "report" }])
+    expect(root.querySelector("[data-testid='modal']")).toBeNull()
+  })
+
+  it("reports an observed history read without a position and cancels the preview on close", async () => {
+    vi.stubGlobal("IntersectionObserver", class {
+      observe() {}
+      disconnect() {}
+    })
+    const props = { earlier: true, historyError: { message: "private/path", at: 1720000000000, code: "history_unavailable" } }
+    const { root, pinia } = mountWith([], { props, view: { methods } })
+    const connection = useConnectionStore(pinia)
+    connection.phase = "connected"
+    const rpc = vi.spyOn(connection.client, "call").mockImplementation(async (method, _params, read) => read(method === "session.report.prepare" ? { reportId: "draft", plan } : { cancelled: true }))
+    await settle()
+    button(root, "Create an error report")!.click()
+    await settle()
+    expect(rpc.mock.calls[0]?.[1]).toEqual({ sessionId: "s-1", error: { kind: "observed", observed: {
+      operation: "session_read", code: "history_unavailable", observedAt: new Date(props.historyError.at).toISOString(), clientVersion,
+    } } })
+    button(root, "Close")!.click()
+    await settle()
+    expect(rpc.mock.calls.at(-1)?.slice(0, 2)).toEqual(["session.report.cancel", { sessionId: "s-1", reportId: "draft", target: "report" }])
   })
 })
 

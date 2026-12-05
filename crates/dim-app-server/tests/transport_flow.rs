@@ -71,6 +71,8 @@ impl std::io::Write for Capture {
 mod approval;
 #[path = "transport_flow/call_channel.rs"]
 mod call_channel;
+#[path = "transport_flow/mcp_identity.rs"]
+mod mcp_identity;
 
 #[path = "transport_flow/tool_cleanup.rs"]
 mod tool_cleanup;
@@ -280,6 +282,19 @@ impl Client {
     }
 
     async fn new_version(server: &RunningServer, ws: bool, version: u32) -> Self {
+        Self::new_version_features(server, ws, version, true).await
+    }
+
+    async fn new_version_without_features(server: &RunningServer, ws: bool, version: u32) -> Self {
+        Self::new_version_features(server, ws, version, false).await
+    }
+
+    async fn new_version_features(
+        server: &RunningServer,
+        ws: bool,
+        version: u32,
+        features: bool,
+    ) -> Self {
         let transport = if ws {
             Transport::Ws(Box::new(
                 tokio_tungstenite::connect_async_with_config(
@@ -309,12 +324,12 @@ impl Client {
             instance: Value::Null,
             features: Value::Null,
         };
-        let result = this
-            .rpc(
-                "hello",
-                json!({"protocolVersion":version,"clientKind":"other"}),
-            )
-            .await;
+        let hello = if features && version >= 3 {
+            json!({"protocolVersion":version,"clientKind":"other","features":["session.mcp.identity"]})
+        } else {
+            json!({"protocolVersion":version,"clientKind":"other"})
+        };
+        let result = this.rpc("hello", hello).await;
         assert_eq!(result["result"]["protocolVersion"], version);
         if version == 3 {
             assert!(result["result"]["features"].is_array());

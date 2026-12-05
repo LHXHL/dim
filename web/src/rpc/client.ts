@@ -3,7 +3,7 @@
  * timeouts, a `daemon.ping` heartbeat, and reconnect with backoff. Replies and
  * notifications are decoded by the readers in `read.ts` before they leave here.
  */
-import { PROTOCOL_VERSION, type HelloResult, type Notification } from "./protocol"
+import { MCP_IDENTITY_FEATURE, PROTOCOL_VERSION, type HelloResult, type Notification } from "./protocol"
 import { ProtocolError, readHello, readNotification } from "./read"
 
 export type ConnectionPhase =
@@ -121,14 +121,18 @@ export class RpcClient {
   private async handshake(): Promise<void> {
     let hello: HelloResult
     try {
-      hello = await this.call("hello", { protocolVersion: PROTOCOL_VERSION, clientKind: "web", clientName: "dim-web" }, readHello)
+      hello = await this.call("hello", helloParams(true), readHello)
     } catch (error) {
-      if (error instanceof RpcError && error.appError === "protocol_version") {
-        this.stopped = true
-        this.handlers.phase("version-mismatch")
+      if (!isHelloInvalidParams(error)) {
+        this.failHandshake(error)
+        return
       }
-      this.socket?.close()
-      return
+      try {
+        hello = await this.call("hello", helloParams(false), readHello)
+      } catch (retry) {
+        this.failHandshake(retry)
+        return
+      }
     }
     if (hello.protocolVersion !== PROTOCOL_VERSION) {
       this.stopped = true
@@ -144,6 +148,14 @@ export class RpcClient {
     }, HEARTBEAT_INTERVAL_MS)
     this.handlers.phase("connected")
     this.handlers.ready(hello, reconnected)
+  }
+
+  private failHandshake(error: unknown): void {
+    if (error instanceof RpcError && error.appError === "protocol_version") {
+      this.stopped = true
+      this.handlers.phase("version-mismatch")
+    }
+    this.socket?.close()
   }
 
   /**
@@ -203,6 +215,19 @@ export class RpcClient {
     }
     if (notification !== undefined) this.handlers.notification(notification)
   }
+}
+
+function helloParams(features: boolean): Record<string, unknown> {
+  return {
+    protocolVersion: PROTOCOL_VERSION,
+    clientKind: "web",
+    clientName: "dim-web",
+    ...(features ? { features: [MCP_IDENTITY_FEATURE] } : {}),
+  }
+}
+
+function isHelloInvalidParams(error: unknown): boolean {
+  return error instanceof RpcError && error.code === -32602 && error.appError === "invalid_params"
 }
 
 function rpcError(value: unknown): RpcError {

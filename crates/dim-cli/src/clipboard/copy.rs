@@ -1,5 +1,4 @@
-//! Copying text out of the fullscreen interface, which owns the mouse and
-//! so cannot leave selection to the terminal.
+//! Copying text from the terminal UI to the operator's clipboard.
 //!
 //! OSC 52 reaches the clipboard of the machine the terminal runs on, also
 //! over SSH; terminals without it (Apple Terminal) are covered locally on
@@ -26,32 +25,46 @@ pub fn osc52(text: &str, tmux: bool) -> Vec<u8> {
     out
 }
 
-/// Also hands `text` to the local clipboard where one is reachable without
-/// the terminal. Never blocks the caller.
+/// macOS supplies a native writer even in terminals without OSC 52 support.
+/// Over SSH the clipboard belongs to the terminal, not the remote machine.
+pub fn native_writer() -> Option<std::process::Command> {
+    if cfg!(target_os = "macos") && !super::terminal::native_unreachable() {
+        let mut command = std::process::Command::new("pbcopy");
+        command.env("LC_ALL", "en_US.UTF-8");
+        Some(command)
+    } else {
+        None
+    }
+}
+
+pub fn write_native(mut command: std::process::Command, text: &str) -> std::io::Result<()> {
+    use std::{io::Write, process::Stdio};
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let written = child
+        .stdin
+        .take()
+        .expect("piped stdin")
+        .write_all(text.as_bytes());
+    let status = child.wait()?;
+    written?;
+    if !status.success() {
+        return Err(std::io::Error::other(status.to_string()));
+    }
+    Ok(())
+}
+
+/// Also hands a selection to the local clipboard without blocking its caller.
 pub fn copy_local(text: &str) {
-    #[cfg(target_os = "macos")]
-    if std::env::var_os("SSH_TTY").is_none() {
-        use std::io::Write;
-        use std::process::{Command, Stdio};
+    if let Some(command) = native_writer() {
         let text = text.to_owned();
         std::thread::spawn(move || {
-            let Ok(mut child) = Command::new("pbcopy")
-                .env("LANG", "en_US.UTF-8")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            else {
-                return;
-            };
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(text.as_bytes());
-            }
-            let _ = child.wait();
+            let _ = write_native(command, &text);
         });
     }
-    #[cfg(not(target_os = "macos"))]
-    let _ = text;
 }
 
 fn base64(bytes: &[u8]) -> String {

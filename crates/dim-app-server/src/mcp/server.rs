@@ -7,7 +7,7 @@ use super::config::{BearerAuth, McpServerSettings, RemoteTransport};
 use dim_agent_capabilities::host_platform::HostPlatform;
 use dim_agent_runtime::StateCell;
 use dim_agent_types::{
-    ContentBlock, ImageSource, ImageSourceType, JsonObject, JsonSchema, ToolContent, ToolResult,
+    ImageSource, ImageSourceType, JsonObject, JsonSchema, ToolContent, ToolContentBlock, ToolResult,
 };
 use futures_util::StreamExt;
 use reqwest_mcp::{
@@ -167,7 +167,7 @@ pub struct McpResource {
 /// loop forms the Timeline's `ToolResult`, which carries no `_meta`; a view's
 /// reply keeps `_meta` and the content as the server sent it.
 pub struct McpCall {
-    pub content: Vec<ContentBlock>,
+    pub content: Vec<ToolContentBlock>,
     pub structured_content: Option<JsonObject>,
     pub is_error: Option<bool>,
     pub meta: Option<JsonObject>,
@@ -802,7 +802,7 @@ impl McpServer {
             .await
             .map_err(ViewFailure::error)?;
         if let Some(structured) = &answer.structured_content {
-            answer.content.push(ContentBlock::Text {
+            answer.content.push(ToolContentBlock::Text {
                 text: serde_json::Value::Object(structured.clone()).to_string(),
             });
         }
@@ -836,8 +836,10 @@ impl McpServer {
             let mut content = Vec::new();
             for block in result.content {
                 content.push(match block {
-                    rmcp::model::ContentBlock::Text(text) => ContentBlock::Text { text: text.text },
-                    rmcp::model::ContentBlock::Image(image) => ContentBlock::Image {
+                    rmcp::model::ContentBlock::Text(text) => {
+                        ToolContentBlock::Text { text: text.text }
+                    }
+                    rmcp::model::ContentBlock::Image(image) => ToolContentBlock::Image {
                         source: ImageSource {
                             file_id: None,
                             source_type: ImageSourceType::Base64,
@@ -846,7 +848,7 @@ impl McpServer {
                             url: None,
                         },
                     },
-                    other => ContentBlock::Text {
+                    other => ToolContentBlock::Text {
                         text: serde_json::to_string(&other).map_err(|error| {
                             ViewFailure::Unanswered(McpServerError::InvalidResponse(format!(
                                 "a tool result content block is not JSON: {error}"

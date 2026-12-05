@@ -95,6 +95,36 @@ impl InputQueue {
         ))
     }
 
+    pub(super) async fn restore_candidate(
+        &self,
+        command: &str,
+        sequence: u64,
+        candidate: &mut InputMessageData,
+    ) -> Result<()> {
+        if sequence <= 1 {
+            return Ok(());
+        }
+        let previous = sequence - 1;
+        if self.timeline.batch_end_at(previous).await? == previous {
+            return Ok(());
+        }
+        let mut request = query(previous, &["attachments/steer-candidate"], &["data"]);
+        request.from = Some(TimelinePosition {
+            branch_id: self.timeline.branch_id(),
+            sequence: previous,
+        });
+        if let Some(row) = self.last(request).await? {
+            let [value] = <[_; 1]>::try_from(row).expect("candidate reference payload");
+            let fact: SteerCandidateAttachments = decode(value)?;
+            if fact.withdraw_id == command {
+                candidate
+                    .restore_attachment_refs(fact.attachments)
+                    .map_err(|reason| AgentError::fault("InputQueue", reason))?;
+            }
+        }
+        Ok(())
+    }
+
     async fn last(&self, mut request: TimelineQuery) -> Result<Option<Vec<QueryValue>>> {
         request.query.pick = Some(QueryPick::Last);
         request.page.as_mut().unwrap().limit = NonZeroU64::MIN;
@@ -311,7 +341,7 @@ impl InputQueue {
                     let withdraw = withdrawn.remove(&id);
                     let mut steer = None;
                     if !applied.contains_key(&id)
-                        && let Some((_, command)) = &withdraw
+                        && let Some((at, command)) = &withdraw
                     {
                         let mut candidate = query(through, &["input/withdraw"], &["data.steer"]);
                         candidate.query.filter = Some(field("id", vec![json!(command)]));
@@ -322,7 +352,9 @@ impl InputQueue {
                         )
                         .expect("withdrawal candidate field");
                         if value != QueryValue::Missing {
-                            steer = Some(decode::<InputMessageData>(value)?);
+                            let mut input = decode::<InputMessageData>(value)?;
+                            self.restore_candidate(command, *at, &mut input).await?;
+                            steer = Some(input);
                         }
                     }
                     if handover {

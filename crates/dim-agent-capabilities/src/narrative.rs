@@ -1299,10 +1299,7 @@ fn content_text(parts: &[MessagePart]) -> String {
 fn user_text(user: &UserInput) -> String {
     user.content
         .iter()
-        .map(|block| match block {
-            ContentBlock::Text { text } => text.clone(),
-            ContentBlock::Image { .. } => "[image]".into(),
-        })
+        .map(|block| block.text().unwrap_or("[image]"))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -1310,10 +1307,7 @@ fn user_text(user: &UserInput) -> String {
 fn user_full(user: &UserInput) -> String {
     user.content
         .iter()
-        .map(|block| match block {
-            ContentBlock::Text { text } => text.clone(),
-            ContentBlock::Image { .. } => "[image]".into(),
-        })
+        .map(|block| block.text().unwrap_or("[image]"))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -1325,10 +1319,7 @@ fn result_text(result: &ToolResult) -> String {
         ToolContent::Text(text) => text.clone(),
         ToolContent::Blocks(blocks) => blocks
             .iter()
-            .map(|block| match block {
-                ContentBlock::Text { text } => text.clone(),
-                ContentBlock::Image { .. } => "[image]".into(),
-            })
+            .map(|block| block.text().unwrap_or("[image]"))
             .collect::<Vec<_>>()
             .join("\n"),
     };

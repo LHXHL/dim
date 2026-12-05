@@ -1215,7 +1215,7 @@ impl ToolDriver for BoundaryTools {
                 _ = self.release.notified() => {
                     let mut result = ToolResult::text("boundary completed");
                     if call.input.get("image") == Some(&serde_json::Value::Bool(true)) {
-                        result.content = ToolContent::Blocks(vec![image("image/png", Some(TOOL_IMAGE), None)]);
+                        result.content = ToolContent::Blocks(vec![tool_image("image/png", Some(TOOL_IMAGE), None)]);
                     }
                     Ok(result)
                 },
@@ -4355,19 +4355,36 @@ fn model_with_vision(model_id: &str, vision: bool) -> ModelSelection {
         metadata: None,
     }
 }
+fn image_source(media_type: &str, data: Option<&str>, url: Option<&str>) -> ImageSource {
+    ImageSource {
+        file_id: None,
+        source_type: if url.is_some() {
+            ImageSourceType::Url
+        } else {
+            ImageSourceType::Base64
+        },
+        media_type: media_type.into(),
+        data: data.map(str::to_owned),
+        url: url.map(str::to_owned),
+    }
+}
 fn image(media_type: &str, data: Option<&str>, url: Option<&str>) -> ContentBlock {
     ContentBlock::Image {
-        source: ImageSource {
-            file_id: None,
-            source_type: if url.is_some() {
-                ImageSourceType::Url
-            } else {
-                ImageSourceType::Base64
-            },
-            media_type: media_type.into(),
-            data: data.map(str::to_owned),
-            url: url.map(str::to_owned),
-        },
+        source: image_source(media_type, data, url),
+    }
+}
+fn tool_image(media_type: &str, data: Option<&str>, url: Option<&str>) -> ToolContentBlock {
+    ToolContentBlock::Image {
+        source: image_source(media_type, data, url),
+    }
+}
+fn stored_png(id: &str) -> ImageSource {
+    ImageSource {
+        source_type: ImageSourceType::File,
+        media_type: "image/png".into(),
+        file_id: Some(id.into()),
+        data: None,
+        url: None,
     }
 }
 fn sent_parts(request: &ModelRequest) -> Vec<String> {
@@ -4401,7 +4418,7 @@ fn sent_image_sources(request: &ModelRequest) -> Vec<ImageSource> {
                     content: ToolContent::Blocks(blocks),
                     ..
                 } => images.extend(blocks.iter().filter_map(|block| match block {
-                    ContentBlock::Image { source } => Some(source.clone()),
+                    ToolContentBlock::Image { source } => Some(source.clone()),
                     _ => None,
                 })),
                 _ => {}
@@ -4424,7 +4441,7 @@ fn sent_texts(request: &ModelRequest) -> Vec<String> {
                     content: ToolContent::Blocks(blocks),
                     ..
                 } => texts.extend(blocks.iter().filter_map(|block| match block {
-                    ContentBlock::Text { text } => Some(text.clone()),
+                    ToolContentBlock::Text { text } => Some(text.clone()),
                     _ => None,
                 })),
                 _ => {}
@@ -4583,17 +4600,13 @@ async fn stored_attachment_and_tool_images_route_by_vision_capability() {
     use base64::Engine;
 
     let files = Arc::new(StoredImages::default());
-    let file_image = |id: &str| ContentBlock::Image {
-        source: ImageSource {
-            source_type: ImageSourceType::File,
-            media_type: "image/png".into(),
-            file_id: Some(id.into()),
-            data: None,
-            url: None,
-        },
+    let file_image = |id| ContentBlock::Image {
+        source: stored_png(id),
     };
     let attachment = file_image("attachment.png");
-    let tool_image = file_image("tool.png");
+    let tool_image = ToolContentBlock::Image {
+        source: stored_png("tool.png"),
+    };
     let retained = vec![
         attachment.clone(),
         file_image("large.png"),
@@ -5493,17 +5506,12 @@ async fn a_vision_model_receives_stored_attachment_and_tool_images_as_pixels() {
     use base64::Engine;
 
     let files = Arc::new(StoredImages::default());
-    let stored = |id: &str| ContentBlock::Image {
-        source: ImageSource {
-            source_type: ImageSourceType::File,
-            media_type: "image/png".into(),
-            file_id: Some(id.into()),
-            data: None,
-            url: None,
-        },
+    let attachment = ContentBlock::Image {
+        source: stored_png("attachment.png"),
     };
-    let attachment = stored("attachment.png");
-    let tool_image = stored("tool.png");
+    let tool_image = ToolContentBlock::Image {
+        source: stored_png("tool.png"),
+    };
     let requests = Arc::new(Mutex::new(Vec::new()));
     let mut builder = builder(
         Arc::new(RecordingModel(requests.clone())),
@@ -5593,7 +5601,7 @@ async fn a_vision_model_receives_stored_attachment_and_tool_images_as_pixels() {
                     content: ToolContent::Blocks(blocks),
                     ..
                 } => tool_images.extend(blocks.iter().filter_map(|block| match block {
-                    ContentBlock::Image { source } => Some(source.clone()),
+                    ToolContentBlock::Image { source } => Some(source.clone()),
                     _ => None,
                 })),
                 _ => {}
@@ -5663,10 +5671,10 @@ async fn store_result_replaces_an_oversized_tool_image_with_its_size_and_limit()
     let oversized = STANDARD.encode(vec![0u8; 17 * 1024 * 1024]);
     let mut result = ToolResult {
         content: ToolContent::Blocks(vec![
-            ContentBlock::Text {
+            ToolContentBlock::Text {
                 text: "screenshot".into(),
             },
-            image("image/png", Some(&oversized), None),
+            tool_image("image/png", Some(&oversized), None),
         ]),
         ..Default::default()
     };
@@ -5684,10 +5692,10 @@ async fn store_result_replaces_an_oversized_tool_image_with_its_size_and_limit()
     assert_eq!(
         blocks.as_slice(),
         [
-            ContentBlock::Text {
+            ToolContentBlock::Text {
                 text: "screenshot".into(),
             },
-            ContentBlock::Text {
+            ToolContentBlock::Text {
                 text: "[Image omitted: the tool image is 17825792 bytes, above the 16 MiB limit.]"
                     .into(),
             },
@@ -5703,8 +5711,8 @@ fn encoded_zeroes(bytes: usize) -> String {
     STANDARD.encode(vec![0u8; bytes])
 }
 
-fn image_block(encoded: String) -> ContentBlock {
-    ContentBlock::Image {
+fn image_block(encoded: String) -> ToolContentBlock {
+    ToolContentBlock::Image {
         source: ImageSource {
             file_id: None,
             source_type: ImageSourceType::Base64,
@@ -5715,7 +5723,7 @@ fn image_block(encoded: String) -> ContentBlock {
     }
 }
 
-async fn stored_blocks(blocks: Vec<ContentBlock>) -> (ToolResult, Arc<StoredImages>) {
+async fn stored_blocks(blocks: Vec<ToolContentBlock>) -> (ToolResult, Arc<StoredImages>) {
     let files = Arc::new(StoredImages::default());
     let mut result = ToolResult {
         content: ToolContent::Blocks(blocks),
@@ -5732,7 +5740,7 @@ async fn stored_blocks(blocks: Vec<ContentBlock>) -> (ToolResult, Arc<StoredImag
     (result, files)
 }
 
-fn block_list(result: &ToolResult) -> &[ContentBlock] {
+fn block_list(result: &ToolResult) -> &[ToolContentBlock] {
     let ToolContent::Blocks(blocks) = &result.content else {
         panic!("a blocks result stays blocks")
     };
@@ -5743,7 +5751,7 @@ async fn omitted_for_its_size(bytes: usize) {
     let (result, files) = stored_blocks(vec![image_block(encoded_zeroes(bytes))]).await;
     assert_eq!(
         block_list(&result),
-        [ContentBlock::Text {
+        [ToolContentBlock::Text {
             text: format!(
                 "[Image omitted: the tool image is {bytes} bytes, above the 16 MiB limit.]"
             ),
@@ -5762,7 +5770,7 @@ async fn store_result_keeps_an_image_at_the_limit_out_of_the_size_placeholder() 
     let (result, _) = stored_blocks(vec![image_block(encoded_zeroes(IMAGE_LIMIT))]).await;
     assert_eq!(
         block_list(&result),
-        [ContentBlock::Text {
+        [ToolContentBlock::Text {
             text: "[Image omitted: the image cannot be sent to this model.]".into(),
         }],
         "an image at the limit is decoded and scaled, not replaced for its size"
@@ -5817,15 +5825,15 @@ async fn store_result_rejects_malformed_base64_at_the_encoded_limit() {
 async fn store_result_replaces_only_the_oversized_image_between_its_neighbors() {
     let oversized = encoded_zeroes(IMAGE_LIMIT + 2);
     let (result, files) = stored_blocks(vec![
-        ContentBlock::Text {
+        ToolContentBlock::Text {
             text: "before".into(),
         },
         image_block(oversized),
-        ContentBlock::Text {
+        ToolContentBlock::Text {
             text: "between".into(),
         },
-        image("image/png", Some(TOOL_IMAGE), None),
-        ContentBlock::Text {
+        tool_image("image/png", Some(TOOL_IMAGE), None),
+        ToolContentBlock::Text {
             text: "after".into(),
         },
     ])
@@ -5833,17 +5841,17 @@ async fn store_result_replaces_only_the_oversized_image_between_its_neighbors() 
     assert_eq!(
         block_list(&result),
         [
-            ContentBlock::Text {
+            ToolContentBlock::Text {
                 text: "before".into(),
             },
-            ContentBlock::Text {
+            ToolContentBlock::Text {
                 text: "[Image omitted: the tool image is 16777218 bytes, above the 16 MiB limit.]"
                     .into(),
             },
-            ContentBlock::Text {
+            ToolContentBlock::Text {
                 text: "between".into(),
             },
-            ContentBlock::Image {
+            ToolContentBlock::Image {
                 source: ImageSource {
                     source_type: ImageSourceType::File,
                     media_type: "image/png".into(),
@@ -5852,7 +5860,7 @@ async fn store_result_replaces_only_the_oversized_image_between_its_neighbors() 
                     url: None,
                 },
             },
-            ContentBlock::Text {
+            ToolContentBlock::Text {
                 text: "after".into(),
             },
         ]
@@ -5871,13 +5879,13 @@ async fn replacing_a_tool_image_preserves_other_messages_and_the_stored_result()
         let agent = MinimalHost::start(&builder(
             Arc::new(RecordingModel(requests.clone())),
             Arc::new(Screenshot(vec![
-                image("image/png", Some(TOOL_IMAGE), None),
-                image("image/png", Some(TOOL_IMAGE), None),
-                image("image/png", None, Some("https://example.test/tool.png")),
-                image("image/png", Some("not base64!"), None),
-                image("image/avif", Some(TOOL_IMAGE), None),
-                image("image/png", None, None),
-                image("image/png", Some(""), None),
+                tool_image("image/png", Some(TOOL_IMAGE), None),
+                tool_image("image/png", Some(TOOL_IMAGE), None),
+                tool_image("image/png", None, Some("https://example.test/tool.png")),
+                tool_image("image/png", Some("not base64!"), None),
+                tool_image("image/avif", Some(TOOL_IMAGE), None),
+                tool_image("image/png", None, None),
+                tool_image("image/png", Some(""), None),
             ])),
         ))
         .await
@@ -5931,7 +5939,7 @@ async fn replacing_a_tool_image_preserves_other_messages_and_the_stored_result()
             assert_eq!(
                 content,
                 &ToolContent::Blocks({
-                    let image = || ContentBlock::Image {
+                    let image = || ToolContentBlock::Image {
                         source: ImageSource {
                             file_id: None,
                             source_type: ImageSourceType::Base64,
@@ -5940,18 +5948,18 @@ async fn replacing_a_tool_image_preserves_other_messages_and_the_stored_result()
                             url: None,
                         },
                     };
-                    let mut blocks = vec![ContentBlock::Text {
+                    let mut blocks = vec![ToolContentBlock::Text {
                         text: "screenshot".into(),
                     }];
                     if vision {
                         blocks.extend([image(), image()]);
                     } else {
-                        blocks.extend((0..2).map(|_| ContentBlock::Text {
+                        blocks.extend((0..2).map(|_| ToolContentBlock::Text {
                             text: TOOL_IMAGE_REFERENCE.into(),
                         }));
                     }
                     blocks.extend((0..5).map(|_| {
-                        ContentBlock::Text {
+                        ToolContentBlock::Text {
                             text: if vision {
                                 "[Image omitted: the image cannot be sent to this model.]"
                             } else {
@@ -5970,14 +5978,14 @@ async fn replacing_a_tool_image_preserves_other_messages_and_the_stored_result()
             EventKind::ToolResult(data) if data.results.iter().any(|result| matches!(
                 &result.result.content,
                 ToolContent::Blocks(blocks)
-                    if blocks.iter().any(|block| matches!(block, ContentBlock::Image { .. }))
+                    if blocks.iter().any(|block| matches!(block, ToolContentBlock::Image { .. }))
             ))
         )));
         agent.close().await.unwrap();
     }
 }
 
-struct Screenshot(Vec<ContentBlock>);
+struct Screenshot(Vec<ToolContentBlock>);
 impl ToolDriver for Screenshot {
     fn definitions(&self) -> Vec<ToolDefinition> {
         vec![ToolDefinition {
@@ -5997,7 +6005,7 @@ impl ToolDriver for Screenshot {
     ) -> HostFuture<'_, ToolResult> {
         let images = self.0.clone();
         Box::pin(async move {
-            let mut blocks = vec![ContentBlock::Text {
+            let mut blocks = vec![ToolContentBlock::Text {
                 text: "screenshot".into(),
             }];
             blocks.extend(images);
@@ -6039,7 +6047,7 @@ async fn tool_result_estimates(with_image: bool) -> Vec<f64> {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
         .session_value(Arc::new(ToolHost(Arc::new(Screenshot(if with_image {
-            vec![image("image/png", Some(TOOL_IMAGE), None)]
+            vec![tool_image("image/png", Some(TOOL_IMAGE), None)]
         } else {
             vec![]
         })))))

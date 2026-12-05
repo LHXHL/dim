@@ -56,10 +56,10 @@ fn native_events() -> Vec<AgentEvent> {
     });
     let result = ToolResult {
         content: ToolContent::Blocks(vec![
-            ContentBlock::Text {
+            ToolContentBlock::Text {
                 text: "Done".into(),
             },
-            ContentBlock::Image {
+            ToolContentBlock::Image {
                 source: ImageSource {
                     file_id: None,
                     source_type: ImageSourceType::Base64,

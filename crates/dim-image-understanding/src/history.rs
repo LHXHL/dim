@@ -6,7 +6,7 @@ use dim_agent_runtime::{
 };
 use dim_agent_types::{
     AgentEvent, ContentBlock, EventKind, ImageSource, ImageSourceType, TimelinePosition,
-    ToolContent,
+    ToolContent, ToolContentBlock,
 };
 use std::num::NonZeroU64;
 
@@ -148,7 +148,7 @@ impl Index {
                         for (result, returned) in data.results.iter().enumerate() {
                             if let ToolContent::Blocks(blocks) = &returned.result.content {
                                 for (block, content) in blocks.iter().enumerate() {
-                                    if let ContentBlock::Image { source: image } = content
+                                    if let ToolContentBlock::Image { source: image } = content
                                         && let Some(reference) =
                                             image_reference(&source(owner, image, cancel).await?)
                                     {
@@ -258,8 +258,15 @@ pub(super) async fn image(
     cancel: &CancellationToken,
 ) -> Result<ImageSource, HostError> {
     let event = event(owner, branch, through, &location.event).await?;
-    let blocks = match &event.kind {
-        EventKind::InputMessage(data) => &data.user.as_ref().expect("indexed user image").content,
+    let image = match &event.kind {
+        EventKind::InputMessage(data) => {
+            let ContentBlock::Image { source } =
+                &data.user.as_ref().expect("indexed user image").content[location.block]
+            else {
+                unreachable!("indexed image block")
+            };
+            source
+        }
         EventKind::ToolResult(data) => {
             let ToolContent::Blocks(blocks) = &data.results
                 [location.result.expect("indexed tool image")]
@@ -268,12 +275,12 @@ pub(super) async fn image(
             else {
                 unreachable!("indexed image blocks")
             };
-            blocks
+            let ToolContentBlock::Image { source } = &blocks[location.block] else {
+                unreachable!("indexed image block")
+            };
+            source
         }
         _ => unreachable!("indexed image event"),
-    };
-    let ContentBlock::Image { source: image } = &blocks[location.block] else {
-        unreachable!("indexed image block")
     };
     source(owner, image, cancel).await
 }

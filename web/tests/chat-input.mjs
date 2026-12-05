@@ -17,7 +17,7 @@ globalThis.ResizeObserver = class {
   disconnect() { this.observed = [] }
 }
 
-const components = /\/(AppearanceSettings|ChatPage|LineConversation|LinesPanel|ComposerPanel|ComposerPermissionMenu|ConfirmDialog|QuestionPrompt)\.vue$/
+const components = /\/(AppearanceSettings|ChatPage|LineConversation|LinesPanel|ComposerPanel|ComposerPermissionMenu|ConfirmDialog|QueuedInputs|QuestionPrompt)\.vue$/
 registerHooks({
   resolve(specifier, context, next) {
     if (specifier.startsWith("../../stores/") || (context.parentURL?.endsWith("/stores/chat.ts") && ["./connection", "./sessions", "./ui"].includes(specifier))) {
@@ -543,6 +543,99 @@ test("image submission uploads the File before sending only its durable referenc
   assert.equal(uploads.length, 1, "a recalled image uploads nothing")
   assert.equal(calls[2].params.mode, "steer")
   assert.deepEqual(calls[2].params.user.content, [{ type: "text", text: "send now" }, restored.image], "a recalled image keeps its stored file reference and the draft offset it stood at")
+})
+
+test("a queued paste steers by its original sequence live and after reconnect, or by content on an older Session", async t => {
+  const calls = [], withdrawals = []
+  let pending = []
+  const sessions = { byId: new Map(), summaries: [], setRunning() {} }
+  const connection = {
+    supports: method => ["session.history.latestTurn", "session.methods"].includes(method),
+    client: { async call(method, params, read) {
+      if (method === "session.methods") {
+        const names = ["session.input.pending", "session.input.withdraw", "session.question.pending", "session.turn.get"]
+        if (params.sessionId === "session") names.push("session.sources")
+        return read({ methods: names.map(name => ({ name })) })
+      }
+      if (method === "session.attach") return read({ model: { providerId: "test", modelId: "test" } })
+      if (method === "session.branches") return read({ branches: [] })
+      if (method === "session.history") return read({ events: [], through: pending.length ? 11 : 0, nextAfter: 0, done: true })
+      if (method === "session.input.pending") return read({ ...params, inputs: pending, next: null })
+      if (method === "session.input.withdraw") {
+        withdrawals.push(params)
+        return read({ status: "deleted" })
+      }
+      if (method === "session.question.pending") return read({ ...params, batches: [], next: null })
+      if (method === "session.turn.get") return read({ ...params, turn: null, output: null })
+      assert.equal(method, "session.submit")
+      calls.push(params)
+      return read({})
+    } },
+  }
+  globalThis.chatInputStores = { connection, sessions }
+  const originalXHR = globalThis.XMLHttpRequest
+  t.after(() => { globalThis.XMLHttpRequest = originalXHR })
+  globalThis.XMLHttpRequest = class {
+    upload = {}
+    open() {}
+    send(form) {
+      assert.equal(form.get("file").name, "paste.txt")
+      this.status = 200
+      this.responseText = JSON.stringify({ path: "/stored/display-name", attachmentId: "durable-id", bytes: 7 })
+      this.onload()
+    }
+  }
+  setActivePinia(createPinia())
+  const chat = useChatStore()
+  t.after(() => chat.$dispose())
+  chat.open("session")
+  chat.open("older-session")
+  await flush()
+  assert.equal(chat.views.session.status, "ready")
+  assert.equal(chat.views["older-session"].status, "ready")
+  const draft = { images: [], pastes: ["one\ntwo"] }
+  await chat.submit("session", "main", "see", draft)
+  const label = "[Pasted text: /stored/display-name (2 lines)]"
+  const expected = [{ type: "text", text: "see" }, { type: "attachment", text: label, name: "paste.txt", mediaType: "text/plain", fileId: "durable-id", bytes: 7 }]
+  assert.deepEqual(calls[0].user.content, expected)
+  await chat.submit("older-session", "main", "see", draft)
+  assert.equal(calls[1].text, `see\n${label}`)
+  assert.equal(calls[1].user, undefined)
+
+  const user = { content: [expected[0], { type: "text", text: label }] }
+  const stores = { chat, connection, sessions }
+  const { root } = mount(t, "main", [], undefined, stores)
+  const previous = mount(t, "main", [], undefined, stores, { sessionId: "older-session" })
+  for (const sessionId of ["session", "older-session"]) {
+    chat.receive({ method: "session.state", sessionId, branchId: "main", running: true, stopping: false })
+    chat.receive(readNotification("session.event", { sessionId, branchId: "main", event: {
+      id: "first", sequence: 1, create_at: 1, type: "input", name: "message", data: { user, blocks: [] },
+    } }))
+  }
+  await new Promise(resolve => setTimeout(resolve, 25))
+  await flush()
+  await click(button(root, "queue.steer"))
+  await click(button(previous.root, "queue.steer"))
+  const address = { branchId: "main", inputId: "first" }
+  assert.deepEqual(withdrawals.splice(0), [
+    { sessionId: "session", ...address, steerSequence: 1 },
+    { sessionId: "older-session", ...address, steer: user },
+  ])
+
+  pending = [{ inputId: "after-reconnect", sequence: 7, user }]
+  await chat.resync()
+  chat.receive({ method: "session.state", sessionId: "session", branchId: "main", running: true, stopping: false })
+  await flush()
+  await click(button(root, "queue.steer"))
+  await click(button(root, "queue.remove"))
+  const restored = { sessionId: "session", branchId: "main", inputId: "after-reconnect" }
+  assert.deepEqual(withdrawals, [{ ...restored, steerSequence: 7 }, restored])
+
+  const composer = soloComposer(t, { held: chat.views.session.queued, send: (...args) => chat.submit("session", "main", ...args) }, stores)
+  await click(button(composer.root, "composer.sendNowHint"))
+  assert.equal(calls.length, 3)
+  assert.equal(calls.at(-1).text, `see\n${label}`)
+  assert.equal(calls.at(-1).user, undefined, "recalling the display text into a draft does not recreate a file reference")
 })
 
 test("the /skill: namespace offers Skills, fills the token, and sends it as a message", async (t) => {

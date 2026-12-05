@@ -13,7 +13,9 @@
  */
 import { failureLine } from "./failures"
 import type { Goal } from "./goal"
-import type { AskQuestion, ModelFailure, ModelId, ModelProgress, ProviderPresentation, QueuedInput, SessionEvent, ToolResult } from "./rpc/protocol"
+import type { AskQuestion, McpToolIdentity, ModelFailure, ModelId, ModelProgress, ProviderPresentation, QueuedInput, SessionEvent, ToolResult } from "./rpc/protocol"
+
+export type TimelineFailure = { operation: "branch_create" | "model_generation"; sequence: number; at: number }
 
 export type TimelineRow =
   /**
@@ -26,14 +28,14 @@ export type TimelineRow =
   | { kind: "user"; key: string; text: string; images?: import("./rpc/protocol").ImageBlock[]; skills?: string[]; hooks?: number; at: number; sequence: number; cut: number; inputId: string; settled: boolean }
   | { kind: "assistant"; key: string; text: string; streaming: boolean }
   | { kind: "thinking"; key: string; text: string; streaming: boolean; elapsedMs?: number }
-  | { kind: "tool"; key: string; callId: string; name: string; input: Record<string, unknown>; pending: boolean; result?: ToolResult }
-  | { kind: "line"; key: string; branchId: string; purpose: string; before?: string; failed?: boolean }
+  | { kind: "tool"; key: string; callId: string; name: string; input: Record<string, unknown>; pending: boolean; result?: ToolResult; mcp?: McpToolIdentity }
+  | { kind: "line"; key: string; branchId: string; purpose: string; before?: string; failed?: boolean; failure?: TimelineFailure & { message: string } }
   | { kind: "line-ended"; key: string; issuer: "itself" | "operation" | "ancestor"; ancestor?: string }
   | { kind: "source-message"; key: string; from: string; steer: boolean; final: boolean; body: string }
   | { kind: "source-idle"; key: string; branch: string; status: string }
   | { kind: "source-ended"; key: string; branch: string }
   | { kind: "hook-follow-up"; key: string; body: string; lines: number }
-  | { kind: "error"; key: string; text: string; details?: ModelFailure }
+  | { kind: "error"; key: string; text: string; details?: ModelFailure; failure?: TimelineFailure }
   | { kind: "stopped"; key: string }
 
 /**
@@ -136,7 +138,7 @@ export class Projection {
     const content = event.content
     switch (content.kind) {
       case "input":
-        if (content.user !== undefined) this.held.set(event.id, { id: event.id, text: content.text ?? "", skills: content.skills, hooks: content.hooks, content: content.content, user: content.user })
+        if (content.user !== undefined) this.held.set(event.id, { id: event.id, sequence: event.sequence, text: content.text ?? "", skills: content.skills, hooks: content.hooks, content: content.content, user: content.user })
         break
       case "input-consumed":
       case "input-deleted": this.held.delete(content.inputId); break
@@ -220,7 +222,10 @@ export class Projection {
       }
       case "branch-create-failed": {
         const index = this.lines.get(content.branchId)
-        if (index !== undefined) this.update(index, { failed: true })
+        if (index !== undefined) this.update(index, {
+          failed: true,
+          ...(content.status === "failed" ? { failure: { operation: "branch_create", sequence: event.sequence, at: event.createAt, message: content.error } } : {}),
+        })
         break
       }
       case "branch-end": {
@@ -268,7 +273,7 @@ export class Projection {
         if (this.emptyThought(content.requestId)) this.discardThinking(content.requestId)
         else this.closeThinking(content.requestId, event.createAt)
         this.closeAnswer(content.requestId)
-        this.tools.set(content.callId, this.push({ kind: "tool", key: `tool-${content.callId}`, callId: content.callId, name: content.name, input: content.input, pending: true }))
+        this.tools.set(content.callId, this.push({ kind: "tool", key: `tool-${content.callId}`, callId: content.callId, name: content.name, input: content.input, pending: true, ...(content.mcp === undefined ? {} : { mcp: content.mcp }) }))
         break
       case "tool-use-start":
         if (this.emptyThought(content.requestId)) {
@@ -303,10 +308,15 @@ export class Projection {
         this.discardedThoughts.delete(content.requestId)
         if (content.error !== undefined) {
           const failure = content.failure
-          const text = content.presentation !== undefined
-            ? presentationLine(content.presentation, content.error)
+          const presentation = content.presentation
+          const text = presentation !== undefined && !(presentation.source === "dim_oauth_relay" && presentation.action === "view_plan")
+            ? presentationLine(presentation, content.error)
             : failure !== undefined ? failureLine(failure, incomplete) : content.error
-          this.push({ kind: "error", key: `error-${event.sequence}`, text, ...(failure === undefined ? {} : { details: failure }) })
+          this.push({
+            kind: "error", key: `error-${event.sequence}`, text,
+            failure: { operation: "model_generation", sequence: event.sequence, at: event.createAt },
+            ...(failure === undefined ? {} : { details: failure }),
+          })
           this.shownFailure = content.error
         }
         break

@@ -78,6 +78,7 @@ function block(row: Output): Block {
         toolName: row.name,
         toolParams: row.input,
         toolCallId: row.callId,
+        ...(row.mcp === undefined ? {} : { toolSource: { kind: "mcp", mcpServerId: row.mcp.serverId, mcpToolName: row.mcp.toolName } }),
         ...(row.result === undefined ? {} : { toolResult: { content: row.result.text, isError: row.result.isError } }),
       }
   }

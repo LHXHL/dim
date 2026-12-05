@@ -4,9 +4,9 @@
 //! `xai-ratatui-textarea`; this layer adds the dim contract on top: Enter
 //! submits and Shift+Enter/Ctrl+J insert a newline, long pastes become atomic
 //! tokens, Up/Down move by drawn row and fall through to the input history,
-//! a `/` draft opens the command palette, `@` opens the file picker, files
-//! dropped or pasted as paths become `[name]` tokens, and `!` / `!!` typed
-//! into an empty draft switch it to shell mode.
+//! a `/` draft opens the command palette, `$` typed into an empty draft opens
+//! the Skills picker, and `@` opens the file picker. Files dropped or pasted as
+//! paths become `[name]` tokens, and `!` / `!!` in an empty draft enter shell mode.
 
 pub mod history;
 pub mod mentions;
@@ -135,6 +135,7 @@ pub struct Composer {
     shell: Option<Shell>,
     saved_shell: Option<Shell>,
     palette: PaletteState,
+    dollar_palette: bool,
     /// The command list a panel opened from the palette returns to: its
     /// query and the row Enter took.
     palette_return: Option<(String, usize)>,
@@ -164,6 +165,7 @@ impl Composer {
             shell: None,
             saved_shell: None,
             palette: PaletteState::default(),
+            dollar_palette: false,
             palette_return: None,
             context: crate::ui::commands::Context::default(),
             skills: Vec::new(),
@@ -239,6 +241,7 @@ impl Composer {
     }
 
     pub(super) fn put_draft(&mut self, draft: SavedDraft) {
+        self.dollar_palette = false;
         self.history_index = draft.recalled.map(|entry| {
             self.history
                 .iter()
@@ -286,9 +289,9 @@ impl Composer {
                     self.area.insert_str(&text);
                     previous_text = true;
                 }
-                block @ dim_agent_types::ContentBlock::Image { .. } => {
+                block => {
                     previous_text = false;
-                    let buffer = "[Image]".to_owned();
+                    let buffer = block.text().unwrap_or("[Image]").to_owned();
                     let id =
                         self.area
                             .insert_element(&buffer, TOKEN_KIND, Some(token_line(&buffer)));
@@ -296,7 +299,7 @@ impl Composer {
                         id,
                         label: buffer.clone(),
                         buffer,
-                        content: String::new(),
+                        content: block.text().unwrap_or_default().to_owned(),
                         block: Some(block),
                         file: None,
                         target_image: None,
@@ -339,12 +342,11 @@ impl Composer {
                     text,
                     None,
                 ),
-                DraftPart::Block(dim_agent_types::ContentBlock::Text { text }) => (
-                    text.clone(),
-                    text.clone(),
-                    Some(dim_agent_types::ContentBlock::Text { text }),
+                DraftPart::Block(block) => (
+                    block.text().unwrap_or("[Image]").to_owned(),
+                    block.text().unwrap_or_default().to_owned(),
+                    Some(block),
                 ),
-                DraftPart::Block(block) => ("[Image]".to_owned(), String::new(), Some(block)),
             };
             let id = self
                 .area
@@ -395,10 +397,10 @@ impl Composer {
                     at += text.len();
                     previous_text = true;
                 }
-                block @ dim_agent_types::ContentBlock::Image { .. } => {
+                block => {
                     at = self.open_message(at, &mut inserted);
                     previous_text = false;
-                    let buffer = "[Image]".to_owned();
+                    let buffer = block.text().unwrap_or("[Image]").to_owned();
                     let id = self.area.replace_range_with_element(
                         at..at,
                         &buffer,
@@ -410,7 +412,7 @@ impl Composer {
                         id,
                         label: buffer.clone(),
                         buffer,
-                        content: String::new(),
+                        content: block.text().unwrap_or_default().to_owned(),
                         block: Some(block),
                         file: None,
                         target_image: None,
@@ -505,6 +507,7 @@ impl Composer {
         self.shell = None;
         self.saved_shell = None;
         self.palette = PaletteState::default();
+        self.dollar_palette = false;
         self.palette_return = None;
         self.picker = mentions::Picker::default();
         self.state = TextAreaState::default();
@@ -521,19 +524,16 @@ impl Composer {
         self.history.drain(..skip);
     }
 
-    /// The query after the leading `/` when the draft is a command being
-    /// typed: one line, starting with `/`, no whitespace yet.
-    fn command_query(&self) -> Option<&str> {
-        if self.shell.is_some() {
-            return None;
-        }
+    fn palette_query(&self) -> Option<&str> {
         let text = self.area.text();
-        let rest = text.strip_prefix('/')?;
-        (!rest.contains(char::is_whitespace)).then_some(rest)
+        (self.shell.is_none()
+            && (text.starts_with('/') || (self.dollar_palette && text.starts_with('$')))
+            && !text.contains(char::is_whitespace))
+        .then_some(text)
     }
 
     pub fn palette_open(&self) -> bool {
-        self.command_query().is_some()
+        self.palette_query().is_some()
     }
 
     /// The command list a panel opened from here returns to, taken once.
@@ -548,13 +548,13 @@ impl Composer {
         let text = format!("/{query}");
         self.area.set_text(&text);
         self.area.set_cursor(text.len());
-        self.palette.set_query(query);
+        self.palette.set_query(&text);
         self.palette.selected = selected;
     }
 
     pub(crate) fn palette_rows(&self) -> Vec<crate::ui::rows::Row> {
         palette::rows_for(
-            self.command_query().unwrap_or(""),
+            self.palette_query().unwrap_or(""),
             self.context,
             &self.skills,
         )
@@ -574,6 +574,11 @@ impl Composer {
         }
         if self.area.text().is_empty() {
             match key.code {
+                KeyCode::Char('$') if plain && self.shell.is_none() => {
+                    self.dollar_palette = true;
+                    self.area.insert_str("$");
+                    return Outcome::Handled;
+                }
                 KeyCode::Char('!') if plain && self.shell != Some(Shell::Private) => {
                     self.shell = Some(match self.shell {
                         None => Shell::Recorded,
@@ -613,6 +618,7 @@ impl Composer {
         match to_crossterm(key) {
             Some(event) => {
                 self.area.input(event);
+                self.dollar_palette &= self.area.text().starts_with('$');
                 self.prune_tokens();
                 Outcome::Handled
             }
@@ -625,8 +631,9 @@ impl Composer {
     }
 
     fn palette_key(&mut self, key: KeyEvent) -> Option<Outcome> {
-        let query = self.command_query()?.to_owned();
-        if key.code == KeyCode::Enter && self.exact_hidden(&query) {
+        let query = self.palette_query()?.to_owned();
+        let (trigger, filter) = query.split_at(1);
+        if key.code == KeyCode::Enter && trigger == "/" && self.exact_hidden(filter) {
             return Some(self.submit());
         }
         self.palette.set_query(&query);
@@ -641,24 +648,26 @@ impl Composer {
                 Some(Outcome::Handled)
             }
             KeyCode::Esc => {
-                if query.is_empty() {
+                if filter.is_empty() {
                     self.clear();
                 } else {
-                    self.area.set_text("/");
+                    self.area.set_text(trigger);
                     self.area.set_cursor(1);
-                    self.palette.set_query("");
+                    self.palette.set_query(trigger);
                 }
                 Some(Outcome::Handled)
             }
             KeyCode::Enter => {
-                let row = rows.get(self.palette.current(&rows))?;
-                if matches!(row.kind, crate::ui::rows::Kind::Skill) && newline_key(&key) {
+                let Some(row) = rows.get(self.palette.current(&rows)) else {
+                    return (trigger == "$" && !newline_key(&key)).then_some(Outcome::Handled);
+                };
+                if matches!(row.kind, crate::ui::rows::Kind::Skill { .. }) && newline_key(&key) {
                     return None;
                 }
-                match Self::row_command(row, &query) {
+                match Self::row_command(row, filter) {
                     Some(command) => {
                         let name = command.name.to_owned();
-                        let menu = (query.clone(), self.palette.current(&rows));
+                        let menu = (filter.to_owned(), self.palette.current(&rows));
                         self.clear();
                         self.palette_return = Some(menu);
                         Some(Outcome::Command {
@@ -720,9 +729,9 @@ impl Composer {
                 format!("/{} ", command.name)
             }
             crate::ui::rows::Kind::Command(command) => format!("/{}", command.name),
-            crate::ui::rows::Kind::Skill => {
+            crate::ui::rows::Kind::Skill { reference } => {
                 self.clear();
-                self.prepend_skill(&row.label);
+                self.prepend_skill(reference);
                 return Outcome::Handled;
             }
             crate::ui::rows::Kind::Heading | crate::ui::rows::Kind::Item => {
@@ -910,18 +919,16 @@ impl Composer {
         if key.code != KeyCode::Enter {
             return false;
         }
-        if self.palette_open() {
-            let query = self.command_query().unwrap_or_default().to_owned();
-            if self.exact_hidden(&query) {
+        if let Some(query) = self.palette_query().map(str::to_owned) {
+            let (trigger, filter) = query.split_at(1);
+            if trigger == "/" && self.exact_hidden(filter) {
                 return true;
             }
             self.palette.set_query(&query);
             let rows = self.palette_rows();
             return match rows.get(self.palette.current(&rows)) {
-                // No row matches, so `palette_key`'s `?` leaves the draft to the
-                // editor, which submits it or opens a new line.
-                None => !newline_key(key),
-                Some(row) => Self::row_command(row, &query).is_some(),
+                None => trigger == "/" && !newline_key(key),
+                Some(row) => Self::row_command(row, filter).is_some(),
             };
         }
         if self.mention_open()
@@ -1052,7 +1059,7 @@ impl Composer {
                                 target_image: false,
                             }
                         }
-                        (Some(block @ dim_agent_types::ContentBlock::Text { .. }), None) => {
+                        (Some(block), None) if block.text().is_some() => {
                             DraftPart::Block(block.clone())
                         }
                         (Some(_), None) if !self.accepts_images => {
@@ -1280,6 +1287,7 @@ impl Composer {
         {
             let (shell, entry) = Shell::split(&entry);
             self.shell = shell;
+            self.dollar_palette = false;
             self.area.set_text(entry);
             self.area.set_cursor(cursor.min(entry.len()));
             self.tokens.clear();
@@ -1367,8 +1375,7 @@ impl Composer {
             return self.accepts_images && image;
         }
         match (&token.block, &token.file) {
-            (Some(dim_agent_types::ContentBlock::Text { .. }), None) => false,
-            (Some(_), None) => true,
+            (Some(block), None) => matches!(block, dim_agent_types::ContentBlock::Image { .. }),
             (Some(_), Some(_)) => self.accepts_images,
             (None, Some(path)) => self.accepts_images && crate::images::is_image(path),
             (None, None) => false,
@@ -1530,7 +1537,7 @@ impl Composer {
         max_rows: usize,
         p: &Palette,
     ) -> Option<crate::ui::render::Overlay> {
-        let query = self.command_query()?.to_owned();
+        let query = self.palette_query()?.to_owned();
         self.palette.set_query(&query);
         let rows = self.palette_rows();
         Some(palette::render_overlay(
@@ -1548,7 +1555,7 @@ impl Composer {
         max_rows: usize,
         p: &Palette,
     ) -> Option<Vec<String>> {
-        let query = self.command_query()?.to_owned();
+        let query = self.palette_query()?.to_owned();
         self.palette.set_query(&query);
         let rows = self.palette_rows();
         Some(palette::render(&self.palette, &rows, width, max_rows, p))
@@ -1764,6 +1771,31 @@ mod tests {
             "both paths give the same image tokens"
         );
         assert!(!of(&inserted).is_empty(), "the image is a token");
+
+        let attachment = dim_agent_types::ContentBlock::Attachment {
+            text: "[notes.txt](/files/notes.txt)".into(),
+            file_id: "stored-id".into(),
+            name: "notes.txt".into(),
+            media_type: None,
+            bytes: 12,
+        };
+        let message = dim_agent_types::UserInput {
+            content: vec![attachment.clone()],
+        };
+        let mut appended = Composer::new(Vec::new());
+        appended.restore(message.clone());
+        let mut inserted = Composer::new(Vec::new());
+        inserted.restore_at(0, message);
+        let mut retried = Composer::new(Vec::new());
+        retried.restore_draft(vec![DraftPart::Block(attachment.clone())]);
+        for mut composer in [appended, inserted, retried] {
+            composer.accepts_images = false;
+            let Outcome::SubmitDraft { text, parts } = composer.submit() else {
+                panic!("a restored file must submit its original attachment");
+            };
+            assert_eq!(text, "[notes.txt](/files/notes.txt)");
+            assert_eq!(parts, vec![DraftPart::Block(attachment.clone())]);
+        }
     }
 
     /// The transcript row a message made of these parts shows.

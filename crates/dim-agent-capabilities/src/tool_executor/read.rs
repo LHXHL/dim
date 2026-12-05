@@ -3,7 +3,9 @@ use crate::{
     timeline_tree::TimelineTree,
 };
 use dim_agent_runtime::*;
-use dim_agent_types::{ToolRead, ToolUseData};
+use dim_agent_types::{
+    MCP_IDENTITY_FEATURE, McpToolIdentity, ToolCallView, ToolRead, ToolUseData, ToolUseView,
+};
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
 use std::{num::NonZeroU64, sync::Arc};
@@ -53,6 +55,11 @@ impl DynPlugin for ToolMethodsPlugin {
                     let tree = tree.clone();
                     Box::pin(async move {
                         let p: Params = params(call.params)?;
+                        let mcp_identity = call
+                            .origin
+                            .caller
+                            .as_ref()
+                            .is_none_or(|caller| caller.offers(MCP_IDENTITY_FEATURE));
                         let field = |path: &str, value: serde_json::Value| QueryFilter::In {
                             value: QueryOperand::Field { path: path.into() },
                             values: vec![value],
@@ -71,7 +78,7 @@ impl DynPlugin for ToolMethodsPlugin {
                                     ],
                                 }),
                                 select: QuerySelect::Fields {
-                                    fields: vec!["data".into()],
+                                    fields: vec!["data".into(), "position.sequence".into()],
                                 },
                                 group_by: vec![],
                                 pick: Some(QueryPick::First),
@@ -89,13 +96,108 @@ impl DynPlugin for ToolMethodsPlugin {
                         let QueryOutput::Rows { rows } = reply.result else {
                             unreachable!("tool properties")
                         };
-                        let call = rows.first().map(|row| {
+                        let found = rows.first().map(|row| {
                             let QueryValue::Value { value } = &row.values[0] else {
                                 unreachable!("tool data")
                             };
-                            serde_json::from_value::<ToolUseData>(value.clone())
-                                .expect("tool data contract")
+                            let QueryValue::Value { value: sequence } = &row.values[1] else {
+                                unreachable!("tool position")
+                            };
+                            (
+                                serde_json::from_value::<ToolUseData>(value.clone())
+                                    .expect("tool data contract"),
+                                sequence.as_u64().expect("event sequence is unsigned"),
+                            )
                         });
+                        let call = match found {
+                            None => None,
+                            Some((data, sequence)) => {
+                                let configured = TimelineQuery {
+                                    scope: TimelineQueryScope::Chain,
+                                    from: None,
+                                    through: Some(sequence),
+                                    include_publishing: false,
+                                    query: QuerySpec {
+                                        filter: Some(field("kind", "context/configured".into())),
+                                        select: QuerySelect::Fields {
+                                            fields: [
+                                                "data.settings.tools[].name",
+                                                "data.settings.tools[].metadata.mcpServerId",
+                                                "data.settings.tools[].metadata.mcpOriginalToolName",
+                                            ]
+                                            .map(String::from)
+                                            .to_vec(),
+                                        },
+                                        group_by: vec![],
+                                        pick: Some(QueryPick::Last),
+                                        order_by: vec![],
+                                    },
+                                    page: Some(QueryPage {
+                                        limit: NonZeroU64::MIN,
+                                        after: None,
+                                    }),
+                                };
+                                let configured = tokio::select! {
+                                    _=cancel.cancelled()=>return Err(RpcError::interrupted()),
+                                    reply=tree.read(p.branch_id.clone(),configured)=>reply?,
+                                };
+                                let QueryOutput::Rows { rows } = configured.result else {
+                                    unreachable!("configured tool fields")
+                                };
+                                let mcp = rows.first().and_then(|row| {
+                                    let [names, servers, originals]: [_; 3] =
+                                        row.values.clone().try_into().expect("tool identity fields");
+                                    let names = match names {
+                                        QueryValue::Missing => return None,
+                                        QueryValue::Elements { values } => values,
+                                        _ => unreachable!("optional adopted tool array"),
+                                    };
+                                    let elements = |value: QueryValue| match value {
+                                        QueryValue::Missing => Vec::new(),
+                                        QueryValue::Elements { values } => values,
+                                        _ => unreachable!("optional tool metadata array"),
+                                    };
+                                    let servers = elements(servers);
+                                    let originals = elements(originals);
+                                    let text = |value: &QueryValue| match value {
+                                        QueryValue::Value {
+                                            value: serde_json::Value::String(value),
+                                        } => Some(value.clone()),
+                                        QueryValue::Missing => None,
+                                        _ => unreachable!("optional tool identity string"),
+                                    };
+                                    for (index, name) in names.iter().enumerate() {
+                                        let QueryValue::Value {
+                                            value: serde_json::Value::String(name),
+                                        } = name
+                                        else {
+                                            unreachable!("tool name")
+                                        };
+                                        if name != &data.call.name {
+                                            continue;
+                                        }
+                                        let server = servers.get(index).and_then(&text);
+                                        let original = originals.get(index).and_then(&text);
+                                        return server
+                                            .zip(original)
+                                            .and_then(|(server, tool)| {
+                                                McpToolIdentity::new(server, tool)
+                                            });
+                                    }
+                                    None
+                                });
+                                Some(ToolUseView {
+                                    turn_id: data.turn_id,
+                                    request_id: data.request_id,
+                                    call: ToolCallView {
+                                        id: data.call.id,
+                                        name: data.call.name,
+                                        input: data.call.input,
+                                        mcp: mcp.filter(|_| mcp_identity),
+                                    },
+                                })
+                            }
+                        };
                         Ok(serde_json::to_value(ToolRead {
                             branch_id: p.branch_id,
                             through: reply.through,

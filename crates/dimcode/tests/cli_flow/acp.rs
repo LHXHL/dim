@@ -2014,13 +2014,15 @@ fn acp_stdio_routes_modes_permissions_and_question_forms_through_native_owners()
         json!({"action":"accept","content":{"q0":"A","custom1":"second"}}),
     ];
     let additional_questions = replies.len();
+    let resource = "é".repeat(20_000);
+    let uploaded = resource.clone();
     let daemon = home.daemon(move |wire| {
-        let mut methods = METHODS.to_vec(); methods.push("session.methods"); wire.hello(&methods);
+        wire.hello(&[METHODS, &["session.methods"]].concat());
         wire.created();
         let attach = wire.read("session.attach"); wire.reply(&attach,json!({}));
         let history = wire.read("session.history"); wire.reply(&history,json!({"events":[],"through":8,"nextAfter":8,"done":true}));
         let methods = wire.read("session.methods");
-        wire.reply(&methods,json!({"methods":[{"name":"session.permission.get","mutating":false},{"name":"session.permission.update","mutating":true},{"name":"session.question.respond","mutating":true}]}));
+        wire.reply(&methods,json!({"methods":[{"name":"session.permission.get","mutating":false},{"name":"session.permission.update","mutating":true},{"name":"session.question.respond","mutating":true},{"name":"attachment.put","mutating":true},{"name":"session.sources","mutating":false}]}));
         let get = wire.read("session.permission.get");
         wire.reply(&get,json!({"version":4,"policy":{"preset":"read-only","allowedTools":["fixture"],"disallowedTools":["danger"]}}));
         let get = wire.read("session.permission.get");
@@ -2039,7 +2041,11 @@ fn acp_stdio_routes_modes_permissions_and_question_forms_through_native_owners()
         assert_eq!(std::fs::read(import["params"]["path"].as_str().unwrap()).unwrap(), b"image");
         assert_eq!(import["params"]["image"], true);
         wire.reply(&import, json!({"attachmentId":"image-id","path":"/files/image-id","bytes":5,"image":{"type":"file","mediaType":"image/png","fileId":"image-id"}}));
+        let put = wire.read("attachment.put");
+        assert_eq!(put["params"]["text"], uploaded);
+        wire.reply(&put, json!({"attachmentId":"text-id","path":"/files/resource.txt","bytes":uploaded.len()}));
         let submit = wire.read("session.submit");
+        assert_eq!(submit["params"]["user"]["content"][2], json!({"type":"attachment", "name":"paste.txt", "fileId":"text-id", "mediaType":"text/markdown", "bytes":uploaded.len(), "text":"test://notes.md\n@/files/resource.txt"}));
         assert_eq!(submit["params"]["user"]["content"][0]["source"]["fileId"], "image-id");
         assert!(submit["params"]["user"]["content"][0]["source"].get("data").is_none());
         assert_eq!(submit["params"]["user"]["content"][0]["source"]["mediaType"],"image/png");
@@ -2111,7 +2117,7 @@ fn acp_stdio_routes_modes_permissions_and_question_forms_through_native_owners()
         peer.response(30)["error"]["data"]["nativeAppError"],
         "permission_conflict"
     );
-    peer.send(4,"session/prompt",json!({"sessionId":"session","prompt":[{"type":"image","mimeType":"image/png","data":"aW1hZ2U="},{"type":"resource","resource":{"uri":"test://text","text":"inline"}}]}));
+    peer.send(4,"session/prompt",json!({"sessionId":"session","prompt":[{"type":"image","mimeType":"image/png","data":"aW1hZ2U="},{"type":"resource","resource":{"uri":"test://text","text":"inline"}},{"type":"resource","resource":{"uri":"test://notes.md","mimeType":"text/markdown","text":resource}}]}));
     let mut elicitation = 0;
     loop {
         let frame = peer.frame();

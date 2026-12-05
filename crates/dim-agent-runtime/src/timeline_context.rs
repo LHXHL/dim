@@ -126,7 +126,11 @@ impl BranchRuntime {
                 || vec![self.view.id],
             )
             .await
-            .unwrap_or_else(|| Err(AgentError::Build("branch opening timed out".into())))
+            .unwrap_or_else(|| {
+                Err(AgentError::Build(
+                    "branch opening timed out during opening dispatch".into(),
+                ))
+            })
     }
 
     /// Starts dispatch once every capability of the subtree is Active.

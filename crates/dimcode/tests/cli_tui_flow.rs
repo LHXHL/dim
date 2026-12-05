@@ -710,7 +710,15 @@ fn interactive_paste_cancellation_drains_the_put_and_reuses_its_confirmed_path()
     let (release, drain) = std::sync::mpsc::channel();
     let expected = text.clone();
     let daemon = home.daemon(move |wire| {
-        wire.start(false);
+        wire.hello(&["session.methods"]);
+        wire.created();
+        wire.attached();
+        let methods = wire.read("session.methods");
+        assert_eq!(methods["params"], json!({"sessionId":"session"}));
+        wire.reply(
+            &methods,
+            json!({"methods":[{"name":"session.sources", "mutating":false}]}),
+        );
         let put = wire.read("attachment.put");
         assert_eq!(put["params"]["text"], expected);
         accepted.send(()).unwrap();
@@ -721,8 +729,10 @@ fn interactive_paste_cancellation_drains_the_put_and_reuses_its_confirmed_path()
         );
         let submit = wire.read("session.submit");
         assert_eq!(
-            submit["params"]["text"],
-            "[Pasted text: /files/drained.txt (1100 lines)]"
+            submit["params"]["user"]["content"],
+            json!([{"type":"attachment", "fileId":"drained", "name":"paste.txt",
+                "mediaType":"text/plain", "bytes":expected.len(),
+                "text":"[Pasted text: /files/drained.txt (1100 lines)]"}])
         );
         wire.reply(&submit, json!({"event":{}}));
         let idle = wire.read("session.idle");
@@ -2675,6 +2685,14 @@ fn tui_pasted_images_and_long_text_submit_as_user_content() {
         wire.reply(&hello,json!({"instanceId":"server","serverVersion":env!("CARGO_PKG_VERSION"),"protocolVersion":4,"daemonProfile":{"kind":"product"},"features":["session.create","session.history","session.history.latestTurn","session.input.pending.blockPresence","session.methods","provider.list"]}));
         let attach = wire.read("session.attach");
         wire.reply(&attach, attach_record(&attach));
+        let methods = wire.read("session.methods");
+        assert_eq!(methods["params"], json!({"sessionId":"session"}));
+        wire.reply(&methods, json!({"methods":[
+            {"name":"session.sources", "mutating":false},
+            {"name":"session.input.pending", "mutating":false},
+            {"name":"session.exec.pending", "mutating":false},
+            {"name":"session.turn.get", "mutating":false}
+        ]}));
         let history = wire.read("session.history");
         wire.reply(&history,json!({"events":[],"through":8,"nextAfter":8,"done":true}));
         wire.no_context();
@@ -2690,7 +2708,9 @@ fn tui_pasted_images_and_long_text_submit_as_user_content() {
         assert_eq!(submit["params"]["user"]["content"], json!([
             {"type":"text","text":"look "},
             {"type":"image","source":source},
-            {"type":"text","text":" [Pasted text: /files/paste.txt (1 lines)]"},
+            {"type":"text","text":" "},
+            {"type":"attachment","fileId":"stored","name":"paste.txt","bytes":16*1024+1,
+             "mediaType":"text/plain","text":"[Pasted text: /files/paste.txt (1 lines)]"},
         ]));
         wire.reply(&submit, json!({"event":{}}));
         wire.notice("session.event", json!({"sessionId":"session","branchId":"main","event":{"id":"image-input","sequence":9,"create_at":1,"type":"input","name":"message","data":{"user":submit["params"]["user"],"mode":"queue"}}}));
@@ -5332,8 +5352,8 @@ fn tui_queue_recall_refuses_attachments_and_steering_preserves_all_content() {
             let providers = wire.read("account.providers");
             wire.reply(&providers, json!([]));
             let steer = wire.read("session.input.withdraw");
-            assert_eq!(steer["params"]["inputId"], "mixed");
-            assert_eq!(steer["params"]["steer"], expected);
+            assert_eq!(steer["params"], json!({"sessionId":"session","branchId":"main",
+                "inputId":"mixed","steer":expected}));
             wire.reply(&steer, json!({"status":"deleted","sequence":9}));
             wire.notice("session.event", json!({"sessionId":"session","branchId":"main","event":{"id":"deleted","sequence":9,"create_at":1,"type":"input","name":"deleted","data":{"input_id":"mixed"}}}));
             wire.hold();
@@ -5381,11 +5401,16 @@ fn tui_queue_recall_refuses_attachments_and_steering_preserves_all_content() {
 fn tui_queue_shows_held_messages_and_steers_or_withdraws_them() {
     let home = Home::queued();
     let daemon = home.daemon(|wire| {
-        wire.2 = true;
-        let hello = wire.read("hello");
-        wire.reply(&hello,json!({"instanceId":"server","serverVersion":env!("CARGO_PKG_VERSION"),"protocolVersion":4,"daemonProfile":{"kind":"product"},"features":["session.create","session.history","session.history.latestTurn","session.methods","session.input.pending.blockPresence","provider.list"]}));
+        wire.hello(&["session.methods"]);
         let attach = wire.read("session.attach");
         wire.reply(&attach, attach_record(&attach));
+        let methods = wire.read("session.methods");
+        wire.reply(&methods, json!({"methods":[
+            {"name":"session.sources","mutating":false},
+            {"name":"session.input.pending","mutating":false},
+            {"name":"session.turn.get","mutating":false}
+        ]}));
+        wire.2 = true;
         let history = wire.read("session.history");
         wire.reply(&history,json!({"events":[],"through":8,"nextAfter":8,"done":true}));
         wire.no_context();
@@ -5405,12 +5430,11 @@ fn tui_queue_shows_held_messages_and_steers_or_withdraws_them() {
         let second = wire.read("session.submit");
         assert_eq!(second["params"]["text"], "second");
         wire.reply(&second, json!({"event":{}}));
+        wire.notice("session.event", json!({"sessionId":"session","branchId":"child","event":{"id":"child-input","sequence":13,"create_at":1,"type":"input","name":"message","data":{"user":{"content":[{"type":"text","text":"child-only queue"}]},"mode":"queue"}}}));
         wire.notice("session.event", json!({"sessionId":"session","branchId":"main","event":{"id":"in-2","sequence":13,"create_at":1,"type":"input","name":"message","data":{"user":{"content":[{"type":"text","text":"second"}]},"mode":"queue"}}}));
         let steer = wire.read("session.input.withdraw");
-        assert_eq!(steer["params"]["sessionId"], "session");
-        assert_eq!(steer["params"]["branchId"], "main");
-        assert_eq!(steer["params"]["inputId"], "in-2");
-        assert_eq!(steer["params"]["steer"], json!({"content":[{"type":"text","text":"second"}]}));
+        assert_eq!(steer["params"], json!({"sessionId":"session","branchId":"main",
+            "inputId":"in-2","steerSequence":13}));
         wire.reply(&steer, json!({"status":"deleted","sequence":14,"steer":{"inputId":"in-3","sequence":15}}));
         wire.notice("session.event", json!({"sessionId":"session","branchId":"main","event":{"id":"del-2","sequence":14,"create_at":1,"type":"input","name":"deleted","data":{"input_id":"in-2"}}}));
         wire.notice("session.event", json!({"sessionId":"session","branchId":"main","event":{"id":"in-3","sequence":15,"create_at":1,"type":"input","name":"message","data":{"user":{"content":[{"type":"text","text":"second"}]},"mode":"steer"}}}));
@@ -5420,8 +5444,7 @@ fn tui_queue_shows_held_messages_and_steers_or_withdraws_them() {
         wire.reply(&third, json!({"event":{}}));
         wire.notice("session.event", json!({"sessionId":"session","branchId":"main","event":{"id":"in-4","sequence":17,"create_at":1,"type":"input","name":"message","data":{"user":{"content":[{"type":"text","text":"third"}]},"mode":"queue"}}}));
         let withdraw = wire.read("session.input.withdraw");
-        assert_eq!(withdraw["params"]["inputId"], "in-4");
-        assert!(withdraw["params"].get("steer").is_none());
+        assert_eq!(withdraw["params"], json!({"sessionId":"session","branchId":"main","inputId":"in-4"}));
         wire.reply(&withdraw, json!({"status":"deleted","sequence":18}));
         wire.notice("session.event", json!({"sessionId":"session","branchId":"main","event":{"id":"del-4","sequence":18,"create_at":1,"type":"input","name":"deleted","data":{"input_id":"in-4"}}}));
         let mut line = String::new();
@@ -5460,7 +5483,8 @@ fn tui_queue_shows_held_messages_and_steers_or_withdraws_them() {
     assert!(plain.contains("┃ second"), "{plain}");
     assert!(!plain.contains("┃ third"), "{plain}");
     assert!(
-        !plain.contains("child-only answer")
+        !plain.contains("child-only queue")
+            && !plain.contains("child-only answer")
             && !plain.contains("child-only reasoning")
             && !plain.contains("Thinking…")
             && !plain.contains("thinking…"),
@@ -8293,4 +8317,508 @@ fn daemon_vacuum_reclaims_an_offline_store() {
         after < before,
         "vacuum reclaims free pages: {after} >= {before}"
     );
+}
+
+/// A reply that opens with `<thinking>` draws its tag as a folded thought
+/// and its answer after it: the bytes are the model's text on the Timeline,
+/// the transcript only groups them.
+#[test]
+fn tui_groups_a_leading_thinking_tag_folded_and_expanded() {
+    let home = Home::new();
+    let daemon = home.daemon(|wire| {
+        wire.2 = true;
+        let hello = wire.read("hello");
+        wire.reply(&hello, json!({"instanceId":"server","serverVersion":env!("CARGO_PKG_VERSION"),"protocolVersion":4,"daemonProfile":{"kind":"product"},"features":["session.create","session.history","session.history.latestTurn","session.input.pending.blockPresence","session.methods"]}));
+        let attach = wire.read("session.attach");
+        wire.reply(&attach, attach_record(&attach));
+        let history = wire.read("session.history");
+        wire.reply(
+            &history,
+            json!({"events":[
+                {"id":"t1","sequence":8,"create_at":1,"type":"turn","name":"start",
+                 "data":{"turn_id":"t1"}},
+                {"id":"r1","sequence":9,"create_at":1,"type":"step","name":"text",
+                 "data":{"request_id":"r1","delta":"<thinking>\nINNER-THOUGHT-BEGINNING\nINNER-THOUGHT-ENDING\n</thinking>\n\nFINAL-ANSWER","turn_id":"t1"}},
+                {"id":"r1-end","sequence":10,"create_at":1,"type":"step","name":"model-output-end",
+                 "data":{"request_id":"r1","turn_id":"t1","status":"completed","finish_reason":"end_turn"}},
+                {"id":"t1-end","sequence":11,"create_at":1,"type":"turn","name":"end",
+                 "data":{"turn_id":"t1","status":"completed","reason":"done"}}],
+                "through":11,"nextAfter":11,"done":true}),
+        );
+        wire.no_context();
+        wire.hold();
+    });
+    let mut command = home.command();
+    command.args(["--resume", "session"]);
+    let mut terminal = Terminal::launch_tui(command);
+    terminal.until("FINAL-ANSWER");
+    terminal.until_anywhere("Thought");
+    assert!(
+        !terminal.transcript.contains("<thinking"),
+        "the tag itself never enters the transcript:\n{}",
+        terminal.transcript
+    );
+    assert!(
+        terminal.transcript.contains("INNER-THOUGHT-ENDING"),
+        "the folded thought shows the tag's last complete line as its excerpt:\n{}",
+        terminal.transcript
+    );
+    assert!(
+        !terminal.transcript.contains("INNER-THOUGHT-BEGINNING"),
+        "the folded thought keeps one bounded line of the body:\n{}",
+        terminal.transcript
+    );
+    terminal.write(b"/settings\r");
+    terminal.until("Thinking details");
+    for _ in 0..5 {
+        terminal.raw(b"\x1b[B");
+    }
+    terminal.raw(b" ");
+    terminal.raw(b"\x1b");
+    terminal.until_anywhere("INNER-THOUGHT-BEGINNING");
+    assert!(
+        terminal.transcript.contains("INNER-THOUGHT-BEGINNING"),
+        "expanded, the thought shows every byte between the tags:\n{}",
+        terminal.transcript
+    );
+    assert!(
+        !terminal.transcript.contains("<thinking"),
+        "expanded, the tag itself still never enters the transcript:\n{}",
+        terminal.transcript
+    );
+    home.kill(&terminal);
+    terminal.wait();
+    daemon.join().unwrap();
+}
+
+/// A `<thinking>` inside the text is the literal text it is: no thought
+/// row, every byte on the answer.
+#[test]
+fn tui_shows_an_inline_thinking_tag_verbatim() {
+    let home = Home::new();
+    let daemon = home.daemon(|wire| {
+        wire.2 = true;
+        let hello = wire.read("hello");
+        wire.reply(&hello, json!({"instanceId":"server","serverVersion":env!("CARGO_PKG_VERSION"),"protocolVersion":4,"daemonProfile":{"kind":"product"},"features":["session.create","session.history","session.history.latestTurn","session.input.pending.blockPresence","session.methods"]}));
+        let attach = wire.read("session.attach");
+        wire.reply(&attach, attach_record(&attach));
+        let history = wire.read("session.history");
+        wire.reply(
+            &history,
+            json!({"events":[
+                {"id":"t1","sequence":8,"create_at":1,"type":"turn","name":"start",
+                 "data":{"turn_id":"t1"}},
+                {"id":"r1","sequence":9,"create_at":1,"type":"step","name":"text",
+                 "data":{"request_id":"r1","delta":"inline <thinking>not a tag</thinking> INLINE-ANSWER","turn_id":"t1"}},
+                {"id":"r1-end","sequence":10,"create_at":1,"type":"step","name":"model-output-end",
+                 "data":{"request_id":"r1","turn_id":"t1","status":"completed","finish_reason":"end_turn"}},
+                {"id":"t1-end","sequence":11,"create_at":1,"type":"turn","name":"end",
+                 "data":{"turn_id":"t1","status":"completed","reason":"done"}}],
+                "through":11,"nextAfter":11,"done":true}),
+        );
+        wire.no_context();
+        wire.hold();
+    });
+    let mut command = home.command();
+    command.args(["--resume", "session"]);
+    let mut terminal = Terminal::launch_tui(command);
+    terminal.until("INLINE-ANSWER");
+    terminal.until_anywhere("not a tag");
+    assert!(
+        terminal.transcript.contains("<thinking>"),
+        "a tag inside the text prints like any other byte:\n{}",
+        terminal.transcript
+    );
+    assert!(
+        !terminal.transcript.contains("Thought"),
+        "nothing groups:\n{}",
+        terminal.transcript
+    );
+    home.kill(&terminal);
+    terminal.wait();
+    daemon.join().unwrap();
+}
+
+/// A tag the reply never completes is the literal bytes it is: `<thin`
+/// waits on the rest of the open token, an unclosed `<thinking>` waits on
+/// the close, and neither groups nor loses one byte.
+#[test]
+fn tui_shows_unfinished_tags_verbatim() {
+    for (reply, needle) in [
+        ("<thin\nSTILL-TEXT", "STILL-TEXT"),
+        ("<thinking>\nNEVER-CLOSED", "NEVER-CLOSED"),
+    ] {
+        let home = Home::new();
+        let daemon = home.daemon(move |wire| {
+            wire.2 = true;
+            let hello = wire.read("hello");
+            wire.reply(&hello, json!({"instanceId":"server","serverVersion":env!("CARGO_PKG_VERSION"),"protocolVersion":4,"daemonProfile":{"kind":"product"},"features":["session.create","session.history","session.history.latestTurn","session.input.pending.blockPresence","session.methods"]}));
+            let attach = wire.read("session.attach");
+            wire.reply(&attach, attach_record(&attach));
+            let history = wire.read("session.history");
+            wire.reply(
+                &history,
+                json!({"events":[
+                    {"id":"t1","sequence":8,"create_at":1,"type":"turn","name":"start",
+                     "data":{"turn_id":"t1"}},
+                    {"id":"r1","sequence":9,"create_at":1,"type":"step","name":"text",
+                     "data":{"request_id":"r1","delta":reply,"turn_id":"t1"}},
+                    {"id":"r1-end","sequence":10,"create_at":1,"type":"step","name":"model-output-end",
+                     "data":{"request_id":"r1","turn_id":"t1","status":"completed","finish_reason":"end_turn"}},
+                    {"id":"t1-end","sequence":11,"create_at":1,"type":"turn","name":"end",
+                     "data":{"turn_id":"t1","status":"completed","reason":"done"}}],
+                    "through":11,"nextAfter":11,"done":true}),
+            );
+            wire.no_context();
+            wire.hold();
+        });
+        let mut command = home.command();
+        command.args(["--resume", "session"]);
+        let mut terminal = Terminal::launch_tui(command);
+        terminal.until(needle);
+        assert!(
+            terminal.transcript.contains("<thin"),
+            "{needle}: the bytes print whole:\n{}",
+            terminal.transcript
+        );
+        assert!(
+            !terminal.transcript.contains("Thought"),
+            "{needle}: nothing groups:\n{}",
+            terminal.transcript
+        );
+        home.kill(&terminal);
+        terminal.wait();
+        daemon.join().unwrap();
+    }
+}
+
+/// A tag split across two history pages groups as one row once the read of
+/// the earlier page cut joins the rest the later page carried.
+#[test]
+fn tui_groups_a_tag_split_across_history_pages() {
+    let home = Home::new();
+    let daemon = home.daemon(|wire| {
+        wire.2 = true;
+        let mut paged = false;
+        let mut line = String::new();
+        while wire.0.read_line(&mut line).is_ok_and(|read| read > 0) {
+            let request: Value = serde_json::from_str(&line).unwrap();
+            line.clear();
+            if wire.2 && wire.empty_state(&request) {
+                continue;
+            }
+            eprintln!("REQ {} {}", request["method"], request["params"]);
+            if request["method"] == "session.context.usage" {
+                wire.send(json!({"jsonrpc":"2.0","id":request["id"],"error":{
+                    "code":-32601,"message":"Unknown method: session.context.usage",
+                    "data":{"appError":"unknown_method"}}}));
+                continue;
+            }
+            if request["method"] == "session.history" && !paged
+                && request["params"].get("before").is_none() {
+                paged = true;
+                wire.reply(
+                    &request,
+                    json!({"events":[
+                        {"id":"r1","sequence":8,"create_at":1,"type":"step","name":"text",
+                         "data":{"request_id":"r1","delta":"king>\nINNER-PAGE-JOIN\n</thinking>\n\nPAGE-ANSWER","turn_id":"t1"}},
+                        {"id":"r1-end","sequence":9,"create_at":1,"type":"step","name":"model-output-end",
+                         "data":{"request_id":"r1","turn_id":"t1","status":"completed","finish_reason":"end_turn"}},
+                        {"id":"t1-end","sequence":10,"create_at":1,"type":"turn","name":"end",
+                         "data":{"turn_id":"t1","status":"completed","reason":"done"}}],
+                        "through":10,"nextBefore":8,"nextAfter":10,"done":true}),
+                );
+                continue;
+            }
+            if request["method"] == "session.history" {
+                wire.reply(
+                    &request,
+                    json!({"events":[
+                        {"id":"t1","sequence":6,"create_at":1,"type":"turn","name":"start",
+                         "data":{"turn_id":"t1"}},
+                        {"id":"r0","sequence":7,"create_at":1,"type":"step","name":"text",
+                         "data":{"request_id":"r1","turn_id":"t1","delta":"<thin"}}],
+                        "through":10,"nextBefore":1,"nextAfter":8,"done":true}),
+                );
+                continue;
+            }
+            let result = match request["method"].as_str().unwrap() {
+                "hello" => json!({"instanceId":"server","serverVersion":env!("CARGO_PKG_VERSION"),
+                    "protocolVersion":4,"daemonProfile":{"kind":"product"},
+                    "features":["session.create","session.history","session.history.latestTurn","session.input.pending.blockPresence","session.methods"]}),
+                "session.attach" => attach_record(&request),
+                "session.idle" => json!({"sequence":10}),
+                "account.providers" => json!([]),
+                _ => json!({}),
+            };
+            wire.reply(&request, result);
+        }
+        wire.hold();
+    });
+    let mut command = home.command();
+    command.args(["--resume", "session"]);
+    let mut terminal = Terminal::launch_tui(command);
+    terminal.until("PAGE-ANSWER");
+    terminal.write(b"/earlier\r");
+    terminal.until_anywhere("Thought");
+    terminal.until_anywhere("INNER-PAGE-JOIN");
+    assert!(
+        !terminal.transcript.contains("<thin"),
+        "the joined tag groups instead of printing its halves:\n{}",
+        terminal.transcript
+    );
+    home.kill(&terminal);
+    terminal.wait();
+    daemon.join().unwrap();
+}
+
+/// A delta that opens with `<thinking>` after literal text already arrived
+/// is still answer text: the transcript keeps the bytes before it, prints
+/// the tag like any other byte, and nothing groups.
+#[test]
+fn tui_keeps_the_text_before_a_tag_starting_delta_verbatim() {
+    let home = Home::new();
+    let daemon = home.daemon(|wire| {
+        wire.2 = true;
+        let hello = wire.read("hello");
+        wire.reply(&hello, json!({"instanceId":"server","serverVersion":env!("CARGO_PKG_VERSION"),"protocolVersion":4,"daemonProfile":{"kind":"product"},"features":["session.create","session.history","session.history.latestTurn","session.input.pending.blockPresence","session.methods"]}));
+        let attach = wire.read("session.attach");
+        wire.reply(&attach, attach_record(&attach));
+        let history = wire.read("session.history");
+        wire.reply(
+            &history,
+            json!({"events":[
+                {"id":"t1","sequence":8,"create_at":1,"type":"turn","name":"start",
+                 "data":{"turn_id":"t1"}},
+                {"id":"r1","sequence":9,"create_at":1,"type":"step","name":"text",
+                 "data":{"request_id":"r1","delta":"The reply opens with ","turn_id":"t1"}},
+                {"id":"r1b","sequence":10,"create_at":1,"type":"step","name":"text",
+                 "data":{"request_id":"r1","delta":"<thinking>quoted</thinking> as an example","turn_id":"t1"}},
+                {"id":"r1-end","sequence":11,"create_at":1,"type":"step","name":"model-output-end",
+                 "data":{"request_id":"r1","turn_id":"t1","status":"completed","finish_reason":"end_turn"}},
+                {"id":"t1-end","sequence":12,"create_at":1,"type":"turn","name":"end",
+                 "data":{"turn_id":"t1","status":"completed","reason":"done"}}],
+                "through":12,"nextAfter":12,"done":true}),
+        );
+        wire.no_context();
+        wire.hold();
+    });
+    let mut command = home.command();
+    command.args(["--resume", "session"]);
+    let mut terminal = Terminal::launch_tui(command);
+    terminal.until("as an example");
+    terminal.until_anywhere("The reply opens with");
+    // Inline `<...>` bytes end their visual row in the markdown rendering,
+    // so the reply prints as three contiguous fragments.
+    let mut fragments = Vec::new();
+    for fragment in [
+        "The reply opens with <thinking>",
+        "quoted</thinking>",
+        "as an example",
+    ] {
+        fragments.push(terminal.transcript.find(fragment).unwrap_or_else(|| {
+            panic!(
+                "the transcript keeps {fragment:?} verbatim:\n{}",
+                terminal.transcript
+            )
+        }));
+    }
+    assert!(
+        fragments.windows(2).all(|pair| pair[0] < pair[1]),
+        "the fragments print in order:\n{}",
+        terminal.transcript
+    );
+    assert!(
+        !terminal.transcript.contains("Thought"),
+        "nothing groups:\n{}",
+        terminal.transcript
+    );
+    home.kill(&terminal);
+    terminal.wait();
+    daemon.join().unwrap();
+}
+
+/// The text the terminal holds, scrollback included, after painting `text`:
+/// a row a live region repainted in place counts once, and only committed
+/// rows stay in history.
+fn painted_screen(text: &str, cols: u16, rows: u16) -> String {
+    let mut parser = vt100::Parser::new(rows, cols, 5000);
+    parser.process(text.as_bytes());
+    parser.screen().contents()
+}
+
+/// A tag the model never closes keeps its thought in the live region and
+/// settles as its literal text: no row of it reaches native history while
+/// the scan can still turn it into an answer, and a resize of the settled
+/// transcript prints the body once.
+#[test]
+fn tui_holds_an_unclosed_tag_in_the_live_region_until_it_settles() {
+    let home = Home::new();
+    fs::write(
+        home.0.join("config.json"),
+        r#"{"locale":"en","tuiThinkingDetailsExpanded":true}"#,
+    )
+    .unwrap();
+    let (step, steps) = std::sync::mpsc::channel::<()>();
+    let daemon = home.daemon(move |wire| {
+        wire.hello(&[]);
+        let attach = wire.read("session.attach");
+        wire.reply(&attach, attach_record(&attach));
+        let history = wire.read("session.history");
+        wire.reply(
+            &history,
+            json!({"events":[
+                {"id":"t1","sequence":8,"create_at":1,"type":"turn","name":"start",
+                 "data":{"turn_id":"t1"}},
+                {"id":"r1","sequence":9,"create_at":1,"type":"step","name":"model-start",
+                 "data":{"turn_id":"t1","request_id":"r1"}}],
+                "through":9,"nextAfter":9,"done":true}),
+        );
+        wire.no_context();
+        let providers = wire.read("account.providers");
+        wire.reply(&providers, json!([]));
+        wire.event(
+            10,
+            "text",
+            json!({"turn_id":"t1","request_id":"r1","delta":"<thinking>\nUNCLOSED-ALPHA\n\n"}),
+        );
+        steps.recv().unwrap();
+        wire.event(
+            11,
+            "text",
+            json!({"turn_id":"t1","request_id":"r1","delta":"UNCLOSED-BETA "}),
+        );
+        wire.event(
+            12,
+            "text",
+            json!({"turn_id":"t1","request_id":"r1","delta":"UNCLOSED-GAMMA"}),
+        );
+        steps.recv().unwrap();
+        wire.event(
+            13,
+            "model-output-end",
+            json!({"turn_id":"t1","request_id":"r1",
+            "status":"failed","error":"the model output reached its limit",
+            "failure":{"kind":"output_limit","attempts":1,"waitedMs":0}}),
+        );
+        let mut line = String::new();
+        while wire.0.read_line(&mut line).is_ok_and(|read| read > 0) {
+            line.clear();
+        }
+    });
+    let mut command = home.command();
+    command.args(["--resume", "session"]);
+    sized(&mut command, 100, 40);
+    let mut terminal = Terminal::launch_tui(command);
+    terminal.until_anywhere("UNCLOSED-ALPHA");
+    step.send(()).unwrap();
+    terminal.until_anywhere("UNCLOSED-GAMMA");
+    step.send(()).unwrap();
+    terminal.until("<thinking>");
+    let before = terminal.transcript.len();
+    terminal.consumed = terminal.transcript.len();
+    terminal.resize(72, 30);
+    terminal.signal(libc::SIGWINCH);
+    terminal.until("UNCLOSED-GAMMA");
+    terminal.until("\u{1b}[?2026l");
+    let reprinted = painted_screen(&terminal.transcript[before..], 72, 30);
+    assert_eq!(
+        reprinted.matches("UNCLOSED-ALPHA").count(),
+        1,
+        "the resize re-lays one copy of the literal:\n{reprinted}"
+    );
+    home.kill(&terminal);
+    terminal.wait();
+    daemon.join().unwrap();
+}
+
+/// A loaded window that starts inside a block prints its leading example
+/// tag literally: the block's start is above the window, so nothing groups
+/// and the joined bytes print once.
+#[test]
+fn tui_keeps_a_page_that_starts_inside_a_block_literal() {
+    let home = Home::new();
+    let daemon = home.daemon(|wire| {
+        wire.2 = true;
+        let mut older = false;
+        let mut line = String::new();
+        while wire.0.read_line(&mut line).is_ok_and(|read| read > 0) {
+            let request: Value = serde_json::from_str(&line).unwrap();
+            line.clear();
+            if wire.2 && wire.empty_state(&request) {
+                continue;
+            }
+            if request["method"] == "session.context.usage" {
+                wire.send(json!({"jsonrpc":"2.0","id":request["id"],"error":{
+                    "code":-32601,"message":"Unknown method: session.context.usage",
+                    "data":{"appError":"unknown_method"}}}));
+                continue;
+            }
+            if request["method"] == "session.history"
+                && request["params"].get("before").is_none()
+            {
+                wire.reply(
+                    &request,
+                    json!({"events":[
+                        {"id":"r1a","sequence":8,"create_at":1,"type":"step","name":"text",
+                         "data":{"request_id":"r1","turn_id":"t1","delta":"<thinking>example</thinking> tail"}}],
+                        "through":8,"nextBefore":8,"nextAfter":8,"done":true}),
+                );
+                continue;
+            }
+            if request["method"] == "session.history" && !older {
+                // The page the tail could not pay for: it carries text of
+                // the same block and still no start.
+                older = true;
+                wire.reply(
+                    &request,
+                    json!({"events":[
+                        {"id":"z0","sequence":7,"create_at":1,"type":"step","name":"text",
+                         "data":{"request_id":"r1","turn_id":"t1","delta":"prose "}}],
+                        "through":8,"nextBefore":3,"nextAfter":8,"done":true}),
+                );
+                continue;
+            }
+            if request["method"] == "session.history" {
+                wire.reply(&request, json!({"events":[],"through":8,"nextBefore":3,
+                    "nextAfter":8,"done":true}));
+                continue;
+            }
+            let result = match request["method"].as_str().unwrap() {
+                "hello" => json!({"instanceId":"server","serverVersion":env!("CARGO_PKG_VERSION"),
+                    "protocolVersion":4,"daemonProfile":{"kind":"product"},
+                    "features":["session.create","session.history","session.history.latestTurn","session.input.pending.blockPresence","session.methods"]}),
+                "session.attach" => attach_record(&request),
+                "session.idle" => json!({"sequence":8}),
+                "account.providers" => json!([]),
+                _ => json!({}),
+            };
+            wire.reply(&request, result);
+        }
+    });
+    let mut command = home.command();
+    command.args(["--resume", "session"]);
+    sized(&mut command, 100, 40);
+    let mut terminal = Terminal::launch_tui(command);
+    terminal.until("tail");
+    terminal.until("\u{1b}[?2026l");
+    assert!(
+        !terminal.transcript.contains("Thought"),
+        "the loaded window never shows the block's start, so nothing groups:\n{}",
+        terminal.transcript
+    );
+    assert!(
+        terminal.transcript.contains("<thinking>"),
+        "the tag prints like any other byte:\n{}",
+        terminal.transcript
+    );
+    let screen = painted_screen(&terminal.transcript, 100, 40);
+    assert_eq!(
+        screen.matches("example").count(),
+        1,
+        "the literal prints once:\n{screen}"
+    );
+    home.kill(&terminal);
+    terminal.wait();
+    daemon.join().unwrap();
 }

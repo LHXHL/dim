@@ -3447,7 +3447,7 @@ async fn selectable_modality_models_recognize_video_speech_and_transcription() {
         // The id rule stops at the image variants, which the output rule
         // recognizes as image models instead.
         undeclared(
-            "minimax-h3-image",
+            "minimax-h3-image-free",
             json!({"modalities":{"input":["text","image"],"output":["image"]}}),
         ),
         // An explicit declaration is the whole answer even when it is empty.
@@ -3579,7 +3579,10 @@ async fn selectable_modality_models_recognize_video_speech_and_transcription() {
         ("speech-transcription-kind", Some(&["speech.transcribe"])),
         ("stt-kind", Some(&["speech.transcribe"])),
         ("speech-kind-video-output", Some(&["speech.synthesize"])),
-        ("minimax-h3-image", Some(&["image.generate", "image.edit"])),
+        (
+            "minimax-h3-image-free",
+            Some(&["image.generate", "image.edit"]),
+        ),
         ("declared-empty-video-kind", None),
         ("zenmux-malformed", None),
         ("audio-kind", None),
@@ -13045,3 +13048,123 @@ mod indexed;
 
 #[path = "provider_flow/identity.rs"]
 mod identity;
+
+/// #1928: the bundled catalog's MiniMax H3 entries carry an explicit
+/// `modalityCapabilities` declaration, so the recognition reads it as the
+/// whole answer; the legacy media ids declare their own narrower list, and
+/// none of them gains an operation through the id or output guesses.
+#[tokio::test]
+async fn selectable_modality_models_read_the_minimax_h3_catalog_entries() {
+    let home = std::env::temp_dir().join(format!("provider-modality-h3-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&home).unwrap();
+    let home = home.canonicalize().unwrap();
+    let root = Ctx::root().unwrap();
+    root.plugin(
+        dim_app_server::methods::ManagementMethodsPlugin::typed(&dim_app_server::catalog())
+            .unwrap(),
+    );
+    root.plugin(FileStoragePlugin::new(vec![home.clone()]));
+    root.plugin(SqliteStoragePlugin::new(home.join("native.sqlite")));
+    root.plugin(ManagedProvidersPlugin::new(None));
+    root.plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap());
+    root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
+    root.plugin(dim_agent_aimux::AimuxPlugin::default());
+    let view = root.plugin(provider_part(ProviderPlugin::new));
+    tokio::time::timeout(std::time::Duration::from_secs(30), active(&view))
+        .await
+        .unwrap();
+    let selectable = root.get::<SelectableModelsHost>().unwrap();
+    let cancel = CancellationToken::new();
+
+    let provider = root.get::<ProviderService>().unwrap();
+    for provider_id in [
+        "minimax",
+        "minimax-cn",
+        "minimax-coding-plan",
+        "minimax-cn-coding-plan",
+    ] {
+        let version = provider
+            .management(provider_id.into(), None, &cancel)
+            .await
+            .unwrap()
+            .providers
+            .remove(0)
+            .info
+            .version
+            .unwrap();
+        provider
+            .update(
+                provider_id.into(),
+                version,
+                serde_json::from_value(json!({
+                    "credential": {"action": "set", "value": "mm-key"},
+                    "enabled": true
+                }))
+                .unwrap(),
+                &cancel,
+            )
+            .await
+            .unwrap();
+    }
+
+    let modality = selectable
+        .selectable_for_modality(cancel.clone())
+        .await
+        .unwrap()
+        .models;
+    let operations_of = |provider_id: &str, model_id: &str| -> Option<Vec<String>> {
+        modality
+            .iter()
+            .find(|model| {
+                model.target.provider_id == provider_id && model.target.model_id == model_id
+            })
+            .map(|model| model.operations.clone())
+    };
+    let video = ["video.generate".to_owned()];
+    // The H3 image models read no input file, so their entries declare
+    // generate alone and image.edit never joins the list.
+    let image = ["image.generate".to_owned()];
+    for provider_id in [
+        "minimax",
+        "minimax-cn",
+        "minimax-coding-plan",
+        "minimax-cn-coding-plan",
+    ] {
+        for model_id in [
+            "MiniMax-H3",
+            "MiniMax-H3-Highspeed",
+            "MiniMax-H3-Lite",
+            "MiniMax-H3-Max",
+        ] {
+            assert_eq!(
+                operations_of(provider_id, model_id),
+                Some(video.to_vec()),
+                "{provider_id}/{model_id} declares video.generate alone"
+            );
+        }
+        for model_id in ["MiniMax-H3-Image", "MiniMax-H3-Image-Highspeed"] {
+            assert_eq!(
+                operations_of(provider_id, model_id),
+                Some(image.to_vec()),
+                "{provider_id}/{model_id} declares the image operations alone"
+            );
+        }
+        // The legacy ids keep the declarations their entries carry — the
+        // catalog states what the model serves, and the binding narrowing
+        // that makes them unusable is pinned by the adapter and the
+        // capabilities tests.
+        if provider_id == "minimax" {
+            assert_eq!(
+                operations_of(provider_id, "image-01"),
+                Some(vec!["image.generate".to_owned()]),
+                "minimax/image-01 keeps its declared generation"
+            );
+            assert_eq!(
+                operations_of(provider_id, "video-01"),
+                Some(vec!["video.generate".to_owned()]),
+                "minimax/video-01 keeps its declared generation"
+            );
+        }
+    }
+    cancel.cancel();
+}

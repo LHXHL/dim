@@ -8,11 +8,13 @@ import { useToastStore } from "../../stores/toast"
 import { useUiStore } from "../../stores/ui"
 import ApprovalPrompt from "../chat/ApprovalPrompt.vue"
 import ComposerPanel from "../chat/ComposerPanel.vue"
+import type { ErrorReportTarget } from "../chat/ErrorReportHost.vue"
 import QuestionPrompt from "../chat/QuestionPrompt.vue"
 import { WebChatTimeline } from "../../chat-ui/timeline"
 import { lineName, lineStateLabel, lineStateTone, shortId } from "./line-state"
 
 const props = defineProps<{ sessionId: string; branchId: string }>()
+const emit = defineEmits<{ reportError: [target: ErrorReportTarget] }>()
 const { t } = useI18n()
 const chat = useChatStore()
 const connection = useConnectionStore()
@@ -151,6 +153,7 @@ function noModel(): void {
         @branch="branchHere"
         @open-line="openLine"
         @quote="quote"
+        @report-error="emit('reportError', $event)"
       />
       <div v-if="approval" class="line-approval">
         <ApprovalPrompt :key="JSON.stringify([approval.branchId, approval.requestId])" :session-id="sessionId" :request="approval" :keyboard="approvalKeyboard" :rules-available="rulesAvailable" />

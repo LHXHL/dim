@@ -73,6 +73,10 @@ pub struct ViewRow {
     /// streaming renderers incrementally can tell a retraction from growth.
     pub text_revision: u64,
     pub streaming: bool,
+    /// A thought row a scan drew while its tag is open: the text may still
+    /// revert to the literal answer when the tag never closes, so a
+    /// streaming consumer keeps it in the live region until it settles.
+    pub replaceable: bool,
     /// A settled thought: how long it ran, in milliseconds.
     pub elapsed_ms: Option<u64>,
     pub tone: Option<RowTone>,
@@ -117,9 +121,34 @@ pub struct ViewRow {
     pub reportable: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanRecovery {
+    Exhausted,
+    Expired,
+    NoSubscription,
+    RenewOrUpgrade,
+}
+
+impl PlanRecovery {
+    pub fn from_presentation(presentation: &dim_agent_types::ProviderPresentation) -> Option<Self> {
+        if presentation.source != "dim_oauth_relay"
+            || presentation.action.as_deref() != Some("view_plan")
+        {
+            return None;
+        }
+        Some(match presentation.reason.as_str() {
+            "quota_exhausted" => Self::Exhausted,
+            "subscription_expired" => Self::Expired,
+            "no_subscription" => Self::NoSubscription,
+            _ => Self::RenewOrUpgrade,
+        })
+    }
+}
+
 /// A model failure as its error row's details print it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FailureDetail {
+    pub plan_recovery: Option<PlanRecovery>,
     pub kind: dim_agent_types::ModelFailureKind,
     pub status: Option<u16>,
     pub provider_code: Option<String>,
@@ -280,7 +309,7 @@ pub enum LineState {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ApprovalView {
     pub member: Option<
-        Result<dim_agent_types::MemberApprovalDescriptor, crate::member_approval::DetailError>,
+        Result<dim_agent_types::MemberApprovalDescriptorView, crate::member_approval::DetailError>,
     >,
     pub request_id: String,
     pub branch_id: String,

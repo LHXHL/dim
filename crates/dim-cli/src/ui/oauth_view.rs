@@ -306,6 +306,10 @@ impl OauthView {
         matches!(self.account, Some(Account::SignedIn(_)))
     }
 
+    fn plan_expired(&self) -> bool {
+        matches!(&self.usage, Some(Ok(usage)) if usage.plan_expired == Some(true))
+    }
+
     fn start(&mut self, device: bool, email: Option<String>) -> Effect {
         self.start_login(device, email, None)
     }
@@ -432,7 +436,15 @@ impl OauthView {
                     Row::Action(Focus::RefreshModels),
                     t("Refresh model list").into(),
                 ));
-                rows.push((Row::Action(Focus::Plan), t("View plan").into()));
+                rows.push((
+                    Row::Action(Focus::Plan),
+                    t(if self.plan_expired() {
+                        "Renew current plan"
+                    } else {
+                        "View plan"
+                    })
+                    .into(),
+                ));
                 rows.push((Row::Action(Focus::Logout), t("Sign out").into()));
             } else {
                 rows.push((Row::Action(Focus::Submit), t("Login with DimAgent").into()));
@@ -507,7 +519,7 @@ impl OauthView {
             }
             (None, false) => return rows,
         };
-        if usage.plan_expired == Some(true) {
+        if self.plan_expired() {
             rows.extend(
                 wrap_cells(
                     t("Your Dim plan has expired; Dim-hosted models are unavailable"),
@@ -1569,9 +1581,12 @@ mod tests {
     fn usage_rows_show_plan_credits_windows_and_features() {
         use crate::model::session::{UsageCredits, UsageFeature, UsagePlan, UsageWindow};
         let mut view = OauthView::dim(DIM_OAUTH_ID, "DimAgent", 0);
-        view.set_account(Ok(Some(signed_in())));
+        view.set_account(Ok(Some(AccountInfo {
+            issuer: "https://dim.example.test/".into(),
+            ..signed_in()
+        })));
         view.set_usage(Ok(Usage {
-            plan_expired: None,
+            plan_expired: Some(false),
             subscription_url: None,
             plan: Some(UsagePlan {
                 name: Some("Internal".into()),
@@ -1632,6 +1647,7 @@ mod tests {
         ));
         assert!(labels(&view)[3].starts_with("Credits"));
         assert_eq!(labels(&view)[12], "Images      unlimited");
+        assert!(labels(&view).iter().any(|row| row == "View plan"));
         view.set_usage(Ok(Usage {
             plan_expired: Some(true),
             ..Default::default()
@@ -1641,11 +1657,26 @@ mod tests {
             rows[1],
             "Your Dim plan has expired; Dim-hosted models are unavailable"
         );
-        assert!(rows.iter().any(|row| row == "View plan"));
+        assert_eq!(
+            &rows[3..],
+            [
+                "Open models",
+                "Refresh model list",
+                "Renew current plan",
+                "Sign out"
+            ]
+        );
+        view.handle_key(key(KeyCode::Down));
+        view.handle_key(key(KeyCode::Down));
+        assert!(matches!(
+            view.handle_key(key(KeyCode::Enter)),
+            Effect::OpenUrl(url) if url == "https://dim.example.test/console/subscription"
+        ));
         view.set_usage(Err("This account plugin does not report usage".into()));
         assert_eq!(
             labels(&view)[1],
             "Usage: This account plugin does not report usage"
         );
+        assert!(labels(&view).iter().any(|row| row == "View plan"));
     }
 }

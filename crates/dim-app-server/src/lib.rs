@@ -15,6 +15,7 @@ pub mod hooks_settings;
 mod managed_oauth;
 pub mod managed_provider;
 pub mod mcp;
+mod mcp_identity;
 pub mod methods;
 pub mod model_catalog;
 pub mod model_log;

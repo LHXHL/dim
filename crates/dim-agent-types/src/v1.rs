@@ -724,10 +724,7 @@ impl Serialize for KindRef<'_> {
                 .user
                 .iter()
                 .flat_map(|user| &user.content)
-                .filter_map(|block| match block {
-                    crate::ContentBlock::Text { text } => Some(text.as_str()),
-                    crate::ContentBlock::Image { .. } => None,
-                })
+                .filter_map(crate::ContentBlock::text)
                 .collect::<String>();
             Tagged {
                 event_type: "input",

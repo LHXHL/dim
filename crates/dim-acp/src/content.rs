@@ -7,7 +7,11 @@ use serde_json::json;
 
 pub(crate) enum Part {
     Inline(ContentBlock),
-    Attachment { uri: String, text: String },
+    Attachment {
+        uri: String,
+        text: String,
+        media_type: Option<String>,
+    },
 }
 
 fn unsupported() -> Error {
@@ -56,6 +60,7 @@ pub(crate) fn parse(blocks: Vec<acp::ContentBlock>, attachments: bool) -> Result
                             return Ok(Part::Attachment {
                                 uri: resource.uri,
                                 text: resource.text,
+                                media_type: resource.mime_type,
                             });
                         }
                         ContentBlock::Text {
@@ -71,11 +76,12 @@ pub(crate) fn parse(blocks: Vec<acp::ContentBlock>, attachments: bool) -> Result
         .collect()
 }
 
-pub(crate) async fn upload(rpc: &Rpc, session: &str, parts: Vec<Part>) -> Result<UserInput, Error> {
-    #[derive(Deserialize)]
-    struct Uploaded {
-        path: String,
-    }
+pub(crate) async fn upload(
+    rpc: &Rpc,
+    session: &str,
+    parts: Vec<Part>,
+    source_references: bool,
+) -> Result<UserInput, Error> {
     let mut content = Vec::new();
     for part in parts {
         content.push(match part {
@@ -104,13 +110,16 @@ pub(crate) async fn upload(rpc: &Rpc, session: &str, parts: Vec<Part>) -> Result
                 }
             }
             Part::Inline(block) => block,
-            Part::Attachment { uri, text } => {
-                let uploaded: Uploaded = rpc
+            Part::Attachment {
+                uri,
+                text,
+                media_type,
+            } => {
+                let uploaded: dim_agent_types::native_files::ImportedFile = rpc
                     .typed("attachment.put", json!({"sessionId":session,"text":text}))
                     .await?;
-                ContentBlock::Text {
-                    text: format!("{uri}\n@{}", uploaded.path),
-                }
+                let text = format!("{uri}\n@{}", uploaded.path);
+                uploaded.into_content(text, "paste.txt".into(), media_type, source_references)
             }
         });
     }

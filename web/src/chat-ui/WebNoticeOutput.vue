@@ -14,10 +14,10 @@ const { t } = useI18n()
 const context = useWebTimeline()
 const expanded = ref(false)
 
-type Acting = Extract<TimelineRow, { kind: "line" | "hook-follow-up" }>
+type Acting = Extract<TimelineRow, { kind: "line" | "error" | "hook-follow-up" }>
 const rows = computed(() => props.messageIds
   .map(id => context.rowByKey(id))
-  .filter((row): row is Acting => row?.kind === "line" || row?.kind === "hook-follow-up"))
+  .filter((row): row is Acting => row?.kind === "line" || row?.kind === "error" || row?.kind === "hook-follow-up"))
 
 function shortId(id: string): string {
   return id.slice(0, 8)
@@ -40,7 +40,11 @@ function shortId(id: string): string {
       <span v-if="row.failed" class="timeline-line-failed">{{ t("lines.state.creationFailed") }}</span>
       <span v-else-if="row.before" class="timeline-line-cut">{{ t("timeline.beforeMessage", { message: row.before }) }}</span>
     </button>
-    <div v-else class="web-hook">
+    <button v-if="row.kind !== 'hook-follow-up' && row.failure && context.canReport.value" type="button" class="web-chat-earlier-action"
+      @click="context.report(row.failure, row.kind === 'error' ? row.text : row.failure.message)">
+      {{ t('report.create') }}
+    </button>
+    <div v-if="row.kind === 'hook-follow-up'" class="web-hook">
       <button type="button" class="web-hook-row" :aria-expanded="expanded" @click="expanded = !expanded">
         <span>{{ t("timeline.hookFollowUp", { count: row.lines }, row.lines) }}</span>
         <UIcon name="i-lucide-chevron-down" class="size-3.5" :class="{ 'is-expanded': expanded }" aria-hidden="true" />

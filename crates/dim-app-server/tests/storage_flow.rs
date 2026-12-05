@@ -2128,8 +2128,9 @@ async fn conditional_steer_recovers_checked_candidates_once_and_preserves_old_in
         .create_session("session", &SessionConfig::default())
         .await
         .unwrap();
+    let ctx = rutis::Ctx::root().unwrap();
     let timeline = Timeline::new(
-        rutis::Ctx::root().unwrap(),
+        ctx.clone(),
         key("session", "main"),
         Vec::new(),
         store.clone(),
@@ -2158,13 +2159,24 @@ async fn conditional_steer_recovers_checked_candidates_once_and_preserves_old_in
             });
         data
     };
+    let attached = |text: &str| {
+        let mut data = checked(text);
+        data.user.as_mut().unwrap().content[0] = ContentBlock::Attachment {
+            text: text.into(),
+            file_id: "document".into(),
+            name: "notes.txt".into(),
+            media_type: Some("text/plain".into()),
+            bytes: 32,
+        };
+        data
+    };
     let mut originals = Vec::new();
     for (text, committed) in [("recovered", false), ("committed", true)] {
         let old = write(EventKind::InputMessage(input(
             "old queued content",
             InputMode::Queue,
         )));
-        let candidate = checked(text);
+        let candidate = attached(text);
         write(EventKind::InputWithdraw(withdraw(
             &old.id,
             Some(candidate.clone()),
@@ -2174,10 +2186,28 @@ async fn conditional_steer_recovers_checked_candidates_once_and_preserves_old_in
             Some(input("loser", InputMode::Steer)),
         )));
         if committed {
+            // A before handler can change both the id and the final block positions.
+            let rewrite = timeline
+                .before(&ctx, "rewrite", &["input/message"], |mut draft| {
+                    let EventKind::InputMessage(input) = &mut draft.kind else {
+                        unreachable!()
+                    };
+                    input.user.as_mut().unwrap().content.remove(0);
+                    Ok(draft.with_id("rewritten-input"))
+                })
+                .unwrap();
+            let mut candidate = candidate;
+            candidate.user.as_mut().unwrap().content.insert(
+                0,
+                ContentBlock::Text {
+                    text: "draft prefix".into(),
+                },
+            );
             timeline
                 .append_batch_registered(
                     vec![
-                        EventKind::InputMessage(candidate).into(),
+                        EventDraft::new(EventKind::InputMessage(candidate))
+                            .with_id("original-input"),
                         EventKind::InputDeleted(InputDeletedData {
                             input_id: old.id.clone(),
                         })
@@ -2186,6 +2216,7 @@ async fn conditional_steer_recovers_checked_candidates_once_and_preserves_old_in
                     |_| Ok(()),
                 )
                 .unwrap();
+            rewrite.dispose().await.unwrap();
         }
         originals.push(old.id.clone());
     }
@@ -2225,7 +2256,7 @@ async fn conditional_steer_recovers_checked_candidates_once_and_preserves_old_in
     for id in [&driving.id, &legacy.id, "unknown"] {
         write(EventKind::InputWithdraw(withdraw(
             id,
-            Some(input("loser", InputMode::Steer)),
+            Some(attached("loser")),
         )));
     }
     dim_agent_runtime::core::close_timeline(&timeline)
@@ -2261,6 +2292,13 @@ async fn conditional_steer_recovers_checked_candidates_once_and_preserves_old_in
             })
             .collect();
         assert_eq!(replacements.len(), 5);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind.key() == "attachments/referenced")
+                .count(),
+            2
+        );
         let ordered: Vec<_> = replacements
             .iter()
             .filter_map(|(_, data)| {
@@ -2292,15 +2330,46 @@ async fn conditional_steer_recovers_checked_candidates_once_and_preserves_old_in
                 .find(|(_, data)| **data == checked(text))
                 .unwrap();
             assert_eq!(**data, checked(text));
+            if text == "committed" {
+                assert_eq!(replacement.id, "rewritten-input");
+                let trace = store
+                    .trace(&key("session", "main"), replacement.sequence)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let EventKind::InputMessage(original) = trace.original.kind else {
+                    panic!("missing traced input")
+                };
+                assert!(matches!(
+                    original.user.unwrap().content[1],
+                    ContentBlock::Text { .. }
+                ));
+            }
             assert_eq!(replacement.sequence + 1, deleted[0].sequence);
             let stored = store
                 .read(
                     &key("session", "main"),
-                    replacement.sequence..=deleted[0].sequence,
+                    replacement.sequence - 1..=deleted[0].sequence,
                 )
                 .await
                 .unwrap();
-            assert_eq!(stored.len(), 2);
+            assert_eq!(stored.len(), 3);
+            let EventKind::Extension(reference) = &stored[0].event.kind else {
+                panic!("missing replacement attachment")
+            };
+            assert_eq!(reference.key(), "attachments/referenced");
+            let companion = &stored[0].event;
+            assert_eq!(
+                uuid::Uuid::parse_str(&companion.id)
+                    .unwrap()
+                    .get_version_num(),
+                7
+            );
+            assert_eq!(companion.create_at, replacement.create_at);
+            assert_eq!(
+                reference.data(),
+                &serde_json::json!({ "inputId": replacement.id, "attachments": [{"blockIndex":0,"fileId":"document","name":"notes.txt","mediaType":"text/plain","bytes":32}] })
+            );
             assert!(
                 stored
                     .iter()
@@ -2311,7 +2380,7 @@ async fn conditional_steer_recovers_checked_candidates_once_and_preserves_old_in
             let retry = session
                 .service::<InputQueue>("main")
                 .unwrap()
-                .withdraw(withdraw(id, Some(checked(text))))
+                .withdraw(withdraw(id, Some(attached(text))))
                 .await
                 .unwrap();
             assert_eq!(retry.withdrawal, Withdrawal::NotHeld);

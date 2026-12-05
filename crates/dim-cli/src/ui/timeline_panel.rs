@@ -243,6 +243,7 @@ mod tests {
             text_revision: 0,
             display: None,
             streaming: false,
+            replaceable: false,
             elapsed_ms: None,
             tone: None,
             call_id: None,

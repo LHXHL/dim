@@ -45,6 +45,7 @@ fn automatic_inputs_stay_out_of_the_user_queue_after_resume_and_live_delivery() 
                 let request = wire.read_any();
                 match request["method"].as_str().unwrap() {
                     "session.methods" => wire.reply(&request, json!({"methods":[
+                        {"name":"session.sources","mutating":false},
                         {"name":"session.input.pending","mutating":false},
                         {"name":"session.turn.get","mutating":false}
                     ]})),
@@ -88,15 +89,15 @@ fn automatic_inputs_stay_out_of_the_user_queue_after_resume_and_live_delivery() 
                 "data":{"blocks":[{"type":"raw","text":"<dim-scheduler kind=\"scheduled-run\" job=\"job-1\" run=\"run-1\">Reminder</dim-scheduler>"}],
                     "user":{"content":[{"type":"text","text":"AUTOMATIC LIVE"}]},"mode":"queue"}}}));
             let recall = wire.read("session.input.withdraw");
-            assert_eq!(recall["params"]["inputId"], "<dim-scheduler>typed by user</dim-scheduler>");
-            assert!(recall["params"].get("steer").is_none());
+            assert_eq!(recall["params"], json!({"sessionId":"session","branchId":"main",
+                "inputId":"<dim-scheduler>typed by user</dim-scheduler>"}));
             wire.reply(&recall, json!({"status":"deleted","sequence":12}));
             wire.notice("session.event", json!({"sessionId":"session","branchId":"main",
                 "event":{"id":"deleted","sequence":12,"create_at":1,"type":"input","name":"deleted",
                 "data":{"input_id":"<dim-scheduler>typed by user</dim-scheduler>"}}}));
             let steer = wire.read("session.input.withdraw");
-            assert_eq!(steer["params"]["inputId"], "oldest");
-            assert_eq!(steer["params"]["steer"]["content"][0]["text"], "oldest");
+            assert_eq!(steer["params"], json!({"sessionId":"session","branchId":"main",
+                "inputId":"oldest","steerSequence":3}));
             wire.reply(&steer, json!({"status":"deleted","sequence":13}));
             wire.notice("session.event", json!({"sessionId":"session","branchId":"main",
                 "event":{"id":"steered","sequence":13,"create_at":1,"type":"input","name":"deleted",

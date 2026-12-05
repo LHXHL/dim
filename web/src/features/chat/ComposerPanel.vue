@@ -2,7 +2,7 @@
 import { computed, nextTick, onActivated, onMounted, onUnmounted, ref, useId, watch } from "vue"
 import { useRoute, useRouter } from "vue-router"
 import { useI18n } from "vue-i18n"
-import type { DraftAttachments, FileCandidate, ModelId, PermissionPreset, PermissionPolicy, QueuedInput, RestoredImage, SubmitMode, ToolMode, ToolModeState, UserInput, WithdrawResult } from "../../rpc/protocol"
+import type { DraftAttachments, FileCandidate, ModelId, PermissionPreset, PermissionPolicy, QueuedInput, RestoredBlock, SubmitMode, ToolMode, ToolModeState, UserInput, WithdrawResult } from "../../rpc/protocol"
 import { linkMentions, mentionTrigger, type FileMention, type MentionTrigger } from "../../mentions"
 import { SKILL_TOKEN_PREFIX, namesSkillToken, skillCommandQuery, skillSegments, startsWithSkillToken } from "../../skill-token"
 import { useComposerStore } from "../../stores/composer"
@@ -139,15 +139,11 @@ const MAX_IMAGES = 20
 const images = ref<Array<{ id: number; url: string; file: File }>>([])
 const pastes = ref<Array<{ id: number; text: string }>>([])
 /**
- * A recalled image: the protocol's anchor, plus the send-now gesture that recalled
- * it. The gesture decides two things text offsets cannot: whether the image moves
- * past text inserted at its own offset, and which of several images at one offset
- * comes first.
+ * Each stored file keeps its draft offset and the gesture that recalled it.
+ * The gesture orders files when several of them share an offset.
  */
-type RecalledImage = RestoredImage & { batch: number }
-
-/** The stored images a recalled message carried, each with the draft offset it keeps its place at. */
-const restored = ref<RecalledImage[]>([])
+type RecalledBlock = RestoredBlock & { batch: number }
+const restored = ref<RecalledBlock[]>([])
 let attachmentSeq = 0
 const composerSettings = useComposerStore()
 /**
@@ -427,7 +423,7 @@ function recall(item: QueuedInput, at: number): number {
     const position = Math.min(at, draft.length)
     const followed = position < draft.length
     let inserted = ""
-    const placements: RecalledImage[] = []
+    const placements: RecalledBlock[] = []
     let opened = false
     let previousText = false
     for (const block of blocks) {
@@ -437,9 +433,10 @@ function recall(item: QueuedInput, at: number): number {
       } else if (block.type === "text" && previousText) {
         inserted += "\n"
       }
-      if (block.type === "image") {
+      if (block.type !== "text") {
         previousText = false
-        placements.push({ at: position + inserted.length, image: block, batch: recallBatch })
+        const at = position + inserted.length
+        placements.push(block.type === "image" ? { at, image: block, batch: recallBatch } : { at, attachment: block, batch: recallBatch })
         continue
       }
       inserted += block.text
@@ -532,13 +529,13 @@ async function submit(sendMode: SubmitMode = primaryMode.value): Promise<void> {
       // one is linked on its own, so a link never straddles it and every offset
       // still lands between the words it held between. At one offset the later
       // gesture's images come first, in the queue order they were recalled in.
-      const gaps: Array<{ at: number; image: typeof sentRestored[number]["image"] }> = []
+      const gaps: RestoredBlock[] = []
       let body = ""
       let cursor = 0
-      for (const { at, image } of [...sentRestored].sort((left, right) => left.at - right.at || right.batch - left.batch)) {
-        const offset = Math.max(cursor, Math.min(at, message.length))
+      for (const block of [...sentRestored].sort((left, right) => left.at - right.at || right.batch - left.batch)) {
+        const offset = Math.max(cursor, Math.min(block.at, message.length))
         body += linkMentions(message.slice(cursor, offset), sentMentions)
-        gaps.push({ at: body.length, image })
+        gaps.push("image" in block ? { at: body.length, image: block.image } : { at: body.length, attachment: block.attachment })
         cursor = offset
       }
       body += linkMentions(message.slice(cursor), sentMentions)
@@ -818,7 +815,8 @@ defineExpose({ focus: () => field.value?.focus(), quote })
           <UButton color="neutral" variant="ghost" size="xs" square icon="i-lucide-x" :aria-label="t('composer.removeAttachment')" @click="removeImage(image.id)" />
         </span>
         <span v-for="(block, index) in restored" :key="index" class="draft-chip">
-          <img v-if="sessionId" :src="`/api/sessions/${encodeURIComponent(sessionId)}/files/${encodeURIComponent(block.image.source.fileId)}`" :alt="t('composer.imageAttachment')" class="draft-thumb" loading="lazy">
+          <span v-if="'attachment' in block">{{ block.attachment.text }}</span>
+          <img v-else-if="sessionId" :src="`/api/sessions/${encodeURIComponent(sessionId)}/files/${encodeURIComponent(block.image.source.fileId)}`" :alt="t('composer.imageAttachment')" class="draft-thumb" loading="lazy">
           <span v-else>{{ t("composer.imageAttachment") }}</span>
           <UButton color="neutral" variant="ghost" size="xs" square icon="i-lucide-x" :aria-label="t('composer.removeAttachment')" @click="removeRestored(index)" />
         </span>

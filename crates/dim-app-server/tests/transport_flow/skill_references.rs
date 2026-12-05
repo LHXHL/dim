@@ -274,10 +274,7 @@ fn texts(input: &InputMessageData) -> Vec<String> {
         .expect("operator input")
         .content
         .iter()
-        .map(|block| match block {
-            ContentBlock::Text { text } => text.clone(),
-            ContentBlock::Image { .. } => "<image>".into(),
-        })
+        .map(|block| block.text().unwrap_or("<image>").to_owned())
         .collect()
 }
 

@@ -1403,10 +1403,7 @@ fn ended_text(data: &ExecEndedData) -> String {
         ToolContent::Text(text) => text.clone(),
         ToolContent::Blocks(blocks) => blocks
             .iter()
-            .filter_map(|block| match block {
-                dim_agent_types::ContentBlock::Text { text } => Some(text.as_str()),
-                dim_agent_types::ContentBlock::Image { .. } => None,
-            })
+            .filter_map(dim_agent_types::ToolContentBlock::text)
             .collect::<Vec<_>>()
             .join("\n"),
     }

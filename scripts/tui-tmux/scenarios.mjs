@@ -266,6 +266,91 @@ async function checkDeviceDraftDestination(terminal, devicesOverDraft) {
 
 const scenarios = [
   {
+    name: 'copy_last_assistant_markdown',
+    area: 'terminal-modes',
+    title: 'Copy exact Markdown from the shown line in scrollback and fullscreen',
+    async run(tui) {
+      const source = '  # Heading\n\n- [link](https://example.org)  \n\n```js\n  const x = "λ";\n```\n';
+      const partial = 'Streaming the new answer';
+      const finished = `${partial} slowly to completion.\n`;
+      let release;
+      await tui.setup({respond: async (request) => {
+        if (!request.tools?.length) return {text: 'Fixture'};
+        if (lastMessage(request).role === 'tool') return {text: finished, chunkSize: 5, chunkDelayMs: 300};
+        if (userText(request).includes('Write the source')) {
+          await new Promise((resolve) => { release = resolve; });
+          return {
+            thinking: 'Private reasoning', text: source, chunkSize: 1, chunkDelayMs: 5,
+            toolCalls: [{name: 'exec', arguments: {command: 'echo fixture-tool-output'}}],
+          };
+        }
+        return {text: 'Side answer'};
+      }});
+      const clipboard = path.join(tui.root, 'clipboard');
+      const fakeBin = path.join(tui.root, 'bin');
+      fs.mkdirSync(fakeBin);
+      fs.writeFileSync(path.join(fakeBin, 'pbcopy'), '#!/bin/sh\n[ ! -f "$CLIPBOARD.fail" ] && cat > "$CLIPBOARD"\n', {mode: 0o755});
+      for (const fullscreen of [false, true]) {
+        // Both writers stay in the fixture: a file-backed pbcopy and tmux
+        // with set-clipboard off and no attached outer terminal.
+        const native = process.platform === 'darwin' && !fullscreen;
+        const env = {CLIPBOARD: clipboard, PATH: `${fakeBin}:${process.env.PATH}`, SSH_TTY: native ? '' : '/fixture/tty'};
+        const terminal = await tui.launch(fullscreen ? ['--fullscreen'] : [], {env, waitForComposer: true});
+        const submit = (text) => { terminal.send(text); terminal.key('Enter'); };
+        const copy = async (expected) => {
+          fs.writeFileSync(clipboard, 'original');
+          const at = terminal.raw().length;
+          submit('/copy');
+          if (native) {
+            await waitUntil(() => fs.readFileSync(clipboard, 'utf8') === expected, {describe: 'exact source in fake pbcopy'});
+            await terminal.waitFor('Copied the last assistant message as Markdown.');
+          } else {
+            const bytes = `\x1bPtmux;\x1b\x1b]52;c;${Buffer.from(expected).toString('base64')}\x07\x1b\\`;
+            await waitUntil(() => terminal.raw().slice(at).includes(bytes), {describe: 'exact source in a new terminal request'});
+            await terminal.waitFor('Copy request sent to terminal.');
+          }
+        };
+        release = undefined;
+        fs.writeFileSync(clipboard, 'original');
+        submit('Write the source');
+        await waitUntil(() => release, {describe: 'first turn waiting for the model'});
+        const emptyAt = terminal.raw().length;
+        submit('/copy');
+        await terminal.waitFor('No assistant message to copy.');
+        assert.equal(fs.readFileSync(clipboard, 'utf8'), 'original');
+        assert(!terminal.raw().slice(emptyAt).includes('\x1b]52;c;'));
+        release();
+        await terminal.waitFor('Permission required');
+        terminal.key('y');
+        await terminal.waitFor('Streaming the');
+        await copy(source);
+        await terminal.waitFor('to completion.');
+        if (native) {
+          fs.writeFileSync(`${clipboard}.fail`, '');
+          submit('/copy');
+          await terminal.waitFor('Could not copy: clipboard unavailable.');
+          fs.unlinkSync(`${clipboard}.fail`);
+        }
+        submit('/branch Copy side');
+        await terminal.waitFor('Copy side');
+        submit('/lines');
+        await terminal.waitFor('Enter show');
+        await terminal.waitFor('Copy side');
+        terminal.key('Home', 'Down', 'Enter');
+        await terminal.waitFor(/⑂.*Copy side/);
+        submit('Answer on the side');
+        await terminal.waitFor('Side answer');
+        await copy('Side answer');
+        submit('/lines');
+        await terminal.waitFor('Enter show');
+        terminal.key('Home', 'Enter');
+        await terminal.waitForAbsent('Enter show');
+        await copy(finished);
+        await exitWith(terminal);
+      }
+    },
+  },
+  {
     name: 'earlier_reveals_resumed_history_in_both_modes',
     area: 'terminal-modes',
     title: 'Redraw native scrollback oldest first and reveal the preceding page at the fullscreen join',
@@ -2373,6 +2458,72 @@ const scenarios = [
     },
   },
   ...['scrollback', 'fullscreen'].map((mode) => ({
+    name: `${mode}_dollar_opens_the_skill_picker`,
+    area: 'skills',
+    title: '$ opens a Skills-only picker and Enter fills the draft before sending',
+    async run(tui) {
+      await tui.setup({
+        files: {
+          '.agents/skills/review-flow/SKILL.md': '---\nname: review-flow\ndescription: Review a draft\n---\nFollow the review flow.',
+          '.agents/skills/review-note/SKILL.md': '---\nname: review-note\ndescription: Review a note\n---\nRead the selected review note.',
+        },
+        respond: () => ({text: ANSWER}),
+      });
+      const args = ['--cwd', path.join(tui.root, 'workspace')];
+      if (mode === 'fullscreen') args.push('--fullscreen');
+      const terminal = await tui.launch(args, {waitForComposer: true});
+
+      terminal.send('$');
+      await terminal.waitFor('Review a draft');
+      await terminal.waitFor('Review a note');
+      const picker = terminal.capture();
+      assert.match(picker, /\sreview-flow\s+Review a draft/);
+      assert.match(picker, /\sreview-note\s+Review a note/);
+      assert(!/\s\/new\s/.test(picker), 'the list has no slash commands');
+      terminal.send('draft');
+      await terminal.waitFor('No matches');
+      terminal.key('Enter');
+      assert(await settleWithout(tui.model, (request) => userText(request).includes('$draft')), 'Enter does not send an unmatched query');
+      assert.match(terminal.capture(), /\$draft\b/, 'Enter keeps an unmatched query');
+      terminal.key('Escape');
+      await terminal.waitFor('Review a draft');
+      terminal.key('Escape');
+      await terminal.waitForAbsent('Review a draft');
+
+      terminal.send('$review-');
+      await terminal.waitFor('$review-');
+      terminal.key('Down', 'Enter');
+      terminal.send('check this note');
+      await terminal.waitFor('/skill:review-note check this note');
+      assert.equal(turnRequests(tui.model).length, 0, 'completing the Skill does not send');
+      terminal.key('Enter');
+      const turn = await waitForRequest(tui.model, (request) => request.tools?.length && userText(request).includes('check this note'));
+      assert(userText(turn.body).includes('Read the selected review note.'), 'the submitted reference loads the selected Skill');
+      await terminal.waitFor(ANSWER);
+      await terminal.untilComposer();
+
+      terminal.send('review-note');
+      terminal.key('Home');
+      terminal.send('$');
+      await terminal.waitFor('$review-note');
+      assert(!terminal.capture().includes('Tab / Enter complete'), '$ in an existing draft stays literal');
+
+      terminal.key('End', 'C-u');
+      terminal.paste('$review-note');
+      terminal.key('Enter');
+      await waitForRequest(tui.model, (request) => request.tools?.length && userText(request) === '$review-note');
+      await terminal.untilComposer();
+      terminal.send('$ draft');
+      await terminal.waitFor('$ draft');
+      terminal.key('Home', 'Up');
+      await terminal.waitForAbsent('$ draft');
+      assert(!terminal.capture().includes('Tab / Enter complete'), 'history recall does not open the Skill picker');
+      const after = tui.model.requests.length;
+      terminal.key('Enter');
+      await waitForRequest(tui.model, (request) => request.tools?.length && userText(request) === '$review-note', {after});
+    },
+  })),
+  ...['scrollback', 'fullscreen'].map((mode) => ({
     name: `${mode}_skill_draft_at_home_and_over_a_question`,
     area: 'skills',
     title: 'A Skill completes at Home and keeps the task draft in focus over a question',
@@ -2454,12 +2605,12 @@ const scenarios = [
       const args = ['--cwd', path.join(tui.root, 'workspace')];
       if (mode === 'fullscreen') args.push('--fullscreen');
       const terminal = await tui.launch(args, {waitForComposer: true});
-      for (turn of ['command', 'skill row', 'skill draft']) {
+      for (turn of ['command', 'skill row', 'dollar skill row', 'skill draft']) {
         gate = Promise.withResolvers();
         terminal.send(`ask about ${turn}`);
         terminal.key('Enter');
         await waitForRequest(tui.model, (r) => r.tools?.length && userText(r).includes(`ask about ${turn}`));
-        terminal.send(turn === 'command' ? '/goal' : '/review-de');
+        terminal.send(turn === 'command' ? '/goal' : turn === 'dollar skill row' ? '$review-de' : '/review-de');
         await terminal.waitFor(turn === 'command' ? 'follow or change' : 'Tab / Enter complete');
         if (turn === 'skill draft') {
           terminal.key('Enter', 'Home');
@@ -2469,9 +2620,9 @@ const scenarios = [
         gate.resolve();
         await terminal.waitFor('answer required');
         if (turn !== 'skill draft') terminal.key(turn === 'command' ? 'Tab' : 'Enter');
-        if (turn === 'skill row') terminal.key('Home');
+        if (turn.endsWith('skill row')) terminal.key('Home');
         terminal.send('keep typing');
-        await terminal.waitFor({command: '/goal keep typing', 'skill row': 'keep typing/skill:review-demo', 'skill draft': 'before keep typing/skill:review-demo'}[turn]);
+        await terminal.waitFor(turn === 'command' ? '/goal keep typing' : `${turn === 'skill draft' ? 'before ' : ''}keep typing/skill:review-demo`);
         terminal.key('Escape');
         await terminal.waitFor(`Choose for ${turn}`);
         terminal.key('Down', 'Enter', 'Enter');

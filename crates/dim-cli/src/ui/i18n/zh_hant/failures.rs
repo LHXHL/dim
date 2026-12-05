@@ -1,6 +1,18 @@
 //! Traditional Chinese model failures, retries and their details.
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
+        "This period's credits are used up." => "本期額度已用完。",
+        "Your plan has expired." => "方案已到期。",
+        "No active plan." => "尚未訂閱方案。",
+        "The plan or available credits do not cover this request. Run /usage for details." => {
+            "目前方案或可用額度不支援這次請求。輸入 /usage 查看詳情。"
+        }
+        "Buy top-up pack" => "購買加油包",
+        "Upgrade plan" => "升級方案",
+        "Renew current plan" => "續費目前方案",
+        "Choose another plan" => "選擇其他方案",
+        "Subscribe to a plan" => "訂閱方案",
+        "Renew / upgrade" => "續訂 / 升級",
         "Conversation state could not be read; retry the read before submitting" => {
             "無法讀取工作階段狀態，請重新讀取後再送出"
         }

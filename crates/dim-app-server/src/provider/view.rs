@@ -1,5 +1,7 @@
 //! Safe edit snapshots are projected from one admitted Provider record.
 use super::*;
+use std::time::Instant;
+use tracing::Instrument;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -639,6 +641,7 @@ pub struct ManagementPage {
 }
 
 impl ProviderService {
+    #[tracing::instrument(parent = None, target = "dim_app_server::startup_timing", level = "trace", name = "provider.management.list", skip_all)]
     pub async fn management_page(
         self: &Arc<Self>,
         request: ManagementPageRequest,
@@ -651,7 +654,13 @@ impl ProviderService {
                 "Use a page size of 1..128 and either providerId or after".into(),
             ));
         }
-        let mut descriptors = self.oauth.providers(cancel).await?;
+        let mut descriptors = self
+            .oauth
+            .providers(cancel)
+            .instrument(tracing::trace_span!(
+                target: "dim_app_server::startup_timing", "provider.management.list.accounts"
+            ))
+            .await?;
         if let Some(id) = &request.provider_id {
             self.adopt_provider(id, cancel).await?;
         }
@@ -669,7 +678,12 @@ impl ProviderService {
         let (records, next) = self
             .owned(cancel, move |cancel| {
                 Box::pin(async move {
-                    db.run(move |connection| {
+                    let timed = tracing::enabled!(
+                        target: "dim_app_server::startup_timing", tracing::Level::TRACE
+                    );
+                    let listing = db.run(move |connection| {
+                        let started = timed.then(Instant::now);
+                        let mut adoptions = Vec::new();
                         let tx = connection.transaction().map_err(storage)?;
                         let mut ids = if let Some(target) = &target {
                             BTreeSet::from([target.clone()])
@@ -720,7 +734,11 @@ impl ProviderService {
                                     continue;
                                 }
                             }
+                            let adopting = timed.then(Instant::now);
                             persistence::adopt(&tx, &id, &bundled, &cancel)?;
+                            if let Some(adopting) = adopting {
+                                adoptions.push(adopting.elapsed().as_micros());
+                            }
                             let record = if header.is_some() {
                                 Some(
                                     persistence::read(&tx, &id, persistence::Models::Header)
@@ -739,10 +757,21 @@ impl ProviderService {
                             .then(|| records[limit as usize - 1].0.clone());
                         records.truncate(limit as usize);
                         tx.commit().map_err(storage)?;
-                        Ok((records, next))
-                    })
-                    .await
-                    .map_err(ProviderError::from)
+                        Ok((
+                            records,
+                            next,
+                            started.map(|started| (started.elapsed(), adoptions)),
+                        ))
+                    });
+                    let (records, next, timings) = listing.await?;
+                    // Log after releasing the writer so the log sink does not affect the lease.
+                    if let Some((transaction, adoptions)) = timings {
+                        tracing::trace!(target: "dim_app_server::startup_timing", parent: None,
+                            transaction_us = transaction.as_micros(), adoptions_us = ?adoptions,
+                            "provider.management.list.transaction"
+                        );
+                    }
+                    Ok::<_, ProviderError>((records, next))
                 })
             })
             .await?;

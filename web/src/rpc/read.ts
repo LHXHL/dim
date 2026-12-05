@@ -48,6 +48,12 @@ export class ProtocolError extends Error {
 
 type Json = Record<string, unknown>
 
+function readMcp(value: unknown, at: string): import("./protocol").McpToolIdentity | undefined {
+  if (value === undefined || value === null) return undefined
+  const source = obj(value, at)
+  return { serverId: str(source, "serverId", at), toolName: str(source, "toolName", at) }
+}
+
 function fail(at: string, expected: string): never {
   throw new ProtocolError(`Invalid ${at}: expected ${expected}`)
 }
@@ -176,6 +182,32 @@ export function readHello(value: unknown): HelloResult {
 /** A reply whose content the caller does not use (`{}`, a barrier, the submitted event). */
 export function readAck(value: unknown): void {
   obj(value, "reply")
+}
+
+function reportFiles(value: unknown) {
+  const source = obj(value, "report.files")
+  return { "report.md": str(source, "report.md", "report.files"), "diagnostics.json": str(source, "diagnostics.json", "report.files") }
+}
+
+export function readLocalReportPlan(value: unknown) {
+  const plan = obj(value, "report.plan")
+  if (obj(plan.generation, "report.plan.generation").kind !== "local") fail("report.plan.generation.kind", "local")
+  return { planId: str(plan, "planId", "report.plan"), files: reportFiles(plan.files) }
+}
+
+export function readPreparedReport(value: unknown) {
+  const source = obj(value, "session.report.prepare")
+  return { reportId: str(source, "reportId", "report"), plan: readLocalReportPlan(source.plan) }
+}
+
+export function readGeneratedReport(value: unknown) {
+  const source = obj(value, "session.report.generate")
+  const archive = obj(source.archive, "report.archive")
+  const bytes = Uint8Array.from(atob(str(archive, "base64", "report.archive")), ch => ch.charCodeAt(0))
+  return {
+    body: str(source, "body", "report"), files: reportFiles(source.files),
+    filename: str(archive, "filename", "report.archive"), zip: new Blob([bytes], { type: "application/zip" }),
+  }
 }
 
 /** `session.methods` of one Session: the method names it serves. */
@@ -387,9 +419,10 @@ export function readFileCandidates(value: unknown): FileCandidate[] {
   })
 }
 
-/** `attachment.put`: the stored text's path, which the message names. */
-export function readAttachmentPath(value: unknown): string {
-  return str(obj(value, "attachment.put"), "path", "attachment.put")
+/** The file reference returned by the Web Session upload endpoint. */
+export function readUploadedFile(value: unknown): { path: string; fileId: string; bytes: number } {
+  const file = obj(value, "upload")
+  return { path: str(file, "path", "upload"), fileId: str(file, "attachmentId", "upload"), bytes: num(file, "bytes", "upload") }
 }
 
 /** The `outcome` of a `session.model.update` that only changes preferences. */
@@ -555,6 +588,14 @@ function operatorContent(blocks: unknown, at: string): { content: OperatorBlock[
       if (image !== undefined) content.push(image)
       return
     }
+    if (block.type === "attachment") {
+      const location = `${at}[${index}]`
+      const text = str(block, "text", location)
+      const mediaType = optStr(block, "mediaType", location)
+      content.push({ type: "attachment", text, fileId: str(block, "fileId", location), name: str(block, "name", location), ...(mediaType === undefined ? {} : { mediaType }), bytes: num(block, "bytes", location) })
+      runs.push(text)
+      return
+    }
     if (block.type !== "text" || typeof block.text !== "string") return
     const element = runtimeElement(index, block.text)
     if (element === "dim-skill") {
@@ -577,7 +618,7 @@ function operatorContent(blocks: unknown, at: string): { content: OperatorBlock[
 function textOf(blocks: unknown, at: string): string {
   return arr(blocks, at).flatMap((item, index) => {
     const block = obj(item, `${at}[${index}]`)
-    return block.type === "text" ? [str(block, "text", `${at}[${index}]`)] : []
+    return block.type === "text" || block.type === "attachment" ? [str(block, "text", `${at}[${index}]`)] : []
   }).join("\n")
 }
 
@@ -709,18 +750,22 @@ function content(type: string, name: string, data: Json, at: string): EventConte
       return { kind: "thinking", requestId: str(data, "request_id", at), delta: str(data, "delta", at) }
     case "step/text":
       return { kind: "text", requestId: str(data, "request_id", at), delta: str(data, "delta", at) }
-    case "step/tool-use-start":
-      return { kind: "tool-use-start", requestId: str(data, "request_id", at), callId: str(data, "call_id", at), name: str(data, "name", at) }
+    case "step/tool-use-start": {
+      const mcp = readMcp(data.mcp, `${at}.mcp`)
+      return { kind: "tool-use-start", requestId: str(data, "request_id", at), callId: str(data, "call_id", at), name: str(data, "name", at), ...(mcp === undefined ? {} : { mcp }) }
+    }
     case "step/tool-call":
       return { kind: "tool-call", requestId: str(data, "request_id", at), asks: readAsks(arr(data.calls, `${at}.calls`), `${at}.calls`) }
     case "step/tool-use": {
       const call = obj(data.call, `${at}.call`)
+      const mcp = readMcp(call.mcp, `${at}.call.mcp`)
       return {
         kind: "tool-use",
         requestId: str(data, "request_id", at),
         callId: str(call, "id", `${at}.call`),
         name: str(call, "name", `${at}.call`),
         input: obj(call.input, `${at}.call.input`),
+        ...(mcp === undefined ? {} : { mcp }),
       }
     }
     case "step/tool-completed":
@@ -750,8 +795,20 @@ function content(type: string, name: string, data: Json, at: string): EventConte
         ...(cancelled === undefined ? {} : { cancelled }),
       }
     }
-    case "context/configured":
-      return { kind: "context-configured", model: { providerId: str(data, "provider_id", at), modelId: str(data, "model_id", at) } }
+    case "context/configured": {
+      const tools = data.tools === undefined || data.tools === null
+        ? undefined
+        : arr(data.tools, `${at}.tools`).map((item, index) => {
+          const tool = obj(item, `${at}.tools[${index}]`)
+          const mcp = readMcp(tool.mcp, `${at}.tools[${index}].mcp`)
+          return {
+            name: str(tool, "name", `${at}.tools[${index}]`),
+            source: str(tool, "source", `${at}.tools[${index}]`),
+            ...(mcp === undefined ? {} : { mcp }),
+          }
+        })
+      return { kind: "context-configured", model: { providerId: str(data, "provider_id", at), modelId: str(data, "model_id", at) }, ...(tools === undefined ? {} : { tools }) }
+    }
     default:
       return { kind: "other" }
   }
@@ -808,6 +865,7 @@ function readAsks(calls: unknown[], at: string): AskCall[] {
   const asks: AskCall[] = []
   for (const [index, item] of calls.entries()) {
     const call = obj(item, `${at}[${index}]`)
+    readMcp(call.mcp, `${at}[${index}].mcp`)
     if (str(call, "name", `${at}[${index}]`) !== "ask_user") continue
     const questions = readAskQuestions(obj(call.input, `${at}[${index}].input`))
     if (questions !== undefined) asks.push({ callId: str(call, "id", `${at}[${index}]`), questions })
@@ -837,12 +895,13 @@ function readApproval(params: Json): ApprovalRequest {
   const call = obj(params.call, `${at}.call`)
   const source = obj(params.source, `${at}.source`)
   const callId = source.kind === "tool" ? str(source, "call_id", `${at}.source`) : undefined
+  const mcp = readMcp(call.mcp, `${at}.call.mcp`)
   return {
     sessionId: str(params, "sessionId", at),
     branchId: str(params, "branchId", at),
     requestId: str(params, "requestId", at),
     ...(callId === undefined ? {} : { callId }),
-    call: { name: str(call, "name", `${at}.call`), input: obj(call.input, `${at}.call.input`) },
+    call: { name: str(call, "name", `${at}.call`), input: obj(call.input, `${at}.call.input`), ...(mcp === undefined ? {} : { mcp }) },
     reason: str(params, "reason", at),
   }
 }
@@ -855,10 +914,11 @@ export function readMemberApproval(value: unknown): MemberApprovalDetail {
   const descriptor = obj(source.descriptor, `${at}.descriptor`)
   const member = obj(descriptor.member, `${at}.member`)
   const call = obj(descriptor.call, `${at}.call`)
+  const mcp = readMcp(call.mcp, `${at}.call.mcp`)
   return { state: "pending", approvalId: str(source, "approvalId", at), descriptor: {
     delegationId: str(descriptor, "delegationId", at), requestId: str(descriptor, "requestId", at), reason: str(descriptor, "reason", at),
     member: { agentId: str(member, "agentId", at), sessionId: str(member, "sessionId", at), branchId: str(member, "branchId", at) },
-    call: { name: str(call, "name", at), input: obj(call.input, at) },
+    call: { name: str(call, "name", at), input: obj(call.input, at), ...(mcp === undefined ? {} : { mcp }) },
   } }
 }
 
@@ -907,6 +967,18 @@ export function readNotification(method: string, value: unknown): Notification |
       const thinkingPartId = optStr(params, "thinkingPartId", method)
       const retry = readRetryProgress(params.retry, `${method}.retry`)
       const thinkingStartedAt = optNum(params, "thinkingStartedAt", method)
+      const tools = params.tools === undefined || params.tools === null
+        ? undefined
+        : arr(params.tools, `${method}.tools`).map((item, index) => {
+          const tool = obj(item, `${method}.tools[${index}]`)
+          const mcp = readMcp(tool.mcp, `${method}.tools[${index}].mcp`)
+          return {
+            callId: str(tool, "callId", `${method}.tools[${index}]`),
+            name: str(tool, "name", `${method}.tools[${index}]`),
+            arguments: str(tool, "arguments", `${method}.tools[${index}]`),
+            ...(mcp === undefined ? {} : { mcp }),
+          }
+        })
       return {
         method,
         progress: {
@@ -920,6 +992,7 @@ export function readNotification(method: string, value: unknown): Notification |
           thinkingOffset: num(params, "thinkingOffset", method),
           ...(thinkingStartedAt === undefined ? {} : { thinkingStartedAt }),
           ...(retry === undefined ? {} : { retry }),
+          ...(tools === undefined ? {} : { tools }),
         },
       }
     }
@@ -1073,7 +1146,7 @@ export function readPendingInputs(value: unknown): InputPage {
     if (row.user === null) return []
     const user = readUserInput(obj(row.user, `${rowAt}.user`), `${rowAt}.user`)
     const { content, text, skills, hooks } = operatorContent(user.content, `${rowAt}.user.content`)
-    return [{ id: str(row, "inputId", rowAt), text, skills, ...(hooks === 0 ? {} : { hooks }), content, user }]
+    return [{ id: str(row, "inputId", rowAt), sequence: num(row, "sequence", rowAt), text, skills, ...(hooks === 0 ? {} : { hooks }), content, user }]
   })
   return { branchId: str(source, "branchId", at), through: num(source, "through", at), inputs, next: source.next }
 }
@@ -1123,7 +1196,8 @@ export function readTool(value: unknown) {
   if (source.call === null) return undefined
   const data = obj(source.call, `${at}.call`)
   const call = obj(data.call, `${at}.call.call`)
-  return { requestId: str(data, "request_id", `${at}.call`), callId: str(call, "id", `${at}.call.call`), name: str(call, "name", `${at}.call.call`), input: obj(call.input, `${at}.call.call.input`) }
+  const mcp = readMcp(call.mcp, `${at}.call.call.mcp`)
+  return { requestId: str(data, "request_id", `${at}.call`), callId: str(call, "id", `${at}.call.call`), name: str(call, "name", `${at}.call.call`), input: obj(call.input, `${at}.call.call.input`), ...(mcp === undefined ? {} : { mcp }) }
 }
 
 export function readUploadedImage(value: unknown): { type: "file"; mediaType: string; fileId: string } {

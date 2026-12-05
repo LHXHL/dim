@@ -117,6 +117,21 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "+{count} more · {hint}" => "+{count} mais · {hint}",
         "steer or delete queued messages" => "fazer steer com mensagens da fila ou excluí-las",
         "export this conversation" => "exportar esta conversa",
+        "copy the last assistant message as Markdown" => {
+            "copiar a última mensagem do assistente em Markdown"
+        }
+        "No assistant message to copy." => "Não há mensagens do assistente para copiar.",
+        "Copied the last assistant message as Markdown." => {
+            "A última mensagem do assistente foi copiada em Markdown."
+        }
+        "Copy request sent to terminal." => "Solicitação de cópia enviada ao terminal.",
+        "Could not copy: clipboard unavailable." => {
+            "Não foi possível copiar: a área de transferência está indisponível."
+        }
+        "Usage: /copy" => "Uso: /copy",
+        "The centre moved before /copy ran; nothing was copied" => {
+            "A conversa mudou antes da execução de /copy. Nada foi copiado."
+        }
         "That message has already left the queue." => "Essa mensagem já saiu da fila.",
         "Exported {format}: {path}" => "Exportado em {format}: {path}",
         // tui.rs
@@ -221,6 +236,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "rename this session" => "renomear esta sessão",
         "Renamed to {title}" => "Renomeada para {title}",
         "The Session is now untitled." => "A sessão agora está sem título.",
+        "The report preview expired. Prepare it again." => {
+            "A prévia do relatório expirou. Prepare novamente."
+        }
         "This daemon does not support renaming Sessions" => {
             "Este daemon não aceita renomear sessões"
         }
@@ -857,8 +875,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Draft a GitHub issue" => "Criar rascunho de issue no GitHub",
         "Email the ZIP to {email}" => "Enviar o ZIP por e-mail para {email}",
         "Enter apply · Esc back" => "Enter aplicar · Esc voltar",
-        "Error diagnostics only; no session text is available." => {
-            "Apenas diagnóstico de erro; não há texto de sessão disponível."
+        "This report contains error diagnostics only; session text is unavailable." => {
+            "Este relatório contém apenas diagnóstico de erro; o texto da sessão não está disponível."
         }
         "Esc back · x stop agent · ↑↓ PgUp PgDn scroll · Home/End jump" => {
             "Esc voltar · x parar agente · ↑↓ PgUp PgDn rolar · Home/End saltar"
@@ -873,16 +891,14 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Evidence · Timeline read failed" => "Evidências · Falha ao ler a linha do tempo",
         "Evidence · Timeline unavailable" => "Evidências · Linha do tempo indisponível",
         "Generate report" => "Gerar relatório",
-        "Generate/save never uploads. Share manually after saving." => {
-            "Gerar e salvar nunca enviam nada. Compartilhe manualmente depois de salvar."
+        "Nothing is uploaded. The ZIP stays on this computer until you share it." => {
+            "Nada é enviado. O ZIP fica neste computador até você compartilhá-lo."
         }
         "Generating report…" => "Gerando relatório…",
         "Give feedback on Discord" => "Dar feedback no Discord",
         "Input" => "Entrada",
         "Invalid report ZIP" => "ZIP de relatório inválido",
-        "Local generation makes zero model requests." => {
-            "A geração local não faz nenhuma requisição ao modelo."
-        }
+        "Local generation does not call a model." => "A geração local não chama um modelo.",
         "Model · Generate locally" => "Modelo · Gerar localmente",
         "New" => "Novo",
         "No content changes." => "Sem alterações de conteúdo.",
@@ -904,15 +920,15 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Read-only: you can watch this agent or stop it." => {
             "Somente leitura: você pode acompanhar este agente ou pará-lo."
         }
-        "Redact [ ]" => "Ocultar [ ]",
-        "Redact [x]" => "Ocultar [x]",
+        "[x] Redact" => "[x] Ocultar",
+        "[ ] Redact" => "[ ] Ocultar",
         "Redact is off. The ZIP may contain sensitive text from recent messages." => {
             "Ocultar está desligado. O ZIP pode conter texto sensível de mensagens recentes."
         }
         "Refresh report plan" => "Atualizar o plano do relatório",
         "Report ready" => "Relatório pronto",
-        "Report this error" => "Relatar este erro",
-        "Report this session" => "Relatar esta sessão",
+        "Create an error report" => "Criar um relatório de erro",
+        "Create a session report" => "Criar um relatório da sessão",
         "Resetting {field}; the old text is kept in {path}" => {
             "Redefinindo {field}; o texto antigo é mantido em {path}"
         }
@@ -921,8 +937,10 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Running…" => "Executando…",
         "Save ZIP" => "Salvar ZIP",
         "Saved ZIP" => "ZIP salvo",
-        "Diagnostics only; no conversation." => "Somente diagnóstico; sem conversa.",
-        "No conversation excerpts in this plan." => "Este plano não inclui trechos de conversa.",
+        "Only diagnostics are included. No chat text." => {
+            "Somente diagnóstico é incluído. Sem texto de conversa."
+        }
+        "This report has no chat text." => "Este relatório não inclui texto de conversa.",
         "Conversation included; redaction does not remove all sensitive text." => {
             "Conversa incluída; Ocultar não remove todo o texto sensível."
         }
@@ -935,8 +953,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "[ ] Include conversation" => "[ ] Incluir conversa",
         "[x] Include conversation" => "[x] Incluir conversa",
-        "Check the preview for sensitive text before sharing." => {
-            "Confira a prévia em busca de texto sensível antes de compartilhar."
+        "Review the ZIP before sharing; it may contain sensitive text." => {
+            "Revise o ZIP antes de compartilhar; ele pode conter texto sensível."
         }
         "Preview ZIP files" => "Pré-visualizar arquivos do ZIP",
         "Preview pending" => "Prévia pendente",
@@ -944,6 +962,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "↑↓/PgUp/PgDn scroll · Esc back" => "↑↓/PgUp/PgDn rolar · Esc voltar",
         "PgUp/PgDn details · ↑↓ move · Enter select · Esc close" => {
             "PgUp/PgDn detalhes · ↑↓ mover · Enter selecionar · Esc fechar"
+        }
+        "PgUp/PgDn details · ↑↓ move · Enter/Space select · Esc close" => {
+            "PgUp/PgDn detalhes · ↑↓ mover · Enter/Espaço selecionar · Esc fechar"
         }
         "Generated files differ from the plan preview. Email is unavailable." => {
             "Os arquivos gerados diferem da prévia do plano. O e-mail não está disponível."
@@ -953,18 +974,18 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "(o) Investigation only" => "(o) Somente investigação",
         "( ) Investigation only" => "( ) Somente investigação",
-        "(o) Team-internal regression of this ZIP only" => {
-            "(o) Somente regressão interna da equipe deste ZIP"
+        "(o) Allow team-internal regression testing" => {
+            "(o) Permitir testes de regressão internos da equipe"
         }
-        "( ) Team-internal regression of this ZIP only" => {
-            "( ) Somente regressão interna da equipe deste ZIP"
+        "( ) Allow team-internal regression testing" => {
+            "( ) Permitir testes de regressão internos da equipe"
         }
-        "Local attachment preview" => "Prévia do anexo local",
-        "Email is for investigating this report only, not evaluation." => {
-            "O e-mail serve apenas para investigar este relatório, não para avaliação."
+        "Preview report files" => "Pré-visualizar arquivos do relatório",
+        "Email is for investigating this report only, not regression testing." => {
+            "O e-mail serve apenas para investigar este relatório, não para testes de regressão."
         }
-        "Team-internal regression of this ZIP only. No external providers, training, or publication." => {
-            "Somente regressão interna da equipe deste ZIP. Sem provedores externos, treinamento ou publicação."
+        "This ZIP may be used for team-internal regression testing. It will not be shared with external model providers, used for training, or published." => {
+            "Este ZIP pode ser usado para testes de regressão internos da equipe. Não será compartilhado com provedores externos, usado para treinamento nem publicado."
         }
         "Open email draft" => "Abrir rascunho de e-mail",
         "Email details" => "Detalhes do e-mail",
@@ -982,7 +1003,10 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Saved ZIP missing, unreadable, or changed. Save a new copy." => {
             "O ZIP salvo está ausente, ilegível ou foi alterado. Salve uma nova cópia."
         }
-        "Session model" => "Modelo da sessão",
+        "Current model" => "Modelo atual",
+        "Mail purpose · email text only; it does not change the ZIP" => {
+            "Finalidade do e-mail · apenas o texto do e-mail; não altera o ZIP"
+        }
         "Skills instructions" => "Instruções de skills",
         "Some options were unsupported." => "Algumas opções não são suportadas.",
         "Tab also picks tool headers · Enter/Space toggle the focused tool" => {
@@ -1003,7 +1027,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "agent result" => "resultado do agente",
         "built-in" => "integrado",
         "custom" => "personalizado",
-        "report the current session" => "relatar a sessão atual",
+        "create a local report for this session" => "criar um relatório local desta sessão",
         "skills replaces the marker and call shape; the skill tool and list stay · r reset" => {
             "skills substitui o marcador e a forma de chamada; a ferramenta skill e a lista continuam · r redefinir"
         }

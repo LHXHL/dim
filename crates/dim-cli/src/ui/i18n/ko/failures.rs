@@ -1,6 +1,18 @@
 //! Korean model failures, retries and their details.
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
+        "This period's credits are used up." => "이번 기간의 크레딧을 모두 사용했습니다.",
+        "Your plan has expired." => "요금제가 만료되었습니다.",
+        "No active plan." => "활성 요금제가 없습니다.",
+        "The plan or available credits do not cover this request. Run /usage for details." => {
+            "요금제 또는 사용 가능한 크레딧으로 이 요청을 처리할 수 없습니다. 자세한 내용은 /usage를 실행하세요."
+        }
+        "Buy top-up pack" => "충전 패키지 구매",
+        "Upgrade plan" => "요금제 업그레이드",
+        "Renew current plan" => "현재 요금제 갱신",
+        "Choose another plan" => "다른 요금제 선택",
+        "Subscribe to a plan" => "요금제 구독",
+        "Renew / upgrade" => "갱신 / 업그레이드",
         "Conversation state could not be read; retry the read before submitting" => {
             "대화 상태를 읽을 수 없습니다. 보내기 전에 다시 불러오세요"
         }

@@ -582,6 +582,9 @@ impl Display {
                     // itself make the run a failure: the turn that recovered
                     // from it, or ended Completed at its output limit, is what
                     // the caller acted on.
+                    let presentation = presentation.filter(|value| {
+                        crate::model::view::PlanRecovery::from_presentation(value).is_none()
+                    });
                     let line = match (presentation, failure) {
                         (Some(presentation), _) => Some(format!(
                             "[failed] {}: {}{}",

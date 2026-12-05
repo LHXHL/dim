@@ -696,8 +696,14 @@ impl Worker {
                 }
                 if missing_prefix {
                     self.projection.missing_history(&request.branch_id);
+                    if let Some(line) = self.lines.get_mut(&request.branch_id) {
+                        line.projection.missing_history(&request.branch_id);
+                    }
                 } else {
                     self.projection.whole_history(&request.branch_id);
+                    if let Some(line) = self.lines.get_mut(&request.branch_id) {
+                        line.projection.whole_history(&request.branch_id);
+                    }
                 }
             }
         }
@@ -949,7 +955,7 @@ impl Worker {
 mod tests {
     use super::*;
     use crate::client::Message;
-    use crate::model::view::ViewSnapshot;
+    use crate::model::view::{RowKind, ViewSnapshot};
 
     /// One `step/text` event, as the daemon sends it on the wire and in a page.
     fn text(sequence: u64, request: &str, delta: &str) -> serde_json::Value {
@@ -957,6 +963,65 @@ mod tests {
             "id": format!("text-{sequence}"), "sequence": sequence, "create_at": 2000,
             "type": "step", "name": "text",
             "data": {"turn_id": "t2", "request_id": request, "delta": delta}
+        })
+    }
+
+    /// The same event with a durable id the test chooses: the same block can
+    /// arrive as one id on every delta or as one id per event.
+    fn text_with_id(sequence: u64, id: &str, request: &str, delta: &str) -> serde_json::Value {
+        json!({
+            "id": id, "sequence": sequence, "create_at": 2000,
+            "type": "step", "name": "text",
+            "data": {"turn_id": "t2", "request_id": request, "delta": delta}
+        })
+    }
+
+    /// The end of `request`'s model output, as the daemon sends it.
+    fn output_end(sequence: u64, request: &str) -> serde_json::Value {
+        json!({
+            "sequence": sequence, "create_at": 2000,
+            "type": "step", "name": "model-output-end",
+            "data": {
+                "turn_id": "t2", "request_id": request,
+                "status": "completed", "finish_reason": "end_turn"
+            }
+        })
+    }
+
+    /// The start of a turn, as the daemon sends it.
+    fn turn_start(sequence: u64) -> serde_json::Value {
+        json!({
+            "sequence": sequence, "create_at": 2000,
+            "type": "turn", "name": "start",
+            "data": {"turn_id": "t2"}
+        })
+    }
+
+    /// The end of a turn, as the daemon sends it.
+    fn turn_end(sequence: u64) -> serde_json::Value {
+        json!({
+            "sequence": sequence, "create_at": 2000,
+            "type": "turn", "name": "end",
+            "data": {"turn_id": "t2", "status": "completed", "reason": "end_turn"}
+        })
+    }
+
+    /// The start of `request`'s model output, as the daemon sends it.
+    fn model_start(sequence: u64, request: &str) -> serde_json::Value {
+        json!({
+            "sequence": sequence, "create_at": 2000,
+            "type": "step", "name": "model-start",
+            "data": {"turn_id": "t2", "request_id": request}
+        })
+    }
+
+    /// The first half of `request`'s call to `call`, before its arguments
+    /// are complete.
+    fn tool_use_start(sequence: u64, request: &str, call: &str) -> serde_json::Value {
+        json!({
+            "sequence": sequence, "create_at": 2000,
+            "type": "step", "name": "tool-use-start",
+            "data": {"turn_id": "t2", "request_id": request, "call_id": call, "name": "echo"}
         })
     }
 
@@ -1045,6 +1110,18 @@ mod tests {
             })
             .await
             .unwrap();
+    }
+
+    /// Drives one `/earlier` read through the pages that complete its
+    /// window, in the host's order: each reply is pushed and the read
+    /// continues until the window's budget or the branch's start.
+    async fn read_earlier_pages(worker: &mut Worker, pages: Vec<serde_json::Value>) {
+        worker.task_history_queue.clear();
+        worker.earlier(DEFAULT_BRANCH_ID, false);
+        for page in pages {
+            worker.poll_task_history().await.unwrap();
+            answer(worker, page).await;
+        }
     }
 
     /// A `branch/create-failed` event for `branch`, as the daemon sends it.
@@ -1944,6 +2021,36 @@ mod tests {
         })
     }
 
+    /// The six display items a real session records for one round whose reply
+    /// is `<thinking>x</thinking>answer`: the input's three events, the text
+    /// step, the model output's end and the turn's end.
+    fn thinking_round(first: u64, request: &str) -> Vec<serde_json::Value> {
+        let input = format!("in-{first}");
+        vec![
+            json!({
+                "id": input.clone(), "sequence": first, "create_at": 2000,
+                "type": "input", "name": "message",
+                "data": {"user": {"content": [{"type": "text", "text": "ask"}]}}
+            }),
+            json!({
+                "id": format!("applied-{first}"), "sequence": first + 1, "create_at": 2000,
+                "type": "input", "name": "applied", "data": {"input_id": input.clone()}
+            }),
+            json!({
+                "id": format!("consumed-{first}"), "sequence": first + 2, "create_at": 2000,
+                "type": "input", "name": "consumed", "data": {"input_id": input}
+            }),
+            text_with_id(
+                first + 3,
+                &format!("text-{request}"),
+                request,
+                "<thinking>x</thinking>answer",
+            ),
+            output_end(first + 4, request),
+            turn_end(first + 5),
+        ]
+    }
+
     /// `count` display-only text events from `first`; each request id is its
     /// own transcript row.
     fn draft_page(first: u64, count: u64) -> Vec<serde_json::Value> {
@@ -2060,6 +2167,836 @@ mod tests {
 
         assert!(receiver.try_iter().any(|update| matches!(update, Update::Snapshot(view)
             if view.earlier == Earlier::Unread && view.rows.iter().any(|row| row.text.contains("the loaded page")))));
+    }
+
+    /// A three-page read: A's opening text is the oldest page, the middle
+    /// page starts at A's next text, and the newest page holds only B. The first forward read cannot see where A began, so it keeps the
+    /// tag literally; the read that brings the start joins the whole block
+    /// under the first event's id, as one pass over the events does. Both
+    /// spellings of the block's durable id are covered: one id per event and
+    /// one id on every delta.
+    #[tokio::test]
+    async fn an_earlier_page_keeps_the_unseen_start_of_the_block_it_brings() {
+        use crate::model::view::RowKind;
+
+        for (first, second) in [("text-2", "text-3"), ("text-2", "text-2")] {
+            let (mut worker, _receiver, _sent) =
+                crate::session_host::test_worker(&TRANSCRIPT_FEATURES).await;
+            worker.session_id = "s1".into();
+            worker.focus = DEFAULT_BRANCH_ID.into();
+            worker.discover_branch(DEFAULT_BRANCH_ID);
+            worker.poll_task_history().await.unwrap();
+            answer(
+                &mut worker,
+                transcript_page(
+                    vec![text_with_id(50, "text-b", "rB", "later answer")],
+                    50,
+                    false,
+                ),
+            )
+            .await;
+            worker.task_history.get_mut(DEFAULT_BRANCH_ID).unwrap().done = true;
+
+            read_earlier_pages(
+                &mut worker,
+                vec![
+                    transcript_page(
+                        vec![
+                            text_with_id(40, second, "rA", "<thinking>literal</thinking> tail"),
+                            output_end(41, "rA"),
+                        ],
+                        40,
+                        false,
+                    ),
+                    transcript_page(vec![], 39, false),
+                    transcript_page(vec![], 38, false),
+                    transcript_page(vec![], 37, false),
+                ],
+            )
+            .await;
+            let rows = worker.projection.snapshot().rows;
+            let literal: Vec<(RowKind, String)> = rows
+                .iter()
+                .filter(|row| row.text.contains("literal"))
+                .map(|row| (row.kind, row.text.clone()))
+                .collect();
+            assert_eq!(
+                literal,
+                vec![(
+                    RowKind::AssistantMessage,
+                    "<thinking>literal</thinking> tail".to_owned()
+                )],
+                "{first}/{second}: the first forward read keeps the tag literal: {rows:?}"
+            );
+
+            read_earlier_pages(
+                &mut worker,
+                vec![
+                    transcript_page(vec![text_with_id(2, first, "rA", "示例：")], 2, false),
+                    transcript_page(vec![], 1, true),
+                ],
+            )
+            .await;
+            let rows = worker.projection.snapshot().rows;
+            let joined: Vec<(RowKind, String, String)> = rows
+                .iter()
+                .filter(|row| row.text.contains("literal"))
+                .map(|row| (row.kind, row.row_id.clone(), row.text.clone()))
+                .collect();
+            let mut one_pass = crate::projection::Projection::default();
+            for event in [
+                text_with_id(2, first, "rA", "示例："),
+                text_with_id(40, second, "rA", "<thinking>literal</thinking> tail"),
+                output_end(41, "rA"),
+            ] {
+                one_pass.apply(DEFAULT_BRANCH_ID, &tell(event));
+            }
+            let expected: Vec<(RowKind, String, String)> = one_pass
+                .snapshot()
+                .rows
+                .iter()
+                .filter(|row| row.text.contains("literal"))
+                .map(|row| (row.kind, row.row_id.clone(), row.text.clone()))
+                .collect();
+            assert_eq!(
+                expected[0].2, "示例：<thinking>literal</thinking> tail",
+                "{first}/{second}: the tag is never leading in one pass"
+            );
+            assert_eq!(
+                joined, expected,
+                "{first}/{second}: the read that brings the start joins one block: {rows:?}"
+            );
+            assert!(
+                rows.iter().any(|row| row.text == "later answer"),
+                "{first}/{second}: the newer request stays: {rows:?}"
+            );
+        }
+    }
+
+    /// A projection's rows as a page join has to reproduce them: kind, text
+    /// and row id.
+    fn rows_of(projection: &crate::projection::Projection) -> Vec<(RowKind, String, String)> {
+        projection
+            .snapshot()
+            .rows
+            .iter()
+            .map(|row| (row.kind, row.text.clone(), row.row_id.clone()))
+            .collect()
+    }
+
+    /// The rows the branch's whole history shows: every event in one pass,
+    /// through the declaration the host makes at the branch's start.
+    fn whole_rows(branch: &str, events: &[serde_json::Value]) -> Vec<(RowKind, String, String)> {
+        let mut whole = crate::projection::Projection::for_branch(branch);
+        for event in events {
+            whole.apply(branch, &tell(event.clone()));
+        }
+        whole.whole_history(branch);
+        rows_of(&whole)
+    }
+
+    /// Every row a partial view drew as a thought must be the same thought in
+    /// the whole history; a row whose start the loaded pages never showed may
+    /// stay literal there.
+    fn assert_thoughts_cover_whole(
+        partial: &[(RowKind, String, String)],
+        whole: &[(RowKind, String, String)],
+        label: &str,
+    ) {
+        let thoughts: Vec<&str> = whole
+            .iter()
+            .filter(|(kind, ..)| *kind == RowKind::Thinking)
+            .map(|(_, text, _)| text.as_str())
+            .collect();
+        for (kind, text, row_id) in partial {
+            if *kind != RowKind::Thinking {
+                continue;
+            }
+            assert!(
+                thoughts.contains(&text.as_str()),
+                "{label}: Thinking {text:?} (row {row_id}) is not the whole history's thought: partial {partial:?}, whole {whole:?}"
+            );
+        }
+    }
+
+    /// Opens the child line `b-7c` and answers its first history page.
+    async fn open_child_page(worker: &mut Worker, page: serde_json::Value) {
+        worker.session_id = "s1".into();
+        worker.discover_branch("b-7c");
+        worker.task_history_queue.clear();
+        worker
+            .command(crate::model::session::Command::FocusLine("b-7c".into()))
+            .await
+            .unwrap();
+        worker.task_history_queue.clear();
+        worker.task_history_queue.push_back("b-7c".into());
+        worker.poll_task_history().await.unwrap();
+        answer(worker, page).await;
+    }
+
+    /// A child page that starts inside an assistant block has no proof of the
+    /// block's start: the tag stays literal. The page that brings the prefix
+    /// joins the fragments under the first event's id, equal to one pass.
+    #[tokio::test]
+    async fn a_child_page_that_starts_inside_a_block_keeps_its_tag_literal() {
+        let (mut worker, _receiver, _sent) =
+            crate::session_host::test_worker(&TRANSCRIPT_FEATURES).await;
+        open_child_page(
+            &mut worker,
+            transcript_page(
+                vec![
+                    text_with_id(40, "text-2", "rA", "<thinking>literal</thinking> tail"),
+                    output_end(41, "rA"),
+                ],
+                40,
+                false,
+            ),
+        )
+        .await;
+        let events = [
+            text_with_id(2, "text-1", "rA", "示例："),
+            text_with_id(40, "text-2", "rA", "<thinking>literal</thinking> tail"),
+            output_end(41, "rA"),
+        ];
+        let partial = rows_of(&worker.lines["b-7c"].projection);
+        assert_eq!(
+            partial,
+            vec![(
+                RowKind::AssistantMessage,
+                "<thinking>literal</thinking> tail".to_owned(),
+                "assistant-text-2".to_owned(),
+            )],
+            "the child page starts inside the block, so the tag stays literal: {partial:?}"
+        );
+        assert_thoughts_cover_whole(&partial, &whole_rows("b-7c", &events), "child first page");
+
+        worker.task_history.get_mut("b-7c").unwrap().done = true;
+        worker.earlier("b-7c", false);
+        worker.poll_task_history().await.unwrap();
+        answer(
+            &mut worker,
+            transcript_page(vec![text_with_id(2, "text-1", "rA", "示例：")], 1, true),
+        )
+        .await;
+        let joined = rows_of(&worker.lines["b-7c"].projection);
+        assert_eq!(
+            joined,
+            whole_rows("b-7c", &events),
+            "the page that brings the prefix joins the block as one pass does: {joined:?}"
+        );
+        assert!(
+            joined
+                .iter()
+                .any(|(kind, text, row_id)| *kind == RowKind::AssistantMessage
+                    && text == "示例：<thinking>literal</thinking> tail"
+                    && row_id == "assistant-text-1"),
+            "the joined row keeps the first event's id: {joined:?}"
+        );
+    }
+
+    /// A child page that reaches the line's start proves the blocks it loaded:
+    /// a leading tag that a suffix page kept literal groups after the empty
+    /// page that completes the history, exactly as one pass groups it.
+    #[tokio::test]
+    async fn a_child_page_that_reaches_the_start_groups_its_leading_tag() {
+        let (mut worker, _receiver, _sent) =
+            crate::session_host::test_worker(&TRANSCRIPT_FEATURES).await;
+        let events = [
+            text_with_id(40, "text-2", "rA", "<thinking>secret</thinking>answer"),
+            output_end(41, "rA"),
+        ];
+        open_child_page(&mut worker, transcript_page(events.to_vec(), 40, false)).await;
+        let partial = rows_of(&worker.lines["b-7c"].projection);
+        assert_eq!(
+            partial,
+            vec![(
+                RowKind::AssistantMessage,
+                "<thinking>secret</thinking>answer".to_owned(),
+                "assistant-text-2".to_owned(),
+            )],
+            "the page has no start event, so the tag stays literal: {partial:?}"
+        );
+        assert_thoughts_cover_whole(&partial, &whole_rows("b-7c", &events), "child page");
+
+        worker.task_history.get_mut("b-7c").unwrap().done = true;
+        worker.earlier("b-7c", false);
+        worker.poll_task_history().await.unwrap();
+        answer(&mut worker, transcript_page(vec![], 1, true)).await;
+        let rows = rows_of(&worker.lines["b-7c"].projection);
+        assert_eq!(
+            rows,
+            whole_rows("b-7c", &events),
+            "the page that reaches the start groups the tag as one pass does: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|(kind, text, row_id)| *kind == RowKind::Thinking
+                    && text == "secret"
+                    && row_id == "scan-thought-assistant-text-2"),
+            "the thought keeps the scan id: {rows:?}"
+        );
+    }
+
+    /// The cut read of a child line only counts the line's cuts: it leaves
+    /// the main transcript's rows, including an unproven block's marker, as
+    /// they were.
+    #[tokio::test]
+    async fn a_child_cut_does_not_rewrite_the_main_transcript() {
+        let (mut worker, _receiver, _sent) =
+            crate::session_host::test_worker(&TRANSCRIPT_FEATURES).await;
+        worker.session_id = "s1".into();
+        worker.discover_branch("main");
+        worker.discover_branch("b-7c");
+        worker.task_history_queue.clear();
+        worker.apply(
+            "main",
+            tell(text_with_id(
+                20,
+                "text-main",
+                "rMain",
+                "<thinking>literal</thinking> tail",
+            )),
+        );
+        worker.apply("main", tell(output_end(21, "rMain")));
+        let before = rows_of(&worker.projection);
+        assert!(
+            before
+                .iter()
+                .any(|(kind, text, _)| *kind == RowKind::Thinking && text == "literal"),
+            "the main row is an unproven block the live fold grouped: {before:?}"
+        );
+
+        worker.task_history_queue.push_back("b-7c".into());
+        worker.poll_task_history().await.unwrap();
+        answer(
+            &mut worker,
+            json!({"branchId":"b-7c","through":12,"turn":null,"output":null}),
+        )
+        .await;
+        assert_eq!(
+            rows_of(&worker.projection),
+            before,
+            "the child's cut read leaves the main transcript as it was"
+        );
+    }
+
+    /// A metadata-only cut of a child line settles that line's counts and
+    /// nothing else: the root's pending text-start marker survives the cut,
+    /// and the root's own prefix still judges the block by its start.
+    #[tokio::test]
+    async fn a_child_cut_counts_the_line_and_keeps_the_main_block_start() {
+        let (mut worker, _receiver, _sent) =
+            crate::session_host::test_worker(&TRANSCRIPT_FEATURES).await;
+        worker.session_id = "s1".into();
+        worker.discover_branch("main");
+        {
+            let history = worker.task_history.get_mut("main").unwrap();
+            history.done = true;
+            history.window.before = Some(50);
+            history.window.through = Some(1000);
+        }
+        worker.apply("main", tell(said(2, "find the leak")));
+        worker.apply("main", tell(line_created(4, "b-7c", 2)));
+        worker.apply(
+            "main",
+            tell(text_with_id(
+                20,
+                "text-main",
+                "rMain",
+                "<thinking>literal</thinking> tail",
+            )),
+        );
+        worker.apply("main", tell(output_end(21, "rMain")));
+
+        worker.task_history_queue.clear();
+        worker.task_history_queue.push_back("b-7c".into());
+        worker.poll_task_history().await.unwrap();
+        worker.apply("b-7c", tell(said(10, "carry on")));
+        worker.apply("b-7c", tell(line_created(12, "b-90", 10)));
+        assert_eq!(
+            listed(&worker, "b-90").cut,
+            Some(crate::model::view::LineCut {
+                sequence: 10,
+                messages: 2,
+            }),
+            "the live events counted the cut before the read settled"
+        );
+        let before = rows_of(&worker.projection);
+        assert!(
+            before
+                .iter()
+                .any(|(kind, text, _)| *kind == RowKind::Thinking && text == "literal"),
+            "the main row is an unproven block the live fold grouped: {before:?}"
+        );
+
+        answer(
+            &mut worker,
+            json!({"branchId":"b-7c","through":12,"turn":null,"output":null}),
+        )
+        .await;
+        assert_eq!(
+            listed(&worker, "b-90").cut,
+            None,
+            "a line read only through its cut counts nothing"
+        );
+        assert_eq!(
+            rows_of(&worker.projection),
+            before,
+            "the metadata-only cut leaves the main text-start marker pending"
+        );
+
+        worker.task_history_queue.clear();
+        read_earlier_pages(
+            &mut worker,
+            vec![transcript_page(
+                vec![text_with_id(3, "text-3", "rMain", "示例：")],
+                1,
+                true,
+            )],
+        )
+        .await;
+        let joined: Vec<(RowKind, String, String)> = worker
+            .projection
+            .snapshot()
+            .rows
+            .iter()
+            .filter(|row| row.text.contains("literal"))
+            .map(|row| (row.kind, row.text.clone(), row.row_id.clone()))
+            .collect();
+        let whole: Vec<(RowKind, String, String)> = whole_rows(
+            "main",
+            &[
+                said(2, "find the leak"),
+                text_with_id(3, "text-3", "rMain", "示例："),
+                line_created(4, "b-7c", 2),
+                text_with_id(
+                    20,
+                    "text-main",
+                    "rMain",
+                    "<thinking>literal</thinking> tail",
+                ),
+                output_end(21, "rMain"),
+            ],
+        )
+        .into_iter()
+        .filter(|(_, text, _)| text.contains("literal"))
+        .collect();
+        assert_eq!(
+            joined, whole,
+            "the root's prefix judges the block by its start, as the whole history does"
+        );
+        assert_eq!(
+            joined[0].2, "assistant-text-3",
+            "the joined block keeps its first event's id"
+        );
+    }
+
+    /// A completed child read declares its own history incomplete or whole;
+    /// neither declaration rescans the main transcript, whose prefix was
+    /// never read.
+    #[tokio::test]
+    async fn a_completed_child_read_does_not_rewrite_the_main_transcript() {
+        let (mut worker, _receiver, _sent) =
+            crate::session_host::test_worker(&TRANSCRIPT_FEATURES).await;
+        worker.session_id = "s1".into();
+        worker.discover_branch("main");
+        worker.discover_branch("b-7c");
+        worker.task_history_queue.clear();
+        worker.apply(
+            "main",
+            tell(text_with_id(
+                20,
+                "text-main",
+                "rMain",
+                "<thinking>literal</thinking> tail",
+            )),
+        );
+        worker.apply("main", tell(output_end(21, "rMain")));
+        worker.projection.missing_history("main");
+        let before = rows_of(&worker.projection);
+        assert_eq!(
+            before,
+            vec![(
+                RowKind::AssistantMessage,
+                "<thinking>literal</thinking> tail".to_owned(),
+                "assistant-text-main".to_owned(),
+            )],
+            "main's own incomplete declaration settles its row literally"
+        );
+
+        worker.task_history_queue.push_back("b-7c".into());
+        worker.poll_task_history().await.unwrap();
+        answer(
+            &mut worker,
+            json!({"branchId":"b-7c","through":40,"turn":null,"output":null}),
+        )
+        .await;
+        assert_eq!(
+            rows_of(&worker.projection),
+            before,
+            "the cut read does not touch main's fragments"
+        );
+
+        worker.task_history_queue.clear();
+        worker
+            .command(crate::model::session::Command::FocusLine("b-7c".into()))
+            .await
+            .unwrap();
+        worker.task_history_queue.clear();
+        worker.task_history_queue.push_back("b-7c".into());
+        worker.poll_task_history().await.unwrap();
+        answer(
+            &mut worker,
+            transcript_page(
+                vec![
+                    text_with_id(40, "text-2", "rA", "<thinking>literal</thinking> tail"),
+                    output_end(41, "rA"),
+                ],
+                40,
+                false,
+            ),
+        )
+        .await;
+        assert_eq!(
+            rows_of(&worker.projection),
+            before,
+            "the child's incomplete declaration does not touch main's fragments"
+        );
+
+        worker.task_history.get_mut("b-7c").unwrap().done = true;
+        worker.earlier("b-7c", false);
+        worker.poll_task_history().await.unwrap();
+        answer(&mut worker, transcript_page(vec![], 1, true)).await;
+        assert_eq!(
+            rows_of(&worker.projection),
+            before,
+            "the child's whole declaration does not rescan main's fragments"
+        );
+    }
+
+    /// A mid-turn window has no turn start of its own. The earlier page that
+    /// brings it proves the turn began before the live request, so the live
+    /// text groups its tag even when no model start reaches this side; a live
+    /// request whose own model start arrives keeps grouping it.
+    #[tokio::test]
+    async fn a_live_request_after_an_earlier_page_groups_its_tag() {
+        use crate::model::view::RowKind;
+
+        let (mut worker, _receiver, _sent) =
+            crate::session_host::test_worker(&TRANSCRIPT_FEATURES).await;
+        worker.session_id = "s1".into();
+        worker.focus = DEFAULT_BRANCH_ID.into();
+        worker.discover_branch(DEFAULT_BRANCH_ID);
+        worker.poll_task_history().await.unwrap();
+        answer(
+            &mut worker,
+            transcript_page(
+                vec![text_with_id(50, "text-w", "rW", "window answer")],
+                50,
+                false,
+            ),
+        )
+        .await;
+        worker.task_history.get_mut(DEFAULT_BRANCH_ID).unwrap().done = true;
+        read_earlier_pages(
+            &mut worker,
+            vec![
+                transcript_page(vec![turn_start(40)], 40, false),
+                transcript_page(vec![], 39, false),
+                transcript_page(vec![], 38, false),
+                transcript_page(vec![], 37, false),
+            ],
+        )
+        .await;
+
+        worker.apply(DEFAULT_BRANCH_ID, tell(model_start(60, "rL")));
+        worker.apply(
+            DEFAULT_BRANCH_ID,
+            tell(text_with_id(
+                61,
+                "text-live",
+                "rL",
+                "<thinking>secret</thinking>answer",
+            )),
+        );
+        let rows = worker.projection.snapshot().rows;
+        let live: Vec<(RowKind, String)> = rows
+            .iter()
+            .filter(|row| row.text == "secret" || row.text == "answer")
+            .map(|row| (row.kind, row.text.clone()))
+            .collect();
+        assert_eq!(
+            live,
+            vec![
+                (RowKind::Thinking, "secret".to_owned()),
+                (RowKind::StreamingAssistant, "answer".to_owned()),
+            ],
+            "a live request with its model start groups its tag: {rows:?}"
+        );
+
+        worker.apply(
+            DEFAULT_BRANCH_ID,
+            tell(text_with_id(
+                62,
+                "text-live-2",
+                "rM",
+                "<thinking>second</thinking>reply",
+            )),
+        );
+        let rows = worker.projection.snapshot().rows;
+        let live: Vec<(RowKind, String)> = rows
+            .iter()
+            .filter(|row| row.text == "second" || row.text == "reply")
+            .map(|row| (row.kind, row.text.clone()))
+            .collect();
+        assert_eq!(
+            live,
+            vec![
+                (RowKind::Thinking, "second".to_owned()),
+                (RowKind::StreamingAssistant, "reply".to_owned()),
+            ],
+            "the loaded turn start groups a request without a model start: {rows:?}"
+        );
+    }
+
+    /// A window that opens after a tool use starts the request's second block
+    /// at block zero. The earlier page's tool use start proves a block ended
+    /// before it, so the tag block groups the way the same events project in
+    /// one pass; the block start the window never showed stays literal.
+    #[tokio::test]
+    async fn a_page_that_brings_the_tool_use_start_groups_the_block_it_cut() {
+        use crate::model::view::RowKind;
+
+        let (mut worker, _receiver, _sent) =
+            crate::session_host::test_worker(&TRANSCRIPT_FEATURES).await;
+        worker.session_id = "s1".into();
+        worker.focus = DEFAULT_BRANCH_ID.into();
+        worker.discover_branch(DEFAULT_BRANCH_ID);
+        worker.poll_task_history().await.unwrap();
+        answer(
+            &mut worker,
+            transcript_page(
+                vec![
+                    text_with_id(50, "text-tag", "rA", "<thinking>literal</thinking> tail"),
+                    output_end(51, "rA"),
+                    text_with_id(52, "text-b", "rB", "later answer"),
+                ],
+                50,
+                false,
+            ),
+        )
+        .await;
+        worker.task_history.get_mut(DEFAULT_BRANCH_ID).unwrap().done = true;
+        read_earlier_pages(
+            &mut worker,
+            vec![
+                transcript_page(
+                    vec![
+                        text_with_id(40, "text-head", "rA", "示例："),
+                        tool_use_start(41, "rA", "c1"),
+                    ],
+                    40,
+                    false,
+                ),
+                transcript_page(vec![], 39, false),
+                transcript_page(vec![], 38, false),
+                transcript_page(vec![], 37, false),
+            ],
+        )
+        .await;
+        let rows = worker.projection.snapshot().rows;
+        let tagged: Vec<(RowKind, String)> = rows
+            .iter()
+            .filter(|row| row.text.contains("literal") || row.text.contains(" tail"))
+            .map(|row| (row.kind, row.text.clone()))
+            .collect();
+        assert_eq!(
+            tagged,
+            vec![
+                (RowKind::Thinking, "literal".to_owned()),
+                (RowKind::AssistantMessage, " tail".to_owned()),
+            ],
+            "the tool use start proves the tag block began after it: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.kind == RowKind::AssistantMessage && row.text == "示例："),
+            "the block the window cut keeps its literal start: {rows:?}"
+        );
+        assert!(
+            rows.iter().any(|row| row.text == "later answer"),
+            "the newer request stays: {rows:?}"
+        );
+    }
+
+    /// The default 32-item transcript tail of a nine-round session: the
+    /// fourth round's output and turn end, then the fifth to ninth rounds
+    /// whole. Every whole round groups its leading tag, because the end in
+    /// front of it proves its block begins there; the transcript leaves out
+    /// the turns' and requests' starts.
+    #[tokio::test]
+    async fn a_default_transcript_tail_groups_every_round_after_its_end_events() {
+        use crate::model::view::RowKind;
+
+        let mut events = Vec::new();
+        for round in 1..=9u64 {
+            events.extend(thinking_round((round - 1) * 6 + 1, &format!("r{round}")));
+        }
+        assert_eq!(events.len(), 54);
+        let tail = events[22..].to_vec();
+        assert_eq!(tail.len(), 32);
+
+        let (mut worker, _receiver, _sent) =
+            crate::session_host::test_worker(&TRANSCRIPT_FEATURES).await;
+        worker.session_id = "s1".into();
+        worker.focus = DEFAULT_BRANCH_ID.into();
+        worker.discover_branch(DEFAULT_BRANCH_ID);
+        worker.poll_task_history().await.unwrap();
+        answer(&mut worker, transcript_page(tail, 23, false)).await;
+
+        let rows = worker.projection.snapshot().rows;
+        let grouped: Vec<(RowKind, String)> = rows
+            .iter()
+            .filter(|row| row.text == "x" || row.text == "answer")
+            .map(|row| (row.kind, row.text.clone()))
+            .collect();
+        let expected: Vec<(RowKind, String)> = (0..5)
+            .flat_map(|_| {
+                [
+                    (RowKind::Thinking, "x".to_owned()),
+                    (RowKind::AssistantMessage, "answer".to_owned()),
+                ]
+            })
+            .collect();
+        assert_eq!(
+            grouped, expected,
+            "every whole round after the boundary events groups: {rows:?}"
+        );
+        assert!(
+            rows.iter().all(|row| !row.text.contains("<thinking>")),
+            "no round keeps its tag literally: {rows:?}"
+        );
+    }
+
+    /// The newest page holds only the second half of a tagged block; the page
+    /// before it brings the request's model start and the opening half, and
+    /// the branch start is still further up. The fragments join at once and
+    /// group under the first event's id, equal to a single pass, whatever ids
+    /// the two halves carry; a page that brings no start leaves them literal.
+    #[tokio::test]
+    async fn a_page_that_brings_the_model_start_joins_the_block_whatever_its_ids() {
+        use crate::model::view::RowKind;
+
+        for (first, second) in [("text-1", "text-1"), ("text-1", "text-2"), ("", "")] {
+            let (mut worker, _receiver, _sent) =
+                crate::session_host::test_worker(&TRANSCRIPT_FEATURES).await;
+            worker.session_id = "s1".into();
+            worker.focus = DEFAULT_BRANCH_ID.into();
+            worker.discover_branch(DEFAULT_BRANCH_ID);
+            worker.poll_task_history().await.unwrap();
+            answer(
+                &mut worker,
+                transcript_page(
+                    vec![
+                        text_with_id(50, second, "rA", "king>answer"),
+                        output_end(51, "rA"),
+                    ],
+                    50,
+                    false,
+                ),
+            )
+            .await;
+            worker.task_history.get_mut(DEFAULT_BRANCH_ID).unwrap().done = true;
+            read_earlier_pages(
+                &mut worker,
+                vec![
+                    transcript_page(
+                        vec![
+                            model_start(40, "rA"),
+                            text_with_id(41, first, "rA", "<thinking>x</thin"),
+                        ],
+                        40,
+                        false,
+                    ),
+                    transcript_page(vec![], 39, false),
+                    transcript_page(vec![], 38, false),
+                    transcript_page(vec![], 37, false),
+                ],
+            )
+            .await;
+
+            let rows = rows_of(&worker.projection);
+            let mut one_pass = crate::projection::Projection::default();
+            for event in [
+                model_start(40, "rA"),
+                text_with_id(41, first, "rA", "<thinking>x</thin"),
+                text_with_id(50, second, "rA", "king>answer"),
+                output_end(51, "rA"),
+            ] {
+                one_pass.apply(DEFAULT_BRANCH_ID, &tell(event));
+            }
+            let row_id = if first.is_empty() {
+                "assistant-rA".to_owned()
+            } else {
+                format!("assistant-{first}")
+            };
+            let thought_id = format!("scan-thought-{row_id}");
+            assert_eq!(
+                rows,
+                rows_of(&one_pass),
+                "{first:?}/{second:?}: the page that brings the start joins one block"
+            );
+            assert!(
+                rows.iter()
+                    .any(|(kind, text, id)| *kind == RowKind::Thinking
+                        && text == "x"
+                        && *id == thought_id),
+                "{first:?}/{second:?}: the joined block groups: {rows:?}"
+            );
+        }
+
+        let (mut worker, _receiver, _sent) =
+            crate::session_host::test_worker(&TRANSCRIPT_FEATURES).await;
+        worker.session_id = "s1".into();
+        worker.focus = DEFAULT_BRANCH_ID.into();
+        worker.discover_branch(DEFAULT_BRANCH_ID);
+        worker.poll_task_history().await.unwrap();
+        answer(
+            &mut worker,
+            transcript_page(
+                vec![
+                    text_with_id(50, "text-2", "rA", "king>answer"),
+                    output_end(51, "rA"),
+                ],
+                50,
+                false,
+            ),
+        )
+        .await;
+        worker.task_history.get_mut(DEFAULT_BRANCH_ID).unwrap().done = true;
+        read_earlier_pages(
+            &mut worker,
+            vec![
+                transcript_page(
+                    vec![text_with_id(41, "text-1", "rA", "<thinking>x</thin")],
+                    40,
+                    false,
+                ),
+                transcript_page(vec![], 39, false),
+                transcript_page(vec![], 38, false),
+                transcript_page(vec![], 37, false),
+            ],
+        )
+        .await;
+        assert_eq!(
+            rows_of(&worker.projection),
+            vec![(
+                RowKind::AssistantMessage,
+                "<thinking>x</thinking>answer".to_owned(),
+                "assistant-text-1".to_owned(),
+            )],
+            "without the start the joined bytes stay literal"
+        );
     }
 
     /// A creation that fails while the line's first window is in flight

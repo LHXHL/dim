@@ -70,6 +70,16 @@ live region                       live region
 整段思考文本。它不新增模型请求、RPC、Timeline 事实或持久化设置。选择机制和成本边界见
 [思考摘录设计](../../design/tui-thinking-excerpts.md)。
 
+回复以 `<thinking>` 开头时，这一段画成思考、其余画成回答，对所有 provider 生效。标签是模型自己的文本，
+Timeline、`step/text` 与下一轮请求里逐字节保留；只有 transcript 对它分组，折叠摘录取自标签内的内容。
+只有块的第一段非空白字节就是标签、且投影看得到块起点时才分组：直播请求的起点、turn 或 model 的起点或终点，
+或已载入历史里另一类 durable 事件（思考、工具调用）。首页文本从块中间开始——首屏的尾部页，
+或仍缺起点的更早读取——标签按普通字节印出，因为块可能在它上方就开始了；流中排队的输入、后台命令和
+委派不能确立起点。标签之前的文本、块中间的标签、回复始终不发的闭合标签和破碎的开标签都保持字面。
+更早的读取带回块起点时，片段拼成一块并整块重扫：正好在块开头的标签此时分组，正文之后的标签仍按字面留在原处。
+标签还开着时思考留在 live 区，按折叠或展开设置显示，不在终端原生历史里占行；闭合后像其他思考一样提交，
+没有闭合就结束的行回到字面回答一次，回滚区和 resize 之后都不会出现第二份。
+
 fullscreen 和分支侧面板渲染同一份 Markdown 正文；标题行与 gutter 列与折叠态相同，正文竖线
 占在 gutter 里，不多出一层缩进。fullscreen 重画保留历史而不是追加，只增不改的规则不适用于它。
 Web 上思考正文用与助手正文相同的 Markdown 组件渲染，字号和间距限制在 thinking quote 内，
@@ -111,12 +121,22 @@ Skill 行补全 `/skill:<name> ` 标记。没有匹配项时草稿保持不变�
 `Esc` 行为。Web 输入框遵循同样的层级
 （[Web 工作区 §4.2](../../design/web-workspace.md#42-model-discovery-and-slash-commands)）。
 
-Skill 行读作 `/skill:<name>`，带其描述。只列出已启用、未被其他来源遮蔽、且可被用户调用、名称可被 token 承载的 Skill：名称含 `A-Z`、`a-z`、`0-9`、`_`、`-`、`.` 之外字符，或以句点结尾的 Skill 无法被引用，因此也不列出。列表跟随会话的目录：
+`/` 菜单里的 Skill 行读作 `/skill:<name>`，带其描述。只列出已启用、未被其他来源遮蔽、且可被用户调用、名称可被 token 承载的 Skill：名称含 `A-Z`、`a-z`、`0-9`、`_`、`-`、`.` 之外字符，或以句点结尾的 Skill 无法被引用，因此也不列出。列表跟随会话的目录：
 Home 在启动时和从会话返回时读取启动工作区的 Skill 目录。进入或切换会话则读取该会话工作区的目录；`/reload-skills` 和 `/skills` 的状态变更也会刷新目录。不提供 `skills.catalog` 的守护进程只显示命令，不报错。
 选中 Skill 行时，Tab 和 Enter 都只填入 `/skill:<name> ` 以便继续输入，不发送。
 输入 `/skill:` 会把菜单缩到只剩 Skill：`skill:` 命名空间之后的查询只匹配 Skill 名称。以 `/skill:` 开头的草稿作为消息发送，绝不当作命令执行；token 只要位于消息开头或空白之后，就可以出现在句中。Skill 排在命令之后；
 只有当查询是某个 Skill 名称的前缀、且不是任何命令名或别名的前缀时，Skill 才排在前面；因此与命令同名的 Skill 两行都保留，命令在前。
-`/` 是唯一的触发器：`@` 仍是文件选择器。
+
+在 scrollback 和 fullscreen 模式下，在空输入框键入 `$` 会列出与 `/` 菜单相同的可选 Skill，但每行只显示技能名和描述，不带 `/skill:` 前缀。
+继续输入按 Skill 名称筛选，上下方向键移动选中项。Enter 或 Tab 仍然填入 `/skill:<name>` 引用，不发送草稿。
+没有匹配结果时，Enter 保留查询，不发送。Esc 先清除筛选，再关闭未筛选的列表。
+在已有草稿中键入 `$` 仍是普通文本。`/` 仍打开综合命令菜单，`@` 仍打开文件选择器。
+
+```text
+› $|                     Enter → › /skill:status |
+  > status
+    staged
+```
 
 草稿和聊天记录都高亮同一个 `/skill:<name>` 引用，后续输入按普通文字显示：
 
@@ -183,7 +203,7 @@ Commands
   /compact     compact the context of the shown line
   /usage       show the context window usage
   /effort      show or set the reasoning effort
-  $commit      write a commit message for the staged changes
+  /skill:commit  write a commit message for the staged changes
 
 / + Enter          -> start a new session
 /ex + Enter        -> /exit (completion only)
@@ -1252,7 +1272,7 @@ Remove 先在提示栏询问，`Remove deny prefix git push? Enter confirm · Es
 | `dimcode account PROVIDER` | 打印被描述账号的非机密状态。 |
 | `dimcode logout PROVIDER` | 让被描述的账号退出。 |
 | `/connect` | 列出 `provider.management` 报告的提供方；被描述的账号打开签到或退出步骤，其他提供方打开连接表单。 |
-| `/report` | 上报当前 Session。回合进行中或没有错误时均可使用。可将报告保存为 ZIP，查看保存路径，并在保存后打开分享页面。参见[报告契约](../../design/plugins/Report.md#2-client-interaction)。 |
+| `/report` | 为当前 Session 生成本地报告，回合进行中或没有错误时均可使用。可保存报告 ZIP、查看保存路径，并在保存后打开分享页面。参见[报告契约](../../design/plugins/Report.md#2-client-interaction)。 |
 | `/exit` | 在空闲的交互提示符处断开并退出。 |
 | `!command` / `!!command` | 以 record/private 模式调用 Session 现有的 `shell.run`，模型回合进行中也可用。 |
 | `--permission read-only\|workspace-write\|full-access` | 为 `dimcode`、`tui`、`exec` 和 `exec resume` 选择新建或恢复的 Session 的预设（[权限控制](#权限控制)）。 |

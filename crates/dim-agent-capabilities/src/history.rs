@@ -904,7 +904,9 @@ pub(crate) fn truncate_middle(text: &str, keep: usize) -> String {
 }
 
 pub(crate) fn user_message(user: &UserInput) -> Message {
-    if let [ContentBlock::Text { text }] = user.content.as_slice() {
+    if let [block] = user.content.as_slice()
+        && let Some(text) = block.text()
+    {
         return Message::text(Role::User, text);
     }
     Message {
@@ -913,12 +915,14 @@ pub(crate) fn user_message(user: &UserInput) -> Message {
             user.content
                 .iter()
                 .map(|block| match block {
-                    ContentBlock::Text { text } => MessagePart::Text {
-                        provider_metadata: None,
-                        text: text.clone(),
-                        start_time: None,
-                        end_time: None,
-                    },
+                    ContentBlock::Text { text } | ContentBlock::Attachment { text, .. } => {
+                        MessagePart::Text {
+                            provider_metadata: None,
+                            text: text.clone(),
+                            start_time: None,
+                            end_time: None,
+                        }
+                    }
                     ContentBlock::Image { source } => MessagePart::Image {
                         source: source.clone(),
                     },

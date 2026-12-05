@@ -205,6 +205,12 @@ pub const COMMANDS: &[Command] = &[
         Needs::Session,
     ),
     slash("export", "export this conversation", &[], Needs::Session),
+    slash(
+        "copy",
+        "copy the last assistant message as Markdown",
+        &[],
+        Needs::Session,
+    ),
     slash("earlier", "load earlier conversation", &[], Needs::Session),
     slash(
         "goal",
@@ -329,7 +335,12 @@ pub const COMMANDS: &[Command] = &[
     slash("update", "check for a newer version", &[], Needs::Nothing),
     Command {
         requires_exact_name: true,
-        ..slash("report", "report the current session", &[], Needs::Nothing)
+        ..slash(
+            "report",
+            "create a local report for this session",
+            &[],
+            Needs::Nothing,
+        )
     },
     Command {
         key: Some("Ctrl+C Ctrl+C"),

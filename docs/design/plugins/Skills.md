@@ -500,7 +500,7 @@ round trip, and no AgentLoop change. The design is:
   token reaches the model unchanged: there are no argument placeholders and nothing is rewritten.
   A draft that begins with `/skill:` is sent as a message and never run as a command, and the
   `skill:` namespace keeps the token apart from the built-in commands, so no collision rule is
-  needed. `/` stays the only trigger and `@` stays the file picker.
+  needed.
 - **One grammar, one definition.** `dim_agent_types::skill_token` states the token: where it may
   start, which characters a name holds, and the spans it occupies in a text. The check, the CLI
   composer, the web composer and the CLI, web and ACP transcript projections all read that one
@@ -515,7 +515,7 @@ round trip, and no AgentLoop change. The design is:
   move the highlight off the characters. A surface that already maps a byte range onto what it
   paints uses that mapping directly; one that wraps the text itself carries each drawn
   character's source byte out of the wrap and shares that one wrap with the plain rows.
-- The native CLI's selection, copying and transcript behavior is defined in
+- The native CLI's shortcuts, selection, copying and transcript behavior are defined in
   [CLI commands](../cli-commands.md#command-menu); other surfaces state their own presentation.
 - **`$skill: <name>` keeps loading.** Inputs and habits from before this token keep working, so
   the parser accepts the old marker too: `$skill:`, optional spaces, then the run of

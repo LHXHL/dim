@@ -3,7 +3,7 @@
 use agent_client_protocol::schema::v1 as acp;
 use dim_agent_types::{
     CompactionTrigger, ContentBlock, ContextCompactionResult, ExecStatus, ImageSource, ToolContent,
-    ToolResult, UserInput, markup,
+    ToolContentBlock, ToolResult, UserInput, markup,
 };
 use dim_client::wire::{Event, EventContent, Progress};
 use serde_json::{Value, json};
@@ -237,10 +237,10 @@ fn tool_content(content: &ToolContent) -> Vec<acp::ToolCallContent> {
         ToolContent::Blocks(blocks) => blocks
             .iter()
             .filter_map(|block| match block {
-                ContentBlock::Text { text } => {
+                ToolContentBlock::Text { text } => {
                     Some(text_content(&preview(&ToolContent::Text(text.clone()))))
                 }
-                ContentBlock::Image { source } => image(source).map(acp::ToolCallContent::from),
+                ToolContentBlock::Image { source } => image(source).map(acp::ToolCallContent::from),
             })
             .collect(),
     }
@@ -251,10 +251,7 @@ fn preview(content: &ToolContent) -> String {
         ToolContent::Text(text) => text.clone(),
         ToolContent::Blocks(blocks) => blocks
             .iter()
-            .filter_map(|block| match block {
-                ContentBlock::Text { text } => Some(text.as_str()),
-                ContentBlock::Image { .. } => None,
-            })
+            .filter_map(ToolContentBlock::text)
             .collect::<Vec<_>>()
             .join("\n"),
     };
@@ -699,6 +696,11 @@ impl Projection {
                                     with_tokens(&text),
                                 ),
                             },
+                            ContentBlock::Attachment { text, .. } => messages.chunk(
+                                acp::SessionUpdate::UserMessageChunk,
+                                &data.input_id,
+                                with_tokens(&text),
+                            ),
                             ContentBlock::Image { source } => messages.image(
                                 acp::SessionUpdate::UserMessageChunk,
                                 &data.input_id,

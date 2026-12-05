@@ -7,7 +7,7 @@ use crate::{
 use agent_client_protocol::{Client, ConnectionTo, Error, UntypedMessage, schema::v1 as acp};
 use dim_agent_types::{
     ModelPreferenceUpdate, PermissionPreset, PreferenceUpdate, ROOT_BRANCH_ID,
-    SessionConfigExpectation, TurnOutcome,
+    SessionConfigExpectation, ToolCallView, TurnOutcome,
 };
 use dim_client::window::Window;
 use dim_client::wire::{
@@ -1276,6 +1276,7 @@ impl Gateway {
                     });
                     return Ok(());
                 }
+                let source_references = session.config.methods.contains("session.sources");
                 let parts = match crate::content::parse(
                     request.prompt,
                     session.config.methods.contains("attachment.put"),
@@ -1320,7 +1321,9 @@ impl Gateway {
                         }
                         let user = tokio::select! {
                             () = uploading.cancelled() => return Err(Error::new(-32800, "Request cancelled before submission")),
-                            user = crate::content::upload(&rpc, &id, parts) => user?,
+                            user = crate::content::upload(
+                                &rpc, &id, parts, source_references,
+                            ) => user?,
                         };
                         if uploading.is_cancelled() { return Err(Error::new(-32800, "Request cancelled before submission")); }
                         sent = true;
@@ -1887,11 +1890,21 @@ impl Gateway {
                             session.questions.clear_branch(&branch);
                             session.question_through.insert(branch.clone(), cut);
                             for batch in batches {
+                                let calls: Vec<ToolCallView> = batch
+                                    .calls
+                                    .iter()
+                                    .map(|call| ToolCallView {
+                                        id: call.id.clone(),
+                                        name: call.name.clone(),
+                                        input: call.input.clone(),
+                                        mcp: None,
+                                    })
+                                    .collect();
                                 session.questions.asked(
                                     &branch,
                                     &batch.event_id,
                                     &batch.request_id,
-                                    &batch.calls,
+                                    &calls,
                                 );
                             }
                         }
@@ -2377,11 +2390,21 @@ impl Gateway {
                             session.questions.clear_branch(&branch);
                             session.question_through.insert(branch.clone(), cut);
                             for batch in batches {
+                                let calls: Vec<ToolCallView> = batch
+                                    .calls
+                                    .iter()
+                                    .map(|call| ToolCallView {
+                                        id: call.id.clone(),
+                                        name: call.name.clone(),
+                                        input: call.input.clone(),
+                                        mcp: None,
+                                    })
+                                    .collect();
                                 session.questions.asked(
                                     &branch,
                                     &batch.event_id,
                                     &batch.request_id,
-                                    &batch.calls,
+                                    &calls,
                                 );
                             }
                         }

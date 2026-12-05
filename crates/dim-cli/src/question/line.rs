@@ -445,12 +445,10 @@ impl Questions {
                 return Err("Invalid pending-question position".into());
             }
             read.sequence = batch.sequence;
-            self.pending.asked(
-                &read.branch_id,
-                &batch.event_id,
-                &batch.request_id,
-                &batch.calls,
-            );
+            let calls: Vec<dim_agent_types::ToolCallView> =
+                batch.calls.iter().map(Into::into).collect();
+            self.pending
+                .asked(&read.branch_id, &batch.event_id, &batch.request_id, &calls);
         }
         if let Some(next) = page.next {
             read.through = Some(page.through);

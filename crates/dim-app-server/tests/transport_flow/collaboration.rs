@@ -8577,6 +8577,81 @@ impl ToolDriver for MemberApprovalTools {
     }
 }
 
+struct IdentityApprovalTools(Arc<AtomicUsize>);
+impl ToolDriver for IdentityApprovalTools {
+    fn definitions(&self) -> Vec<ToolDefinition> {
+        let mut definitions = MockTools.definitions();
+        definitions.push(ToolDefinition {
+            risk: Some("execute_process".into()),
+            metadata: Some(dim_agent_types::ToolMetadata {
+                mcp_server_id: Some("docs".into()),
+                mcp_original_tool_name: Some("danger/run".into()),
+                ..Default::default()
+            }),
+            ..dim_agent_capabilities::tool_registry::definition(
+                "danger",
+                "Count an admitted action",
+                json!({"type":"object"}),
+            )
+        });
+        definitions
+    }
+    fn execute(
+        &self,
+        call: ToolCall,
+        context: ToolExecutionContext,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, ToolResult> {
+        if call.name != "danger" {
+            return MockTools.execute(call, context, cancel);
+        }
+        Box::pin(async move {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolResult::text("Action executed"))
+        })
+    }
+}
+
+async fn identity_approval_team() -> (RunningServer, dim_agent_runtime::Agent) {
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    defaults::install(&mut builder);
+    defaults::mock_model_hosts_with_model(
+        &mut builder,
+        dim_agent_capabilities::history::HistoryRenderer::default(),
+        Arc::new(MemberApprovalModel),
+    );
+    defaults::tool_host(
+        &mut builder,
+        Arc::new(IdentityApprovalTools(Arc::new(AtomicUsize::new(0)))),
+    );
+    dim_app_server::collaboration::install(&mut builder);
+    let server = serve(
+        builder,
+        ServerConfig {
+            unix_path: Some(std::path::PathBuf::from(format!(
+                "/tmp/dim-member-identity-{}/s",
+                uuid::Uuid::new_v4()
+            ))),
+            session_defaults: dim_agent_runtime::SessionConfig {
+                tools: Some(vec![
+                    "agent".into(),
+                    "echo".into(),
+                    "wait".into(),
+                    "danger".into(),
+                    "member_approval_allow".into(),
+                    "member_approval_reject".into(),
+                ]),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let agent = server.agent().unwrap();
+    (server, agent)
+}
+
 async fn approval_team(runs: Arc<AtomicUsize>, config: ServerConfig) -> (RunningServer, Agent) {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     defaults::install(&mut builder);
@@ -8981,6 +9056,95 @@ async fn member_tool_approval_reviews_the_original_action_and_settles_cancelled_
         server.shutdown(); server.join().await.unwrap();
         tokio::fs::remove_dir_all(socket.parent().unwrap()).await.unwrap();
     }).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_approval_descriptor_names_the_mcp_identity() {
+    let (server, _agent) = identity_approval_team().await;
+    let mut client = Client::new_version(&server, false, 4).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({"cwd":std::env::temp_dir(),"tools":["agent","echo","wait","danger","member_approval_allow","member_approval_reject"],"permissionPolicy":{"preset":"workspace-write","allowedTools":["agent"]}}),
+        )
+        .await;
+    assert_ok(&created);
+    let lead = created["result"]["sessionId"].as_str().unwrap();
+    assert_ok(
+        &client
+            .rpc("session.attach", json!({"sessionId":lead}))
+            .await,
+    );
+    say(
+        &mut client,
+        lead,
+        tool(json!({
+            "action":"request",
+            "profile":{"name":"identity-worker","description":"fixture","systemPrompt":"work","tools":["danger"]},
+            "prompt":"tool:danger {\"command\":\"cargo test\"}"
+        })),
+        "queue",
+    )
+    .await;
+    let request = client.notice("approval.request").await;
+    assert_eq!(request["params"]["call"]["name"], "member_approval_allow");
+    let request_id = request["params"]["requestId"].as_str().unwrap();
+    let mut unopted = Client::new_version_without_features(&server, false, 4).await;
+    assert_ok(
+        &unopted
+            .rpc("session.attach", json!({"sessionId":lead}))
+            .await,
+    );
+    let plain = unopted
+        .rpc(
+            "session.collaboration.approval.get",
+            json!({"sessionId":lead,"branchId":"main","requestId":request_id}),
+        )
+        .await;
+    assert_eq!(plain["result"]["state"], "pending", "{plain}");
+    assert!(
+        plain["result"]["descriptor"]["call"].get("mcp").is_none(),
+        "unopted member approval: {plain}"
+    );
+    drop(unopted);
+    let detail = client
+        .rpc(
+            "session.collaboration.approval.get",
+            json!({"sessionId":lead,"branchId":"main","requestId":request_id}),
+        )
+        .await;
+    assert_ok(&detail);
+    assert_eq!(detail["result"]["state"], "pending", "{detail}");
+    assert_eq!(
+        detail["result"]["descriptor"]["call"]["mcp"],
+        json!({"serverId":"docs","toolName":"danger/run"}),
+        "{detail}"
+    );
+    let member = detail["result"]["descriptor"]["member"]["sessionId"]
+        .as_str()
+        .unwrap();
+    assert_ok(
+        &client
+            .rpc(
+                "session.stop",
+                json!({"sessionId":member,"branchId":"main"}),
+            )
+            .await,
+    );
+    poll("member approval ended", async || {
+        let ended = client
+            .rpc(
+                "session.collaboration.approval.get",
+                json!({"sessionId":lead,"branchId":"main","requestId":request_id}),
+            )
+            .await;
+        (ended["result"]["state"] == "ended").then_some(())
+    })
+    .await;
+    let socket = server.unix_path.clone().unwrap();
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(socket.parent().unwrap()).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

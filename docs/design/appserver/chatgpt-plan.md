@@ -86,6 +86,9 @@ resolution requires a native local client Session. This grant is scoped to the
 connected user's Dim application, and the initial integration admits interactive
 sessions only. It cannot be used from a Session-less auxiliary call, an
 automation launch, a public endpoint or as a general-purpose API credential.
+The preview serves no image generation endpoint and offers no built-in image
+generation tool; image generation in a Session is served by other configured
+Modality Providers.
 
 The [inference endpoint][inference] is `POST https://api.openai.com/v1/responses`. The
 request uses SSE, disables server-side storage, and carries history in

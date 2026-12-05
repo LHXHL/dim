@@ -190,7 +190,8 @@ The mode is Session configuration; there is no daemon-wide default to maintain.
   record reads as `normal`. A fork copies the value, and a restore starts from it.
 - The product clients remember the last mode the operator chose in that client and send it when they
   create a Session, so a new Session starts the way the operator last worked. That memory is client
-  state; it is not a daemon setting.
+  state; it is not a daemon setting. With no Session shown, the client's mode switch edits only this
+  memory: there is no Session to update, and the next Session created starts with the new value.
 
 The mode is live for the Session's lifetime:
 
@@ -304,7 +305,10 @@ there is no default row to set.
 
 - TUI: `/settings` gains a Tools group with one row, "Tool mode", which calls
   `session.tool_mode.update`. The chosen mode is kept in the client's own settings and sent on the
-  next Session creation.
+  next Session creation. With no Session shown (Home), the row shows the remembered choice for the
+  next creation and no `effective` mode; a change edits only that remembered value, writes no
+  Session, and availability is marked from `hello.features`. Once a Session is shown, the row
+  reads `session.tool_mode.get` and shows the daemon's `{mode, effective}`.
 - Web: the chat composer menu next to the permission menu switches this Session; the same choice is
   kept in the browser's local state and sent on creation.
 

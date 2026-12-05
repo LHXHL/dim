@@ -1,6 +1,20 @@
 //! German model failures, retries and their details.
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
+        "This period's credits are used up." => {
+            "Das Guthaben für diesen Zeitraum ist aufgebraucht."
+        }
+        "Your plan has expired." => "Dein Tarif ist abgelaufen.",
+        "No active plan." => "Kein aktiver Tarif.",
+        "The plan or available credits do not cover this request. Run /usage for details." => {
+            "Der Tarif oder das verfügbare Guthaben deckt diese Anfrage nicht ab. Details unter /usage."
+        }
+        "Buy top-up pack" => "Guthaben-Paket kaufen",
+        "Upgrade plan" => "Tarif upgraden",
+        "Renew current plan" => "Aktuellen Tarif verlängern",
+        "Choose another plan" => "Anderen Tarif wählen",
+        "Subscribe to a plan" => "Tarif abonnieren",
+        "Renew / upgrade" => "Verlängern / upgraden",
         "Conversation state could not be read; retry the read before submitting" => {
             "Der Gesprächsstatus konnte nicht gelesen werden. Bitte vor dem Senden erneut laden"
         }

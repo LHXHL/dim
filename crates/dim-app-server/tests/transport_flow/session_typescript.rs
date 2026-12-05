@@ -1610,8 +1610,28 @@ async fn node_session_typescript_tools_methods_and_generation_lifetimes() {
     assert_eq!(progress["params"]["id"], progress_call);
     assert_eq!(progress["params"]["data"]["phase"], "started");
     assert_ok(&client.response(progress_call).await);
-    submit(&mut client, &first, r#"tool:ts_echo {"text":"malformed"}"#).await;
-    assert!(chain_events(&session, "main", ..).await.unwrap().iter().any(|event| matches!(&event.kind, EventKind::ToolResult(batch) if batch.results.iter().any(|result| result.result.is_error == Some(true)))));
+    for invalid in ["malformed", "attachment"] {
+        submit(
+            &mut client,
+            &first,
+            &format!(r#"tool:ts_echo {{"text":"{invalid}"}}"#),
+        )
+        .await;
+        let history = chain_events(&session, "main", ..).await.unwrap();
+        let result = history
+            .iter()
+            .rev()
+            .find_map(|event| match &event.kind {
+                EventKind::ToolResult(batch) => Some(&batch.results[0].result),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        assert!(
+            matches!(&result.content, dim_agent_types::ToolContent::Text(text) if text.contains("invalid tool result")),
+            "{result:?}"
+        );
+    }
 
     assert_ok(&client.rpc("session.submit", json!({"sessionId":first,"branchId":"main","text":r#"tool:ts_echo {"text":"cancel"}"#})).await);
     assert_ok(

@@ -49,7 +49,7 @@ struct Approval {
     #[serde(skip)]
     member: Option<
         std::result::Result<
-            dim_agent_types::MemberApprovalDescriptor,
+            dim_agent_types::MemberApprovalDescriptorView,
             crate::member_approval::DetailError,
         >,
     >,

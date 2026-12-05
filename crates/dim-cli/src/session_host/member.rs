@@ -593,7 +593,10 @@ impl Worker {
                     Ok(done) => {
                         if done {
                             let events = observation.window.take_transcript(at_start);
-                            if observation.earlier == EarlierRead::Reading {
+                            let missing_prefix = observation.window.dropped_pages()
+                                || observation.window.before.is_some() && !at_start;
+                            let earlier = observation.earlier == EarlierRead::Reading;
+                            if earlier {
                                 let mut older = Projection::default();
                                 for event in events {
                                     older.replay(DEFAULT_BRANCH_ID, &event);
@@ -606,6 +609,13 @@ impl Worker {
                                 }
                                 observation.cursor =
                                     observation.window.through.expect("window cutoff");
+                            }
+                            if missing_prefix {
+                                observation.projection.missing_history(DEFAULT_BRANCH_ID);
+                            } else {
+                                observation.projection.whole_history(DEFAULT_BRANCH_ID);
+                            }
+                            if !earlier {
                                 observation.projection.trim(300);
                                 next = Some("session.turn.get");
                             }
@@ -1117,6 +1127,226 @@ mod tests {
                 .filter(|r| r["method"] == "session.history")
                 .count(),
             7
+        );
+    }
+
+    const MEMBER_TRANSCRIPT_FEATURES: [&str; 7] = [
+        "session.create",
+        "session.history",
+        "session.history.latestTurn",
+        "session.input.pending.blockPresence",
+        "session.history.display",
+        "session.history.detail",
+        "session.history.display.transcript",
+    ];
+
+    /// One `step/text` event of the member's Session, on the member window's
+    /// fixed cursor of 9.
+    fn member_text(sequence: u64, id: &str, request: &str, delta: &str) -> serde_json::Value {
+        json!({
+            "id": id, "sequence": sequence, "create_at": 2000,
+            "type": "step", "name": "text",
+            "data": {"turn_id": "t2", "request_id": request, "delta": delta}
+        })
+    }
+
+    fn member_output_end(sequence: u64, request: &str) -> serde_json::Value {
+        json!({
+            "sequence": sequence, "create_at": 2000,
+            "type": "step", "name": "model-output-end",
+            "data": {"turn_id": "t2", "request_id": request, "status": "completed", "finish_reason": "end_turn"}
+        })
+    }
+
+    fn member_page(
+        items: Vec<serde_json::Value>,
+        next_before: u64,
+        done: bool,
+    ) -> serde_json::Value {
+        json!({
+            "items": items, "through": 9, "nextBefore": next_before,
+            "nextAfter": 9, "done": done,
+        })
+    }
+
+    fn projection_rows(
+        projection: &Projection,
+    ) -> Vec<(crate::model::view::RowKind, String, String)> {
+        projection
+            .snapshot()
+            .rows
+            .iter()
+            .map(|row| (row.kind, row.text.clone(), row.row_id.clone()))
+            .collect()
+    }
+
+    fn member_rows(worker: &Worker) -> Vec<(crate::model::view::RowKind, String, String)> {
+        projection_rows(&worker.members.observations["member"].projection)
+    }
+
+    /// The rows the member's whole history shows: every event in one pass,
+    /// through the declaration the host makes at its start.
+    fn member_whole_rows(
+        events: &[serde_json::Value],
+    ) -> Vec<(crate::model::view::RowKind, String, String)> {
+        let mut whole = Projection::default();
+        for event in events {
+            let event: Event = serde_json::from_value(event.clone()).expect("a member event");
+            whole.apply(DEFAULT_BRANCH_ID, &event);
+        }
+        whole.whole_history(DEFAULT_BRANCH_ID);
+        projection_rows(&whole)
+    }
+
+    fn assert_member_thoughts_cover_whole(
+        partial: &[(crate::model::view::RowKind, String, String)],
+        whole: &[(crate::model::view::RowKind, String, String)],
+        label: &str,
+    ) {
+        let thoughts: Vec<&str> = whole
+            .iter()
+            .filter(|(kind, ..)| *kind == crate::model::view::RowKind::Thinking)
+            .map(|(_, text, _)| text.as_str())
+            .collect();
+        for (kind, text, row_id) in partial {
+            if *kind != crate::model::view::RowKind::Thinking {
+                continue;
+            }
+            assert!(
+                thoughts.contains(&text.as_str()),
+                "{label}: Thinking {text:?} (row {row_id}) is not the whole history's thought: partial {partial:?}, whole {whole:?}"
+            );
+        }
+    }
+
+    async fn member_history_page(worker: &mut Worker, request: u64, page: serde_json::Value) {
+        worker
+            .members
+            .observations
+            .get_mut("member")
+            .unwrap()
+            .pending = Some(Pending::History(request));
+        worker.member_reply(request, Ok(page)).await;
+    }
+
+    /// A member page that starts inside an assistant block has no proof of
+    /// the block's start: the tag stays literal. The page that brings the
+    /// prefix joins the fragments under the first event's id.
+    #[tokio::test]
+    async fn a_member_page_that_starts_inside_a_block_keeps_its_tag_literal() {
+        use crate::model::view::RowKind;
+
+        let (mut worker, _receiver, _sent) =
+            crate::session_host::test_worker(&MEMBER_TRANSCRIPT_FEATURES).await;
+        select(&mut worker, observation(None, Some(Pending::History(1))));
+        member_history_page(
+            &mut worker,
+            1,
+            member_page(
+                vec![
+                    member_text(4, "text-2", "rA", "<thinking>literal</thinking> tail"),
+                    member_output_end(5, "rA"),
+                ],
+                4,
+                false,
+            ),
+        )
+        .await;
+        let events = [
+            member_text(2, "text-1", "rA", "示例："),
+            member_text(4, "text-2", "rA", "<thinking>literal</thinking> tail"),
+            member_output_end(5, "rA"),
+        ];
+        let partial = member_rows(&worker);
+        assert_eq!(
+            partial,
+            vec![(
+                RowKind::AssistantMessage,
+                "<thinking>literal</thinking> tail".to_owned(),
+                "assistant-text-2".to_owned(),
+            )],
+            "the member page starts inside the block, so the tag stays literal: {partial:?}"
+        );
+        assert_member_thoughts_cover_whole(
+            &partial,
+            &member_whole_rows(&events),
+            "member first page",
+        );
+
+        worker
+            .members
+            .observations
+            .get_mut("member")
+            .unwrap()
+            .earlier = EarlierRead::Reading;
+        member_history_page(
+            &mut worker,
+            2,
+            member_page(vec![member_text(2, "text-1", "rA", "示例：")], 1, true),
+        )
+        .await;
+        let joined = member_rows(&worker);
+        assert_eq!(
+            joined,
+            member_whole_rows(&events),
+            "the page that brings the prefix joins the block as one pass does: {joined:?}"
+        );
+        assert!(
+            joined
+                .iter()
+                .any(|(kind, text, row_id)| *kind == RowKind::AssistantMessage
+                    && text == "示例：<thinking>literal</thinking> tail"
+                    && row_id == "assistant-text-1"),
+            "the joined row keeps the first event's id: {joined:?}"
+        );
+    }
+
+    /// A member page that reaches the start proves the blocks it loaded: a
+    /// leading tag that a suffix page kept literal groups after the empty
+    /// page that completes the history, exactly as one pass groups it.
+    #[tokio::test]
+    async fn a_member_page_that_reaches_the_start_groups_its_leading_tag() {
+        use crate::model::view::RowKind;
+
+        let (mut worker, _receiver, _sent) =
+            crate::session_host::test_worker(&MEMBER_TRANSCRIPT_FEATURES).await;
+        let events = [
+            member_text(4, "text-2", "rA", "<thinking>secret</thinking>answer"),
+            member_output_end(5, "rA"),
+        ];
+        select(&mut worker, observation(None, Some(Pending::History(1))));
+        member_history_page(&mut worker, 1, member_page(events.to_vec(), 4, false)).await;
+        let partial = member_rows(&worker);
+        assert_eq!(
+            partial,
+            vec![(
+                RowKind::AssistantMessage,
+                "<thinking>secret</thinking>answer".to_owned(),
+                "assistant-text-2".to_owned(),
+            )],
+            "the page has no start event, so the tag stays literal: {partial:?}"
+        );
+        assert_member_thoughts_cover_whole(&partial, &member_whole_rows(&events), "member page");
+
+        worker
+            .members
+            .observations
+            .get_mut("member")
+            .unwrap()
+            .earlier = EarlierRead::Reading;
+        member_history_page(&mut worker, 2, member_page(vec![], 1, true)).await;
+        let rows = member_rows(&worker);
+        assert_eq!(
+            rows,
+            member_whole_rows(&events),
+            "the page that reaches the start groups the tag as one pass does: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|(kind, text, row_id)| *kind == RowKind::Thinking
+                    && text == "secret"
+                    && row_id == "scan-thought-assistant-text-2"),
+            "the thought keeps the scan id: {rows:?}"
         );
     }
 

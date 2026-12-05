@@ -487,26 +487,52 @@ impl Timeline {
                 .ctx
                 .waterfall(offered.clone())
                 .sync(|offered| Ok(Some(offered.draft.clone())));
-            let (original, draft, steps) = match result {
+            let (mut original, mut draft, mut steps) = match result {
                 Ok(Some(draft)) => {
                     let steps = std::mem::take(&mut *offered.steps.lock().unwrap());
                     (original, draft, steps)
                 }
                 Ok(None) | Err(_) => (original.clone(), original, Vec::new()),
             };
-            let event_id = draft.id.clone().or_else(|| original.id.clone());
+            let event_id = draft
+                .id
+                .or_else(|| original.id.clone())
+                .unwrap_or_else(|| Uuid::now_v7().to_string());
+            let create_at = create_at.unwrap_or_else(unix_millis);
+            if let Some(kind) = draft.kind.commit_companion(&event_id) {
+                records.push(StoredEvent {
+                    event: Arc::new(AgentEvent {
+                        id: Uuid::now_v7().to_string(),
+                        sequence: first_sequence + records.len() as u64,
+                        create_at,
+                        tags: None,
+                        parent_call_id: draft.parent_call_id.clone(),
+                        kind,
+                    }),
+                    trace: None,
+                    batch_end: 0,
+                });
+            }
             let event = Arc::new(AgentEvent {
-                id: event_id.unwrap_or_else(|| Uuid::now_v7().to_string()),
-                sequence: first_sequence + events.len() as u64,
-                create_at: create_at.unwrap_or_else(unix_millis),
+                id: event_id,
+                sequence: first_sequence + records.len() as u64,
+                create_at,
                 tags: draft.tags,
                 parent_call_id: draft.parent_call_id,
                 kind: draft.kind,
             });
-            let trace = (!steps.is_empty()).then(|| TimelineTrace {
-                event_id: event.id.clone(),
-                original,
-                steps,
+            let trace = (!steps.is_empty()).then(|| {
+                // Trace drafts use the same v57 display blocks, including changes
+                // that a later middleware step removed from the committed input.
+                original.kind.commit_companion(&event.id);
+                for result in steps.iter_mut().filter_map(|step| step.result.as_mut()) {
+                    result.kind.commit_companion(&event.id);
+                }
+                TimelineTrace {
+                    event_id: event.id.clone(),
+                    original,
+                    steps,
+                }
             });
             events.push(event.clone());
             records.push(StoredEvent {

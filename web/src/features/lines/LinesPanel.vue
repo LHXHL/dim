@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { computed } from "vue"
+import { computed, ref } from "vue"
 import { useI18n } from "vue-i18n"
 import { ROOT_BRANCH_ID } from "../../rpc/protocol"
 import { useChatStore } from "../../stores/chat"
 import { useToastStore } from "../../stores/toast"
 import { useUiStore } from "../../stores/ui"
+import ErrorReportHost from "../chat/ErrorReportHost.vue"
 import LineConversation from "./LineConversation.vue"
 import LinesTree from "./LinesTree.vue"
 import { lineName, lineStateTone, shortId } from "./line-state"
@@ -14,6 +15,7 @@ const { t } = useI18n()
 const chat = useChatStore()
 const ui = useUiStore()
 const toast = useToastStore()
+const errorReport = ref<InstanceType<typeof ErrorReportHost>>()
 
 const view = computed(() => chat.views[props.sessionId])
 const tabs = computed(() => ui.lineTabs[props.sessionId] ?? [])
@@ -124,11 +126,12 @@ function onKeydown(event: KeyboardEvent): void {
       <div v-if="!view || view.status === 'loading'" class="lines-loading" role="status">{{ t("common.loading") }}</div>
       <template v-else>
         <KeepAlive>
-          <LineConversation v-if="active !== undefined" :key="active" :session-id="sessionId" :branch-id="active" />
+          <LineConversation v-if="active !== undefined" :key="active" :session-id="sessionId" :branch-id="active" @report-error="errorReport?.open($event)" />
         </KeepAlive>
         <LinesTree v-if="active === undefined" :session-id="sessionId" />
       </template>
     </div>
+    <ErrorReportHost v-if="view?.status !== 'closed'" ref="errorReport" :session-id="sessionId" :branch-id="active" />
   </div>
 </template>
 

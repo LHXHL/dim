@@ -3146,8 +3146,12 @@ async fn a_routed_steer_withdrawal_runs_the_session_checks() {
         reason: None,
         steer: Some(InputMessageData {
             user: Some(UserInput {
-                content: vec![ContentBlock::Text {
+                content: vec![ContentBlock::Attachment {
                     text: "checked replacement".into(),
+                    file_id: "note".into(),
+                    name: "note.txt".into(),
+                    media_type: None,
+                    bytes: 10,
                 }],
             }),
             mode: Some(InputMode::Steer),
@@ -3203,7 +3207,18 @@ async fn a_routed_steer_withdrawal_runs_the_session_checks() {
         matches!(accepted.withdrawal, Withdrawal::Deleted { .. }),
         "an accepted candidate deletes the held input: {accepted:?}"
     );
-    assert!(accepted.replacement.is_some(), "and writes its replacement");
+    let replacement = accepted.replacement.expect("the committed replacement");
+    let history = events(&session).await;
+    let fact = history
+        .iter()
+        .find(|event| event.sequence + 1 == replacement.sequence)
+        .unwrap();
+    let EventKind::Extension(reference) = &fact.kind else {
+        panic!("missing replacement reference")
+    };
+    assert_eq!(reference.key(), "attachments/referenced");
+    assert_eq!(reference.data()["inputId"], replacement.id);
+    assert_eq!(reference.data()["attachments"][0]["fileId"], "note");
     drop(release);
     env.close().await;
 }

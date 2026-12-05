@@ -708,10 +708,7 @@ fn prompt_text(user: Option<&UserInput>) -> String {
     user.map(|user| {
         user.content
             .iter()
-            .filter_map(|block| match block {
-                ContentBlock::Text { text } => Some(text.as_str()),
-                ContentBlock::Image { .. } => None,
-            })
+            .filter_map(ContentBlock::text)
             .collect::<Vec<_>>()
             .join("\n")
     })

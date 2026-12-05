@@ -46,6 +46,11 @@ A Rust type key is catalogued only when its registered name maps to that key, or
 a matching dispatcher. The catalog's shared-name fallback does not turn private implementation
 keys into public services. The target catalog has only `data` rows.
 
+`PartRegistry::register` installs a Rust plugin's part generator during assembly. The access-layer
+check excludes this runtime entry from the Rust-only method rule. The `partRegistry` service
+exposes `registerDefinition` to other languages. Business methods on the registry and `register`
+methods on other services remain subject to the same access-layer checks.
+
 ### 2.4 Leaf readiness
 
 A leaf part's every `inject` and every `provides` name must be `data`. During migration an

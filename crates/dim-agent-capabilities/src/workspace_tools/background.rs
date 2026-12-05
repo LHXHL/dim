@@ -1025,13 +1025,7 @@ pub(crate) fn tagged<'a>(event: &'a AgentEvent, prefix: &str) -> Option<&'a str>
 pub(crate) fn wake_input(event_id: &str, data: &ExecEndedData, name: String) -> EventDraft {
     let preview: Vec<&str> = match &data.result.content {
         ToolContent::Text(text) => vec![text.as_str()],
-        ToolContent::Blocks(blocks) => blocks
-            .iter()
-            .filter_map(|block| match block {
-                ContentBlock::Text { text } => Some(text.as_str()),
-                ContentBlock::Image { .. } => None,
-            })
-            .collect(),
+        ToolContent::Blocks(blocks) => blocks.iter().filter_map(ToolContentBlock::text).collect(),
     };
     let status = match data.status {
         ExecStatus::Completed => "completed",

@@ -1,4 +1,5 @@
 use super::*;
+use crate::mcp_identity::ToolIdentities;
 use crate::session_tree::ended_head;
 use crate::tree_protocol as wire;
 use dim_agent_capabilities::host::{SessionFileErrorCode, SessionFiles};
@@ -10,10 +11,13 @@ use dim_agent_capabilities::prompt::Prompt;
 use dim_agent_capabilities::timeline_tree::TimelineTree;
 use dim_agent_runtime::{
     AgentError, BranchOptions, InputCommit, QueryComparison, QueryFilter, QueryOperand, QueryOrder,
-    QueryOrderKey, QueryOutput, QueryPage, QueryPick, QuerySelect, QuerySpec, QueryValue,
-    TimelineQuery,
+    QueryOrderKey, QueryOutput, QueryPage, QueryPick, QueryRow, QuerySelect, QuerySpec, QueryValue,
+    TimelineQuery, TimelineQueryDirection, TimelineQueryScope,
 };
-use dim_agent_types::{BranchSource, InputBlock, InputMode, TimelinePosition};
+use dim_agent_types::{
+    AgentEvent, BranchSource, EventKind, InputBlock, InputMode, McpToolIdentity, TimelinePosition,
+};
+use std::collections::{BTreeMap, HashMap};
 
 fn publication_unknown() -> RpcError {
     RpcError::app(
@@ -119,6 +123,17 @@ impl Connection {
                     RpcError::reloading()
                 }
             };
+            SessionFiles::validate_uploads(
+                rpc.ctx.get::<SessionFiles>().as_deref(),
+                &params.session_id,
+                &user.content,
+                &rpc.unloading,
+            )
+            .await
+            .map_err(|error| match error {
+                AgentError::Cancelled(_) => interrupted(),
+                error => RpcError::from(error),
+            })?;
             let mut images = Vec::with_capacity(count);
             for block in &user.content {
                 if let ContentBlock::Image { source } = block {
@@ -294,6 +309,7 @@ impl Connection {
         ))
     }
 
+    #[tracing::instrument(parent = None, target = "dim_app_server::startup_timing", level = "trace", name = "session.history", skip_all)]
     pub(super) async fn history(
         &self,
         rpc: &RpcService,
@@ -430,8 +446,8 @@ impl Connection {
                 },
             };
             let read = match &open {
-                Some(line) => HistoryRead::Open(line, self.protocol_version()),
-                None => HistoryRead::Ended(&tree, self.protocol_version()),
+                Some(line) => HistoryRead::Open(line, self.protocol_version(), self.mcp_identity()),
+                None => HistoryRead::Ended(&tree, self.protocol_version(), self.mcp_identity()),
             };
             let reply = if transcript {
                 display_transcript(&read, branch, before, limit, through).await
@@ -450,7 +466,8 @@ impl Connection {
                         .as_ref()
                         .is_some_and(|data| data.app_error == "branch_ended") =>
                 {
-                    let ended = HistoryRead::Ended(&tree, self.protocol_version());
+                    let ended =
+                        HistoryRead::Ended(&tree, self.protocol_version(), self.mcp_identity());
                     if transcript {
                         display_transcript(&ended, branch, before, limit, through).await
                     } else if tail {
@@ -480,8 +497,8 @@ impl Connection {
             },
         };
         let read = match &open {
-            Some(line) => HistoryRead::Open(line, self.protocol_version()),
-            None => HistoryRead::Ended(&tree, self.protocol_version()),
+            Some(line) => HistoryRead::Open(line, self.protocol_version(), self.mcp_identity()),
+            None => HistoryRead::Ended(&tree, self.protocol_version(), self.mcp_identity()),
         };
         let reply = forward_page(&read, branch, after, limit, through, display).await;
         let reply = match reply {
@@ -492,7 +509,7 @@ impl Connection {
                     .is_some_and(|data| data.app_error == "branch_ended") =>
             {
                 forward_page(
-                    &HistoryRead::Ended(&tree, self.protocol_version()),
+                    &HistoryRead::Ended(&tree, self.protocol_version(), self.mcp_identity()),
                     branch,
                     after,
                     limit,
@@ -648,7 +665,7 @@ impl Connection {
         };
         let entries = if let Some(line) = &line {
             match scan_keys(
-                &HistoryRead::Open(line, self.protocol_version()),
+                &HistoryRead::Open(line, self.protocol_version(), self.mcp_identity()),
                 branch,
                 through,
             )
@@ -666,7 +683,7 @@ impl Connection {
                         .session_service::<TimelineTree>()
                         .map_err(keys_error)?;
                     scan_keys(
-                        &HistoryRead::Ended(&tree, self.protocol_version()),
+                        &HistoryRead::Ended(&tree, self.protocol_version(), self.mcp_identity()),
                         branch,
                         through,
                     )
@@ -679,7 +696,7 @@ impl Connection {
                 .session_service::<TimelineTree>()
                 .map_err(keys_error)?;
             scan_keys(
-                &HistoryRead::Ended(&tree, self.protocol_version()),
+                &HistoryRead::Ended(&tree, self.protocol_version(), self.mcp_identity()),
                 branch,
                 through,
             )
@@ -1235,8 +1252,8 @@ async fn turn_window(
 /// Timeline, through its Session, or an ended line's stored history, through
 /// the tree that owns its fixed head (ADR 021 D2).
 enum HistoryRead<'a> {
-    Open(&'a dim_agent_runtime::Line, u32),
-    Ended(&'a TimelineTree, u32),
+    Open(&'a dim_agent_runtime::Line, u32, bool),
+    Ended(&'a TimelineTree, u32, bool),
 }
 
 impl HistoryRead<'_> {
@@ -1246,15 +1263,21 @@ impl HistoryRead<'_> {
         query: TimelineQuery,
     ) -> Result<dim_agent_runtime::TimelineQueryReply, AgentError> {
         match self {
-            Self::Open(line, _) => line.query(query).await,
-            Self::Ended(tree, _) => tree.read(branch.to_owned(), query).await,
+            Self::Open(line, _, _) => line.query(query).await,
+            Self::Ended(tree, _, _) => tree.read(branch.to_owned(), query).await,
         }
     }
 
     async fn batch_end(&self, branch: &str, sequence: u64) -> Result<(), AgentError> {
         match self {
-            Self::Open(line, _) => line.batch_end(sequence).await,
-            Self::Ended(tree, _) => tree.batch_end(branch.to_owned(), sequence).await,
+            Self::Open(line, _, _) => line.batch_end(sequence).await,
+            Self::Ended(tree, _, _) => tree.batch_end(branch.to_owned(), sequence).await,
+        }
+    }
+
+    fn mcp_identity(&self) -> bool {
+        match self {
+            Self::Open(_, _, mcp) | Self::Ended(_, _, mcp) => *mcp,
         }
     }
 }
@@ -1568,11 +1591,22 @@ async fn display_transcript(
     }
     more |= candidates.len() > limit;
     let positions: Vec<_> = candidates.into_iter().rev().take(limit).collect();
+    let (Some((_newest, _)), Some((oldest, _))) = (positions.first(), positions.last()) else {
+        return Ok(wire::HistoryResult {
+            events: Vec::new(),
+            through,
+            next_after: through,
+            done: !more,
+            next_before: None,
+            turn_start: None,
+        });
+    };
     let version = match read {
-        HistoryRead::Open(_, v) | HistoryRead::Ended(_, v) => *v,
+        HistoryRead::Open(_, v, _) | HistoryRead::Ended(_, v, _) => *v,
     };
     let mut kept = Vec::new();
     let mut bytes = 0;
+    let mut resolver = IdentityResolver::new(*oldest);
     'body: for batch in positions.chunks(8) {
         let ordinary: Vec<_> = batch
             .iter()
@@ -1594,9 +1628,14 @@ async fn display_transcript(
             let QueryOutput::Events { events } = page.result else {
                 unreachable!("selected transcript events")
             };
-            for row in events {
-                items.extend(history_items(vec![row.event], version)?);
-            }
+            let events: Vec<_> = events.into_iter().map(|row| row.event).collect();
+            let identities = resolver.resolve(read, branch, &events, version).await?;
+            items.extend(history_items(
+                events,
+                version,
+                &identities,
+                read.mcp_identity(),
+            )?);
         }
         let summaries: Vec<_> = batch
             .iter()
@@ -1669,9 +1708,10 @@ async fn display_tail(
     let mut next = top;
     let mut bytes = 0;
     let mut kept = Vec::new();
+    let mut resolver = IdentityResolver::new(low);
     'page: while next >= low && next > 0 {
         let start = next.saturating_sub(7).max(low);
-        let items = window_items(read, branch, start, next, true, false).await?;
+        let items = window_items(read, branch, start, next, true, false, &mut resolver).await?;
         for item in items.into_iter().rev() {
             if item.bytes > REPLY_FRAME_BYTES {
                 return Err(RpcError::app(
@@ -1732,7 +1772,8 @@ async fn window_page(
         .max(1)
         .max(window_start);
     let low = batch_start(read, branch, low, window_start).await?;
-    window_items(read, branch, low, end, display, true).await
+    let mut resolver = IdentityResolver::new(low);
+    window_items(read, branch, low, end, display, true, &mut resolver).await
 }
 
 /// The greatest atomic-batch end at or below `top`, searching no lower than
@@ -1781,6 +1822,7 @@ async fn window_items(
     end: u64,
     display: bool,
     configuration: bool,
+    resolver: &mut IdentityResolver,
 ) -> Result<Vec<HistoryItem>, RpcError> {
     let limit = end.saturating_sub(low).saturating_add(1).max(1);
     let filter = if display {
@@ -1834,9 +1876,11 @@ async fn window_items(
         unreachable!("event selection returns events")
     };
     let version = match read {
-        HistoryRead::Open(_, version) | HistoryRead::Ended(_, version) => *version,
+        HistoryRead::Open(_, version, _) | HistoryRead::Ended(_, version, _) => *version,
     };
-    let mut visible = history_items(events.into_iter().map(|row| row.event).collect(), version)?;
+    let events: Vec<_> = events.into_iter().map(|row| row.event).collect();
+    let identities = resolver.resolve(read, branch, &events, version).await?;
+    let mut visible = history_items(events, version, &identities, read.mcp_identity())?;
     if display {
         visible.extend(
             compaction_items(
@@ -1893,7 +1937,7 @@ async fn compaction_items(
     filter: QueryFilter,
 ) -> Result<Vec<HistoryItem>, RpcError> {
     let version = match read {
-        HistoryRead::Open(_, v) | HistoryRead::Ended(_, v) => *v,
+        HistoryRead::Open(_, v, _) | HistoryRead::Ended(_, v, _) => *v,
     };
     let mut visible = Vec::new();
     let reply = read
@@ -2017,6 +2061,8 @@ async fn compaction_items(
         visible.extend(history_items(
             events.into_iter().map(|event| event.event).collect(),
             version,
+            &HashMap::new(),
+            read.mcp_identity(),
         )?);
     }
     visible.sort_unstable_by_key(|item| item.sequence);
@@ -2034,13 +2080,20 @@ struct HistoryItem {
 /// The page's events as reply items, each visible form encoded once to size it
 /// and carried in that same form.
 fn history_items(
-    events: Vec<Arc<dim_agent_types::AgentEvent>>,
+    events: Vec<Arc<AgentEvent>>,
     version: u32,
+    identities: &HashMap<u64, Arc<ToolIdentities>>,
+    mcp_identity: bool,
 ) -> Result<Vec<HistoryItem>, RpcError> {
     let mut items = Vec::with_capacity(events.len());
     for event in events {
         let sequence = event.sequence;
-        let encoded = match wire::ProductEvent::new(event, version) {
+        let encoded = match wire::ProductEvent::with_identities(
+            event,
+            version,
+            identities.get(&sequence).cloned(),
+            mcp_identity,
+        ) {
             Some(product) => Some(
                 serde_json::value::to_raw_value(&product)
                     .map_err(|error| RpcError::wire(-32603, error.to_string()))?,
@@ -2055,6 +2108,307 @@ fn history_items(
         });
     }
     Ok(items)
+}
+
+/// The adopted tool identities at each projected tool event's own sequence:
+/// the last `context/configured` at or before it on the branch chain.
+/// `v2` and earlier project none.
+struct IdentityResolver {
+    low: u64,
+    start: Option<ResolvedConfiguration>,
+    loaded: bool,
+    resolved: BTreeMap<u64, Option<ResolvedConfiguration>>,
+}
+
+/// One `context/configured` row of the chain: where it sits and what tools it
+/// declares.
+#[derive(Clone)]
+struct ResolvedConfiguration {
+    branch: String,
+    sequence: u64,
+    identities: Arc<ToolIdentities>,
+}
+
+impl IdentityResolver {
+    fn new(low: u64) -> Self {
+        Self {
+            low,
+            start: None,
+            loaded: false,
+            resolved: BTreeMap::new(),
+        }
+    }
+
+    /// Resolves each identity-naming event of one read at its own sequence.
+    /// The configuration adopted at the read's start is read once; a later
+    /// lookup starts from the nearest resolved call and reads at most the one
+    /// configuration row the call adopted. Calls sharing a predecessor reuse
+    /// it, so a gap of hidden configurations never expands a tool table no
+    /// selected call uses.
+    async fn resolve(
+        &mut self,
+        read: &HistoryRead<'_>,
+        branch: &str,
+        events: &[Arc<AgentEvent>],
+        version: u32,
+    ) -> Result<HashMap<u64, Arc<ToolIdentities>>, RpcError> {
+        let mut tool_sequences: Vec<u64> = events
+            .iter()
+            .filter(|event| names_identity(&event.kind))
+            .map(|event| event.sequence)
+            .collect();
+        tool_sequences.sort_unstable();
+        tool_sequences.dedup();
+        if version < 3 || !read.mcp_identity() || tool_sequences.is_empty() {
+            return Ok(HashMap::new());
+        }
+        if !self.loaded {
+            self.start = self
+                .configuration(
+                    read,
+                    branch,
+                    configured_query(TimelineQueryScope::Chain, branch, None, Some(self.low)),
+                )
+                .await?;
+            self.loaded = true;
+        }
+        for sequence in &tool_sequences {
+            if !self.resolved.contains_key(sequence) {
+                let adopted = self.predecessor(read, branch, *sequence).await?;
+                self.resolved.insert(*sequence, adopted);
+            }
+        }
+        let mut identities = HashMap::new();
+        for sequence in tool_sequences {
+            if let Some(Some(adopted)) = self.resolved.get(&sequence) {
+                identities.insert(sequence, adopted.identities.clone());
+            }
+        }
+        Ok(identities)
+    }
+
+    /// The configuration adopted at the read's start, on the branch chain.
+    async fn configuration(
+        &self,
+        read: &HistoryRead<'_>,
+        branch: &str,
+        query: TimelineQuery,
+    ) -> Result<Option<ResolvedConfiguration>, RpcError> {
+        let reply = read.read(branch, query).await.map_err(history_error)?;
+        let QueryOutput::Rows { rows } = reply.result else {
+            unreachable!("configured rows")
+        };
+        Ok(rows.into_iter().next().map(configured_configuration))
+    }
+
+    /// The configuration adopted by `sequence`: the nearest resolved call below
+    /// or above it bounds the lookup; a shared predecessor costs no second read.
+    /// A resolved call without a configuration only proves that none existed at
+    /// its position, so the lookup still reads the one adopted between it and
+    /// `sequence`.
+    async fn predecessor(
+        &self,
+        read: &HistoryRead<'_>,
+        branch: &str,
+        sequence: u64,
+    ) -> Result<Option<ResolvedConfiguration>, RpcError> {
+        if let Some((&below_sequence, below)) = self.resolved.range(..sequence).next_back() {
+            let Some(below) = below else {
+                return self
+                    .branch_between(read, branch, below_sequence, sequence)
+                    .await;
+            };
+            if below.branch == branch {
+                if let Some(found) = self
+                    .branch_between(read, branch, below.sequence, sequence)
+                    .await?
+                {
+                    return Ok(Some(found));
+                }
+                return Ok(Some(below.clone()));
+            }
+            return Ok(self
+                .branch_through(read, branch, sequence)
+                .await?
+                .or_else(|| Some(below.clone())));
+        }
+        if let Some((_, above)) = self.resolved.range(sequence..).next() {
+            let Some(above) = above else {
+                return Ok(None);
+            };
+            if above.branch != branch || above.sequence <= sequence {
+                return Ok(Some(above.clone()));
+            }
+            return self.first_at_or_before(read, branch, sequence).await;
+        }
+        self.first_at_or_before(read, branch, sequence).await
+    }
+
+    /// The newest configuration at or before `sequence`, read from the one
+    /// adopted at the read's start when the branch has no configuration after
+    /// it.
+    async fn first_at_or_before(
+        &self,
+        read: &HistoryRead<'_>,
+        branch: &str,
+        sequence: u64,
+    ) -> Result<Option<ResolvedConfiguration>, RpcError> {
+        match &self.start {
+            Some(start) if start.branch == branch => Ok(self
+                .branch_between(read, branch, start.sequence, sequence)
+                .await?
+                .or_else(|| Some(start.clone()))),
+            _ => Ok(self
+                .branch_through(read, branch, sequence)
+                .await?
+                .or_else(|| self.start.clone())),
+        }
+    }
+
+    async fn branch_through(
+        &self,
+        read: &HistoryRead<'_>,
+        branch: &str,
+        sequence: u64,
+    ) -> Result<Option<ResolvedConfiguration>, RpcError> {
+        self.configuration(
+            read,
+            branch,
+            configured_query(TimelineQueryScope::Branch, branch, None, Some(sequence)),
+        )
+        .await
+    }
+
+    async fn branch_between(
+        &self,
+        read: &HistoryRead<'_>,
+        branch: &str,
+        below: u64,
+        sequence: u64,
+    ) -> Result<Option<ResolvedConfiguration>, RpcError> {
+        if below >= sequence {
+            return Ok(None);
+        }
+        self.configuration(
+            read,
+            branch,
+            configured_query(
+                TimelineQueryScope::Branch,
+                branch,
+                Some(below + 1),
+                Some(sequence),
+            ),
+        )
+        .await
+    }
+}
+
+fn configured_query(
+    scope: TimelineQueryScope,
+    branch: &str,
+    from: Option<u64>,
+    through: Option<u64>,
+) -> TimelineQuery {
+    TimelineQuery {
+        scope,
+        from: from.map(|sequence| dim_agent_types::TimelinePosition {
+            branch_id: branch.to_owned(),
+            sequence,
+        }),
+        through,
+        include_publishing: false,
+        query: QuerySpec {
+            filter: Some(QueryFilter::In {
+                value: QueryOperand::Field {
+                    path: "kind".into(),
+                },
+                values: vec!["context/configured".into()],
+            }),
+            select: QuerySelect::Fields {
+                fields: [
+                    "position.branch_id",
+                    "position.sequence",
+                    "data.settings.tools[].name",
+                    "data.settings.tools[].metadata.mcpServerId",
+                    "data.settings.tools[].metadata.mcpOriginalToolName",
+                ]
+                .map(String::from)
+                .to_vec(),
+            },
+            group_by: vec![],
+            pick: None,
+            order_by: vec![QueryOrder {
+                key: QueryOrderKey::Position,
+                direction: TimelineQueryDirection::Descending,
+            }],
+        },
+        page: Some(QueryPage {
+            limit: std::num::NonZeroU64::MIN,
+            after: None,
+        }),
+    }
+}
+
+fn configured_configuration(row: QueryRow) -> ResolvedConfiguration {
+    let [branch, sequence, names, servers, originals]: [_; 5] =
+        row.values.try_into().expect("configured identity fields");
+    let QueryValue::Value {
+        value: serde_json::Value::String(branch),
+    } = branch
+    else {
+        unreachable!("configured branch")
+    };
+    let QueryValue::Value { value } = sequence else {
+        unreachable!("configured event sequence")
+    };
+    let names = match names {
+        QueryValue::Missing => Vec::new(),
+        QueryValue::Elements { values } => values,
+        _ => unreachable!("optional adopted tool array"),
+    };
+    let elements = |value: QueryValue| match value {
+        QueryValue::Missing => Vec::new(),
+        QueryValue::Elements { values } => values,
+        _ => unreachable!("optional tool metadata array"),
+    };
+    let servers = elements(servers);
+    let originals = elements(originals);
+    let text = |value: &QueryValue| match value {
+        QueryValue::Value {
+            value: serde_json::Value::String(value),
+        } => Some(value.clone()),
+        QueryValue::Missing => None,
+        _ => unreachable!("optional tool identity string"),
+    };
+    let mut identities = ToolIdentities::new();
+    for (index, name) in names.iter().enumerate() {
+        let QueryValue::Value {
+            value: serde_json::Value::String(name),
+        } = name
+        else {
+            unreachable!("tool name")
+        };
+        let server = servers.get(index).and_then(&text);
+        let original = originals.get(index).and_then(&text);
+        if let Some(identity) = server
+            .zip(original)
+            .and_then(|(server, tool)| McpToolIdentity::new(server, tool))
+        {
+            identities.insert(name.clone(), identity);
+        }
+    }
+    ResolvedConfiguration {
+        branch,
+        sequence: value.as_u64().expect("event sequence is unsigned"),
+        identities: Arc::new(identities),
+    }
+}
+
+fn names_identity(kind: &EventKind) -> bool {
+    matches!(
+        kind,
+        EventKind::ToolUseStart(_) | EventKind::ToolUse(_) | EventKind::ToolCall(_)
+    )
 }
 
 /// Trims a page to whole batches within `HISTORY_TURN_BYTES`, walking the
@@ -2189,8 +2543,9 @@ async fn forward_page(
             Err(error) => return Err(history_error(error)),
         }
     }
+    let mut resolver = IdentityResolver::new(after + 1);
     let items = if end > after {
-        window_items(read, branch, after + 1, end, display, true).await?
+        window_items(read, branch, after + 1, end, display, true, &mut resolver).await?
     } else {
         Vec::new()
     };

@@ -8,7 +8,6 @@ use crate::{
     ui::i18n::{t, tf},
 };
 use dim_agent_types::{ContentBlock, ImageSourceType, UserInput};
-use serde::Deserialize;
 use serde_json::json;
 use std::{
     io::{self, Write},
@@ -26,7 +25,7 @@ enum Part {
     Paste {
         text: String,
         lines: usize,
-        path: Option<String>,
+        stored: Option<ContentBlock>,
     },
     File {
         origin: Option<(PathBuf, bool)>,
@@ -405,7 +404,7 @@ impl Draft {
                 self.insert(Part::Paste {
                     text,
                     lines,
-                    path: None,
+                    stored: None,
                 });
             } else if !text.is_empty() {
                 self.insert(Part::Text(text));
@@ -562,13 +561,50 @@ impl Draft {
             );
             return Ok(None);
         }
+        let uploads_file = self.parts.iter().any(|part| match part {
+            Part::Paste { text, stored, .. } => text.len() > INLINE_PASTE && stored.is_none(),
+            Part::File {
+                origin: Some((_, false)),
+                content,
+                ..
+            } => !accepts_images || !matches!(content, ContentBlock::Image { .. }),
+            _ => false,
+        });
+        let source_references = if uploads_file && client.offers("session.methods") {
+            match client
+                .typed::<dim_client::wire::MethodTable>(
+                    "session.methods",
+                    json!({"sessionId": session}),
+                )
+                .await
+            {
+                Ok(table) => table
+                    .methods
+                    .iter()
+                    .any(|method| method.name == "session.sources"),
+                Err(error) => {
+                    *notice = Some(tf(
+                        "{reason}; draft retained",
+                        &[("reason", &error.to_string())],
+                    ));
+                    return Ok(None);
+                }
+            }
+        } else {
+            false
+        };
         let mut pastes = 0;
         for part in &mut self.parts {
-            let Part::Paste { text, path, .. } = part else {
+            let Part::Paste {
+                text,
+                lines,
+                stored,
+            } = part
+            else {
                 continue;
             };
             pastes += 1;
-            if text.len() <= INLINE_PASTE || path.is_some() {
+            if text.len() <= INLINE_PASTE || stored.is_some() {
                 continue;
             }
             tokio::select! {
@@ -581,7 +617,7 @@ impl Draft {
             }
             println!("Saving text attachment...");
             let mut cancelled = false;
-            let stored: Result<String> = async {
+            let reply: Result<dim_agent_types::native_files::ImportedFile> = async {
                 let id = client
                     .send("attachment.put", json!({"sessionId":session,"text":text}))
                     .await?;
@@ -601,15 +637,19 @@ impl Draft {
                         result = &mut response => break result?,
                     }
                 };
-                #[derive(Deserialize)]
-                struct Stored {
-                    path: String,
-                }
-                Ok(serde_json::from_value::<Stored>(reply)
-                    .map_err(|_| "Attachment outcome could not be confirmed; resume the Session instead of retrying automatically")?.path)
+                serde_json::from_value(reply)
+                    .map_err(|_| "Attachment outcome could not be confirmed; resume the Session instead of retrying automatically".into())
             }.await;
-            match stored {
-                Ok(stored) => *path = Some(stored),
+            match reply {
+                Ok(file) => {
+                    let text = format!("[Pasted text: {} ({lines} lines)]", file.path);
+                    *stored = Some(file.into_content(
+                        text,
+                        "paste.txt".into(),
+                        Some("text/plain".into()),
+                        source_references,
+                    ));
+                }
                 Err(error) if error.is::<RpcError>() || error.is::<RequestTooLarge>() => {
                     *notice = Some(format!("Paste {pastes}: {error}; draft retained"));
                     return Ok(None);
@@ -649,6 +689,7 @@ impl Draft {
                         path,
                         name,
                         *target_image,
+                        source_references,
                     );
                     let result = tokio::select! {
                         _=interrupts.recv()=>{*notice=Some(tf("{reason}; draft retained", &[("reason", t("Attachment preparation cancelled"))]));return Ok(None)}
@@ -711,13 +752,18 @@ impl Draft {
                 Part::Text(value) => text.push_str(value),
                 Part::Paste {
                     text: value,
-                    lines,
-                    path,
-                } => match path {
-                    Some(path) => text.push_str(&format!("[Pasted text: {path} ({lines} lines)]")),
-                    None => text.push_str(value),
-                },
-                Part::File { content: value, .. } => {
+                    stored: None,
+                    ..
+                } => text.push_str(value),
+                Part::Paste {
+                    stored: Some(ContentBlock::Text { text: value }),
+                    ..
+                } => text.push_str(value),
+                Part::Paste {
+                    stored: Some(value),
+                    ..
+                }
+                | Part::File { content: value, .. } => {
                     if !text.is_empty() {
                         content.push(ContentBlock::Text {
                             text: std::mem::take(&mut text),

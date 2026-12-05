@@ -1,11 +1,11 @@
-use dim_agent_types::MemberApprovalDescriptor;
+use dim_agent_types::MemberApprovalDescriptorView;
 
 /// The line that names the member's action: the tool the approval covers.
-pub fn tool_line(descriptor: &MemberApprovalDescriptor) -> String {
+pub fn tool_line(descriptor: &MemberApprovalDescriptorView) -> String {
     format!("Tool: {}", descriptor.call.name)
 }
 
-pub fn lines(descriptor: &MemberApprovalDescriptor) -> Vec<String> {
+pub fn lines(descriptor: &MemberApprovalDescriptorView) -> Vec<String> {
     let member = &descriptor.member;
     let mut lines = vec![
         format!(

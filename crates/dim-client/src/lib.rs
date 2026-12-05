@@ -85,6 +85,12 @@ pub fn app_error(error: &crate::Error) -> Option<&str> {
         .as_str()
 }
 
+fn invalid_params(error: &crate::Error) -> bool {
+    error
+        .downcast_ref::<RpcError>()
+        .is_some_and(|refusal| refusal.code == -32602 && app_error(error) == Some("invalid_params"))
+}
+
 #[derive(Debug)]
 pub enum Message {
     Response {
@@ -363,20 +369,38 @@ impl Client {
     /// deadline does.
     pub async fn hello(&mut self) -> Result<String> {
         let id = self.greet().await?;
-        let reply = self.response(id).await?;
-        self.complete_hello(reply)
+        match self.response(id).await {
+            Ok(reply) => self.complete_hello(reply),
+            Err(error) if invalid_params(&error) => {
+                let id = self.greet_without_features().await?;
+                let reply = self.response(id).await?;
+                self.complete_hello(reply)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Sends `hello` and returns the request identity, so a caller with a wait
     /// of its own takes the reply through [`Client::response`] and checks it
     /// with [`Client::complete_hello`].
     pub async fn greet(&mut self) -> Result<u64> {
+        self.greet_with(true).await
+    }
+
+    /// Retries `hello` without declared features, for a daemon that predates
+    /// the feature list.
+    pub async fn greet_without_features(&mut self) -> Result<u64> {
+        self.greet_with(false).await
+    }
+
+    async fn greet_with(&mut self, features: bool) -> Result<u64> {
         let version = self.config.protocol_version;
-        self.send(
-            "hello",
-            json!({"protocolVersion":version,"clientKind":self.config.client_kind,"clientName":self.config.client_name}),
-        )
-        .await
+        let params = if features {
+            json!({"protocolVersion":version,"clientKind":self.config.client_kind,"clientName":self.config.client_name,"features":[dim_agent_types::MCP_IDENTITY_FEATURE]})
+        } else {
+            json!({"protocolVersion":version,"clientKind":self.config.client_kind,"clientName":self.config.client_name})
+        };
+        self.send("hello", params).await
     }
 
     /// Checks a `hello` reply taken after [`Client::greet`] and records what it

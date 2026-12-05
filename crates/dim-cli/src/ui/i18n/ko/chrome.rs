@@ -115,6 +115,21 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "+{count} more · {hint}" => "+{count}개 더 · {hint}",
         "steer or delete queued messages" => "대기열 메시지 steer 또는 삭제",
         "export this conversation" => "이 대화 내보내기",
+        "copy the last assistant message as Markdown" => {
+            "마지막 어시스턴트 메시지를 Markdown으로 복사"
+        }
+        "No assistant message to copy." => "복사할 어시스턴트 메시지가 없습니다.",
+        "Copied the last assistant message as Markdown." => {
+            "마지막 어시스턴트 메시지를 Markdown으로 복사했습니다."
+        }
+        "Copy request sent to terminal." => "터미널에 복사 요청을 보냈습니다.",
+        "Could not copy: clipboard unavailable." => {
+            "클립보드를 사용할 수 없어 복사하지 못했습니다."
+        }
+        "Usage: /copy" => "사용법: /copy",
+        "The centre moved before /copy ran; nothing was copied" => {
+            "/copy 실행 전에 화면이 바뀌어 아무것도 복사하지 않았습니다."
+        }
         "That message has already left the queue." => "해당 메시지는 이미 대기열에서 나갔습니다.",
         "Exported {format}: {path}" => "{format} 내보내기 완료: {path}",
         // tui.rs
@@ -211,6 +226,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "rename this session" => "이 세션 이름 바꾸기",
         "Renamed to {title}" => "{title}(으)로 이름을 바꿨습니다",
         "The Session is now untitled." => "세션에 이제 제목이 없습니다.",
+        "The report preview expired. Prepare it again." => {
+            "보고서 미리보기가 만료되었습니다. 다시 준비하세요."
+        }
         "This daemon does not support renaming Sessions" => {
             "이 데몬은 세션 이름 바꾸기를 지원하지 않습니다"
         }
@@ -801,8 +819,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Draft a GitHub issue" => "GitHub 이슈 초안 작성",
         "Email the ZIP to {email}" => "ZIP을 {email}(으)로 이메일 전송",
         "Enter apply · Esc back" => "Enter 적용 · Esc 뒤로",
-        "Error diagnostics only; no session text is available." => {
-            "오류 진단 정보만. 수집할 세션 본문이 없습니다."
+        "This report contains error diagnostics only; session text is unavailable." => {
+            "이 보고서에는 오류 진단 정보만 포함되며 세션 텍스트는 사용할 수 없습니다."
         }
         "Esc back · x stop agent · ↑↓ PgUp PgDn scroll · Home/End jump" => {
             "Esc 뒤로 · x 에이전트 중지 · ↑↓ PgUp PgDn 스크롤 · Home/End 이동"
@@ -817,14 +835,14 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Evidence · Timeline read failed" => "증거 · 타임라인을 읽지 못함",
         "Evidence · Timeline unavailable" => "증거 · 타임라인 사용 불가",
         "Generate report" => "보고서 생성",
-        "Generate/save never uploads. Share manually after saving." => {
-            "생성과 저장은 업로드하지 않습니다. 저장 후 직접 공유하세요."
+        "Nothing is uploaded. The ZIP stays on this computer until you share it." => {
+            "아무것도 업로드되지 않습니다. ZIP은 공유하기 전까지 이 컴퓨터에 남습니다."
         }
         "Generating report…" => "보고서를 생성하는 중…",
         "Give feedback on Discord" => "Discord에서 피드백",
         "Input" => "입력",
         "Invalid report ZIP" => "잘못된 보고서 ZIP",
-        "Local generation makes zero model requests." => "로컬 생성은 모델 요청을 보내지 않습니다.",
+        "Local generation does not call a model." => "로컬 생성은 모델을 호출하지 않습니다.",
         "Model · Generate locally" => "모델 · 로컬에서 생성",
         "New" => "신규",
         "No content changes." => "내용 변경이 없습니다.",
@@ -846,15 +864,15 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Read-only: you can watch this agent or stop it." => {
             "읽기 전용: 이 에이전트를 보거나 중지할 수 있습니다."
         }
-        "Redact [ ]" => "가리기 [ ]",
-        "Redact [x]" => "가리기 [x]",
+        "[x] Redact" => "[x] 가리기",
+        "[ ] Redact" => "[ ] 가리기",
         "Redact is off. The ZIP may contain sensitive text from recent messages." => {
             "가리기가 꺼져 있습니다. ZIP에 최근 메시지의 민감한 텍스트가 포함될 수 있습니다."
         }
         "Refresh report plan" => "보고서 계획 새로 고침",
         "Report ready" => "보고서 준비됨",
-        "Report this error" => "이 오류 보고",
-        "Report this session" => "이 세션 보고",
+        "Create an error report" => "오류 보고서 생성",
+        "Create a session report" => "세션 보고서 생성",
         "Resetting {field}; the old text is kept in {path}" => {
             "{field}을(를) 초기화하는 중입니다. 이전 텍스트는 {path}에 보관됩니다"
         }
@@ -863,8 +881,10 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Running…" => "실행 중…",
         "Save ZIP" => "ZIP 저장",
         "Saved ZIP" => "ZIP 저장됨",
-        "Diagnostics only; no conversation." => "진단 정보만 포함되며 대화는 없습니다.",
-        "No conversation excerpts in this plan." => "이 보고서 계획에는 대화 발췌가 없습니다.",
+        "Only diagnostics are included. No chat text." => {
+            "진단 정보만 포함됩니다. 채팅 텍스트는 없습니다."
+        }
+        "This report has no chat text." => "이 보고서에는 채팅 텍스트가 없습니다.",
         "Conversation included; redaction does not remove all sensitive text." => {
             "대화가 포함되었습니다. 가리기를 해도 모든 민감한 텍스트가 제거되지는 않습니다."
         }
@@ -877,8 +897,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "[ ] Include conversation" => "[ ] 대화 포함",
         "[x] Include conversation" => "[x] 대화 포함",
-        "Check the preview for sensitive text before sharing." => {
-            "공유하기 전에 미리보기에서 민감한 텍스트를 확인하세요."
+        "Review the ZIP before sharing; it may contain sensitive text." => {
+            "공유하기 전에 ZIP을 확인하세요. 민감한 내용이 포함될 수 있습니다."
         }
         "Preview ZIP files" => "ZIP 파일 미리보기",
         "Preview pending" => "미리보기 대기 중",
@@ -886,6 +906,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "↑↓/PgUp/PgDn scroll · Esc back" => "↑↓/PgUp/PgDn 스크롤 · Esc 뒤로",
         "PgUp/PgDn details · ↑↓ move · Enter select · Esc close" => {
             "PgUp/PgDn 세부 정보 · ↑↓ 이동 · Enter 선택 · Esc 닫기"
+        }
+        "PgUp/PgDn details · ↑↓ move · Enter/Space select · Esc close" => {
+            "PgUp/PgDn 세부 정보 · ↑↓ 이동 · Enter/Space 선택 · Esc 닫기"
         }
         "Generated files differ from the plan preview. Email is unavailable." => {
             "생성된 파일이 보고서 계획 미리보기와 다릅니다. 이메일을 사용할 수 없습니다."
@@ -895,14 +918,14 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "(o) Investigation only" => "(o) 조사 전용",
         "( ) Investigation only" => "( ) 조사 전용",
-        "(o) Team-internal regression of this ZIP only" => "(o) 이 ZIP의 팀 내부 회귀 전용",
-        "( ) Team-internal regression of this ZIP only" => "( ) 이 ZIP의 팀 내부 회귀 전용",
-        "Local attachment preview" => "로컬 첨부 파일 미리보기",
-        "Email is for investigating this report only, not evaluation." => {
-            "이메일은 이 보고서 조사용이며 평가용이 아닙니다."
+        "(o) Allow team-internal regression testing" => "(o) 팀 내부 회귀 테스트 허용",
+        "( ) Allow team-internal regression testing" => "( ) 팀 내부 회귀 테스트 허용",
+        "Preview report files" => "보고서 파일 미리보기",
+        "Email is for investigating this report only, not regression testing." => {
+            "이 이메일은 이 보고서 조사용이며 회귀 테스트용이 아닙니다."
         }
-        "Team-internal regression of this ZIP only. No external providers, training, or publication." => {
-            "이 ZIP의 팀 내부 회귀 전용입니다. 외부 제공자, 학습, 공개에 사용하지 마세요."
+        "This ZIP may be used for team-internal regression testing. It will not be shared with external model providers, used for training, or published." => {
+            "이 ZIP은 팀 내부 회귀 테스트에 사용할 수 있습니다. 외부 제공자에게 제공하거나 학습에 사용하거나 공개하지 않습니다."
         }
         "Open email draft" => "이메일 초안 열기",
         "Email details" => "이메일 세부 정보",
@@ -920,7 +943,10 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Saved ZIP missing, unreadable, or changed. Save a new copy." => {
             "저장한 ZIP이 없거나, 읽을 수 없거나, 변경되었습니다. 새 복사본을 저장하세요."
         }
-        "Session model" => "세션 모델",
+        "Current model" => "현재 모델",
+        "Mail purpose · email text only; it does not change the ZIP" => {
+            "메일 용도 · 메일 본문에만 기록되며 ZIP 내용은 바뀌지 않습니다"
+        }
         "Skills instructions" => "스킬 지침",
         "Some options were unsupported." => "일부 옵션은 지원되지 않습니다.",
         "Tab also picks tool headers · Enter/Space toggle the focused tool" => {
@@ -939,7 +965,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "agent result" => "에이전트 결과",
         "built-in" => "내장",
         "custom" => "사용자 지정",
-        "report the current session" => "현재 세션 보고",
+        "create a local report for this session" => "이 세션의 로컬 보고서 생성",
         "skills replaces the marker and call shape; the skill tool and list stay · r reset" => {
             "skills는 표시와 호출 형식을 바꿉니다. 스킬 도구와 목록은 그대로 · r 초기화"
         }

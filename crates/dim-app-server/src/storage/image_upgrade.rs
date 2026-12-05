@@ -280,7 +280,15 @@ impl Importer<'_> {
     }
     fn tool(&mut self, session: &str, content: &mut ToolContent) -> Result<()> {
         if let ToolContent::Blocks(blocks) = content {
-            self.blocks(session, blocks)?;
+            for block in blocks {
+                if let ToolContentBlock::Image { source } = block
+                    && !self.source(session, source)?
+                {
+                    *block = ToolContentBlock::Text {
+                        text: "[Image omitted: the image cannot be sent to this model.]".into(),
+                    };
+                }
+            }
         }
         Ok(())
     }

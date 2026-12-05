@@ -1,6 +1,18 @@
 //! Indonesian model failures, retries and their details.
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
+        "This period's credits are used up." => "Kredit periode ini telah habis.",
+        "Your plan has expired." => "Paket Anda telah berakhir.",
+        "No active plan." => "Belum ada paket aktif.",
+        "The plan or available credits do not cover this request. Run /usage for details." => {
+            "Paket atau kredit yang tersedia tidak mencakup permintaan ini. Jalankan /usage untuk detail."
+        }
+        "Buy top-up pack" => "Beli paket isi ulang",
+        "Upgrade plan" => "Tingkatkan paket",
+        "Renew current plan" => "Perpanjang paket saat ini",
+        "Choose another plan" => "Pilih paket lain",
+        "Subscribe to a plan" => "Berlangganan paket",
+        "Renew / upgrade" => "Perpanjang / tingkatkan",
         "Conversation state could not be read; retry the read before submitting" => {
             "Status percakapan tidak dapat dibaca. Muat ulang sebelum mengirim"
         }

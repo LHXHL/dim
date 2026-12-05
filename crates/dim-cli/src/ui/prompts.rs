@@ -497,7 +497,7 @@ impl PermissionAction {
 #[derive(Debug, Clone)]
 pub struct PermissionPrompt {
     member: Option<
-        Result<dim_agent_types::MemberApprovalDescriptor, crate::member_approval::DetailError>,
+        Result<dim_agent_types::MemberApprovalDescriptorView, crate::member_approval::DetailError>,
     >,
     offset: Cell<usize>,
     pub request_id: String,
@@ -545,7 +545,10 @@ impl PermissionPrompt {
     pub fn set_member(
         &mut self,
         member: Option<
-            Result<dim_agent_types::MemberApprovalDescriptor, crate::member_approval::DetailError>,
+            Result<
+                dim_agent_types::MemberApprovalDescriptorView,
+                crate::member_approval::DetailError,
+            >,
         >,
     ) {
         if self.tool_name != dim_agent_types::MEMBER_APPROVAL_ALLOW {
@@ -2308,7 +2311,7 @@ mod tests {
             )
         };
         let mut p = prompt();
-        p.set_member(Some(Ok(dim_agent_types::MemberApprovalDescriptor {
+        p.set_member(Some(Ok(dim_agent_types::MemberApprovalDescriptorView {
             delegation_id: "d1".into(),
             member: dim_agent_types::MemberApprovalTarget {
                 agent_id: "reviewer".into(),
@@ -2316,9 +2319,10 @@ mod tests {
                 branch_id: "main".into(),
             },
             request_id: "a1".into(),
-            call: dim_agent_types::ApprovalCallData {
+            call: dim_agent_types::ApprovalCallView {
                 name: "exec".into(),
                 input: serde_json::Map::new(),
+                mcp: None,
             },
             reason: "member reason".into(),
         })));

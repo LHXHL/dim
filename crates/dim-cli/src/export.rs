@@ -7,7 +7,7 @@ use crate::{
 };
 use dim_agent_types::{
     BranchCreateData, BranchCreateFailedData, ContentBlock, InputBlock, InputMessageData, TextData,
-    ToolResultData, ToolUseData, markup,
+    ToolResultData, ToolUseView, markup,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -195,7 +195,9 @@ impl<W: Write> HistorySink for Markdown<'_, W> {
                             // Skill's block stays here, as it always has.
                             ContentBlock::Text { text }
                                 if markup::runtime_element(index, text) == Some("dim-hooks") => {}
-                            ContentBlock::Text { text } => self.out.write_all(text.as_bytes())?,
+                            ContentBlock::Text { text } | ContentBlock::Attachment { text, .. } => {
+                                self.out.write_all(text.as_bytes())?
+                            }
                             ContentBlock::Image { source } => {
                                 write!(self.out, "\n[Image attachment: {}]\n", source.media_type)?
                             }
@@ -227,7 +229,7 @@ impl<W: Write> HistorySink for Markdown<'_, W> {
             }
             (Some("step"), Some("tool-use")) => {
                 self.text_request = None;
-                let data = ToolUseData::deserialize(data)?;
+                let data = ToolUseView::deserialize(data)?;
                 write!(
                     self.out,
                     "\n\n### Tool call: {} ({})\n",

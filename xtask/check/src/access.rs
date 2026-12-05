@@ -9,7 +9,8 @@
 //!   field of a service type: Rust callers can use what other languages cannot,
 //!   which is what `#[service(skip)]` does. A constructor takes no `self` and
 //!   is not one of these, and a type that serializes has fields of data, the
-//!   payload a face carries, so its fields are not either;
+//!   payload a face carries, so its fields are not either. The runtime part
+//!   registry's native generator registration is an assembly entry;
 //! - a hand-written `HostDispatch` implementation;
 //! - a `Session` method that takes a line's name, the forwarding shape the
 //!   refactor removes. It reads the parameter's name (heuristic: the tree's
@@ -294,6 +295,7 @@ fn scan(
                     } else if declared(&ty)
                         && outward(&method.vis)
                         && method.sig.receiver().is_some()
+                        && !installs_part_generator(file, &ty, &method.sig)
                     {
                         found.push(rule(
                             Kind::RustOnlyMethod,
@@ -340,6 +342,25 @@ fn scan(
             _ => {}
         }
     }
+}
+
+/// The runtime's Rust assembly entry takes a generator that receives the mount.
+fn installs_part_generator(file: &str, ty: &str, method: &syn::Signature) -> bool {
+    if file != "crates/dim-agent-runtime/src/parts.rs"
+        || ty != "PartRegistry"
+        || method.ident != "register"
+    {
+        return false;
+    }
+    let Some(syn::FnArg::Typed(generator)) = method.inputs.last() else {
+        return false;
+    };
+    let syn::Type::ImplTrait(generator) = &*generator.ty else {
+        return false;
+    };
+    let creates_part: syn::TypeParamBound =
+        syn::parse_quote!(Fn(&Mount<'_>) -> Result<Option<Box<dyn DynPlugin>>, Error>);
+    generator.bounds.iter().any(|bound| *bound == creates_part)
 }
 
 /// The crate a product source file belongs to, as its directory name.
@@ -410,5 +431,49 @@ fn type_name(ty: &syn::Type) -> String {
             .map(|segment| segment.ident.to_string())
             .unwrap_or_default(),
         _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_runtime_part_generator_is_outside_the_data_face() {
+        let root = std::env::temp_dir().join(format!("dim-access-parts-{}", std::process::id()));
+        let source = r#"
+            #[service] impl PartRegistry { pub fn register_definition(&self) {} }
+            impl PartRegistry {
+                pub fn register(
+                    &self, generator: impl Fn(&Mount<'_>) -> Result<Option<Box<dyn DynPlugin>>, Error>
+                ) {}
+                pub fn lookup(&self) {}
+            }
+        "#;
+        let file = "crates/dim-agent-runtime/src/parts.rs";
+        let other = "crates/other/src/parts.rs";
+        for path in [file, other] {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, source).unwrap();
+        }
+        let methods = |path: &str| {
+            violations(&root)
+                .unwrap()
+                .into_iter()
+                .filter(|rule| rule.file == path && rule.kind == Kind::RustOnlyMethod)
+                .map(|rule| rule.item)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(methods(file), ["PartRegistry::lookup"]);
+        let business = ["PartRegistry::lookup", "PartRegistry::register"];
+        assert_eq!(methods(other), business);
+        std::fs::write(
+            root.join(file),
+            source.replace("Box<dyn DynPlugin>", "Order"),
+        )
+        .unwrap();
+        assert_eq!(methods(file), business);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

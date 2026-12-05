@@ -2273,7 +2273,7 @@ async fn file_tools_declare_the_file_they_published() {
 
 use base64::Engine as _;
 use dim_agent_capabilities::images;
-use dim_agent_types::{ContentBlock, ImageSource, ImageSourceType};
+use dim_agent_types::{ImageSource, ImageSourceType, ToolContentBlock};
 use image::{DynamicImage, ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
 
 fn png_bytes(image: RgbaImage) -> Vec<u8> {
@@ -2313,10 +2313,10 @@ fn image_blocks(result: &ToolResult) -> (&str, &ImageSource) {
     let ToolContent::Blocks(blocks) = &result.content else {
         panic!("not an image result: {:?}", result.content);
     };
-    let ContentBlock::Text { text } = &blocks[0] else {
+    let ToolContentBlock::Text { text } = &blocks[0] else {
         panic!("the first block is not the line: {blocks:?}");
     };
-    let ContentBlock::Image { source } = &blocks[1] else {
+    let ToolContentBlock::Image { source } = &blocks[1] else {
         panic!("the second block is not the image: {blocks:?}");
     };
     (text, source)

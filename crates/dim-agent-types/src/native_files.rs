@@ -46,6 +46,32 @@ pub struct Header {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportedFile {
+    pub attachment_id: String,
+    pub bytes: u64,
     pub path: String,
     pub image: Option<ImageSource>,
+}
+
+impl ImportedFile {
+    /// Keep the upload's file identity when the Session method table lists
+    /// `session.sources`. Older Sessions accept the display text.
+    pub fn into_content(
+        self,
+        text: String,
+        name: String,
+        media_type: Option<String>,
+        sources: bool,
+    ) -> crate::ContentBlock {
+        if sources {
+            crate::ContentBlock::Attachment {
+                text,
+                file_id: self.attachment_id,
+                name,
+                media_type,
+                bytes: self.bytes,
+            }
+        } else {
+            crate::ContentBlock::Text { text }
+        }
+    }
 }

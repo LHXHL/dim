@@ -711,7 +711,10 @@ export type ImageSource = {
   url?: string | null
 }
 
-export type ContentBlock = { type: "text"; text: string } | { type: "image"; source: ImageSource }
+export type ContentBlock =
+  | { type: "text"; text: string }
+  | /** A user-visible attachment reference whose display text is preserved. */ { type: "attachment"; text: string; fileId: string; name: string; mediaType?: string | null; bytes: number | bigint }
+  | { type: "image"; source: ImageSource }
 
 export type UserInput = {
   content: ContentBlock[]
@@ -1505,6 +1508,11 @@ export interface TimelineTree {
    * @throws {AgentErrorThrown}
    */
   line(id: string): Promise<BranchDirectoryEntry>
+  /**
+   * The live dispatcher's cutoff, or the fixed head of an ended line.
+   * @throws {AgentErrorThrown}
+   */
+  dispatchedHead(id: string): Promise<number | bigint>
   /**
    * Ends the line `id` with `source`; only the target is checked. A tool
    * end's `final_message` rides on the line's `branch/end`, and the parent
@@ -2304,7 +2312,10 @@ export type McpWidgetResult = {
   app?: import('./plugin.js').BridgeJsonObject | null
 }
 
-export type ToolContent = string | ContentBlock[]
+/** A text or image block returned by a tool to the model. */
+export type ToolContentBlock = { type: "text"; text: string } | { type: "image"; source: ImageSource }
+
+export type ToolContent = string | ToolContentBlock[]
 
 /**
  * A view's tool result (MCP Apps §4.2), `_meta` included. It is the reply to

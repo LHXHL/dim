@@ -101,6 +101,7 @@ pub enum Reply {
     Failed {
         message: String,
         draft_missing: bool,
+        draft_expired: bool,
     },
 }
 
@@ -220,9 +221,9 @@ pub enum MailScope {
 impl MailScope {
     fn purpose(self) -> &'static str {
         match self {
-            Self::ReportOnly => "Issue investigation only; no evaluation authorization.",
+            Self::ReportOnly => "Issue investigation only; no regression-testing authorization.",
             Self::InternalRegression => {
-                "Issue investigation and team-internal regression evaluation of this ZIP only. No external model providers, training, or publication."
+                "Issue investigation and team-internal regression testing of this ZIP only. No external model providers, training, or publication."
             }
         }
     }

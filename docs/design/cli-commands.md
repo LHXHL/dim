@@ -248,6 +248,27 @@ not by rescanning the full thinking text on animation frames. It adds no model
 request, RPC, Timeline fact or persisted setting. See the
 [thinking display design](tui-thinking-excerpts.md) for selection and cost bounds.
 
+A reply that opens with `<thinking>` draws that section as a thought and the
+rest as its answer, for every provider. The tag is the model's own text and
+stays on the Timeline, in `step/text` and in the next request byte for byte;
+only the transcript groups it, and the thought's collapsed excerpt is the
+tag's content. A section groups only when the block's first non-whitespace
+bytes are the tag and the projection can see the block's start: a live
+request's start, a turn or model start or end, or a durable event of another
+kind (thought, tool call) in the loaded history. A page whose first text
+begins inside a block — the initial tail, or an earlier read that still misses
+the start — prints the tag like any other byte, because the block may have
+begun above it, and queued inputs, background commands and delegations in the
+stream do not establish a start. Text before the tag, a tag inside the block,
+a close the reply never sends and a broken open token all stay literal. An
+earlier read that brings the block's start joins the fragments into one block
+and scans it whole: a tag at the block's very start then groups and one after
+other text stays literally where it was. While the tag is open the thought
+stays in the live region under the collapsed or expanded setting and takes no
+row of its own in native history; a close commits it like any other thought,
+and a row that ends without the close returns to its literal answer once,
+with no second copy in scrollback or after a resize.
+
 Fullscreen and the line side panel render the same Markdown body. Their
 expanded and collapsed thought titles share the same gutter and label
 column; the body bar occupies that gutter, not an extra indentation layer.
@@ -268,7 +289,7 @@ order, not alphabetically or by recent use. The menu draws no category column:
 ```text
 /new /resume /models /compact /usage
 /effort /fast /agent /permissions /settings
-/branch /fork /lines /timeline /queue /export /earlier /goal
+/branch /fork /lines /timeline /queue /export /copy /earlier /goal
 /tasks /rename /devices /web /connect /login
 /skills /reload-skills /mcp /plugins /runtime
 /hooks /scheduled /workflow /workflow:save
@@ -317,7 +338,7 @@ did not open keeps its own `Esc` behavior. The Web composer follows the same
 levels
 ([Web workspace §4.2](web-workspace.md#42-model-discovery-and-slash-commands)).
 
-A Skill row reads `/skill:<name>` with its description. Only an enabled, unshadowed,
+In the `/` menu, a Skill row reads `/skill:<name>` with its description. Only an enabled, unshadowed,
 user-invocable Skill whose name the token can carry is listed: a name holding a character outside
 `A-Z`, `a-z`, `0-9`, `_`, `-` and `.`, or ending with a full stop, cannot be referenced, so it is
 not listed either. Home reads the launch workspace's catalog on startup and on return
@@ -330,8 +351,22 @@ names only. A draft that begins with `/skill:` is sent as a message and never ru
 a command, and a token may stand mid-sentence as long as it starts the message or
 follows whitespace. Skills come after commands; a Skill leads only when its name
 starts with the query and no command name or alias does, so a name shared with a
-command keeps both rows, the command first. `/` is the only trigger: `@` stays the
-file picker.
+command keeps both rows, the command first.
+
+In scrollback and fullscreen, typing `$` into an empty composer opens a Skills-only
+list with the same eligible entries. Each row shows the Skill's bare name and
+description, without the `/skill:` prefix. Typing after `$` filters by Skill name;
+Up and Down move the selection. Enter or Tab still inserts the `/skill:<name>`
+reference without sending the draft. With no match, Enter leaves the query in the
+draft without sending it. Esc clears a filter first, then closes the unfiltered
+list. A `$` typed in an existing draft is ordinary text.
+`/` still opens the combined command menu, and `@` stays the file picker.
+
+```text
+› $|                     Enter → › /skill:status |
+  > status
+    staged
+```
 
 The draft and the transcript highlight the same `/skill:<name>` reference. Subsequent text is plain:
 
@@ -415,7 +450,7 @@ Commands
   /compact     compact the context of the shown line
   /usage       show the context window usage
   /effort      show or set the reasoning effort
-  $commit      write a commit message for the staged changes
+  /skill:commit  write a commit message for the staged changes
 
 / + Enter          -> start a new session
 /ex + Enter        -> /exit (completion only)
@@ -899,6 +934,18 @@ retry command. The sign-in still succeeds.
 +---------------------- Up/Down move, Enter activate -+
 ```
 
+When [`account.usage`](../../crates/dim-oauth/docs/runtime-contract.md#account-billing-and-referrals)
+confirms the Dim plan has expired, `/login` shows `Renew current plan` in
+place of `View plan`. Enter opens the same subscription page for the signed-in
+account. If expiration is not confirmed, the entry stays `View plan`.
+
+```text
+  Open models
+  Refresh model list
+> Renew current plan   [Enter opens the subscription page]
+  Sign out
+```
+
 ### ChatGPT plan
 
 Open `/connect`, select OpenAI ChatGPT, then choose Continue with ChatGPT.
@@ -1102,6 +1149,12 @@ force when it falls back, e.g. `Code Mode → Normal`; a mode the daemon does no
 advertise is marked `(unavailable)` and keeps the choice while running
 `normal` (design
 [agent-tool-modes §5](agent-tool-modes.md#5-configuration-creation-and-switching)).
+
+With no Session shown (Home), the row edits the client's remembered mode
+instead: it shows the mode saved for new Sessions and no `effective` mode, and
+a change writes only that memory, so the next Session created starts with it.
+Availability still comes from `hello.features`. Once a Session is shown, the
+row reads `session.tool_mode.get` and shows its `{mode, effective}` pair.
 
 ```text
 Tools
@@ -2185,7 +2238,7 @@ whole rule as one quoted argument, so global options stay unambiguous.
 | `dimcode account PROVIDER` | Print the described account's non-secret state. |
 | `dimcode logout PROVIDER` | Sign the described account out. |
 | `/connect` | List the Providers `provider.management` reports; a described account opens its sign-in or sign-out step, and any other Provider opens the connection form. |
-| `/report` | Report the current Session, including during a turn or when no error occurred. Save the local report ZIP, see its path, or open a share destination after saving. [Report contract](plugins/Report.md#2-client-interaction). |
+| `/report` | Create a local report for the current Session, including during a turn or when no error occurred. Save the report ZIP, see its path, or open a share destination after saving. [Report contract](plugins/Report.md#2-client-interaction). |
 | `/exit` | Detach and exit from the idle interactive prompt. |
 | `!command` / `!!command` | Call the Session's existing `shell.run` in record/private mode, including during a model turn. |
 | `--permission read-only\|workspace-write\|full-access` | Select the preset of a new or resumed Session for `dimcode`, `tui`, `exec` and `exec resume` ([permission controls](#permission-controls)). |
@@ -3296,6 +3349,41 @@ session is open. Ctrl+C before the open reply exits 130 and opens nothing. A `di
 prints its `connection` object as the first line and then holds: the caller talks to the
 provider's own transport, stdin lines are ignored, and EOF or Ctrl+C still closes the session
 over `modality.realtime.close`.
+
+## Copy the last assistant message
+
+In scrollback and fullscreen, `/copy` takes no arguments and requires an open
+Session. Its menu description is `copy the last assistant message as Markdown`.
+It uses the branch currently shown, regardless of scroll position, mouse
+selection or tool expansion. Switching branches changes which reply it copies.
+
+Starting at the end of that branch, select the most recent finished assistant
+body containing non-whitespace text. A still-streaming answer leaves the
+previous finished body eligible. Copy that body's source text verbatim,
+including Markdown syntax, indentation, and leading and trailing newlines.
+The projection joins consecutive text deltas in order. A tool call ends the
+preceding body, so an answer after the call is a separate candidate. Thinking,
+tool calls and results, user messages, UI status and terminal styling are
+excluded. When the branch has no eligible body, leave the clipboard untouched.
+
+```text
+> /copy
+  No assistant message to copy.
+
+> /copy
+  Copied the last assistant message as Markdown.
+
+> /copy
+  Could not copy: clipboard unavailable.
+
+> /copy
+  Copy request sent to terminal.
+```
+
+Show the success message after a native clipboard write succeeds. When using
+OSC 52, the last message confirms delivery of the request to the terminal.
+The terminal controls whether it accepts the request. A write error uses the
+clipboard-unavailable message.
 
 ## Conversation export
 

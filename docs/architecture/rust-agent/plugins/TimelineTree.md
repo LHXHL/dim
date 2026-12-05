@@ -23,8 +23,8 @@ block a nested line is told at open, the `info.source` a line was opened with,
 the one `branch/default` fact on the root, `branch/end` to `branch/ended` on the parent, and the restore rule that leaves
 an ended line closed
 ([timeline branches §5–§10](../../../design/timeline-branches.md#10-ending-a-line)).
-Provides the `timelineTree` data face (`create`, `end`, `set_default`, `directory`, `line`, `read`, `page_end`, `batch_end`, `display`, `end_committed`, `adopted_configuration`) and, to the assembly only, the `TimelineLifecycle` handle that creates the root line, restores a directory and settles a close. The `branch` tool is
-[BranchTool](BranchTool.md)'s. Its model-facing texts — every child's identity
+Provides the `timelineTree` data face (`create`, `end`, `set_default`, `directory`, `line`, `dispatched_head`, `read`, `page_end`, `batch_end`, `display`, `end_committed`, `adopted_configuration`) and, to the assembly only, the `TimelineLifecycle` handle that creates the root line, restores a directory and settles a close. The `branch` tool is
+[BranchTool](BranchTool.md)'s. `dispatchedHead(id)` returns the position published by the live dispatcher or the terminal head of an ended branch. Its model-facing texts — every child's identity
 block and the branch markers — with their classes are listed on
 [timeline branches §12.4](../../../design/timeline-branches.md#124-texts-and-their-classes).
 

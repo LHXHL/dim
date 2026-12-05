@@ -1549,41 +1549,51 @@ fn exec_keeps_exit_two_for_a_failure_with_no_calls() {
 
 #[test]
 fn exec_prints_the_model_failure_line_not_the_daemon_sentence() {
-    let home = Home::new();
-    let daemon = home.daemon(|wire| {
-        wire.start(false);
-        let submit = wire.read("session.submit");
-        wire.reply(&submit, json!({"event":{}}));
-        let idle = wire.read("session.idle");
-        wire.event(
-            9,
-            "model-output-end",
-            json!({
+    for (failure, presentation, expected) in [
+        (
+            json!({"kind":"server_error", "status":503, "providerCode":"overloaded",
+                "reason":"The server is overloaded", "attempts":3, "waitedMs":4200}),
+            None,
+            "The provider reported a server error: The server is overloaded. Try again later or choose another model. Tried 3 times over 4 s.",
+        ),
+        (
+            json!({"kind":"quota_exhausted", "status":402, "attempts":1, "waitedMs":0}),
+            Some(
+                json!({"source":"dim_oauth_relay", "reason":"subscription_expired", "action":"view_plan"}),
+            ),
+            "The account has no quota left. Check the plan or billing.",
+        ),
+    ] {
+        let home = Home::new();
+        let daemon = home.daemon(move |wire| {
+            wire.start(false);
+            let submit = wire.read("session.submit");
+            wire.reply(&submit, json!({"event":{}}));
+            let idle = wire.read("session.idle");
+            let mut event = json!({
                 "turn_id": "turn", "request_id": "model-request", "status": "failed",
                 "error": "fixture error",
-                "failure": {
-                    "kind": "server_error", "status": 503, "providerCode": "overloaded",
-                    "reason": "The server is overloaded", "attempts": 3, "waitedMs": 4200,
-                },
-            }),
+                "failure": failure,
+            });
+            if let Some(presentation) = presentation {
+                event["presentation"] = presentation;
+            }
+            wire.event(9, "model-output-end", event);
+            wire.end(json!({"turn_id":"turn","status":"failed","error":"fixture error"}));
+            wire.reply(&idle, json!({"sequence":2}));
+            wire.detach();
+        });
+        let output = home.command().args(["exec", "-p", "go"]).output().unwrap();
+        daemon.join().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{stderr}");
+        assert!(stderr.contains(&format!("[failed] {expected}")), "{stderr}");
+        assert!(
+            !stderr.contains("Model or turn failed; see the private daemon log"),
+            "{stderr}"
         );
-        wire.end(json!({"turn_id":"turn","status":"failed","error":"fixture error"}));
-        wire.reply(&idle, json!({"sequence":2}));
-        wire.detach();
-    });
-    let output = home.command().args(["exec", "-p", "go"]).output().unwrap();
-    daemon.join().unwrap();
-    assert_eq!(output.status.code(), Some(2));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("[failed] The provider reported a server error: The server is overloaded. Try again later or choose another model. Tried 3 times over 4 s."),
-        "{stderr}"
-    );
-    assert!(
-        !stderr.contains("Model or turn failed; see the private daemon log"),
-        "{stderr}"
-    );
-    assert_eq!(stderr.matches("[failed]").count(), 1, "{stderr}");
+        assert_eq!(stderr.matches("[failed]").count(), 1, "{stderr}");
+    }
 }
 
 #[test]

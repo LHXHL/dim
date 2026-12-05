@@ -1,4 +1,4 @@
-use crate::ApprovalCallData;
+use crate::{ApprovalCallData, ApprovalCallView};
 use serde::{Deserialize, Serialize};
 
 pub const MEMBER_APPROVAL_ALLOW: &str = "member_approval_allow";
@@ -24,12 +24,22 @@ pub struct MemberApprovalDescriptor {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MemberApprovalDescriptorView {
+    pub delegation_id: String,
+    pub member: MemberApprovalTarget,
+    pub request_id: String,
+    pub call: ApprovalCallView,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "camelCase", deny_unknown_fields)]
 pub enum MemberApprovalDetail {
     Pending {
         #[serde(rename = "approvalId")]
         approval_id: String,
-        descriptor: Box<MemberApprovalDescriptor>,
+        descriptor: Box<MemberApprovalDescriptorView>,
     },
     Ended,
 }

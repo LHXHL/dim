@@ -381,7 +381,7 @@ pub struct FullScreen {
     painted_live_view: Option<(usize, usize)>,
     /// Rows as last painted; `None` entries are unknown (repaint).
     painted: Vec<Option<PaintedRow>>,
-    cursor_visible: bool,
+    cursor_visible: Option<bool>,
     cursor_at: Option<(u16, u16)>,
     synchronized: bool,
 }
@@ -422,7 +422,7 @@ impl FullScreen {
             painted_view: None,
             painted_live_view: None,
             painted: Vec::new(),
-            cursor_visible: true,
+            cursor_visible: None,
             cursor_at: None,
             synchronized,
         }
@@ -484,13 +484,13 @@ impl FullScreen {
         self.painted_live_view = None;
         self.painted.clear();
         self.cursor_at = None;
-        self.cursor_visible = true;
+        self.cursor_visible = None;
     }
 
     /// Bytes that hand the screen back: the cursor is shown again.
     pub fn leave(&mut self) -> Vec<u8> {
         self.cancel_click();
-        self.cursor_visible = true;
+        self.cursor_visible = Some(true);
         CURSOR_SHOW.to_vec()
     }
 
@@ -1610,14 +1610,15 @@ impl FullScreen {
             .iter()
             .zip(&self.painted[first..])
             .any(|(row, old)| old.as_ref() != Some(row));
-        if !changed && cursor == self.cursor_at && self.cursor_visible == cursor.is_some() {
+        let visible = cursor.is_some();
+        if !changed && cursor == self.cursor_at && self.cursor_visible == Some(visible) {
             return out;
         }
         if self.synchronized {
             out.extend_from_slice(BEGIN_SYNC);
-        } else if self.cursor_visible {
+        } else if self.cursor_visible != Some(false) {
             out.extend_from_slice(CURSOR_HIDE);
-            self.cursor_visible = false;
+            self.cursor_visible = Some(false);
         }
         let height = self.view_rows;
         if shift > 0 && shift < height {
@@ -1686,23 +1687,15 @@ impl FullScreen {
             self.painted[i] = Some(row);
             self.cursor_at = None;
         }
-        match cursor {
-            Some(at) => {
-                if self.cursor_at != Some(at) {
-                    push_move(&mut out, at.0, at.1);
-                    self.cursor_at = Some(at);
-                }
-                if !self.cursor_visible {
-                    out.extend_from_slice(CURSOR_SHOW);
-                    self.cursor_visible = true;
-                }
-            }
-            None => {
-                if self.cursor_visible {
-                    out.extend_from_slice(CURSOR_HIDE);
-                    self.cursor_visible = false;
-                }
-            }
+        if let Some(at) = cursor
+            && self.cursor_at != Some(at)
+        {
+            push_move(&mut out, at.0, at.1);
+            self.cursor_at = Some(at);
+        }
+        if self.cursor_visible != Some(visible) {
+            out.extend_from_slice(if visible { CURSOR_SHOW } else { CURSOR_HIDE });
+            self.cursor_visible = Some(visible);
         }
         if self.synchronized {
             out.extend_from_slice(END_SYNC);
@@ -2036,8 +2029,7 @@ fn link_at(row: &str, column: usize) -> Option<String> {
             continue;
         }
         if rest.starts_with('\x1b') {
-            let (piece, _) = clip(rest, 0);
-            rest = &rest[piece.len().max(1)..];
+            rest = &rest[escape_len(rest)..];
             continue;
         }
         let next = rest.find('\x1b').unwrap_or(rest.len());
@@ -4045,17 +4037,6 @@ mod tests {
         assert_eq!(wheel.rows(at(3_000)), 1);
     }
 
-    /// A repaint must assume the cursor is visible: the alternate screen may
-    /// have been entered with it shown, so a frame with `cursor: None` alone
-    /// cannot prove it is hidden.
-    #[test]
-    fn invalidate_shows_the_cursor_again() {
-        let (mut screen, _) = setup();
-        screen.cursor_visible = false;
-        screen.invalidate();
-        assert!(screen.cursor_visible);
-    }
-
     /// A panel opening in the dock pushes the followed transcript up; when
     /// it closes, the transcript comes back down onto the composer. A
     /// transcript shorter than the view stays on the dock as well.
@@ -4155,7 +4136,10 @@ mod tests {
         let (mut screen, mut emu) = setup();
         let mut doc = Doc::new();
         let link = crate::ui::render::osc8::hyperlink("https://a.example/x", "docs");
-        doc.say(&[&format!("see {link} or"), "(https://b.example/y)."]);
+        doc.say(&[
+            &format!("see \x1b[32m{link}\x1b[0m or"),
+            "(https://b.example/y).",
+        ]);
         doc.headers.insert((Some(0), 1), "header-with-link".into());
         draw(&mut screen, &mut emu, &frame(&[], &DOCK), &doc);
         assert_eq!(

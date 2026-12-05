@@ -393,10 +393,7 @@ async fn a_scheduled_delivery_does_not_replace_the_first_operator_input_for_titl
                     .map(|user| {
                         user.content
                             .iter()
-                            .map(|block| match block {
-                                dim_agent_types::ContentBlock::Text { text } => text.as_str(),
-                                dim_agent_types::ContentBlock::Image { .. } => "",
-                            })
+                            .filter_map(dim_agent_types::ContentBlock::text)
                             .collect::<String>()
                     })
                     .unwrap_or_default();

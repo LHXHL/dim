@@ -42,6 +42,7 @@ enum DraftControl {
     Options,
     Generate,
     Cancel,
+    Header(&'static str),
 }
 
 #[derive(Clone, Copy)]
@@ -59,6 +60,7 @@ pub struct Panel {
     plan: Option<Plan>,
     busy: Option<Busy>,
     note: String,
+    expired: bool,
     redact: bool,
     include_conversation: bool,
     editing: bool,
@@ -94,6 +96,7 @@ impl Panel {
             plan: None,
             busy: Some(Busy::Prepare),
             note: String::new(),
+            expired: false,
             redact: true,
             include_conversation: false,
             editing: false,
@@ -124,6 +127,7 @@ impl Panel {
         self.note.clear();
         match reply {
             Reply::Prepared(session, prepared) => {
+                self.expired = false;
                 self.model = prepared.default_model;
                 self.draft = Some(Draft {
                     session,
@@ -136,6 +140,7 @@ impl Panel {
                 self.accept_plan(prepared.plan);
             }
             Reply::Plan(plan) => {
+                self.expired = false;
                 if let Some(draft) = &mut self.draft {
                     draft.plan_id.clone_from(&plan.plan_id);
                 }
@@ -143,6 +148,7 @@ impl Panel {
             }
             Reply::Generated(report) => {
                 self.draft = None;
+                self.expired = false;
                 let planned = self.planned_files.take();
                 self.files_match = planned.is_some() && planned.as_ref() == report.files.as_ref();
                 if planned.is_some() && !self.files_match {
@@ -159,9 +165,13 @@ impl Panel {
             Reply::Failed {
                 message,
                 draft_missing,
+                draft_expired,
             } => {
                 if draft_missing {
+                    self.expired = draft_expired && self.draft.is_some();
                     self.draft = None;
+                } else {
+                    self.expired = false;
                 }
                 self.clear_plan();
                 self.note = crate::sanitize::safe_line(&message);
@@ -173,6 +183,7 @@ impl Panel {
     pub fn disconnected(&mut self, message: &str) {
         self.target = None;
         self.draft = None;
+        self.expired = false;
         self.busy = None;
         self.editing = false;
         if self.generated.is_none() {
@@ -202,6 +213,7 @@ impl Panel {
             None => (Busy::Prepare, Action::Prepare(self.target.clone()?)),
         };
         self.busy = Some(busy);
+        self.expired = false;
         self.clear_plan();
         self.note.clear();
         self.scroll.set(0);
@@ -302,11 +314,14 @@ impl Panel {
             self.options.handle_key(key);
             return Input::None;
         }
-        let (count, draft_control) = if self.generated.is_some() {
-            (self.result_controls().len(), None)
+        let controls = if self.generated.is_some() {
+            None
         } else {
-            let controls = self.draft_controls();
-            (controls.len(), Some(controls[self.focus]))
+            Some(self.draft_controls())
+        };
+        let (count, draft_control) = match &controls {
+            Some(controls) => (controls.len(), Some(controls[self.focus])),
+            None => (self.result_controls().len(), None),
         };
         match key.code {
             KeyCode::PageDown => self
@@ -315,17 +330,49 @@ impl Panel {
             KeyCode::PageUp => self
                 .scroll
                 .set(self.scroll.get().saturating_sub(self.page.get())),
-            KeyCode::Tab => self.focus = (self.focus + 1) % count,
-            KeyCode::BackTab => self.focus = (self.focus + count - 1) % count,
-            KeyCode::Up => self.focus = self.focus.saturating_sub(1),
-            KeyCode::Down => self.focus = (self.focus + 1).min(count - 1),
+            KeyCode::Tab => {
+                self.focus = match &controls {
+                    Some(controls) => step(controls, self.focus, true, true),
+                    None => (self.focus + 1) % count,
+                };
+            }
+            KeyCode::BackTab => {
+                self.focus = match &controls {
+                    Some(controls) => step(controls, self.focus, false, true),
+                    None => (self.focus + count - 1) % count,
+                };
+            }
+            KeyCode::Up => {
+                if let Some(controls) = &controls {
+                    self.focus = step(controls, self.focus, false, false);
+                } else {
+                    self.focus = self.focus.saturating_sub(1);
+                }
+            }
+            KeyCode::Down => {
+                self.focus = match &controls {
+                    Some(controls) => step(controls, self.focus, true, false),
+                    None => (self.focus + 1).min(count - 1),
+                };
+            }
             KeyCode::Enter if self.generated.is_some() => {
                 return self.generated_key(workspace, open);
             }
             KeyCode::Enter if matches!(draft_control, Some(DraftControl::Cancel)) => {
                 return Input::Close;
             }
-            KeyCode::Enter if self.busy.is_none() => {
+            KeyCode::Enter | KeyCode::Char(' ')
+                if self.busy.is_none()
+                    && (key.code == KeyCode::Enter
+                        || matches!(
+                            draft_control,
+                            Some(
+                                DraftControl::Redact
+                                    | DraftControl::Conversation
+                                    | DraftControl::Scope(_)
+                            )
+                        )) =>
+            {
                 use DraftControl::*;
                 let control = draft_control.expect("draft control");
                 match control {
@@ -347,7 +394,9 @@ impl Panel {
                         return self.replan().map_or(Input::None, Input::Send);
                     }
                     Email if self.preview_files().is_none() => {
-                        self.note = t("Preview unavailable").into();
+                        if self.note.is_empty() {
+                            self.note = t("Preview unavailable").into();
+                        }
                     }
                     Email | Generate => {
                         if let Some(draft) = self.draft.clone() {
@@ -359,6 +408,7 @@ impl Panel {
                         }
                     }
                     Cancel => unreachable!("handled even while busy"),
+                    Header(_) => unreachable!("a header is not selectable"),
                 }
             }
             _ => {}
@@ -515,6 +565,7 @@ impl Panel {
             controls.push(Conversation);
         }
         controls.extend([
+            Header("Mail purpose · email text only; it does not change the ZIP"),
             Scope(MailScope::ReportOnly),
             Scope(MailScope::InternalRegression),
             Email,
@@ -544,11 +595,11 @@ impl Panel {
             self.draft_controls()
                 .into_iter()
                 .map(|control| match control {
-                    Preview if self.preview_files().is_some() => t("Local attachment preview"),
+                    Preview if self.preview_files().is_some() => t("Preview report files"),
                     Preview if self.busy.is_some() => t("Preview pending"),
                     Preview => t("Preview unavailable"),
-                    Redact if self.redact => t("Redact [x]"),
-                    Redact => t("Redact [ ]"),
+                    Redact if self.redact => t("[x] Redact"),
+                    Redact => t("[ ] Redact"),
                     Conversation if self.include_conversation => t("[x] Include conversation"),
                     Conversation => t("[ ] Include conversation"),
                     Scope(MailScope::ReportOnly) => match self.scope {
@@ -556,11 +607,12 @@ impl Panel {
                         MailScope::InternalRegression => t("( ) Investigation only"),
                     },
                     Scope(MailScope::InternalRegression) => match self.scope {
-                        MailScope::ReportOnly => t("( ) Team-internal regression of this ZIP only"),
+                        MailScope::ReportOnly => t("( ) Allow team-internal regression testing"),
                         MailScope::InternalRegression => {
-                            t("(o) Team-internal regression of this ZIP only")
+                            t("(o) Allow team-internal regression testing")
                         }
                     },
+                    Header(label) => t(label),
                     Email => t("Open email draft"),
                     Options => t("Options"),
                     Generate if self.busy.is_some() || self.plan.is_some() => t("Generate report"),
@@ -583,8 +635,8 @@ impl Panel {
             t("Report ready")
         } else {
             match &self.target {
-                Some(Target::Session(_)) => t("Report this session"),
-                Some(Target::Error(_)) => t("Report this error"),
+                Some(Target::Session(_)) => t("Create a session report"),
+                Some(Target::Error(_)) => t("Create an error report"),
                 None => t("Report"),
             }
         };
@@ -615,6 +667,11 @@ impl Panel {
             let hint = truncate_cells(t("↑↓/PgUp/PgDn scroll · Esc back"), inner.saturating_sub(2));
             return bordered(&rows, width, None, &p.border, Some(title), Some(&hint));
         }
+        let choice = self.generated.is_none()
+            && matches!(
+                self.draft_controls().get(self.focus),
+                Some(DraftControl::Redact | DraftControl::Conversation | DraftControl::Scope(_))
+            );
         if self.editing {
             rows.push(truncate_cells(
                 t("Options · for example: omit timeline, keep error codes"),
@@ -661,17 +718,38 @@ impl Panel {
             self.scroll.set(start);
             self.page.set(body_rows.max(1));
             rows = rows.into_iter().skip(start).take(body_rows).collect();
+            let kinds = if self.generated.is_some() {
+                Vec::new()
+            } else {
+                self.draft_controls()
+            };
             for (index, label) in controls.into_iter().enumerate().skip(first).take(visible) {
-                let selected = self.focus == index;
-                let line = truncate_cells(
-                    &format!("{} {label}", if selected { "›" } else { " " }),
-                    inner,
-                );
-                rows.push(fg(&line, if selected { &p.accent } else { &p.text_soft }));
+                let header = matches!(kinds.get(index), Some(DraftControl::Header(_)));
+                let selected = !header && self.focus == index;
+                let line = if header {
+                    truncate_cells(&format!("  {label}"), inner)
+                } else {
+                    truncate_cells(
+                        &format!("{} {label}", if selected { "›" } else { " " }),
+                        inner,
+                    )
+                };
+                rows.push(fg(
+                    &line,
+                    if header {
+                        &p.muted
+                    } else if selected {
+                        &p.accent
+                    } else {
+                        &p.text_soft
+                    },
+                ));
             }
         }
         let hint = if self.editing {
             t("Enter apply · Esc back")
+        } else if choice {
+            t("PgUp/PgDn details · ↑↓ move · Enter/Space select · Esc close")
         } else {
             t("PgUp/PgDn details · ↑↓ move · Enter select · Esc close")
         };
@@ -684,52 +762,70 @@ impl Panel {
                 t("Email unavailable without matching plan and ZIP previews.")
             } else if matches!(self.scope, MailScope::InternalRegression) {
                 t(
-                    "Team-internal regression of this ZIP only. No external providers, training, or publication.",
+                    "This ZIP may be used for team-internal regression testing. It will not be shared with external model providers, used for training, or published.",
                 )
             } else {
-                t("Email is for investigating this report only, not evaluation.")
+                t("Email is for investigating this report only, not regression testing.")
             };
             format!(
                 "{guidance}\n{}\n{}\n{}",
-                t("Generate/save never uploads. Share manually after saving."),
+                t("Nothing is uploaded. The ZIP stays on this computer until you share it."),
                 crate::sanitize::safe_line(&report.title),
                 t("ZIP contents: report.md, diagnostics.json")
             )
         } else {
             let mut body = match &self.target {
                 Some(Target::Session(_)) if !self.include_conversation => {
-                    format!("{}\n", t("Diagnostics only; no conversation."))
+                    if self.expired && self.busy.is_none() {
+                        format!(
+                            "{}\n{}\n",
+                            t("The report preview expired. Prepare it again."),
+                            t("Only diagnostics are included. No chat text.")
+                        )
+                    } else {
+                        format!("{}\n", t("Only diagnostics are included. No chat text."))
+                    }
                 }
                 Some(Target::Session(_)) => {
                     let status = match &self.plan {
                         Some(plan) if plan.evidence.conversation.is_empty() => {
-                            t("No conversation excerpts in this plan.")
+                            t("This report has no chat text.")
                         }
                         Some(_) if self.redact => t(
                             "Conversation included; redaction does not remove all sensitive text.",
                         ),
                         Some(_) => t("Conversation included without redaction."),
+                        None if self.expired && self.busy.is_none() => {
+                            t("The report preview expired. Prepare it again.")
+                        }
                         None => t("Conversation requested; check the updated preview."),
                     };
                     format!(
                         "{status}\n{}\n",
-                        t("Check the preview for sensitive text before sharing.")
+                        t("Review the ZIP before sharing; it may contain sensitive text.")
                     )
                 }
                 Some(Target::Error(_)) => {
-                    format!(
-                        "{}\n",
-                        t("Error diagnostics only; no session text is available.")
-                    )
+                    let text = t(
+                        "This report contains error diagnostics only; session text is unavailable.",
+                    );
+                    if self.expired && self.busy.is_none() {
+                        format!(
+                            "{}\n{text}\n",
+                            t("The report preview expired. Prepare it again.")
+                        )
+                    } else {
+                        format!("{text}\n")
+                    }
                 }
                 None => String::new(),
             };
             if matches!(self.scope, MailScope::InternalRegression) {
-                body.push_str(t("Team-internal regression of this ZIP only. No external providers, training, or publication."));
+                body.push_str(t("This ZIP may be used for team-internal regression testing. It will not be shared with external model providers, used for training, or published."));
                 body.push('\n');
             }
             body.push_str(t(
-                "Generate/save never uploads. Share manually after saving.",
+                "Nothing is uploaded. The ZIP stays on this computer until you share it.",
             ));
             body.push('\n');
             if let Some(Target::Error(error)) = &self.target {
@@ -739,12 +835,12 @@ impl Panel {
             if let Some(model) = &self.model {
                 body.push_str(&format!(
                     "{} {}/{}\n",
-                    t("Session model"),
+                    t("Current model"),
                     model.provider_id,
                     model.model_id
                 ));
             }
-            body.push_str(t("Local generation makes zero model requests."));
+            body.push_str(t("Local generation does not call a model."));
             if let Some(plan) = &self.plan {
                 body.push('\n');
                 let session = matches!(&self.target, Some(Target::Session(_)));
@@ -788,6 +884,35 @@ impl Panel {
         }
         body
     }
+}
+
+fn step(controls: &[DraftControl], focus: usize, forward: bool, wrap: bool) -> usize {
+    let len = controls.len();
+    if len == 0 {
+        return focus;
+    }
+    let mut at = focus.min(len - 1);
+    for _ in 0..len {
+        if forward {
+            if at + 1 < len {
+                at += 1;
+            } else if wrap {
+                at = 0;
+            } else {
+                return focus;
+            }
+        } else if at > 0 {
+            at -= 1;
+        } else if wrap {
+            at = len - 1;
+        } else {
+            return focus;
+        }
+        if !matches!(controls[at], DraftControl::Header(_)) {
+            return at;
+        }
+    }
+    focus
 }
 
 fn save_zip(workspace: &Path, bytes: &[u8]) -> crate::Result<PathBuf> {

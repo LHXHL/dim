@@ -6,11 +6,11 @@
 //! dispatches to, over the real SessionStore.
 use dim_agent_aimux::{AimuxModels, config::ModelConfigFile};
 use dim_agent_capabilities::{
-    adapters::MockTools,
+    adapters::{EchoModel, MockTools},
     defaults,
     file_storage::FileStoragePlugin,
-    host::SessionFiles,
-    methods::{MethodProvider, RpcError, SessionMethods},
+    host::{HostFuture, ModelConnection, ModelDriver, ModelStream, SessionFiles},
+    methods::{RpcError, SessionMethods},
     workspace_tools::{self, WorkspaceToolsConfig},
 };
 use dim_agent_runtime::{AgentBuilder, AgentConfig, SessionConfig, testing::MinimalHost};
@@ -84,12 +84,22 @@ impl Drop for Home {
 /// scripted model with `read`) when `native`, otherwise the default host
 /// without native storage.
 async fn launch(home: &Home, native: bool) -> RunningServer {
+    launch_with_model(home, native, Arc::new(EchoModel), None).await
+}
+
+async fn launch_with_model(
+    home: &Home,
+    native: bool,
+    model: Arc<dyn ModelDriver>,
+    session_postgres_url_file: Option<PathBuf>,
+) -> RunningServer {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     defaults::install(&mut builder);
-    defaults::mock_model_hosts(&mut builder);
+    defaults::mock_model_hosts_with_model(&mut builder, Default::default(), model);
     let mut config = ServerConfig {
         unix_path: Some(home.0.join("server.sock")),
         websocket_address: None,
+        session_postgres_url_file,
         ..Default::default()
     };
     if native {
@@ -126,6 +136,9 @@ struct Client {
 }
 impl Client {
     async fn connect(server: &RunningServer) -> Self {
+        Self::version(server, 3).await
+    }
+    async fn version(server: &RunningServer, version: u32) -> Self {
         let stream = UnixStream::connect(server.unix_path.as_ref().unwrap())
             .await
             .unwrap();
@@ -136,10 +149,10 @@ impl Client {
         let hello = client
             .rpc(
                 "hello",
-                json!({"protocolVersion": 3, "clientKind": "other"}),
+                json!({"protocolVersion": version, "clientKind": "other"}),
             )
             .await;
-        assert_eq!(hello["result"]["protocolVersion"], 3, "{hello}");
+        assert_eq!(hello["result"]["protocolVersion"], version, "{hello}");
         client
     }
     /// The response to one request; notifications in between are skipped.
@@ -185,6 +198,177 @@ fn failure(reply: &Value) -> (i64, &str) {
             .as_str()
             .unwrap_or_default(),
     )
+}
+
+/// Keep the first turn running while clients act on held inputs.
+struct HeldModel {
+    entered: tokio::sync::Notify,
+    release: CancellationToken,
+}
+
+impl ModelDriver for HeldModel {
+    fn invoke(
+        &self,
+        request: Arc<dim_agent_types::ModelRequest>,
+        connection: ModelConnection,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        Box::pin(async move {
+            self.entered.notify_one();
+            tokio::select! { _ = self.release.cancelled() => (), _ = cancel.cancelled() => () }
+            EchoModel.invoke(request, connection, cancel).await
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_upload_steer_preserves_original_files_and_checks_explicit_replacements() {
+    let home = Home::new();
+    let model = Arc::new(HeldModel {
+        entered: Default::default(),
+        release: CancellationToken::new(),
+    });
+    let server = launch_with_model(&home, true, model.clone(), None).await;
+    let mut client = Client::version(&server, 4).await;
+    let session = client.create(&home.0.join("work")).await;
+    let other = client.create(&home.0.join("work")).await;
+    let base = json!({"sessionId":session,"branchId":"main"});
+    let put = client
+        .rpc("attachment.put", json!({"sessionId": session,"text":"abc"}))
+        .await;
+    let file = &put["result"]["attachmentId"];
+    let upload =
+        json!({"type":"attachment","fileId":file,"name":"paste.txt","bytes":3,"text":"[paste]"});
+    let foreign = client
+        .rpc("attachment.put", json!({"sessionId":other,"text":"def"}))
+        .await;
+    let mut foreign_upload = upload.clone();
+    foreign_upload["fileId"] = foreign["result"]["attachmentId"].clone();
+    let started = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId":session,"text":"hold turn"}),
+        )
+        .await;
+    assert!(started.get("error").is_none(), "{started}");
+    tokio::time::timeout(Duration::from_secs(10), model.entered.notified())
+        .await
+        .unwrap();
+    for action in [
+        "original live",
+        "original reconnect",
+        "explicit upload",
+        "edited text",
+    ] {
+        let queued = client
+            .rpc(
+                "session.submit",
+                json!({"sessionId":session,"user":{"content":[upload]}}),
+            )
+            .await;
+        let original = &queued["result"]["event"];
+        assert!(original["id"].is_string(), "{queued}");
+        if action == "original reconnect" {
+            drop(client);
+            client = Client::version(&server, 4).await;
+            let attached = client
+                .rpc("session.attach", json!({"sessionId":session}))
+                .await;
+            assert!(attached.get("error").is_none(), "{attached}");
+        }
+        let pending = client.rpc("session.input.pending", base.clone()).await;
+        let held = pending["result"]["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["inputId"] == original["id"])
+            .unwrap();
+        assert_eq!(held["user"]["content"][0]["type"], "text");
+        let mut withdraw = base.clone();
+        withdraw["inputId"] = held["inputId"].clone();
+        let mut bad = withdraw.clone();
+        bad["steer"] = json!({"content":[foreign_upload]});
+        let before = client.rpc("session.sources", base.clone()).await;
+        let rejected = client.rpc("session.input.withdraw", bad.clone()).await;
+        assert!(rejected.get("error").is_some(), "{rejected}");
+        bad["steerSequence"] = held["sequence"].clone();
+        assert!(
+            client
+                .rpc("session.input.withdraw", bad)
+                .await
+                .get("error")
+                .is_some()
+        );
+        let mut wrong = withdraw.clone();
+        wrong["steerSequence"] = started["result"]["event"]["sequence"].clone();
+        assert!(
+            client
+                .rpc("session.input.withdraw", wrong)
+                .await
+                .get("error")
+                .is_some()
+        );
+        let after = client.rpc("session.sources", base.clone()).await;
+        assert_eq!(before["result"]["items"], after["result"]["items"]);
+        let remaining = client.rpc("session.input.pending", base.clone()).await;
+        assert!(
+            remaining["result"]["inputs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["inputId"] == original["id"] && item["applied"] == false)
+        );
+        match action {
+            "explicit upload" => withdraw["steer"] = json!({"content":[upload]}),
+            "edited text" => withdraw["steer"] = held["user"].clone(),
+            _ => withdraw["steerSequence"] = held["sequence"].clone(),
+        }
+        let accepted = client.rpc("session.input.withdraw", withdraw).await;
+        assert_eq!(accepted["result"]["status"], "deleted", "{accepted}");
+        let adopted = &accepted["result"]["steer"]["inputId"];
+        assert!(adopted.is_string());
+        assert_ne!(adopted, &original["id"]);
+        let sources = client.rpc("session.sources", base.clone()).await;
+        let found = sources["result"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| &item["eventId"] == adopted);
+        if action == "edited text" {
+            assert!(found.is_none());
+        } else {
+            assert_eq!(&found.unwrap()["fileId"], file);
+        }
+    }
+    for _ in 0..18 {
+        let queued = client
+            .rpc(
+                "session.submit",
+                json!({"sessionId":session,"text":"queued text"}),
+            )
+            .await;
+        assert!(queued.get("error").is_none(), "{queued}");
+    }
+    let mut page = client.rpc("session.sources", base.clone()).await;
+    assert_eq!(page["result"]["items"], json!([]));
+    let mut recovered = Vec::new();
+    while page["result"]["done"] == false {
+        let mut next = base.clone();
+        next["after"] = page["result"]["next"].clone();
+        page = client.rpc("session.sources", next).await;
+        recovered.extend(
+            page["result"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["fileId"].clone()),
+        );
+    }
+    assert_eq!(recovered, vec![file.clone(); 7]);
+    model.release.cancel();
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
 }
 
 /// Appendix D item 1: the reply is SessionStore's, the path is under the
@@ -295,6 +479,307 @@ async fn a_put_stores_a_session_file_the_model_reads_without_approval() {
     server.join().await.unwrap();
 }
 
+/// The same binary stream used by the CLI uploads the bytes. The returned
+/// reference must survive reconnect and be readable with the original Session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_sources_pages_reopened_uploads_and_tool_images() {
+    check_reopened_sources(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn postgres_session_sources_pages_reopened_uploads_and_tool_images() {
+    let url = std::env::var_os("DIM_TEST_POSTGRES_URL_FILE").expect("DIM_TEST_POSTGRES_URL_FILE");
+    check_reopened_sources(Some(url.into())).await;
+}
+
+async fn check_reopened_sources(postgres_url_file: Option<PathBuf>) {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use dim_agent_types::native_files::{READY, UPLOAD};
+    let home = Home::new();
+    let start = || launch_with_model(&home, true, Arc::new(EchoModel), postgres_url_file.clone());
+    let server = start().await;
+    let mut client = Client::version(&server, 4).await;
+    let work = home.0.join("work");
+    let created = client.rpc("session.create", json!({"cwd":work,"tools":["read","branch"],"permissionPolicy":{"allowedTools":["read","branch"]}})).await;
+    let session = created["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"))
+        .to_owned();
+    let other = client.create(&work).await;
+    let mut observer = Client::version(&server, 4).await;
+    let methods = observer
+        .rpc("session.methods", json!({"sessionId":session}))
+        .await;
+    assert!(
+        methods["result"]["methods"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"name":"session.sources","mutating":false})),
+        "{methods}"
+    );
+    let attached = observer
+        .rpc("session.attach", json!({"sessionId":session}))
+        .await;
+    assert!(attached.get("error").is_none(), "{attached}");
+    let mut upload = Client::version(&server, 4).await;
+    let bytes = b"ordinary file\0bytes";
+    let header = json!({"jsonrpc":"2.0", "id":2,"method":UPLOAD,"params":{"sessionId":session,"name":"notes.bin","byteLength":bytes.len(),"image":false}});
+    upload
+        .stream
+        .get_mut()
+        .write_all(format!("{header}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut line = String::new();
+    upload.stream.read_line(&mut line).await.unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&line).unwrap()["method"],
+        READY,
+        "{line}"
+    );
+    upload.stream.get_mut().write_all(bytes).await.unwrap();
+    line.clear();
+    upload.stream.read_line(&mut line).await.unwrap();
+    let receipt: Value = serde_json::from_str::<Value>(&line).unwrap()["result"].take();
+    drop(upload);
+    let reference = json!({"type":"attachment","text":format!("[notes.bin]({})",receipt["path"].as_str().unwrap()),"fileId":receipt["attachmentId"],"name":"notes.bin","bytes":bytes.len()});
+    let image_bytes = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR42mP4zwAE/xkgFAAb8gP9PpddpAAAAABJRU5ErkJggg==").unwrap();
+    let path = work.join("image.png");
+    std::fs::write(&path, &image_bytes).unwrap();
+    let image = client
+        .rpc(
+            "attachment.import",
+            json!({"sessionId":session,"path":path,"image":true}),
+        )
+        .await["result"]["image"]
+        .take();
+    let block = json!({"type":"image","source":image});
+    let input = json!({"sessionId":session,"user":{"content":[reference,{"type":"text","text":reference["text"]},block,block]}});
+    let submitted = client.rpc("session.submit", input).await;
+    let input_id = submitted["result"]["event"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{submitted}"));
+    let display = json!({"type":"text","text":reference["text"]});
+    assert_eq!(
+        submitted["result"]["event"]["data"]["user"]["content"][0],
+        display
+    );
+    let live = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let mut line = String::new();
+            assert_ne!(observer.stream.read_line(&mut line).await.unwrap(), 0);
+            let notice: Value = serde_json::from_str(&line).unwrap();
+            let event = &notice["params"]["event"];
+            if event["id"] == input_id {
+                break event.clone();
+            }
+        }
+    })
+    .await
+    .expect("v4 subscription received the adopted input");
+    assert_eq!(live["data"]["user"]["content"][0], display);
+    assert!(
+        client
+            .rpc(
+                "session.submit",
+                json!({"sessionId":other,"user":{"content":[reference]}})
+            )
+            .await
+            .get("error")
+            .is_some()
+    );
+    let generate = json!({"sessionId":session,"text":format!("tool:read {}",json!({"path":path}))});
+    let idle = json!({"sessionId":session,"branchId":"main"});
+    assert!(
+        client
+            .rpc("session.idle", idle.clone())
+            .await
+            .get("error")
+            .is_none()
+    );
+    assert!(
+        client
+            .rpc("session.submit", generate.clone())
+            .await
+            .get("error")
+            .is_none()
+    );
+    assert!(
+        client
+            .rpc("session.idle", idle.clone())
+            .await
+            .get("error")
+            .is_none()
+    );
+    drop(client);
+    let mut client = Client::version(&server, 4).await;
+    let attached = client
+        .rpc("session.attach", json!({"sessionId":session}))
+        .await;
+    assert!(attached.get("error").is_none(), "{attached}");
+    let history = observer
+        .rpc(
+            "session.history",
+            json!({"sessionId":session,"branchId":"main","limit":256}),
+        )
+        .await;
+    let historical = history["result"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["id"] == input_id)
+        .unwrap();
+    assert_eq!(historical["data"]["user"]["content"][0], display);
+    assert_eq!(
+        uuid::Uuid::parse_str(input_id).unwrap().get_version_num(),
+        7
+    );
+    drop(observer);
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+    let server = start().await;
+    let mut client = Client::version(&server, 4).await;
+    let mut page = client
+        .rpc(
+            "session.sources",
+            json!({"sessionId":session,"branchId":"main","limit":1}),
+        )
+        .await["result"]
+        .take();
+    let cutoff = page["through"].clone();
+    let initial_cursor = page["next"].clone();
+    assert!(initial_cursor.is_string(), "{page}");
+    drop(client);
+    let mut client = Client::version(&server, 4).await;
+    assert!(
+        client
+            .rpc(
+                "session.sources",
+                json!({"sessionId":other,"branchId":"main","after":initial_cursor})
+            )
+            .await
+            .get("error")
+            .is_some()
+    );
+    assert!(
+        client
+            .rpc("session.submit", generate)
+            .await
+            .get("error")
+            .is_none()
+    );
+    assert!(
+        client
+            .rpc("session.idle", idle)
+            .await
+            .get("error")
+            .is_none()
+    );
+    let mut uploads = Vec::new();
+    let mut generated = Vec::new();
+    loop {
+        assert_eq!(page["through"], cutoff);
+        let items = page["items"].as_array().unwrap();
+        assert!(items.len() <= 1);
+        for item in items {
+            let mut params = item["read"].clone();
+            let method = params.as_object_mut().unwrap().remove("method").unwrap();
+            let read = client.rpc(method.as_str().unwrap(), params.clone()).await;
+            let read_bytes = STANDARD
+                .decode(read["result"]["data"].as_str().unwrap())
+                .unwrap();
+            if item["kind"] == "user_attachment" {
+                assert_eq!(item["eventId"], input_id);
+                uploads.push((item["ordinal"].as_u64().unwrap(), item["fileId"].clone()));
+                if item["fileId"] == receipt["attachmentId"] {
+                    assert_eq!(item["name"], "notes.bin");
+                    assert_eq!(read_bytes, bytes);
+                } else {
+                    assert_eq!(read_bytes, image_bytes);
+                }
+            } else {
+                assert_eq!(item["kind"], "generated_media");
+                assert!(item["callId"].is_string());
+                assert_eq!(read_bytes, image_bytes);
+                generated.push(item["eventId"].clone());
+            }
+            params["sessionId"] = json!(other);
+            assert!(
+                client
+                    .rpc(method.as_str().unwrap(), params)
+                    .await
+                    .get("error")
+                    .is_some()
+            );
+        }
+        if page["done"] == true {
+            break;
+        }
+        page = client
+            .rpc(
+                "session.sources",
+                json!({"sessionId":session,"branchId":"main","limit":1,"after":page["next"]}),
+            )
+            .await["result"]
+            .take();
+    }
+    uploads.sort_by_key(|item| item.0);
+    assert_eq!(
+        uploads,
+        vec![
+            (0, receipt["attachmentId"].clone()),
+            (2, image["fileId"].clone()),
+            (3, image["fileId"].clone())
+        ]
+    );
+    assert_eq!(generated.len(), 1);
+    let latest = client
+        .rpc(
+            "session.sources",
+            json!({"sessionId":session,"branchId":"main"}),
+        )
+        .await;
+    assert!(
+        latest["result"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["kind"] == "generated_media" && item["eventId"] != generated[0])
+    );
+    let created = client.rpc("session.branch_create", json!({"sessionId":session,"parentBranchId":"main","at":latest["result"]["through"],"prompt":"inspect uploaded files"})).await;
+    let child = &created["result"]["branch"]["branchId"];
+    assert!(child.is_string(), "{created}");
+    let branch = json!({"sessionId":session,"branchId":child});
+    let adopted = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId":session,"branchId":child,"user":{"content":[reference]}}),
+        )
+        .await;
+    assert!(adopted.get("error").is_none(), "{adopted}");
+    assert!(
+        client
+            .rpc("session.idle", branch.clone())
+            .await
+            .get("error")
+            .is_none()
+    );
+    let ended = client.rpc("session.branch_end", branch.clone()).await;
+    assert!(ended.get("error").is_none(), "{ended}");
+    let archived = client.rpc("session.sources", branch).await;
+    let children = archived["result"]["items"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{archived}"));
+    assert_eq!(children.len(), 1);
+    assert_eq!(children[0]["fileId"], receipt["attachmentId"]);
+    assert_eq!(children[0]["eventId"], adopted["result"]["event"]["id"]);
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
 /// Appendix D item 2 and the error mapping of A.2 that RPC reaches:
 /// Attachments' own checks, SessionStore's name rule and storage failure,
 /// and a closed Session. A rejected put stores nothing; 10 MiB is accepted.
@@ -384,6 +869,23 @@ async fn a_host_without_native_storage_answers_unknown_method() {
         .rpc("attachment.put", json!({"sessionId": sid, "text": "x"}))
         .await;
     assert_eq!(failure(&reply), (-32601, "unknown_method"));
+    let methods = client
+        .rpc("session.methods", json!({"sessionId":sid}))
+        .await;
+    assert!(
+        methods["result"]["methods"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|method| method["name"] != "session.sources")
+    );
+    let sources = client
+        .rpc(
+            "session.sources",
+            json!({"sessionId":sid,"branchId":"main"}),
+        )
+        .await;
+    assert_eq!(failure(&sources), (-32601, "unknown_method"));
     drop(client);
     server.shutdown();
     server.join().await.unwrap();
@@ -425,17 +927,13 @@ impl Contract {
         let agent = MinimalHost::start(&builder).await.unwrap();
         Self { root, store, agent }
     }
-    async fn session(&self) -> (String, Arc<MethodProvider>) {
+    async fn session(&self) -> (String, Arc<SessionMethods>) {
         let session = self
             .agent
             .create_session(SessionConfig::default(), Default::default())
             .await
             .unwrap();
-        let methods = session
-            .session_service::<SessionMethods>()
-            .unwrap()
-            .provider("attachment.put")
-            .unwrap();
+        let methods = session.session_service::<SessionMethods>().unwrap();
         (session.id().to_owned(), methods)
     }
     async fn close(self) {
@@ -445,11 +943,13 @@ impl Contract {
 }
 /// One `attachment.put` admitted under the calling load's token `stopping`.
 async fn put(
-    methods: &Arc<MethodProvider>,
+    methods: &SessionMethods,
     session: &str,
     stopping: CancellationToken,
 ) -> Result<Value, RpcError> {
     methods
+        .provider("attachment.put")
+        .unwrap()
         .accept(
             "attachment.put".into(),
             json!({"sessionId": session, "text": "pasted"}),
@@ -478,6 +978,22 @@ async fn an_unload_during_a_put_answers_service_reloading_and_stores_nothing() {
     let (sid, methods) = contract.session().await;
     let unloading = CancellationToken::new();
     unloading.cancel();
+    let interrupted = methods
+        .provider("session.sources")
+        .unwrap()
+        .accept(
+            "session.sources".into(),
+            json!({"sessionId":sid,"branchId":"main"}),
+            None,
+            unloading.clone(),
+            |_| {},
+        )
+        .unwrap();
+    assert_eq!(
+        rejected(interrupted.reply.await.unwrap()),
+        (-32000, "operation_interrupted".into())
+    );
+    let _ = interrupted.settled.await;
     assert_eq!(
         rejected(put(&methods, &sid, unloading).await),
         (-32000, "service_reloading".into())

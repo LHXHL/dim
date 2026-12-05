@@ -48,21 +48,25 @@ fn first_message(id: &str, text: &str) -> Vec<Value> {
 /// `title`, the history carrying `first` when there is one, and the startup
 /// reads after it.
 fn open(wire: &mut Wire, title: Option<(&str, u64)>, first: Option<(&str, &str)>) {
+    let events = first.map_or_else(Vec::new, |(id, text)| first_message(id, text));
+    open_history(wire, title, events);
+    let providers = wire.read("account.providers");
+    wire.reply(&providers, json!([]));
+}
+
+fn open_history(wire: &mut Wire, title: Option<(&str, u64)>, events: Vec<Value>) {
     wire.hello(&[]);
     let attach = wire.read("session.attach");
     assert_eq!(attach["params"]["sessionId"], "session");
     wire.reply(&attach, titled_attach(&attach, title));
     let history = wire.read("session.history");
     assert_eq!(history["params"]["branchId"], "main");
-    let events = first.map_or_else(Vec::new, |(id, text)| first_message(id, text));
     let through = events.len() as u64;
     wire.reply(
         &history,
         json!({"events": events, "through": through, "nextAfter": through, "done": true}),
     );
     wire.no_context();
-    let providers = wire.read("account.providers");
-    wire.reply(&providers, json!([]));
 }
 
 /// A SessionStore title commit, as the server forwards it to attached clients.
@@ -133,6 +137,46 @@ fn resuming_a_titled_session_shows_its_title_and_never_its_first_message() {
         "the first message's topic must never be the window title: {}",
         terminal.transcript
     );
+    home.kill(&terminal);
+    terminal.wait();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn resumed_transcript_and_input_do_not_wait_for_account_status() {
+    let home = Home::new();
+    let (pending, status_pending) = mpsc::channel();
+    let daemon = home.daemon(move |wire| {
+        let mut events = first_message("first", "historical message");
+        events.push(json!({
+            "id":"plan-failure", "sequence":4, "create_at":1,
+            "type":"step", "name":"model-output-end",
+            "data": {
+                "turn_id":"first", "request_id":"first-model", "status":"failed", "error":"upstream failed",
+                "failure":{"kind":"quota_exhausted","status":402,"attempts":1,"waitedMs":0},
+                "presentation":{"source":"dim_oauth_relay","reason":"subscription_expired","action":"view_plan"},
+            },
+        }));
+        open_history(wire, Some(("Stored title", 3)), events);
+        let providers = wire.read("account.providers");
+        wire.reply(&providers, json!([{"providerId":"dimcode-api-oauth"}]));
+        let status = wire.read("account.status");
+        pending.send(()).unwrap();
+        let submit = wire.read("session.submit");
+        assert_eq!(submit["params"]["text"], "input while account status waits");
+        wire.reply(&submit, json!({"event":{}}));
+        wire.reply(&status, json!({
+            "credentialEpoch":"fixture", "generation":1,
+            "account":{"issuer":"https://enterprise.example.test", "subject":"fixture"},
+        }));
+        wire.hold();
+    });
+    let mut terminal = resume(&home);
+    status_pending.recv_timeout(PATIENCE).unwrap();
+    terminal.until_anywhere("historical message");
+    terminal.until_anywhere("Renew current plan");
+    terminal.write(b"input while account status waits\r");
+    terminal.until("https://enterprise.example.test/console/subscription");
     home.kill(&terminal);
     terminal.wait();
     daemon.join().unwrap();

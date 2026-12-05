@@ -1486,7 +1486,9 @@ impl TimelineFactory {
                 tokio::time::timeout(self.startup_timeout(), parent.assembly.store.head(&key));
             let sequence = tokio::select! {
                 result = head =>
-                    result.map_err(|_| AgentError::Build("branch opening timed out".into()))??,
+                    result.map_err(|_| {
+                        AgentError::Build("branch opening timed out during head read".into())
+                    })??,
                 _ = cancel.cancelled() => {
                     return Err(AgentError::Cancelled("branch creation".into()).into());
                 }

@@ -15,8 +15,8 @@ use crate::host::{
 use crate::images::takes_image_format;
 use crate::model_provider::{RecoveryContext, invoke_with_recovery};
 use dim_agent_types::{
-    ContentBlock, ImageSource, MessageContent, MessagePart, ModelCapabilitySnapshot, ModelConfig,
-    ModelId, ModelProtocol, ModelRequest, SystemPrompt, ToolContent,
+    ImageSource, MessageContent, MessagePart, ModelCapabilitySnapshot, ModelConfig, ModelId,
+    ModelProtocol, ModelRequest, SystemPrompt, ToolContent, ToolContentBlock,
 };
 use futures_util::StreamExt;
 use rutis::Ctx;
@@ -133,7 +133,7 @@ fn explicit_images<'a>(request: &'a ModelRequest) -> Result<Vec<&'a ImageSource>
                     ..
                 } => {
                     for block in blocks {
-                        if let ContentBlock::Image { source } = block {
+                        if let ToolContentBlock::Image { source } = block {
                             include(source)?;
                         }
                     }

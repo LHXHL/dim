@@ -1,5 +1,5 @@
 use crate::{
-    evidence::{ErrorReference, Snapshot},
+    evidence::{ErrorReference, Snapshot, valid_client_label},
     render::{self, InstructionsStatus, Reviewed},
 };
 use dim_agent_capabilities::{
@@ -118,9 +118,10 @@ struct GenerationRun {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Prepare {
     error: Option<ErrorReference>,
+    client_version: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -225,10 +226,23 @@ impl Reports {
         {
             return Err(RpcError::invalid("Observed error exceeds 1 KiB"));
         }
-        let Prepare { error } = params(value)?;
+        let Prepare {
+            error,
+            client_version,
+        } = params(value)?;
+        if let Some(label) = &client_version
+            && !valid_client_label(label)
+        {
+            return Err(RpcError::invalid("Invalid client version"));
+        }
+        if error.is_some() && client_version.is_some() {
+            return Err(RpcError::invalid(
+                "Client version belongs to the observed error",
+            ));
+        }
         let (snapshot, default_model) = match (&self.session, error) {
             (session, Some(error)) => error.capture(session.as_ref().map(|s| &*s.tree)).await?,
-            (Some(session), None) => Snapshot::capture_session(session).await,
+            (Some(session), None) => Snapshot::capture_session(session, client_version).await,
             (None, None) => return Err(RpcError::invalid("Expected an observed error")),
         };
         let (evidence, status) = render::review(&snapshot, true, false, "");

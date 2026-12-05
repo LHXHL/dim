@@ -1,8 +1,8 @@
 use crate::host::{HostError, HostErrorKind, SessionFileError, SessionFileErrorCode, SessionFiles};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use dim_agent_types::{
-    ContentBlock, ImageSource, ImageSourceType, MessageContent, MessagePart, ModelRequest,
-    ToolContent,
+    ImageSource, ImageSourceType, MessageContent, MessagePart, ModelRequest, ToolContent,
+    ToolContentBlock,
 };
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -81,7 +81,9 @@ pub async fn materialize(
             } => blocks
                 .iter()
                 .map(|block| match block {
-                    ContentBlock::Image { source } => source.data.as_ref().map_or(0, String::len),
+                    ToolContentBlock::Image { source } => {
+                        source.data.as_ref().map_or(0, String::len)
+                    }
                     _ => 0,
                 })
                 .sum(),
@@ -95,7 +97,7 @@ pub async fn materialize(
         };
         if !parts.iter().any(|part| match part {
             MessagePart::Image { source } => source.source_type == ImageSourceType::File,
-            MessagePart::ToolResult { content: ToolContent::Blocks(blocks), .. } => blocks.iter().any(|block| matches!(block, ContentBlock::Image {source} if source.source_type == ImageSourceType::File)),
+            MessagePart::ToolResult { content: ToolContent::Blocks(blocks), .. } => blocks.iter().any(|block| matches!(block, ToolContentBlock::Image {source} if source.source_type == ImageSourceType::File)),
             _ => false,
         }) {
             continue;
@@ -113,7 +115,7 @@ pub async fn materialize(
                     ..
                 } => {
                     for block in blocks {
-                        if let ContentBlock::Image { source } = block
+                        if let ToolContentBlock::Image { source } = block
                             && source.source_type == ImageSourceType::File
                         {
                             *source = resolve(request, files, source, cancel).await?;
@@ -186,7 +188,7 @@ pub async fn store_result(
         return Ok(());
     };
     for block in blocks {
-        if let ContentBlock::Image { source } = block {
+        if let ToolContentBlock::Image { source } = block {
             if source.source_type != ImageSourceType::Base64 {
                 continue;
             }
@@ -196,7 +198,7 @@ pub async fn store_result(
             if data.len() as u64 >= crate::images::base64_len(IMAGE_LIMIT) {
                 let decoded = decoded_len(data)?;
                 if decoded > IMAGE_LIMIT {
-                    *block = ContentBlock::Text {
+                    *block = ToolContentBlock::Text {
                         text: format!(
                             "[Image omitted: the tool image is {decoded} bytes, above the 16 MiB limit.]"
                         ),
@@ -213,7 +215,7 @@ pub async fn store_result(
             .await
             .map_err(|e| HostError::failed(e.to_string()))?;
             let Ok(accepted) = accepted else {
-                *block = ContentBlock::Text {
+                *block = ToolContentBlock::Text {
                     text: "[Image omitted: the image cannot be sent to this model.]".into(),
                 };
                 continue;

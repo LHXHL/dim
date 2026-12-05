@@ -212,3 +212,51 @@ fn conversation_windows_keep_atomic_pages_and_their_raw_cursors() {
     );
     assert_eq!(summary.take().len(), 1);
 }
+
+#[tokio::test]
+async fn a_hello_with_features_falls_back_once_for_an_older_daemon() {
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let endpoint = home.path().join("daemon.sock");
+    let listener = UnixListener::bind(&endpoint).unwrap();
+    std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut read = BufReader::new(read).lines();
+        let first: Value = serde_json::from_str(&read.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(first["params"]["features"], json!(["session.mcp.identity"]));
+        let refused = json!({"jsonrpc":"2.0","id":first["id"],"error":{
+            "code":-32602,"message":"Invalid params","data":{"appError":"invalid_params"}
+        }});
+        write
+            .write_all(format!("{refused}\n").as_bytes())
+            .await
+            .unwrap();
+        let second: Value =
+            serde_json::from_str(&read.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(second["params"].get("features").is_none(), "{second}");
+        let reply = json!({"jsonrpc":"2.0","id":second["id"],"result":{
+            "instanceId":"fixture","serverVersion":"fixture","protocolVersion":4,
+            "daemonProfile":{"kind":"product"},
+            "features":["session.create","session.history","session.mcp.identity"]
+        }});
+        write
+            .write_all(format!("{reply}\n").as_bytes())
+            .await
+            .unwrap();
+    });
+    let config = ConnectionConfig {
+        endpoint,
+        server: Server {
+            program: "unused-on-unix".into(),
+            embedded: false,
+        },
+        profile: Some(DaemonProfile::Product),
+        client_kind: "other",
+        client_name: "AcpGateway",
+        protocol_version: 4,
+    };
+    let client = Client::connect(&config).await.unwrap();
+    assert!(client.offers("session.mcp.identity"));
+    server.await.unwrap();
+}

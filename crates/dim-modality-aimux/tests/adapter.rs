@@ -2522,13 +2522,68 @@ fn operation_names(
 
 #[tokio::test]
 async fn the_ark_video_word_family_carries_no_compatible_binding() {
-    // #1927 keeps the Ark route out of this slice: the compatible family's
-    // multipart /videos cannot execute a Seedance model, so listing and
-    // submit refuse it together, on the relay and on a created provider.
+    // #1927 routes the Ark word family per provider: the Dim account
+    // relay declares the Ark route in the model name, so its seedance ids
+    // bind to the bytedance package and the submit starts the task protocol;
+    // a created provider carries no such declaration, so listing and submit
+    // refuse the same ids together.
     let adapter = MediaAdapter::new();
+    for model_id in ["seedance-2.0", "doubao-seedance-1-0-pro-250528"] {
+        let model = ModelId {
+            provider_id: "dimcode-api-oauth".to_owned(),
+            model_id: model_id.to_owned(),
+        };
+        for protocol in [Some(ModelProtocol::OpenaiCompatible), None] {
+            let names = operation_names(&adapter, &model, protocol);
+            assert!(
+                names.contains(&"video.generate".to_owned()),
+                "dimcode-api-oauth/{model_id} ({protocol:?}) lists video.generate: {names:?}"
+            );
+        }
+
+        let dir = work_dir("ark-video");
+        let (scripted_adapter, requests) = scripted(|request| {
+            if request.method == Method::POST {
+                return ok_json(json!({"id": "ark-task-1"}));
+            }
+            ok_json(json!({}))
+        });
+        let task = job(
+            "dimcode-api-oauth",
+            model_id,
+            "video",
+            "generate",
+            json!({"prompt": "a cat"}),
+            Vec::new(),
+            &dir,
+        );
+        let submitted = scripted_adapter
+            .submit(
+                task,
+                connection("https://router.example.test/v1", model_id),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            submitted.remote_handle.is_some(),
+            "dimcode-api-oauth/{model_id} submit starts the Ark task"
+        );
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1, "the relay seedance starts one task");
+        assert!(
+            requests[0].url.ends_with("/contents/generations/tasks"),
+            "the start posts to the Ark task route: {}",
+            requests[0].url
+        );
+        let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(
+            body["model"], model_id,
+            "the Ark body carries the model id as given: {body}"
+        );
+    }
+
     for (provider_id, model_id) in [
-        ("dimcode-api-oauth", "seedance-2.0"),
-        ("dimcode-api-oauth", "doubao-seedance-1-0-pro-250528"),
         ("6f1c2f9e-0000-4000-8000-000000000000", "seedance-2.0"),
         (
             "6f1c2f9e-0000-4000-8000-000000000000",
@@ -2580,6 +2635,45 @@ async fn the_ark_video_word_family_carries_no_compatible_binding() {
             "a refused submit sends no request"
         );
     }
+}
+
+#[tokio::test]
+async fn a_duration_beyond_the_ark_wire_type_is_refused_before_the_create_request() {
+    // Review 6170738534: the Ark body carries `durationSeconds` as an
+    // unsigned 32-bit value. The conversion itself refuses a larger value as
+    // invalid input rather than truncating it into a different duration; this
+    // reaches the adapter directly, past the schema the daemon applies first.
+    let (adapter, requests) = scripted(|_| ok_json(json!({"id": "cgt-1"})));
+    let dir = work_dir("ark-duration-wire");
+    let task = job(
+        "bytedance",
+        "ep-20261203120000-abc123",
+        "video",
+        "generate",
+        json!({"prompt": "a paper boat on a pond", "durationSeconds": u32::MAX as u64 + 1}),
+        Vec::new(),
+        &dir,
+    );
+    let error = adapter
+        .submit(
+            task,
+            connection(
+                "https://ark.example.test/api/v3",
+                "ep-20261203120000-abc123",
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.code,
+        AdapterErrorCode::InvalidInput,
+        "a duration beyond u32 is invalid input: {error}"
+    );
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "the refused duration starts no create request"
+    );
 }
 
 #[tokio::test]
@@ -2643,7 +2737,6 @@ async fn a_bundled_provider_outside_the_whitelist_serves_no_media() {
         "alibaba-dashscope",
         "amazon-speech",
         "beatoven",
-        "bytedance",
         "d-id",
         "fish-audio",
         "heygen",
@@ -2980,8 +3073,8 @@ async fn the_relay_keeps_serving_the_models_the_catalog_recognizes_as_media() {
     // The catalog recognition answers operations alone; the binding answers
     // availability. The relay's seedream image ids stay served on the OpenAI
     // package — the seedream exclusion reaches the generic fallback alone —
-    // while the Ark video ids the recognition pins stay refused, and
-    // minimax-h3 stays served on the family.
+    // the Ark video ids the recognition pins are served on the relay's
+    // bytedance binding, and minimax-h3 stays served on the family.
     let adapter = MediaAdapter::new();
     for protocol in [Some(ModelProtocol::OpenaiCompatible), None] {
         for model_id in ["seedream-5.0", "doubao-seedream-4-0-250828"] {
@@ -3009,8 +3102,8 @@ async fn the_relay_keeps_serving_the_models_the_catalog_recognizes_as_media() {
                 protocol,
             );
             assert!(
-                !names.contains(&"video.generate".to_owned()),
-                "the relay's {model_id} stays refused ({protocol:?}): {names:?}"
+                names.contains(&"video.generate".to_owned()),
+                "the relay's {model_id} is served on the Ark route ({protocol:?}): {names:?}"
             );
         }
         let names = operation_names(
@@ -3026,4 +3119,656 @@ async fn the_relay_keeps_serving_the_models_the_catalog_recognizes_as_media() {
             "the relay's minimax-h3-max stays served ({protocol:?}): {names:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn the_minimax_rows_bind_the_native_h3_models_to_their_own_packages() {
+    // #1928: the four MiniMax catalog providers are vendor rows whose aimux
+    // overlay serves the native H3 ids alone. The binding is the row's
+    // package and options namespace, and the row's credential travels the
+    // `x-api-key` header the catalog declares, which the provider
+    // construction bridges onto the package's Bearer scheme.
+    use dim_modality_aimux::vendor::{Operation, Package, binding};
+    let rows = [
+        ("minimax", "minimax"),
+        ("minimax-cn", "minimax_cn"),
+        ("minimax-coding-plan", "minimax_coding_plan"),
+        ("minimax-cn-coding-plan", "minimax_cn_coding_plan"),
+    ];
+    for (provider_id, aimux) in rows {
+        for model_id in [
+            "MiniMax-H3",
+            "MiniMax-H3-Highspeed",
+            "MiniMax-H3-Lite",
+            "MiniMax-H3-Max",
+        ] {
+            for protocol in [Some(ModelProtocol::OpenaiCompatible), None] {
+                let resolved = binding(provider_id, model_id, protocol, Operation::Video)
+                    .unwrap_or_else(|error| panic!("{provider_id}/{model_id} video: {error}"));
+                assert!(
+                    matches!(resolved.package, Package::Preset(name) if name == aimux),
+                    "{provider_id}/{model_id} binds its own package: {:?}",
+                    resolved.package
+                );
+                assert_eq!(resolved.options, "minimax");
+                assert_eq!(resolved.credential_header, Some("x-api-key"));
+            }
+        }
+        for model_id in ["MiniMax-H3-Image", "MiniMax-H3-Image-Highspeed"] {
+            let resolved = binding(
+                provider_id,
+                model_id,
+                Some(ModelProtocol::OpenaiCompatible),
+                Operation::Image,
+            )
+            .unwrap_or_else(|error| panic!("{provider_id}/{model_id} image: {error}"));
+            assert!(
+                matches!(resolved.package, Package::Preset(name) if name == aimux),
+                "{provider_id}/{model_id} binds its own package: {:?}",
+                resolved.package
+            );
+            assert_eq!(resolved.options, "minimax");
+            assert_eq!(resolved.credential_header, Some("x-api-key"));
+        }
+        // The rows declare no speech or transcription at all.
+        for operation in [Operation::Speech, Operation::Transcription] {
+            assert!(
+                binding(
+                    provider_id,
+                    "MiniMax-H3",
+                    Some(ModelProtocol::OpenaiCompatible),
+                    operation
+                )
+                .is_err(),
+                "{provider_id} serves no {operation:?}"
+            );
+        }
+    }
+    // A provider id that is not in the catalog has no row.
+    assert!(
+        dim_modality_aimux::vendor::vendor("minimax-fr").is_none(),
+        "minimax-fr is no vendor row"
+    );
+}
+
+#[tokio::test]
+async fn the_minimax_rows_refuse_the_legacy_image_and_video_ids() {
+    // #1928: minimax's legacy image-01 and video-01 are catalog entries the
+    // aimux overlay would fall back to the OpenAI-compatible base preset —
+    // which executes them with real credentials — so the row narrows its
+    // availability to the six native ids and refuses these two. Without the
+    // narrowing the row's binding would list them as available, which is
+    // the failure this test pins; on a build before the rows existed the
+    // same assertions pass vacuously because the fallback refused them.
+    use dim_modality_aimux::vendor::{Operation, binding};
+    let adapter = MediaAdapter::new();
+    for provider_id in [
+        "minimax",
+        "minimax-cn",
+        "minimax-coding-plan",
+        "minimax-cn-coding-plan",
+    ] {
+        assert!(
+            binding(
+                provider_id,
+                "image-01",
+                Some(ModelProtocol::OpenaiCompatible),
+                Operation::Image
+            )
+            .is_err(),
+            "{provider_id}/image-01 is refused by the narrowing"
+        );
+        assert!(
+            binding(
+                provider_id,
+                "video-01",
+                Some(ModelProtocol::OpenaiCompatible),
+                Operation::Video
+            )
+            .is_err(),
+            "{provider_id}/video-01 is refused by the narrowing"
+        );
+    }
+    for model_id in ["image-01", "video-01"] {
+        let names = operation_names(
+            &adapter,
+            &ModelId {
+                provider_id: "minimax".into(),
+                model_id: model_id.into(),
+            },
+            Some(ModelProtocol::OpenaiCompatible),
+        );
+        assert!(
+            !names.contains(&"image.generate".to_owned())
+                && !names.contains(&"image.edit".to_owned())
+                && !names.contains(&"video.generate".to_owned()),
+            "minimax/{model_id} lists no media operation: {names:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_minimax_rows_refuse_the_legacy_ids_on_submit_and_wait_with_no_outbound() {
+    // The narrowing is one decision operations, submit and wait all read
+    // (#1928): a legacy id's submission never reaches the network.
+    let (adapter, requests) = scripted(|_| ok_json(json!({})));
+    let dir = work_dir("minimax-legacy-refused");
+    for (model_id, category, operation) in [
+        ("image-01", "image", "generate"),
+        ("video-01", "video", "generate"),
+    ] {
+        let error = adapter
+            .submit(
+                job(
+                    "minimax",
+                    model_id,
+                    category,
+                    operation,
+                    json!({"prompt": "a cat"}),
+                    Vec::new(),
+                    &dir,
+                ),
+                connection("https://api.minimax.io/v1", model_id),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.code,
+            AdapterErrorCode::Unavailable,
+            "minimax/{model_id} submit is refused: {error}"
+        );
+        // A wait that resolves the record's own model (the recovery path)
+        // reads the same narrowing: the legacy id is refused there too.
+        let handle = serde_json::to_string(&json!({
+            "operation": {"id": "mm-refused"},
+            "job": {
+                "task_id": "legacy-wait",
+                "category": category,
+                "operation": operation,
+                "model": {"providerId": "minimax", "modelId": model_id},
+                "params": {"prompt": "a cat"},
+                "files": [],
+                "work_dir": dir.to_string_lossy(),
+            },
+            "started_at": 1,
+        }))
+        .unwrap();
+        let error = adapter
+            .wait(
+                "legacy-wait",
+                Some(&handle),
+                connection("https://api.minimax.io/v1", model_id),
+                ProgressSink::none(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.code,
+            AdapterErrorCode::Unavailable,
+            "minimax/{model_id} wait is refused: {error}"
+        );
+    }
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "a refused legacy id sends no upstream request"
+    );
+}
+
+#[tokio::test]
+async fn the_bytedance_row_binds_its_models_to_the_ark_package() {
+    // #1927: the official bytedance catalog provider is a vendor row: the
+    // Ark package serves every media id it carries, image and video alike,
+    // under the `bytedance` providerOptions namespace.
+    use dim_modality_aimux::vendor::{Operation, Package, binding};
+    for model_id in [
+        "doubao-seedance-1-0-pro-250528",
+        "doubao-seedream-4-0-250828",
+        "any-opaque-relay-shaped-id",
+    ] {
+        for (operation, label) in [(Operation::Image, "image"), (Operation::Video, "video")] {
+            for protocol in [Some(ModelProtocol::OpenaiCompatible), None] {
+                let resolved = binding("bytedance", model_id, protocol, operation)
+                    .unwrap_or_else(|error| panic!("bytedance/{model_id} {label}: {error}"));
+                assert!(
+                    matches!(resolved.package, Package::Preset("bytedance")),
+                    "bytedance/{model_id} {label} binds the Ark package: {:?}",
+                    resolved.package
+                );
+                assert_eq!(resolved.options, "bytedance");
+            }
+        }
+    }
+    let adapter = MediaAdapter::new();
+    let names = operation_names(
+        &adapter,
+        &ModelId {
+            provider_id: "bytedance".into(),
+            model_id: "doubao-seedance-1-0-pro-250528".into(),
+        },
+        Some(ModelProtocol::OpenaiCompatible),
+    );
+    assert!(
+        names.contains(&"video.generate".to_owned())
+            && names.contains(&"image.generate".to_owned())
+            && names.contains(&"image.edit".to_owned()),
+        "the bytedance row lists image and video operations: {names:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_ark_and_seedream_refusals_stay_pinned_on_the_gateways_and_created_providers() {
+    // #1927 narrows the exclusions rather than deleting them: aihubmix,
+    // zenmux and a created provider keep refusing the Ark video and
+    // Seedream image word families, and only the Dim account relay's
+    // seedance video ids open to the bytedance package.
+    let adapter = MediaAdapter::new();
+    let uuid = "6f1c2f9e-0000-4000-8000-000000000000";
+    for provider_id in ["aihubmix", "zenmux", uuid] {
+        for model_id in ["seedance-2.0", "doubao-seedance-1-0-pro-250528"] {
+            let names = operation_names(
+                &adapter,
+                &ModelId {
+                    provider_id: provider_id.into(),
+                    model_id: model_id.into(),
+                },
+                Some(ModelProtocol::OpenaiCompatible),
+            );
+            assert!(
+                !names.contains(&"video.generate".to_owned()),
+                "{provider_id}/{model_id} stays refused: {names:?}"
+            );
+        }
+        for model_id in ["seedream-5.0", "doubao-seedream-4-0-250828"] {
+            let names = operation_names(
+                &adapter,
+                &ModelId {
+                    provider_id: provider_id.into(),
+                    model_id: model_id.into(),
+                },
+                Some(ModelProtocol::OpenaiCompatible),
+            );
+            assert!(
+                !names.contains(&"image.generate".to_owned()),
+                "{provider_id}/{model_id} stays refused: {names:?}"
+            );
+        }
+    }
+    assert!(
+        operation_names(
+            &adapter,
+            &ModelId {
+                provider_id: "dimcode-api-oauth".into(),
+                model_id: "seedance-2.0".into(),
+            },
+            Some(ModelProtocol::OpenaiCompatible),
+        )
+        .contains(&"video.generate".to_owned()),
+        "the relay's seedance-2.0 opens to the Ark route"
+    );
+
+    // A refused submission sends nothing upstream.
+    let (scripted_adapter, requests) = scripted(|_| ok_json(json!({})));
+    let dir = work_dir("ark-refusal-pinned");
+    for (provider_id, model_id, category, operation) in [
+        ("aihubmix", "seedance-2.0", "video", "generate"),
+        ("zenmux", "seedance-2.0", "video", "generate"),
+        (uuid, "seedance-2.0", "video", "generate"),
+        ("aihubmix", "seedream-5.0", "image", "generate"),
+        (uuid, "seedream-5.0", "image", "generate"),
+    ] {
+        let error = scripted_adapter
+            .submit(
+                job(
+                    provider_id,
+                    model_id,
+                    category,
+                    operation,
+                    json!({"prompt": "a cat"}),
+                    Vec::new(),
+                    &dir,
+                ),
+                connection("https://router.example.test/v1", model_id),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.code,
+            AdapterErrorCode::Unavailable,
+            "{provider_id}/{model_id} is refused: {error}"
+        );
+    }
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "every refused combination sends no upstream request"
+    );
+}
+
+#[tokio::test]
+async fn the_minimax_credential_bridges_from_x_api_key_to_the_bearer_scheme() {
+    // #1928: MiniMax's catalog rows authenticate with `x-api-key` while the
+    // package sends a Bearer token. The connection parser leaves the value
+    // in the custom header, and the provider construction moves it across —
+    // same source, same request — so the wire carries one credential
+    // spelling: the Bearer token, with no `x-api-key` header left over.
+    let (adapter, requests) = scripted(|_| {
+        ok_json(json!({"task_id": "mm-task-1", "base_resp": {"status_code": 0, "status_msg": ""}}))
+    });
+    let mut connection = connection("https://api.minimax.io/v1", "MiniMax-H3");
+    if let ModelConnection::Http(http) = &mut connection.resolved.connection {
+        http.bearer = None;
+        http.headers
+            .insert("x-api-key".to_owned(), CREDENTIAL.to_owned());
+    }
+    adapter
+        .submit(
+            job(
+                "minimax",
+                "MiniMax-H3",
+                "video",
+                "generate",
+                json!({"prompt": "a paper boat", "durationSeconds": 4}),
+                Vec::new(),
+                &work_dir("minimax-bridge"),
+            ),
+            connection,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 1, "one create request: {requests:?}");
+    let request = &requests[0];
+    assert!(
+        request.url.ends_with("/v2/video_generation"),
+        "the native MiniMax route: {}",
+        request.url
+    );
+    assert_eq!(
+        request.header("authorization"),
+        Some("Bearer test-credential"),
+        "the bridged credential travels as the Bearer token"
+    );
+    assert_eq!(
+        request.header("x-api-key"),
+        None,
+        "the custom spelling leaves the wire once bridged"
+    );
+}
+
+#[tokio::test]
+async fn the_minimax_credential_stays_out_of_an_upstream_error() {
+    // A provider answers a 401 in its own words, and those words may echo
+    // the credential it rejected; the adapter's error is the one place the
+    // daemon surfaces that failure, so it must never carry the value.
+    let (adapter, _requests) = scripted(|_| unauthorized());
+    let mut connection = connection("https://api.minimax.io/v1", "MiniMax-H3");
+    if let ModelConnection::Http(http) = &mut connection.resolved.connection {
+        http.bearer = None;
+        http.headers
+            .insert("x-api-key".to_owned(), CREDENTIAL.to_owned());
+    }
+    let error = adapter
+        .submit(
+            job(
+                "minimax",
+                "MiniMax-H3",
+                "video",
+                "generate",
+                json!({"prompt": "a paper boat", "durationSeconds": 4}),
+                Vec::new(),
+                &work_dir("minimax-no-secret"),
+            ),
+            connection,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    let message = format!("{error:?} {error}");
+    assert!(
+        !message.contains(CREDENTIAL),
+        "the upstream's echo of the credential stays out of the error: {message}"
+    );
+    assert!(
+        !message.contains("BODY-MARKER-7731"),
+        "the response body stays out of the error a record may hold: {message}"
+    );
+    assert!(
+        !message.contains("http"),
+        "no URL reaches the error: {message}"
+    );
+}
+
+#[tokio::test]
+async fn the_video_schema_follows_the_route_the_model_resolves_to() {
+    // #1927: the schema the daemon validates a submission against is the
+    // route's own. The Ark route enumerates its resolution tiers and admits
+    // the `adaptive` ratio; each MiniMax H3 tier reads its own resolution
+    // set and duration floor with no fps or seed at all; the compatible
+    // family keeps the pixel spellings.
+    let adapter = MediaAdapter::new();
+    let schema_of = |provider_id: &str, model_id: &str| {
+        adapter
+            .operations(
+                &ModelId {
+                    provider_id: provider_id.into(),
+                    model_id: model_id.into(),
+                },
+                Some(ModelProtocol::OpenaiCompatible),
+            )
+            .into_iter()
+            .find(|operation| operation.category == "video")
+            .unwrap_or_else(|| panic!("{provider_id}/{model_id} lists no video.generate"))
+            .params_schema
+    };
+
+    // The bytedance row and the relay's seedance ids share the Ark schema,
+    // but each model states its own duration range (Ark's video-generation
+    // documentation: 2-12 for 1.0 pro, 4-15 for the 2.0 series, 4-30 for the
+    // 2.5 series). The relay aliases name those families and carry no
+    // duration contract of their own.
+    for (provider_id, model_id, minimum, maximum) in [
+        ("bytedance", "doubao-seedance-1-0-pro-250528", 2, 12),
+        ("bytedance", "doubao-seedance-2-0-260128", 4, 15),
+        ("bytedance", "doubao-seedance-2-5-260628", 4, 30),
+        ("dimcode-api-oauth", "seedance-2.0", 4, 15),
+        ("dimcode-api-oauth", "seedance-2.0-fast", 4, 15),
+        ("dimcode-api-oauth", "seedance-2.5", 4, 30),
+    ] {
+        let schema = schema_of(provider_id, model_id);
+        assert_eq!(
+            schema["properties"]["resolution"]["enum"],
+            json!(["480p", "720p", "1080p"]),
+            "{provider_id}/{model_id} resolution tiers: {schema}"
+        );
+        assert_eq!(
+            schema["properties"]["aspectRatio"]["pattern"], "^(?:[0-9]+:[0-9]+|adaptive)$",
+            "{provider_id}/{model_id} admits the adaptive ratio"
+        );
+        assert_eq!(
+            schema["properties"]["durationSeconds"]["minimum"], minimum,
+            "{provider_id}/{model_id} duration floor: {schema}"
+        );
+        assert_eq!(
+            schema["properties"]["durationSeconds"]["maximum"], maximum,
+            "{provider_id}/{model_id} duration ceiling: {schema}"
+        );
+    }
+
+    // An id outside the documented families names no model-specific range;
+    // its bounds are the wire type's alone.
+    let opaque = schema_of("bytedance", "ep-20261203120000-abc123");
+    assert_eq!(
+        opaque["properties"]["durationSeconds"],
+        json!({"type": "integer", "minimum": 1, "maximum": u32::MAX}),
+        "an undocumented Ark endpoint id is bounded only by the wire type: {opaque}"
+    );
+
+    // MiniMax-H3 alone reads the 2K tier; H3-Max's duration floor is five
+    // seconds where the other three take four.
+    let h3 = schema_of("minimax", "MiniMax-H3");
+    assert_eq!(
+        h3["properties"]["resolution"]["enum"],
+        json!(["768P", "2K"]),
+        "MiniMax-H3 resolution tiers: {h3}"
+    );
+    assert_eq!(h3["properties"]["durationSeconds"]["minimum"], 4);
+    let h3_max = schema_of("minimax", "MiniMax-H3-Max");
+    assert_eq!(
+        h3_max["properties"]["resolution"]["enum"],
+        json!(["480P", "768P"]),
+        "MiniMax-H3-Max resolution tiers: {h3_max}"
+    );
+    assert_eq!(h3_max["properties"]["durationSeconds"]["minimum"], 5);
+    for model_id in ["MiniMax-H3-Highspeed", "MiniMax-H3-Lite"] {
+        let schema = schema_of("minimax", model_id);
+        assert_eq!(
+            schema["properties"]["resolution"]["enum"],
+            json!(["480P", "768P"]),
+            "{model_id} resolution tiers: {schema}"
+        );
+        assert_eq!(schema["properties"]["durationSeconds"]["minimum"], 4);
+    }
+    for model_id in ["MiniMax-H3", "MiniMax-H3-Max"] {
+        let schema = schema_of("minimax", model_id);
+        assert!(
+            schema["properties"].get("fps").is_none() && schema["properties"].get("seed").is_none(),
+            "{model_id} carries no fps or seed the package would only warn about: {schema}"
+        );
+        assert_eq!(
+            schema["properties"]["aspectRatio"]["enum"],
+            json!(["21:9", "16:9", "4:3", "1:1", "3:4", "9:16", "adaptive"]),
+            "{model_id} ratio enum admits adaptive: {schema}"
+        );
+    }
+
+    // The compatible family keeps the pixel spellings.
+    let generic = schema_of("dimcode-api-oauth", "minimax-h3");
+    assert_eq!(
+        generic["properties"]["resolution"]["pattern"], "^[0-9]+x[0-9]+$",
+        "the generic video resolution stays the pixel pattern: {generic}"
+    );
+    assert_eq!(
+        generic["properties"]["aspectRatio"]["pattern"], "^[0-9]+:[0-9]+$",
+        "the generic ratio admits no adaptive value: {generic}"
+    );
+}
+
+#[tokio::test]
+async fn the_image_schema_follows_the_route_the_model_resolves_to() {
+    // #1927/#1928: the Seedream and MiniMax H3 image routes state only what
+    // their packages accept and honor; the relay's OpenAI image binding and
+    // the other vendor routes keep the generic image shapes.
+    let adapter = MediaAdapter::new();
+    let schema_of = |provider_id: &str, model_id: &str, operation: &str| {
+        adapter
+            .operations(
+                &ModelId {
+                    provider_id: provider_id.into(),
+                    model_id: model_id.into(),
+                },
+                Some(ModelProtocol::OpenaiCompatible),
+            )
+            .into_iter()
+            .find(|candidate| candidate.category == "image" && candidate.operation == operation)
+            .unwrap_or_else(|| panic!("{provider_id}/{model_id} lists no image.{operation}"))
+            .params_schema
+    };
+    let keys = |schema: &Value| {
+        let mut keys: Vec<String> = schema["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        keys.sort();
+        keys
+    };
+
+    // Seedream: one image per call, a prompt for generation and reference
+    // editing alike, no mask, and no aspect ratio the package ignores.
+    for operation in ["generate", "edit"] {
+        let schema = schema_of("bytedance", "doubao-seedream-4-0-250828", operation);
+        assert_eq!(
+            keys(&schema),
+            [
+                "n",
+                "outputFormat",
+                "prompt",
+                "providerOptions",
+                "seed",
+                "size"
+            ],
+            "Seedream {operation} names only its parameters: {schema}"
+        );
+        assert_eq!(
+            schema["properties"]["n"],
+            json!({"type": "integer", "enum": [1]}),
+            "Seedream {operation} takes one image per call: {schema}"
+        );
+        assert_eq!(
+            schema["required"],
+            json!(["prompt"]),
+            "Seedream {operation} requires a prompt: {schema}"
+        );
+        assert!(
+            schema["properties"].get("mask").is_none()
+                && schema["properties"].get("aspectRatio").is_none(),
+            "Seedream {operation} names no mask or aspect ratio: {schema}"
+        );
+        assert_eq!(
+            schema["properties"]["outputFormat"]["enum"],
+            json!(["png", "jpeg", "webp"]),
+            "Seedream {operation} keeps the result-name fallback: {schema}"
+        );
+    }
+
+    // MiniMax H3: one image per call and no seed or mask the package drops;
+    // `auto` travels through provider options because the adapter's top-level
+    // ratio parser reads `X:Y` only.
+    let minimax = schema_of("minimax", "MiniMax-H3-Image", "generate");
+    assert_eq!(
+        keys(&minimax),
+        [
+            "aspectRatio",
+            "n",
+            "outputFormat",
+            "prompt",
+            "providerOptions",
+            "size"
+        ],
+        "MiniMax H3 image names only its parameters: {minimax}"
+    );
+    assert_eq!(
+        minimax["properties"]["aspectRatio"]["pattern"], "^[0-9]+:[0-9]+$",
+        "MiniMax H3's top-level ratio keeps the adapter's numeric spelling: {minimax}"
+    );
+    assert!(
+        minimax["properties"].get("seed").is_none() && minimax["properties"].get("mask").is_none(),
+        "MiniMax H3 names no seed or mask the package drops: {minimax}"
+    );
+
+    // The relay's OpenAI image binding keeps the generic shapes.
+    let relay_generate = schema_of("dimcode-api-oauth", "seedream-5.0", "generate");
+    assert_eq!(
+        relay_generate["properties"]["n"],
+        json!({"type": "integer", "minimum": 1, "maximum": 4}),
+        "the relay image schema keeps the generic n range: {relay_generate}"
+    );
+    assert!(
+        relay_generate["properties"].get("aspectRatio").is_some(),
+        "the relay image schema keeps the generic aspect ratio: {relay_generate}"
+    );
+    let relay_edit = schema_of("dimcode-api-oauth", "seedream-5.0", "edit");
+    assert!(
+        relay_edit["properties"].get("mask").is_some(),
+        "the relay edit schema keeps the mask: {relay_edit}"
+    );
+    assert_eq!(
+        relay_edit["properties"]["n"]["maximum"], 4,
+        "the relay edit schema keeps the generic n range: {relay_edit}"
+    );
 }

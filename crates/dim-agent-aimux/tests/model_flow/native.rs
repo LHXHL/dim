@@ -4464,10 +4464,10 @@ impl ToolDriver for ImageEcho {
         Box::pin(async move {
             Ok(ToolResult {
                 content: ToolContent::Blocks(vec![
-                    ContentBlock::Text {
+                    ToolContentBlock::Text {
                         text: "result text".into(),
                     },
-                    ContentBlock::Image {
+                    ToolContentBlock::Image {
                         source: ImageSource {
                             file_id: None,
                             source_type: ImageSourceType::Base64,
@@ -4476,7 +4476,7 @@ impl ToolDriver for ImageEcho {
                             url: None,
                         },
                     },
-                    ContentBlock::Image {
+                    ToolContentBlock::Image {
                         source: ImageSource {
                             file_id: None,
                             source_type: ImageSourceType::Url,
@@ -4485,7 +4485,7 @@ impl ToolDriver for ImageEcho {
                             url: Some("https://example.invalid/image.png".into()),
                         },
                     },
-                    ContentBlock::Image {
+                    ToolContentBlock::Image {
                         source: ImageSource {
                             file_id: None,
                             source_type: ImageSourceType::Base64,
@@ -4558,7 +4558,7 @@ async fn tool_result_images_take_the_form_its_protocol_defines() {
             );
             for content in tool_result_events(&events) {
                 assert!(
-                    matches!(content, ToolContent::Blocks(blocks) if blocks.iter().any(|block| matches!(block, ContentBlock::Image { .. }))),
+                    matches!(content, ToolContent::Blocks(blocks) if blocks.iter().any(|block| matches!(block, ToolContentBlock::Image { .. }))),
                     "{kind}: the stored tool result keeps the image"
                 );
             }
@@ -4679,7 +4679,7 @@ async fn a_model_without_image_input_gets_references_and_unreferenceable_image_p
         ));
         for content in tool_result_events(&events) {
             assert!(
-                matches!(content, ToolContent::Blocks(blocks) if blocks.iter().any(|block| matches!(block, ContentBlock::Image { .. }))),
+                matches!(content, ToolContent::Blocks(blocks) if blocks.iter().any(|block| matches!(block, ToolContentBlock::Image { .. }))),
                 "the stored tool result keeps the image the request replaced"
             );
         }
@@ -4722,10 +4722,10 @@ fn error_tool_result_request(is_error: bool) -> ModelRequest {
                 content: MessageContent::Parts(vec![MessagePart::ToolResult {
                     tool_use_id: "call-1".into(),
                     content: ToolContent::Blocks(vec![
-                        ContentBlock::Text {
+                        ToolContentBlock::Text {
                             text: "result text".into(),
                         },
-                        ContentBlock::Image {
+                        ToolContentBlock::Image {
                             source: ImageSource {
                                 file_id: None,
                                 source_type: ImageSourceType::Base64,

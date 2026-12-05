@@ -12,7 +12,8 @@ The model reads that path with `read` like any file. Design:
 | --- | --- |
 | `S:SessionScope` | The Session's own scope: `describe()` gives its id, restoration, configuration and owning Agent.
 | `P:SessionFiles` | SessionStore's `sessionFiles` data face (§9 of its owner contract). In this graph it is a graph-only fixture that stores nothing. |
-| `S:SessionMethods` | Register the `attachment` namespace from `apply`, until this part unloads. |
+| `S:SessionMethods` | Register `attachment` and `session.sources` from `apply` until this part unloads. |
+| `S:TimelineTree` | Read a stable cutoff and bounded facts from the selected branch. |
 
 ## Method
 
@@ -40,7 +41,9 @@ rule and its 16 MiB cap; Attachments checks only its content rules.
 
 ## Events and lifetime
 
-No Timeline events and no state. `drain`: an unload of the provider or of the
+`session.sources` reads the Timeline's adopted `attachments/referenced` and file-backed input or tool images. The [Session sources contract](../../../design/appserver/session-sources.md) defines the source metadata, paging and byte reader. The provider keeps no in-memory index.
+
+`drain`: an unload of the provider or of the
 Rpc load that admitted a call fires the call's token, which SessionStore checks
 right before its commit; the reply is then the path if the file committed,
 otherwise `service_reloading` with nothing stored. A client disconnect cancels

@@ -185,6 +185,10 @@ Sidebar                   Conversation
 
 Features outside the settings scope with no v3 backend are left out rather than stubbed: follow-up queue, attachments and file previews, file-history rewind, rename, workflows, subagent panes, directory picker and git branch menu. Settings and saved-session management follow §4.3.
 
+**Reports from Session errors.** A failed model output or failed line creation in either transcript offers **Create an error report** when the Session advertises the Report methods. The action captures the displayed branch and the committed failure sequence, including the failure event on the parent line for an unsuccessful line creation. A cancelled line creation and a failed turn without an identified reportable operation have no Report action. When loading an earlier history page fails, its Report action supplies the observed `session_read` operation and timestamp without a Timeline position. The displayed error stays in the browser. The request names only the operation, position, observation time and Web build version. [Report contract](plugins/Report.md#4-report-methods)
+
+The dialog opens on the default local, redacted preview of `report.md` and `diagnostics.json`. **Generate locally** confirms that plan. After generation the dialog displays the returned files and offers the returned ZIP for download. Closing the dialog or leaving the selected transcript releases its draft, including a prepare reply that arrives after close. A failed call stays in the dialog and offers a fresh preview of the same failure. Once generation succeeds, the browser can save the received ZIP during disconnect and after the same transcript reloads on reconnect.
+
 ### 4.1 Lines and branch
 
 A line is a Timeline of the same Session ([Timeline branches](timeline-branches.md) §1). The Web workspace follows [Clients’ bounded-window contract](clients.md#opening-a-conversation-with-a-bounded-window). Main and selected lines load at most four initial wire pages; older content is read only when the reader asks for it. Reconnect replaces opened transcripts with fresh windows. Raw pages are released after projection.

@@ -500,6 +500,11 @@ pub struct Hello {
     pub client_kind: ClientKind,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub client_name: Option<String>,
+    /// Capabilities this connection asks the daemon to project. Older daemons
+    /// reject the unknown member with invalid_params, so clients retry hello
+    /// once without it.
+    #[serde(default)]
+    pub features: Vec<String>,
 }
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "lowercase")]

@@ -3,11 +3,15 @@ use dim_agent_capabilities::session_broadcast::SessionNotice;
 use dim_agent_runtime::{
     BranchDirectoryEntry, BranchDirectoryState, BranchStatus, ModelProgress, TimelineInfo,
 };
-use dim_agent_types::{
-    AgentEvent, ApprovalCallData, ApprovalDecision, BranchSource, EventKind, ModelFailureKind,
-};
+use dim_agent_types::{AgentEvent, ApprovalDecision, BranchSource, EventKind, ModelFailureKind};
 use serde::Serialize;
 use std::sync::Arc;
+
+use crate::mcp_identity::{self, ToolIdentities};
+use dim_agent_types::{
+    ApprovalCallView, McpToolIdentity, ToolCall, ToolCallBatchView, ToolCallView, ToolDefinition,
+    ToolUseStartView, ToolUseView,
+};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -88,6 +92,9 @@ pub struct SetDefaultResult {
 #[derive(Debug)]
 pub struct ProductEvent {
     event: Arc<AgentEvent>,
+    version: u32,
+    identities: Option<Arc<ToolIdentities>>,
+    mcp_identity: bool,
 }
 const PRODUCT_EVENT_KINDS: &[&str] = &[
     "input/message",
@@ -136,6 +143,17 @@ const V3_EVENT_KINDS: &[&str] = &[
 impl ProductEvent {
     /// `version` is the connection's protocol version (2, 3 or 4).
     pub fn new(event: Arc<AgentEvent>, version: u32) -> Option<Self> {
+        Self::with_identities(event, version, None, false)
+    }
+
+    /// [`Self::new`] with the adopted tool identities this event's projection
+    /// may name. `v2` and earlier never carry them.
+    pub fn with_identities(
+        event: Arc<AgentEvent>,
+        version: u32,
+        identities: Option<Arc<ToolIdentities>>,
+        mcp_identity: bool,
+    ) -> Option<Self> {
         if event.parent_call_id.is_some() && version < 4 {
             return None;
         }
@@ -145,7 +163,12 @@ impl ProductEvent {
                 &event.kind,
                 EventKind::ToolResult(data) if version >= 3 || data.call_event_id.is_some()
             );
-        visible.then_some(Self { event })
+        visible.then_some(Self {
+            event,
+            version,
+            identities,
+            mcp_identity,
+        })
     }
 
     /// The visible facts of protocol v3 history; earlier protocols reject that method.
@@ -168,52 +191,138 @@ impl ProductEvent {
 
 impl Serialize for ProductEvent {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if let EventKind::ContextConfigured(configured) = &self.event.kind {
-            let mut view = serde_json::json!({
-                "id": self.event.id, "sequence": self.event.sequence, "create_at": self.event.create_at,
-                "type": "context", "name": "configured",
-                "data": {"timeline": configured.timeline, "revision": configured.revision,
-                    "previous": configured.previous, "prompt": configured.prompt,
-                    "provider_id": configured.settings.provider_id,
-                    "model_id": configured.settings.model_id}
-            });
-            if let Some(preferences) = crate::provider::adopted_selection_preferences(
-                configured.settings.config.as_ref(),
-                configured.settings.metadata.as_ref(),
-            ) {
-                view["data"]["model_preferences"] =
-                    serde_json::to_value(preferences).map_err(serde::ser::Error::custom)?;
-            }
-            if let Some(provider) = crate::provider::scoped_routes::logical_provider(
-                configured.settings.metadata.as_ref(),
-            ) {
-                view["data"]["catalog_provider_id"] = provider.into();
-            }
-            if let Some(snapshot) = &configured.settings.capability_snapshot {
-                view["data"]["capability_snapshot"] =
-                    serde_json::to_value(snapshot).map_err(serde::ser::Error::custom)?;
-            }
-            // The adopted startup compaction choice (#2235 PR 1b): clients
-            // resolve the session's effective window without re-deriving
-            // the startup exemption, on history the same as on the replies.
-            if let Some(startup) = configured
-                .settings
-                .metadata
-                .as_ref()
-                .and_then(|metadata| metadata.startup.as_ref())
-            {
-                if let Some(window) = startup.auto_compact_window {
-                    view["data"]["auto_compact_window"] = window.into();
+        match &self.event.kind {
+            EventKind::ContextConfigured(configured) => {
+                let mut view = serde_json::json!({
+                    "id": self.event.id, "sequence": self.event.sequence, "create_at": self.event.create_at,
+                    "type": "context", "name": "configured",
+                    "data": {"timeline": configured.timeline, "revision": configured.revision,
+                        "previous": configured.previous, "prompt": configured.prompt,
+                        "provider_id": configured.settings.provider_id,
+                        "model_id": configured.settings.model_id}
+                });
+                if self.version >= 3
+                    && self.mcp_identity
+                    && let Some(tools) = configured.settings.tools.as_deref()
+                {
+                    view["data"]["tools"] = serde_json::to_value(
+                        tools
+                            .iter()
+                            .map(|tool| ConfiguredToolView::from(tool, self.mcp_identity))
+                            .collect::<Vec<_>>(),
+                    )
+                    .map_err(serde::ser::Error::custom)?;
                 }
-                if startup.auto_compact_window_explicit {
-                    view["data"]["auto_compact_window_explicit"] = true.into();
+                if let Some(preferences) = crate::provider::adopted_selection_preferences(
+                    configured.settings.config.as_ref(),
+                    configured.settings.metadata.as_ref(),
+                ) {
+                    view["data"]["model_preferences"] =
+                        serde_json::to_value(preferences).map_err(serde::ser::Error::custom)?;
                 }
+                if let Some(provider) = crate::provider::scoped_routes::logical_provider(
+                    configured.settings.metadata.as_ref(),
+                ) {
+                    view["data"]["catalog_provider_id"] = provider.into();
+                }
+                if let Some(snapshot) = &configured.settings.capability_snapshot {
+                    view["data"]["capability_snapshot"] =
+                        serde_json::to_value(snapshot).map_err(serde::ser::Error::custom)?;
+                }
+                // The adopted startup compaction choice (#2235 PR 1b): clients
+                // resolve the session's effective window without re-deriving
+                // the startup exemption, on history the same as on the replies.
+                if let Some(startup) = configured
+                    .settings
+                    .metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.startup.as_ref())
+                {
+                    if let Some(window) = startup.auto_compact_window {
+                        view["data"]["auto_compact_window"] = window.into();
+                    }
+                    if startup.auto_compact_window_explicit {
+                        view["data"]["auto_compact_window_explicit"] = true.into();
+                    }
+                }
+                view.serialize(serializer)
             }
-            view.serialize(serializer)
-        } else {
-            self.event.serialize(serializer)
+            EventKind::ToolUseStart(data) if self.version >= 3 => projected(
+                &self.event,
+                &ToolUseStartView {
+                    turn_id: data.turn_id.clone(),
+                    request_id: data.request_id.clone(),
+                    call_id: data.call_id.clone(),
+                    name: data.name.clone(),
+                    mcp: mcp_identity::identity(self.identities.as_ref(), &data.name),
+                },
+                serializer,
+            ),
+            EventKind::ToolUse(data) if self.version >= 3 => projected(
+                &self.event,
+                &ToolUseView {
+                    turn_id: data.turn_id.clone(),
+                    request_id: data.request_id.clone(),
+                    call: call_view(&data.call, self.identities.as_ref()),
+                },
+                serializer,
+            ),
+            EventKind::ToolCall(data) if self.version >= 3 => projected(
+                &self.event,
+                &ToolCallBatchView {
+                    turn_id: data.turn_id.clone(),
+                    request_id: data.request_id.clone(),
+                    calls: data
+                        .calls
+                        .iter()
+                        .map(|call| call_view(call, self.identities.as_ref()))
+                        .collect(),
+                },
+                serializer,
+            ),
+            _ => self.event.serialize(serializer),
         }
     }
+}
+
+/// The lightweight declaration `context/configured` projects beside its
+/// model fields; the model request's own schemas stay off the wire.
+#[derive(Serialize)]
+struct ConfiguredToolView<'a> {
+    name: &'a str,
+    source: dim_agent_types::ToolSource,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mcp: Option<McpToolIdentity>,
+}
+impl<'a> ConfiguredToolView<'a> {
+    fn from(tool: &'a ToolDefinition, mcp_identity: bool) -> Self {
+        Self {
+            name: &tool.name,
+            source: tool.source,
+            mcp: mcp_identity
+                .then(|| McpToolIdentity::from_metadata(tool.metadata.as_ref()))
+                .flatten(),
+        }
+    }
+}
+
+fn call_view(call: &ToolCall, identities: Option<&Arc<ToolIdentities>>) -> ToolCallView {
+    ToolCallView {
+        id: call.id.clone(),
+        name: call.name.clone(),
+        input: call.input.clone(),
+        mcp: mcp_identity::identity(identities, &call.name),
+    }
+}
+
+fn projected<S: serde::Serializer>(
+    event: &AgentEvent,
+    data: &impl Serialize,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let mut value = serde_json::to_value(event).map_err(serde::ser::Error::custom)?;
+    value["data"] = serde_json::to_value(data).map_err(serde::ser::Error::custom)?;
+    value.serialize(serializer)
 }
 
 #[derive(Debug, Serialize)]
@@ -432,9 +541,16 @@ pub struct ToolProgress {
     pub call_id: String,
     pub name: String,
     pub arguments: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<McpToolIdentity>,
 }
 impl ModelProgressNotice {
-    pub fn new(session_id: String, branch_id: String, progress: ModelProgress) -> Self {
+    pub fn new(
+        session_id: String,
+        branch_id: String,
+        progress: ModelProgress,
+        identities: Option<&Arc<ToolIdentities>>,
+    ) -> Self {
         Self {
             session_id,
             branch_id,
@@ -452,6 +568,7 @@ impl ModelProgressNotice {
                 .into_iter()
                 .map(|tool| ToolProgress {
                     call_id: tool.call_id,
+                    mcp: mcp_identity::identity(identities, &tool.name),
                     name: tool.name,
                     arguments: tool.arguments,
                 })
@@ -473,7 +590,7 @@ pub struct ApprovalRequest {
     pub branch_id: String,
     pub request_id: String,
     pub source: BranchSource,
-    pub call: ApprovalCallData,
+    pub call: ApprovalCallView,
     pub reason: String,
 }
 #[derive(Debug, Serialize)]
@@ -543,8 +660,8 @@ mod tests {
     }
 
     fn configured(config: Option<ModelConfig>, metadata: Option<RequestMetadata>) -> ProductEvent {
-        ProductEvent {
-            event: Arc::new(AgentEvent {
+        ProductEvent::new(
+            Arc::new(AgentEvent {
                 id: "event".into(),
                 sequence: 1,
                 create_at: 0,
@@ -568,7 +685,9 @@ mod tests {
                     system_source: None,
                 }),
             }),
-        }
+            3,
+        )
+        .expect("a context/configured event projects")
     }
 
     fn effort() -> ModelConfig {
@@ -609,6 +728,216 @@ mod tests {
         assert_eq!(
             view["data"]["model_preferences"],
             serde_json::json!({"reasoningEffort": "high"}),
+            "{view}"
+        );
+    }
+
+    fn identity() -> McpToolIdentity {
+        McpToolIdentity::new("github", "read_file").expect("a complete identity")
+    }
+
+    fn identities() -> Arc<ToolIdentities> {
+        Arc::new(ToolIdentities::from([(
+            "mcp_github_abc".into(),
+            identity(),
+        )]))
+    }
+
+    fn tool(
+        name: &str,
+        server: Option<&str>,
+        original: Option<&str>,
+    ) -> dim_agent_types::ToolDefinition {
+        let mut metadata = serde_json::Map::new();
+        if let Some(server) = server {
+            metadata.insert("mcpServerId".into(), server.into());
+        }
+        if let Some(original) = original {
+            metadata.insert("mcpOriginalToolName".into(), original.into());
+        }
+        serde_json::from_value(serde_json::json!({
+            "name": name,
+            "description": "",
+            "inputSchema": {},
+            "source": "dynamic",
+            "metadata": metadata,
+        }))
+        .expect("a tool declaration")
+    }
+
+    fn event(kind: EventKind) -> Arc<AgentEvent> {
+        Arc::new(AgentEvent {
+            id: "event".into(),
+            sequence: 3,
+            create_at: 0,
+            tags: None,
+            parent_call_id: None,
+            kind,
+        })
+    }
+
+    #[test]
+    fn only_a_complete_non_empty_declaration_names_an_identity() {
+        assert_eq!(
+            serde_json::to_value(identity()).unwrap(),
+            serde_json::json!({"serverId": "github", "toolName": "read_file"})
+        );
+        for (server, original) in [
+            (None, None),
+            (Some("github"), None),
+            (None, Some("read_file")),
+            (Some(""), Some("read_file")),
+            (Some("github"), Some("")),
+        ] {
+            assert_eq!(
+                McpToolIdentity::from_metadata(
+                    tool("mcp_tool", server, original).metadata.as_ref()
+                ),
+                None,
+                "{server:?} {original:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn v3_tool_events_project_the_adopted_identity_and_v2_does_not() {
+        let start = event(EventKind::ToolUseStart(ToolUseStartData {
+            turn_id: "turn".into(),
+            request_id: "request".into(),
+            call_id: "call".into(),
+            name: "mcp_github_abc".into(),
+        }));
+        let use_event = event(EventKind::ToolUse(ToolUseData {
+            turn_id: "turn".into(),
+            request_id: "request".into(),
+            call: ToolCall {
+                id: "call".into(),
+                name: "mcp_github_abc".into(),
+                input: JsonObject::new(),
+            },
+        }));
+        let batch = event(EventKind::ToolCall(ToolCallData {
+            turn_id: "turn".into(),
+            request_id: "request".into(),
+            calls: vec![ToolCall {
+                id: "call".into(),
+                name: "mcp_github_abc".into(),
+                input: JsonObject::new(),
+            }],
+        }));
+        let expected = serde_json::json!({"serverId": "github", "toolName": "read_file"});
+        let projected = |event: Arc<AgentEvent>, version| {
+            serde_json::to_value(
+                ProductEvent::with_identities(event, version, Some(identities()), true).unwrap(),
+            )
+            .unwrap()
+        };
+        assert_eq!(projected(start.clone(), 3)["data"]["mcp"], expected);
+        assert_eq!(
+            projected(use_event.clone(), 3)["data"]["call"]["mcp"],
+            expected
+        );
+        assert_eq!(
+            projected(batch.clone(), 3)["data"]["calls"][0]["mcp"],
+            expected
+        );
+        assert!(
+            ProductEvent::with_identities(start, 2, Some(identities()), true).is_none(),
+            "tool-use-start is a v3 fact"
+        );
+        for event in [use_event, batch] {
+            let v2 = projected(event, 2);
+            assert!(
+                !serde_json::to_string(&v2).unwrap().contains("\"mcp\""),
+                "{v2}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_v3_configured_event_lists_lightweight_declarations() {
+        let mut event = configured(None, None);
+        let none = serde_json::to_value(&event).unwrap();
+        assert!(none["data"].get("tools").is_none(), "{none}");
+        Arc::get_mut(&mut event.event).expect("a sole event").kind =
+            EventKind::ContextConfigured(ContextConfiguredData {
+                timeline: "main".into(),
+                revision: "revision".into(),
+                previous: None,
+                prompt: None,
+                settings: Box::new(ModelConfiguration {
+                    provider_id: "provider".into(),
+                    model_id: "model".into(),
+                    capability_snapshot: None,
+                    tools: Some(vec![tool(
+                        "mcp_github_abc",
+                        Some("github"),
+                        Some("read_file"),
+                    )]),
+                    tool_sources: Vec::new(),
+                    config: None,
+                    metadata: None,
+                }),
+                system: None,
+                system_source: None,
+            });
+        let declared = ProductEvent::with_identities(event.event.clone(), 3, None, true)
+            .expect("a context/configured event projects");
+        let view = serde_json::to_value(&declared).unwrap();
+        assert_eq!(
+            view["data"]["tools"],
+            serde_json::json!([{
+                "name": "mcp_github_abc",
+                "source": "dynamic",
+                "mcp": {"serverId": "github", "toolName": "read_file"}
+            }]),
+            "{view}"
+        );
+        assert!(view["data"]["tools"][0].get("inputSchema").is_none());
+        assert!(view["data"]["tools"][0].get("description").is_none());
+
+        let undeclared = serde_json::to_value(&event).unwrap();
+        assert_eq!(
+            undeclared["data"],
+            serde_json::json!({
+                "timeline": "main", "revision": "revision", "previous": null,
+                "prompt": null, "provider_id": "provider", "model_id": "model"
+            }),
+            "an undeclared v3 reader keeps the pre-declaration configured shape: {undeclared}"
+        );
+        assert!(
+            !serde_json::to_string(&undeclared)
+                .unwrap()
+                .contains("\"mcp\""),
+            "{undeclared}"
+        );
+
+        event.version = 2;
+        let view = serde_json::to_value(&event).unwrap();
+        assert!(view["data"].get("tools").is_none(), "{view}");
+    }
+
+    #[test]
+    fn progress_tools_carry_the_identity() {
+        let mut map = ToolIdentities::new();
+        map.insert("mcp_github_abc".into(), identity());
+        let notice = ModelProgressNotice::new(
+            "session".into(),
+            "main".into(),
+            ModelProgress {
+                tools: vec![dim_agent_runtime::ToolProgress {
+                    call_id: "call".into(),
+                    name: "mcp_github_abc".into(),
+                    arguments: "{".into(),
+                }],
+                ..Default::default()
+            },
+            Some(&Arc::new(map)),
+        );
+        let view = serde_json::to_value(notice).unwrap();
+        assert_eq!(
+            view["tools"][0]["mcp"],
+            serde_json::json!({"serverId": "github", "toolName": "read_file"}),
             "{view}"
         );
     }

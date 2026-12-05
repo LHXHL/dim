@@ -406,6 +406,103 @@ async fn a_report_names_the_daemons_build_and_a_client_of_another_one() {
         json!("0.0.0-alpha.1-source+ffffffff")
     );
 
+    let rejected = owner
+        .rpc(
+            "report.prepare",
+            json!({"error":{"kind":"observed","observed":{
+                "operation":"session_read","code":null,"observedAt":"2026-11-10T00:00:00Z",
+                "clientVersion":"bad\nlabel"
+            }}}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(app_error(&rejected), Some("invalid_params"));
+
+    drop(owner);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_report_names_a_client_of_another_build() {
+    let home = report_home();
+    let mut builder = report_builder(home.path());
+    defaults::mock_hosts(&mut builder);
+    let server = serve(
+        builder,
+        ServerConfig {
+            platform_home: Some(home.path().into()),
+            unix_path: Some(home.path().join("server.sock")),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut owner = connect(&server).await;
+    let created = owner
+        .rpc("session.create", json!({"cwd":home.path(),"tools":[]}))
+        .await
+        .unwrap();
+    let id = &created["sessionId"];
+    let label = dim_agent_capabilities::build::current();
+    let generated = async |owner: &mut Client, client: &str| {
+        let prepared = owner
+            .rpc(
+                "session.report.prepare",
+                json!({"sessionId":id, "clientVersion":client}),
+            )
+            .await
+            .unwrap();
+        owner
+            .rpc(
+                "session.report.generate",
+                json!({"sessionId":id,"reportId":prepared["reportId"],"planId":prepared["plan"]["planId"]}),
+            )
+            .await
+            .unwrap()
+    };
+
+    let report = generated(&mut owner, &label).await;
+    assert!(
+        !report["body"].as_str().unwrap().contains("- Client "),
+        "a client of this build adds no line: {}",
+        report["body"]
+    );
+    let diagnostics = archive(&report);
+    assert!(
+        diagnostics["evidence"]["process"]
+            .get("clientVersion")
+            .is_none()
+    );
+
+    let other = "0.0.0-alpha.1-source+ffffffff";
+    let report = generated(&mut owner, other).await;
+    assert!(
+        report["body"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("- Client {other}\n")),
+        "a session report reveals a client running another build: {}",
+        report["body"]
+    );
+    let diagnostics = archive(&report);
+    assert_eq!(
+        diagnostics["evidence"]["process"]["clientVersion"],
+        json!(other)
+    );
+
+    let long = "a".repeat(129);
+    for invalid in ["bad label", "bad\nlabel", "**markdown**", long.as_str()] {
+        let rejected = owner
+            .rpc(
+                "session.report.prepare",
+                json!({"sessionId":id, "clientVersion":invalid}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(app_error(&rejected), Some("invalid_params"), "{invalid:?}");
+    }
+
     drop(owner);
     server.shutdown();
     server.join().await.unwrap();

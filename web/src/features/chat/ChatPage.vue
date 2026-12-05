@@ -6,6 +6,7 @@ import BrandMark from "../../components/BrandMark.vue"
 import ConfirmDialog from "../../components/ConfirmDialog.vue"
 import ApprovalPrompt from "./ApprovalPrompt.vue"
 import ComposerPanel from "./ComposerPanel.vue"
+import ErrorReportHost from "./ErrorReportHost.vue"
 import QueuedInputs from "./QueuedInputs.vue"
 import QuestionPrompt from "./QuestionPrompt.vue"
 import { WebChatTimeline } from "../../chat-ui/timeline"
@@ -30,6 +31,7 @@ const ui = useUiStore()
 const toast = useToastStore()
 const router = useRouter()
 const forkConfirm = ref<InstanceType<typeof ConfirmDialog>>()
+const errorReport = ref<InstanceType<typeof ErrorReportHost>>()
 
 watch(() => props.sessionId, (id) => chat.open(id), { immediate: true })
 
@@ -411,6 +413,7 @@ async function fork(): Promise<void> {
       @branch="branch"
       @open-line="openLine"
       @quote="composer?.quote($event)"
+      @report-error="errorReport?.open($event)"
     />
     <div v-if="view.running && view.queued.length" class="composer-panel">
       <QueuedInputs :session-id="sessionId" :branch-id="centred" :items="view.queued" />
@@ -449,6 +452,7 @@ async function fork(): Promise<void> {
       />
     </KeepAlive>
   </section>
+  <ErrorReportHost v-if="view?.status !== 'closed'" ref="errorReport" :session-id="sessionId" :branch-id="centred" />
 </template>
 
 <style scoped>

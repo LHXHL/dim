@@ -384,6 +384,15 @@ test("a failure row is one line and keeps its details", () => {
   assert.equal(row.details.kind, "server_error")
 })
 
+test("a native Dim plan action leaves the Web failure line and details unchanged", () => {
+  const base = { kind: "model-end", requestId: "r1", error: "provider error", failure: failure({ kind: "quota_exhausted", status: 402 }) }
+  const expected = new Projection()
+  expected.apply(event(2, base))
+  const actual = new Projection()
+  actual.apply(event(2, { ...base, presentation: { source: "dim_oauth_relay", reason: "quota_exhausted", action: "view_plan" } }))
+  assert.deepEqual(actual.rows, expected.rows)
+})
+
 test("a failure after a text row starts with the incomplete sentence", () => {
   const projection = new Projection()
   projection.apply(event(2, { kind: "text", requestId: "r1", delta: "partial" }))

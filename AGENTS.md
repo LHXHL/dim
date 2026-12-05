@@ -21,6 +21,7 @@ This repository is Dim: a Rust coding agent (Agent v4), its App Server and the n
 - Every pull request needs a linked primary issue: `Fixes #N` when it completes the issue, `Refs #N` when it only advances it. Open the issue first when the change's scope, design, or acceptance needs agreement; routine dependency updates, typo and formatting fixes also need a lightweight issue, because the merge gate reads the linked accepted issue. When in doubt, open the issue; it is cheap.
 - Before starting, search open issues and pull requests for the same change and read the assignee and comments. If someone already owns it, coordinate in that issue instead of opening a parallel branch or pull request.
 - When the change has an issue, assign it to yourself before opening the pull request; if you cannot assign it, ask a maintainer in the issue. If you stop working on it, unassign yourself and leave a status comment.
+- Keep incomplete work as a draft PR and avoid expanding scope mid-review. When fixing review findings or recurring defects, classify the root layer first: contract/design gap, structural/invariant flaw, or local bug. Do not stack flags, locks or special-case branches to prop up a broken premise—if the same flow fails twice, or a fix adds workaround state or weakens a spec, stop patching, settle the design or structure first, push back on local workarounds, and re-run the ablation check.
 
 ## Data and interface conventions
 

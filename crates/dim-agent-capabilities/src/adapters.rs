@@ -146,7 +146,7 @@ fn message_text(message: &Message) -> Result<String, HostError> {
                         ToolContent::Text(text) => append(text)?,
                         ToolContent::Blocks(blocks) => {
                             for block in blocks {
-                                if let ContentBlock::Text { text } = block {
+                                if let Some(text) = block.text() {
                                     append(text)?;
                                 }
                             }

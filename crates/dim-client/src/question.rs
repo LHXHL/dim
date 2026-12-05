@@ -22,7 +22,7 @@
 //! settles and when it is answered.
 
 use crate::RpcError;
-use dim_agent_types::{ToolCall, ToolCallData, ToolResultData};
+use dim_agent_types::{ToolCallBatchView, ToolCallView, ToolResultData};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::{HashSet, VecDeque};
@@ -219,7 +219,8 @@ impl Pending {
         match event["name"].as_str() {
             Some("tool-call") => {
                 if let Some(id) = event["id"].as_str()
-                    && let Ok(data) = serde_json::from_value::<ToolCallData>(event["data"].clone())
+                    && let Ok(data) =
+                        serde_json::from_value::<ToolCallBatchView>(event["data"].clone())
                 {
                     self.asked(branch_id, id, &data.request_id, &data.calls);
                 }
@@ -233,7 +234,13 @@ impl Pending {
     }
 
     /// The TUI's wire boundary already decoded the batch.
-    pub fn asked(&mut self, branch_id: &str, event_id: &str, request_id: &str, calls: &[ToolCall]) {
+    pub fn asked(
+        &mut self,
+        branch_id: &str,
+        event_id: &str,
+        request_id: &str,
+        calls: &[ToolCallView],
+    ) {
         let key = (branch_id.to_owned(), event_id.to_owned());
         if self.settled.contains(&key) || !self.seen.insert(key) {
             return;

@@ -1,6 +1,18 @@
 //! Model failures, retries and their details.
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
+        "This period's credits are used up." => "本期额度已用完。",
+        "Your plan has expired." => "套餐已到期。",
+        "No active plan." => "尚未订阅套餐。",
+        "The plan or available credits do not cover this request. Run /usage for details." => {
+            "当前套餐或可用额度不支持本次请求。输入 /usage 查看详情。"
+        }
+        "Buy top-up pack" => "购买加油包",
+        "Upgrade plan" => "升级套餐",
+        "Renew current plan" => "续费当前套餐",
+        "Choose another plan" => "选择其他套餐",
+        "Subscribe to a plan" => "订阅套餐",
+        "Renew / upgrade" => "续订 / 升级",
         "Conversation state could not be read; retry the read before submitting" => {
             "会话状态读取失败，请重新读取后再提交"
         }

@@ -29,6 +29,7 @@ pub async fn resolve_file(
     path: &Path,
     label: &str,
     target_image: bool,
+    source_references: bool,
 ) -> crate::Result<dim_agent_types::ContentBlock> {
     use dim_agent_types::{
         ContentBlock,
@@ -76,9 +77,8 @@ pub async fn resolve_file(
             file,
         )
         .await?;
-    Ok(ContentBlock::Text {
-        text: file_link(label, Path::new(&stored.path)),
-    })
+    let text = file_link(label, Path::new(&stored.path));
+    Ok(stored.into_content(text, label.into(), None, source_references))
 }
 
 /// A paste longer than this is stored as a session attachment

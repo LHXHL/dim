@@ -381,7 +381,7 @@ async fn session(
                     ToolContent::Text(text) => remap(text, &data.blobs, &paths, source),
                     ToolContent::Blocks(blocks) => {
                         for block in blocks {
-                            if let ContentBlock::Text { text } = block {
+                            if let ToolContentBlock::Text { text } = block {
                                 remap(text, &data.blobs, &paths, source);
                             }
                         }

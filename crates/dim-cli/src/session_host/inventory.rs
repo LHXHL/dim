@@ -30,18 +30,20 @@ impl Worker {
             "session.question.pending" => {
                 let page: Questions = serde_json::from_value(value)?;
                 for batch in page.batches {
+                    let calls: Vec<dim_agent_types::ToolCallView> =
+                        batch.calls.iter().map(Into::into).collect();
                     self.projection.questions.asked(
                         branch,
                         &batch.event_id,
                         &batch.request_id,
-                        &batch.calls,
+                        &calls,
                     );
                     if let Some(line) = self.lines.get_mut(branch) {
                         line.projection.questions.asked(
                             branch,
                             &batch.event_id,
                             &batch.request_id,
-                            &batch.calls,
+                            &calls,
                         );
                     }
                 }

@@ -1,6 +1,18 @@
 //! Spanish model failures, retries and their details.
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
+        "This period's credits are used up." => "Se han agotado los créditos del periodo.",
+        "Your plan has expired." => "Tu plan ha caducado.",
+        "No active plan." => "No hay un plan activo.",
+        "The plan or available credits do not cover this request. Run /usage for details." => {
+            "El plan o los créditos disponibles no cubren esta solicitud. Consulta /usage para más detalles."
+        }
+        "Buy top-up pack" => "Comprar paquete de recarga",
+        "Upgrade plan" => "Mejorar plan",
+        "Renew current plan" => "Renovar el plan actual",
+        "Choose another plan" => "Elegir otro plan",
+        "Subscribe to a plan" => "Suscribirse a un plan",
+        "Renew / upgrade" => "Renovar / mejorar",
         "Conversation state could not be read; retry the read before submitting" => {
             "No se pudo leer el estado de la conversación. Vuelve a cargarla antes de enviar"
         }

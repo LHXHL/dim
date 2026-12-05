@@ -19,9 +19,20 @@ function frame(delta, finishReason = null) {
 }
 
 /// The OpenAI-compatible reply for one scripted turn: streamed reasoning and
-/// text in `chunkSize` pieces, or tool calls the real runtime executes.
+/// text in `chunkSize` pieces, followed by any tool calls the runtime executes.
 export function replyFrames(reply) {
   const frames = [];
+  for (const [field, character] of [
+    ['reasoning_content', reply.thinking],
+    ['content', reply.text],
+  ]) {
+    const characters = Array.from(character ?? '');
+    // A zero chunk size would stream forever.
+    const size = Math.max(1, reply.chunkSize ?? Math.max(1, Math.ceil(characters.length / 4)));
+    for (let index = 0; index < characters.length; index += size) {
+      frames.push(frame({[field]: characters.slice(index, index + size).join('')}));
+    }
+  }
   if (reply.toolCalls?.length) {
     frames.push(
       frame({
@@ -34,20 +45,9 @@ export function replyFrames(reply) {
       }),
     );
     frames.push(frame({}, reply.finishReason ?? 'tool_calls'));
-    return frames;
+  } else {
+    frames.push(frame({}, reply.finishReason ?? 'stop'));
   }
-  for (const [field, character] of [
-    ['reasoning_content', reply.thinking],
-    ['content', reply.text],
-  ]) {
-    const characters = Array.from(character ?? '');
-    // A zero chunk size would stream forever.
-    const size = Math.max(1, reply.chunkSize ?? Math.max(1, Math.ceil(characters.length / 4)));
-    for (let index = 0; index < characters.length; index += size) {
-      frames.push(frame({[field]: characters.slice(index, index + size).join('')}));
-    }
-  }
-  frames.push(frame({}, reply.finishReason ?? 'stop'));
   return frames;
 }
 

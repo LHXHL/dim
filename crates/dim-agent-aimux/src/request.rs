@@ -20,8 +20,8 @@ use aimux_core::{
 use dim_agent_capabilities::host::{HostError, HostErrorKind};
 use dim_agent_capabilities::images::{image_reference_or_placeholder, takes_image_format};
 use dim_agent_types::{
-    ContentBlock, ContentMetadata, ImageSource, ImageSourceType, MessageContent, MessagePart,
-    ModelRequest, Role, SystemPrompt, SystemPromptPart, ToolContent,
+    ContentMetadata, ImageSource, ImageSourceType, MessageContent, MessagePart, ModelRequest, Role,
+    SystemPrompt, SystemPromptPart, ToolContent, ToolContentBlock,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -834,14 +834,9 @@ fn tool_result(
     // A result without images keeps its existing text-only form.
     if !blocks
         .iter()
-        .any(|block| matches!(block, ContentBlock::Image { .. }))
+        .any(|block| matches!(block, ToolContentBlock::Image { .. }))
     {
-        let mut text = String::new();
-        for block in blocks {
-            if let ContentBlock::Text { text: block } = block {
-                text.push_str(block);
-            }
-        }
+        let text: String = blocks.iter().filter_map(ToolContentBlock::text).collect();
         return Ok(if is_error {
             ToolResultOutput::ErrorText {
                 value: failure_text(&destination.kind, &request.model_id, text),
@@ -859,7 +854,7 @@ fn tool_result(
     let mut text = String::new();
     for block in blocks {
         let marker = match block {
-            ContentBlock::Text { text: block } => {
+            ToolContentBlock::Text { text: block } => {
                 if inside {
                     result.push(ToolResultContent::Text(TextPart {
                         text: block.clone(),
@@ -870,7 +865,7 @@ fn tool_result(
                 }
                 continue;
             }
-            ContentBlock::Image { source } => {
+            ToolContentBlock::Image { source } => {
                 if !takes_image_format(
                     Some(destination.kind),
                     destination.preset,

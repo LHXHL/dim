@@ -1,7 +1,7 @@
 # Attachments
 
 Attachments imports files for a Session and returns durable references. Its public
-face is the `attachment` namespace contributed to
+methods in the `attachment` and `session.sources` namespaces are contributed to
 [`sessionMethods`](../contracts/session-boundary.md#a1-method-contributions).
 The cross-module design is [file transfer](../research/file-transfer.md).
 
@@ -9,7 +9,7 @@ The cross-module design is [file transfer](../research/file-transfer.md).
 
 | Part | Scope | Consumes | Provides |
 | --- | --- | --- | --- |
-| Attachments | Session | Session identity; [`sessionFiles`](../appserver/session-files.md#9-interface); `sessionMethods` | `attachment.put`, `attachment.import`, `attachment.read` |
+| Attachments | Session | Session identity, [`sessionFiles`](../appserver/session-files.md#9-interface), `timelineTree`, `sessionMethods` | `attachment.put`, `attachment.import`, `attachment.read`, `session.sources` |
 
 The profile installs Attachments where SessionStore and local execution are
 available. Each method uses its own Session identity. Rpc authorizes and holds the
@@ -18,7 +18,9 @@ WebEntry's internal invocation after an authenticated HTTP upload.
 
 ## 2. Data and state
 
-Attachments owns no durable state. SessionStore owns the accepted bytes, file IDs,
+The Session Timeline records adopted ordinary upload references in `attachments/referenced`, atomically with their display inputs. Attachments reads these facts and file-backed input and tool images through `session.sources`. The [Session sources contract](../appserver/session-sources.md) defines discovery, pagination and byte reads.
+
+SessionStore owns the accepted bytes, file IDs,
 ownership, fork sharing and deletion. Its replies supply the path and byte count.
 A reference becomes context only through adopted input or a tool result.
 
@@ -76,6 +78,7 @@ historical references remain in effective context.
 | `attachment.put` | yes | drain | A.2 |
 | `attachment.import` | yes | drain | File import and read |
 | `attachment.read` | no | report | File import and read |
+| `session.sources` | no | report | [Branch source inventory](../appserver/session-sources.md) |
 
 ## 7. Security
 
@@ -96,10 +99,10 @@ alone grants no access. Attachment methods are user actions under
 | --- | --- |
 | Capability / principles §1 | Attachments is a Session method provider; model request adaptation belongs to ModelProvider's Capability. |
 | §4.1–2 | SessionStore owns file mutations. Adopted inputs and tool results perform context handover. |
-| §4.3–5 | No before callback or Timeline mechanism change; asynchronous preparation runs outside the commit lock. |
+| §4.3–5 | The input commit records ordinary upload identities with the final input ID and block positions in its atomic batch. File preparation and authorization run before that commit. |
 | §4.6 | Only adopted content reaches model context. |
 | §4.7–8 | Uses owner services; their contracts and raised requirements are linked below. |
-| §4.9 | Method replies report import/read outcomes; no new Timeline fact is needed. |
+| §4.9 | The source read consumes committed input references and file-backed tool results. Import and byte reads report their outcomes directly. |
 | ADR 002 D1–D3 | Session-scoped methods, no wiring part; dependencies are declared by name. |
 | ADR 002 D4–D5 | File and image budgets belong to their owners; requests and replies are data. |
 
@@ -108,6 +111,7 @@ alone grants no access. Attachment methods are user actions under
 | Owner | Requirement | Ordering impact |
 | --- | --- | --- |
 | SessionStore | [Path import and authorized bounded reads](../appserver/session-files.md#9-interface), using one owner through native and wire bindings | Reply after file and ownership commit; fork/delete preserve live ownership |
+| Input admission and TimelineTree | [Committed input identity and bounded branch reads](../appserver/session-sources.md#committed-representation-and-compatibility) | Atomically commit upload references with the adopted input, then expose them through its dispatched position |
 | WebEntry / Rpc | [HTTP reception](../web-workspace.md#session-file-http-api) and local-only path admission | Temporary file remains available through import settlement |
 | ModelProvider / Aimux | A.4 and [request execution](../../architecture/rust-agent/plugins/ModelProvider.md#durable-images-at-model-execution) | Resolve images after effective-context and capability selection |
 

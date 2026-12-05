@@ -2137,20 +2137,7 @@ impl SqliteStorage {
         self: &Arc<Self>,
         operation: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let admitted = self.admit()?;
-        tokio::task::spawn_blocking(move || {
-            let mut guard = admitted
-                .0
-                .connection
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let connection = guard
-                .as_mut()
-                .ok_or_else(|| storage("SQLite storage is closed"))?;
-            guarded(connection, operation)
-        })
-        .await
-        .map_err(storage)?
+        self.run_connection(false, operation).await
     }
     /// Runs a read on a read-only connection (#599), opening a reader when the
     /// read needs one. A read sees the last commit when its statement starts
@@ -2162,22 +2149,54 @@ impl SqliteStorage {
         self: &Arc<Self>,
         operation: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
+        self.run_connection(true, operation).await
+    }
+    async fn run_connection<T: Send + 'static>(
+        self: &Arc<Self>,
+        read_only: bool,
+        operation: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
         let admitted = self.admit()?;
+        let queued =
+            tracing::enabled!(target: "dim_app_server::startup_timing", tracing::Level::TRACE)
+                .then(Instant::now);
         tokio::task::spawn_blocking(move || {
-            if admitted.0.readers.demand {
-                return admitted.0.readers.run(&admitted.0.path, |connection| {
-                    guarded(connection, operation)
-                });
+            let started = queued.map(|_| Instant::now());
+            let mut acquired = None;
+            let mut held_us = None;
+            let run = |connection: &mut Connection| {
+                acquired = started.map(|_| Instant::now());
+                let result = guarded(connection, operation);
+                if let Some(acquired) = acquired {
+                    held_us = Some(acquired.elapsed().as_micros());
+                }
+                result
+            };
+            let (access, result) = if read_only && admitted.0.readers.demand {
+                ("read", admitted.0.readers.run(&admitted.0.path, run))
+            } else {
+                let mut guard = admitted
+                    .0
+                    .connection
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let connection = guard
+                    .as_mut()
+                    .ok_or_else(|| storage("SQLite storage is closed"))?;
+                (
+                    if read_only { "read_export" } else { "write" },
+                    run(connection),
+                )
+            };
+            if let (Some(queued), Some(started), Some(acquired)) = (queued, started, acquired) {
+                tracing::trace!(target: "dim_app_server::startup_timing", parent: None,
+                    access, queue_us = (started - queued).as_micros(),
+                    acquire_us = (acquired - started).as_micros(),
+                    hold_us = held_us.unwrap_or_else(|| acquired.elapsed().as_micros()),
+                    "sqlite.connection"
+                );
             }
-            let mut guard = admitted
-                .0
-                .connection
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let connection = guard
-                .as_mut()
-                .ok_or_else(|| storage("SQLite storage is closed"))?;
-            guarded(connection, operation)
+            result
         })
         .await
         .map_err(storage)?

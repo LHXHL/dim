@@ -354,10 +354,10 @@ fn product_contributions_preserve_the_complete_request_counting_contract() {
     multipart.push(MessagePart::ToolResult {
         tool_use_id: "not-counted-for-blocks".repeat(100),
         content: ToolContent::Blocks(vec![
-            ContentBlock::Text {
+            ToolContentBlock::Text {
                 text: "中\n\"x".into(),
             },
-            ContentBlock::Image { source: image },
+            ToolContentBlock::Image { source: image },
         ]),
         structured_content: Some(
             serde_json::from_value(serde_json::json!({

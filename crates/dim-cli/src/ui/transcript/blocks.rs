@@ -842,10 +842,20 @@ pub(crate) fn render_block(
         Block::Error {
             text,
             details,
+            plan_links,
             reportable,
             expanded,
         } => {
             let mut rows = gutter_text(ERROR_MARK, &crate::sanitize::safe(text), width, &p.danger);
+            let gutter = gutter_width(width);
+            let indent = " ".repeat(gutter);
+            for (label, url) in plan_links {
+                rows.extend(gutter_text(" ", t(label), width, &p.muted));
+                for part in wrap_cells(url, width.saturating_sub(gutter).max(1)) {
+                    let link = crate::ui::render::osc8::hyperlink(url, &part);
+                    rows.push(format!("{indent}{}", fg(&link, &p.accent)));
+                }
+            }
             if *expanded && let Some(details) = details {
                 rows.extend(detail_rows(details, width, p));
             }
@@ -976,6 +986,7 @@ mod tests {
         use crate::model::view::FailureDetail;
         use crate::ui::theme::{Appearance, ColorMode, Theme};
         let details = FailureDetail {
+            plan_recovery: None,
             kind: dim_agent_types::ModelFailureKind::ServerError,
             status: Some(503),
             provider_code: Some("bad\x1b[31mcode".into()),

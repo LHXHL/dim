@@ -138,8 +138,8 @@ pub enum EventContent {
     /// A paged transcript's complete reasoning block and its durable close time.
     SettledThinking(ThinkingData, u64),
     Text(TextData),
-    ToolUse(ToolUseData),
-    ToolCall(Box<ToolCallData>),
+    ToolUse(ToolUseView),
+    ToolCall(Box<ToolCallBatchView>),
     ToolCompleted(Box<ToolCompletedData>),
     ToolResult(Box<ToolResultData>),
     ModelEnd(Box<ModelOutputEndData>),
@@ -147,7 +147,7 @@ pub enum EventContent {
     InputWithdraw(InputWithdrawData),
     TurnStart(TurnStartData),
     ModelUsage(ModelUsageData),
-    ToolUseStart(ToolUseStartData),
+    ToolUseStart(ToolUseStartView),
     ToolStart(ToolStartData),
     CompactionStart(ContextCompactionStartData),
     Compaction(ContextCompactionData),
@@ -627,4 +627,75 @@ pub struct MethodTable {
 pub struct MethodDeclaration {
     pub name: String,
     pub mutating: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(name: &str, data: serde_json::Value) -> Event {
+        serde_json::from_value(serde_json::json!({
+            "id": "e",
+            "sequence": 1,
+            "create_at": 2,
+            "type": "step",
+            "name": name,
+            "data": data,
+        }))
+        .expect("a projected tool event")
+    }
+
+    #[test]
+    fn tool_events_accept_the_projected_identity() {
+        let mcp = serde_json::json!({"serverId": "docs", "toolName": "lookup/item"});
+        let EventContent::ToolUseStart(start) = event(
+            "tool-use-start",
+            serde_json::json!({"turn_id":"t","request_id":"r","call_id":"c","name":"mcp_x","mcp":mcp}),
+        )
+        .content
+        else {
+            panic!("a tool-use-start")
+        };
+        assert_eq!(start.mcp.as_ref().unwrap().tool_name, "lookup/item");
+        let EventContent::ToolUse(use_event) = event(
+            "tool-use",
+            serde_json::json!({"turn_id":"t","request_id":"r","call":{"id":"c","name":"mcp_x","input":{},"mcp":mcp}}),
+        )
+        .content
+        else {
+            panic!("a tool-use")
+        };
+        assert_eq!(use_event.call.mcp.unwrap().server_id, "docs");
+        let EventContent::ToolCall(batch) = event(
+            "tool-call",
+            serde_json::json!({"turn_id":"t","request_id":"r","calls":[{"id":"c","name":"mcp_x","input":{},"mcp":mcp}]}),
+        )
+        .content
+        else {
+            panic!("a tool-call")
+        };
+        assert_eq!(batch.calls[0].mcp.as_ref().unwrap().server_id, "docs");
+    }
+
+    #[test]
+    fn a_malformed_identity_fails_the_boundary() {
+        for mcp in [
+            serde_json::json!({}),
+            serde_json::json!({"serverId": "docs"}),
+            serde_json::json!("docs"),
+        ] {
+            assert!(
+                serde_json::from_value::<Event>(serde_json::json!({
+                    "id": "e",
+                    "sequence": 1,
+                    "create_at": 2,
+                    "type": "step",
+                    "name": "tool-use-start",
+                    "data": {"turn_id":"t","request_id":"r","call_id":"c","name":"mcp_x","mcp":mcp},
+                }))
+                .is_err(),
+                "{mcp}"
+            );
+        }
+    }
 }

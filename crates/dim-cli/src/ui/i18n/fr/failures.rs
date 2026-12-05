@@ -1,6 +1,18 @@
 //! French model failures, retries and their details.
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
+        "This period's credits are used up." => "Les crédits de la période sont épuisés.",
+        "Your plan has expired." => "Votre forfait a expiré.",
+        "No active plan." => "Aucun forfait actif.",
+        "The plan or available credits do not cover this request. Run /usage for details." => {
+            "Le forfait ou les crédits disponibles ne couvrent pas cette demande. Consultez /usage pour les détails."
+        }
+        "Buy top-up pack" => "Acheter un pack de recharge",
+        "Upgrade plan" => "Améliorer le forfait",
+        "Renew current plan" => "Renouveler le forfait actuel",
+        "Choose another plan" => "Choisir un autre forfait",
+        "Subscribe to a plan" => "Souscrire à un forfait",
+        "Renew / upgrade" => "Renouveler / améliorer",
         "Conversation state could not be read; retry the read before submitting" => {
             "Impossible de lire l’état de la conversation. Rechargez-la avant l’envoi"
         }

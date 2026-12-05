@@ -18,6 +18,64 @@ struct Params {
     include_block_presence: bool,
 }
 
+/// Resolves an explicit request to Steer the original operator input. A two-row
+/// read also covers an input in the middle of an atomic submission batch.
+pub(super) async fn original_user(
+    tree: &TimelineTree,
+    branch: &str,
+    id: &str,
+    sequence: u64,
+) -> std::result::Result<UserInput, RpcError> {
+    let invalid = || RpcError::invalid("steerSequence must identify the specified operator input");
+    if sequence == 0 || sequence > tree.dispatched_head(branch)? {
+        return Err(invalid());
+    }
+    let query = TimelineQuery {
+        scope: TimelineQueryScope::Branch,
+        from: Some(TimelinePosition {
+            branch_id: branch.into(),
+            sequence: sequence.saturating_sub(1).max(1),
+        }),
+        through: Some(sequence),
+        include_publishing: false,
+        query: QuerySpec {
+            filter: None,
+            select: QuerySelect::Events,
+            group_by: vec![],
+            pick: None,
+            order_by: vec![dim_agent_runtime::QueryOrder {
+                key: dim_agent_runtime::QueryOrderKey::Position,
+                direction: dim_agent_runtime::TimelineQueryDirection::Descending,
+            }],
+        },
+        page: Some(QueryPage {
+            limit: NonZeroU64::new(2).unwrap(),
+            after: None,
+        }),
+    };
+    let result = tree.read(branch.into(), query).await?;
+    let QueryOutput::Events { events } = result.result else {
+        unreachable!("original input selection")
+    };
+    let input = events
+        .first()
+        .map(|row| row.event.as_ref())
+        .filter(|event| event.id == id && event.sequence == sequence)
+        .ok_or_else(invalid)?;
+    let EventKind::InputMessage(data) = &input.kind else {
+        return Err(invalid());
+    };
+    let mut data = data.clone();
+    if let Some(refs) =
+        ReferencedAttachments::preceding(input, events.get(1).map(|row| row.event.as_ref()))
+            .map_err(|error| AgentError::Storage(error.to_string()))?
+    {
+        data.restore_attachment_refs(refs.attachments)
+            .map_err(|error| AgentError::Storage(error.into()))?;
+    }
+    data.user.ok_or_else(invalid)
+}
+
 pub(super) async fn read(
     tree: &TimelineTree,
     value: Value,

@@ -800,10 +800,7 @@ fn render(message: &Message) -> String {
                     ToolContent::Text(text) => text.clone(),
                     ToolContent::Blocks(blocks) => blocks
                         .iter()
-                        .map(|block| match block {
-                            ContentBlock::Text { text } => text.clone(),
-                            ContentBlock::Image { .. } => "[image]".into(),
-                        })
+                        .map(|block| block.text().unwrap_or("[image]"))
                         .collect::<Vec<_>>()
                         .join("\n"),
                 }),

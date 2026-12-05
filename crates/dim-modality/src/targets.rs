@@ -101,21 +101,34 @@ impl ModalityTargets {
         };
         let snapshot = evaluation.operation(category.name, row);
         if let Some(model) = request.model {
-            if !snapshot.options.iter().any(|option| {
-                option.available
-                    && option.model() == (model.provider_id.as_str(), model.model_id.as_str())
+            match snapshot.options.iter().find(|option| {
+                option.model() == (model.provider_id.as_str(), model.model_id.as_str())
             }) {
-                return Ok(TargetReply::Unavailable {
-                    reasons: vec![evaluation.unavailable_reason(
-                        &model,
-                        category.name,
-                        row.operation,
-                        &row.id(category.name),
-                    )],
-                });
-            }
-            if snapshot.available {
-                return Ok(TargetReply::Resolved { target: model });
+                Some(option) if option.available => {
+                    if snapshot.available {
+                        return Ok(TargetReply::Resolved { target: model });
+                    }
+                }
+                Some(option) => {
+                    return Ok(TargetReply::Unavailable {
+                        reasons: vec![
+                            option
+                                .reason
+                                .clone()
+                                .expect("unavailable options carry their reason"),
+                        ],
+                    });
+                }
+                None => {
+                    return Ok(TargetReply::Unavailable {
+                        reasons: vec![evaluation.unavailable_reason(
+                            &model,
+                            category.name,
+                            row.operation,
+                            &row.id(category.name),
+                        )],
+                    });
+                }
             }
         } else if let Some(default) = &snapshot.default
             && !default.available

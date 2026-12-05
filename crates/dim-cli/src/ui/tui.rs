@@ -70,7 +70,7 @@ use crate::ui::theme::{Palette, Theme, detect};
 use crate::ui::theme_panel::ThemePanel;
 use crate::ui::timeline_panel::{TimelineAction, TimelinePanel};
 use crate::ui::title::WindowTitle;
-use crate::ui::transcript::block::{Block, Tone, group_rows, opens_group, project_row};
+use crate::ui::transcript::block::{Block, Tone, group_rows, opens_group, plan_links, project_row};
 use crate::ui::transcript::blocks::{
     SHELL_PREVIEW_LINES, boundary_line, gutter_text, live_thinking, render_block, render_shell,
     thinking_body_rows, thinking_elapsed_rows, thinking_open_rows, thinking_tail_rows, width_of,
@@ -509,12 +509,13 @@ fn run_terminal(
         if app.revealing() {
             dirty = true;
         }
-        for request in std::mem::take(&mut app.terminal_requests) {
-            if terminal.write(&request).is_err() {
-                let code = terminal.lost();
-                app.host.shutdown();
-                return code;
-            }
+        if app
+            .write_terminal_requests(|bytes| terminal.write(bytes))
+            .is_err()
+        {
+            let code = terminal.lost();
+            app.host.shutdown();
+            return code;
         }
         if write_notifications(&mut app.notifications, &notify_terminal, |bytes| {
             terminal.write(bytes)
@@ -1034,6 +1035,11 @@ struct PendingResize {
     size: (u16, u16),
     first: Instant,
     last: Instant,
+}
+
+enum TerminalRequest {
+    ReadClipboard(Vec<u8>),
+    Copy(String),
 }
 
 enum Outcome {
@@ -1612,6 +1618,7 @@ struct App {
     fullscreen: bool,
     /// The Dim account is signed in (the host's last report).
     signed_in: bool,
+    account_issuer: Option<String>,
     /// The session's model offers `/fast`'s service tiers.
     service_tiers: bool,
     /// Where the fullscreen transcript goes next: the bottom once a message
@@ -1671,7 +1678,7 @@ struct App {
     /// Clipboard reads started, numbering their request ids.
     clipboard_reads: u64,
     /// Requests owed to the terminal, written by the event loop.
-    terminal_requests: Vec<Vec<u8>>,
+    terminal_requests: Vec<TerminalRequest>,
     /// Finished `!!` runs owed to the transcript.
     shell_runs: Vec<ShellRun>,
     /// The output detail currently registered with the session worker.
@@ -2005,6 +2012,7 @@ impl App {
         } else {
             composer.set_root(PathBuf::from(&cwd_key));
         }
+        let tool_mode = crate::configure::saved_tool_mode(&home).unwrap_or_else(|| "normal".into());
         let mut app = Self {
             devices: None,
             target,
@@ -2078,9 +2086,9 @@ impl App {
             initial: None,
             unsent: None,
             send_now: None,
-            tool_mode: "normal".into(),
-            tool_mode_effective: "normal".into(),
-            tool_mode_available: vec!["normal".into()],
+            tool_mode: tool_mode.clone(),
+            tool_mode_effective: tool_mode,
+            tool_mode_available: Vec::new(),
             permission_policy: Some(dim_agent_types::PermissionPolicy {
                 preset: dim_agent_types::PermissionPreset::WorkspaceWrite,
                 ..Default::default()
@@ -2103,6 +2111,7 @@ impl App {
             history_request: None,
             fullscreen: false,
             signed_in: false,
+            account_issuer: None,
             service_tiers: false,
             jump: None,
             settings_return: None,
@@ -2213,6 +2222,7 @@ impl App {
 
     fn command_entry_open(&self) -> bool {
         (self.composer.skill_draft
+            || self.composer.palette_open()
             || (self.composer.shell().is_none() && self.composer.text().starts_with('/')))
             && self.decision_allows_commands()
     }
@@ -2629,9 +2639,6 @@ impl App {
             panel.set_policy(None);
         }
         self.permission_policy = None;
-        self.tool_mode = "normal".into();
-        self.tool_mode_effective = "normal".into();
-        self.tool_mode_available = vec!["normal".into()];
         if let Some(Prompt::Settings(panel)) = &self.prompt {
             self.open_settings(panel.selected());
         }
@@ -3062,6 +3069,9 @@ impl App {
                 }
                 self.submit_send_now(pending.line, pending.session);
             }
+            Update::CopyToTerminal(text) => {
+                self.terminal_requests.push(TerminalRequest::Copy(text))
+            }
             Update::Exported { format, path } => self.notices.push(tf(
                 "Exported {format}: {path}",
                 &[
@@ -3388,19 +3398,18 @@ impl App {
                 available,
                 saved,
             } => {
-                self.tool_mode = mode.clone();
-                self.tool_mode_effective = effective.clone();
-                self.tool_mode_available = available;
-                if saved
-                    && let Some(error) =
-                        crate::ui::config::write(&self.home, "tool_mode", mode.clone().into())
-                {
-                    self.notices.push(error);
+                if saved && let Some(error) = crate::configure::save_tool_mode(&self.home, &mode) {
+                    self.notices.push(format!("Tool mode not saved: {error}"));
                 }
+                self.tool_mode = mode;
+                self.tool_mode_effective = effective;
+                self.tool_mode_available = available;
                 if let Some(Prompt::Settings(panel)) = &mut self.prompt {
+                    let effective =
+                        (!self.session_id.is_empty()).then_some(self.tool_mode_effective.as_str());
                     panel.set_tool_mode(&tool_mode_row(
-                        &mode,
-                        &effective,
+                        &self.tool_mode,
+                        effective,
                         &self.tool_mode_available,
                     ));
                 }
@@ -3620,8 +3629,33 @@ impl App {
                 }
             }
             Update::Login(account) => {
+                if let Ok(account) = &account {
+                    self.signed_in = account.is_some();
+                    let issuer = account.as_ref().map(|account| account.issuer.clone());
+                    if self.account_issuer != issuer {
+                        self.account_issuer = issuer;
+                        let mut reflow = false;
+                        for block in &mut self.history {
+                            if let Block::Error {
+                                details: Some(details),
+                                plan_links: cached_links,
+                                ..
+                            } = block
+                                && let Some(plan) = details.plan_recovery
+                            {
+                                let links = plan_links(plan, self.account_issuer.as_deref());
+                                if *cached_links != links {
+                                    *cached_links = links;
+                                    reflow = true;
+                                }
+                            }
+                        }
+                        if reflow {
+                            self.request_reflow();
+                        }
+                    }
+                }
                 let signed_in = matches!(account, Ok(Some(_)));
-                self.signed_in = signed_in;
                 let dim = match &mut self.prompt {
                     Some(Prompt::Login(view)) => {
                         view.set_account(account);
@@ -4071,10 +4105,8 @@ impl App {
                     let text: String = parts
                         .iter()
                         .filter_map(|p| match p {
-                            DraftPart::Text(text)
-                            | DraftPart::Block(dim_agent_types::ContentBlock::Text { text }) => {
-                                Some(text.as_str())
-                            }
+                            DraftPart::Text(text) => Some(text.as_str()),
+                            DraftPart::Block(block) => block.text(),
                             _ => None,
                         })
                         .collect();
@@ -4278,7 +4310,9 @@ impl App {
                 };
                 match read.feed(reply, Instant::now()) {
                     Step::Pending => {}
-                    Step::Send(request) => self.terminal_requests.push(request),
+                    Step::Send(request) => self
+                        .terminal_requests
+                        .push(TerminalRequest::ReadClipboard(request)),
                     Step::Done(source) => {
                         self.clipboard = None;
                         self.paste_clipboard(source);
@@ -4913,6 +4947,26 @@ impl App {
         self.notice = None;
     }
 
+    fn write_terminal_requests(
+        &mut self,
+        mut write: impl FnMut(&[u8]) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        for request in std::mem::take(&mut self.terminal_requests) {
+            match request {
+                TerminalRequest::ReadClipboard(bytes) => write(&bytes)?,
+                TerminalRequest::Copy(text) => {
+                    let bytes = crate::clipboard::osc52(&text, crate::ui::terminal::in_tmux());
+                    self.set_notice(t(if write(&bytes).is_ok() {
+                        "Copy request sent to terminal."
+                    } else {
+                        "Could not copy: clipboard unavailable."
+                    }));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Ctrl+V: reads the native clipboard off the interface thread, or asks
     /// the terminal for its clipboard when the native one is out of reach.
     fn read_clipboard(&mut self) {
@@ -4935,7 +4989,8 @@ impl App {
                 Instant::now(),
             );
             self.clipboard = Some(ClipboardRead::Terminal(read));
-            self.terminal_requests.push(request);
+            self.terminal_requests
+                .push(TerminalRequest::ReadClipboard(request));
             self.set_notice(t("Reading clipboard…"));
             return;
         }
@@ -5676,6 +5731,7 @@ impl App {
                 self.set_notice(tf("Connected {provider}", &[("provider", &provider_id)]));
                 if provider_id == DIM_OAUTH_ID {
                     self.signed_in = true;
+                    self.host.send(Command::LoginStatus(provider_id.clone()));
                 }
                 if std::mem::take(&mut self.remote_login_return) {
                     self.open_prompt(Prompt::RemoteAccess(Box::new(
@@ -6228,7 +6284,7 @@ impl App {
             prompts: self.prompt_origins(),
             tool_mode: tool_mode_row(
                 &self.tool_mode,
-                &self.tool_mode_effective,
+                (!self.session_id.is_empty()).then_some(self.tool_mode_effective.as_str()),
                 &self.tool_mode_available,
             ),
             permission: self.permission_policy.as_ref().map_or_else(
@@ -6302,13 +6358,11 @@ impl App {
                 self.open_prompt(Prompt::Approvals(panel));
             }
             Setting::ToolMode => {
-                if !self.session_id.is_empty() {
-                    let next = next_tool_mode(&self.tool_mode);
-                    self.tool_mode = next.to_owned();
-                    self.host.send(Command::SetToolMode {
-                        mode: next.to_owned(),
-                    });
-                }
+                let next = next_tool_mode(&self.tool_mode);
+                self.host.send(Command::SetToolMode {
+                    mode: next.to_owned(),
+                    session: self.target_session(),
+                });
                 self.settings_return = None;
                 self.open_settings(setting);
             }
@@ -6835,6 +6889,17 @@ impl App {
                     line: self.target_line(),
                     session: self.target_session(),
                 });
+                Outcome::Continue
+            }
+            "copy" => {
+                if args.trim().is_empty() {
+                    self.host.send(Command::Copy {
+                        line: self.target_line(),
+                        session: self.target_session(),
+                    });
+                } else {
+                    self.set_notice(t("Usage: /copy"));
+                }
                 Outcome::Continue
             }
             "earlier" => {
@@ -7481,9 +7546,9 @@ impl App {
                 let most = (size.1 as usize / 3).max(1);
                 let reply = side_reply(
                     side,
-                    cols,
-                    most,
+                    (cols, most),
                     self.tool_detail,
+                    self.account_issuer.as_deref(),
                     &|row| {
                         let session = &self.snapshot.as_ref().expect("side snapshot").session_id;
                         let expanded = self
@@ -7847,9 +7912,13 @@ impl App {
                         Some(Prompt::Sessions(prompt)) => {
                             Some(prompt.render(list_width, budget, p))
                         }
-                        Some(Prompt::Tasks(prompt)) => {
-                            Some(prompt.render(list_width, budget, p, &self.markdown))
-                        }
+                        Some(Prompt::Tasks(prompt)) => Some(prompt.render(
+                            list_width,
+                            budget,
+                            p,
+                            &self.markdown,
+                            self.account_issuer.as_deref(),
+                        )),
                         Some(Prompt::Lines(prompt)) => {
                             Some(prompt.render(list_width, budget, p, &self.markdown))
                         }
@@ -7905,9 +7974,13 @@ impl App {
             _ if command_entry => self.composer.palette_panel(outer, panel_rows, p),
             Some(Prompt::Devices(panel)) => Some(panel.render(outer, panel_rows, p)),
             Some(Prompt::Sessions(prompt)) => Some(prompt.render(outer, panel_rows, p)),
-            Some(Prompt::Tasks(prompt)) => {
-                Some(prompt.render(outer, panel_rows, p, &self.markdown))
-            }
+            Some(Prompt::Tasks(prompt)) => Some(prompt.render(
+                outer,
+                panel_rows,
+                p,
+                &self.markdown,
+                self.account_issuer.as_deref(),
+            )),
             Some(Prompt::Lines(prompt)) => {
                 Some(prompt.render(outer, panel_rows, p, &self.markdown))
             }
@@ -8153,7 +8226,12 @@ impl App {
                     expanded: detail == Detail::Expanded,
                     streamed: false,
                 },
-                _ => project_row(&snapshot.rows, index, detail),
+                _ => project_row(
+                    &snapshot.rows,
+                    index,
+                    detail,
+                    self.account_issuer.as_deref(),
+                ),
             };
             if let Some(expanded) = self.member_expansions.get(&row.row_id) {
                 match &mut block {
@@ -8282,6 +8360,13 @@ impl App {
                 continue;
             }
             if row.streaming && !expanded {
+                continue;
+            }
+            if row.streaming && row.replaceable {
+                // The scan's thought may still revert to the row's literal
+                // answer when its tag never closes: the live region redraws
+                // it until the scan settles, and no row of it reaches native
+                // history before that.
                 continue;
             }
             let elapsed_ms = if row.streaming { None } else { row.elapsed_ms };
@@ -8879,7 +8964,12 @@ impl App {
                 }
                 (RowKind::AssistantMessage, Some(batch)) => streamed(batch),
                 _ => {
-                    let mut block = project_row(&rows_view, index, detail_of(index));
+                    let mut block = project_row(
+                        &rows_view,
+                        index,
+                        detail_of(index),
+                        self.account_issuer.as_deref(),
+                    );
                     if self.fullscreen
                         && let Block::Thinking {
                             source_id,
@@ -9048,7 +9138,12 @@ impl App {
                     rendered
                 }
                 LiveItem::Row(index) => render_block(
-                    &project_row(&rows_view, *index, detail_of(*index)),
+                    &project_row(
+                        &rows_view,
+                        *index,
+                        detail_of(*index),
+                        self.account_issuer.as_deref(),
+                    ),
                     width,
                     p,
                     markdown,
@@ -9188,6 +9283,11 @@ impl App {
             && let Some(label) = &mut self.label
         {
             label.effort = None;
+        }
+        if session_id.is_empty() {
+            self.tool_mode =
+                crate::configure::saved_tool_mode(&self.home).unwrap_or_else(|| "normal".into());
+            self.tool_mode_effective = self.tool_mode.clone();
         }
         self.session_id = session_id;
         self.planner.reset();
@@ -10937,9 +11037,9 @@ fn queue_strip(
 /// the panel shows.
 fn side_reply(
     side: &SideLine,
-    cols: usize,
-    height: usize,
+    (cols, height): (usize, usize),
     detail: Detail,
+    issuer: Option<&str>,
     thinking: &dyn Fn(&ViewRow) -> (Detail, String, String),
     p: &Palette,
     markdown: &MarkdownRenderer,
@@ -10979,7 +11079,7 @@ fn side_reply(
                     streamed: false,
                 }
             }
-            _ => project_row(&side.rows, index, detail),
+            _ => project_row(&side.rows, index, detail, issuer),
         };
         let rendered = render_block(&block, inner, p, markdown, false);
         rows += rendered.len() + 1;
@@ -11559,14 +11659,17 @@ fn next_tool_mode(mode: &str) -> &'static str {
     }
 }
 
-fn tool_mode_row(chosen: &str, effective: &str, available: &[String]) -> String {
-    let unavailable = effective != chosen && !available.iter().any(|mode| mode.as_str() == chosen);
+fn tool_mode_row(chosen: &str, effective: Option<&str>, available: &[String]) -> String {
+    let unavailable =
+        !available.is_empty() && !available.iter().any(|mode| mode.as_str() == chosen);
     let chosen = tool_mode_label(chosen);
-    let effective = tool_mode_label(effective);
-    match (unavailable, chosen == effective) {
-        (true, _) => format!("{chosen} (unavailable) → {effective}"),
-        (false, true) => chosen,
-        (false, false) => format!("{chosen} → {effective}"),
+    let effective = effective.map(tool_mode_label);
+    let fallback = effective.filter(|effective| effective != &chosen);
+    match (unavailable, fallback) {
+        (true, Some(effective)) => format!("{chosen} (unavailable) → {effective}"),
+        (true, None) => format!("{chosen} (unavailable)"),
+        (false, Some(effective)) => format!("{chosen} → {effective}"),
+        (false, None) => chosen,
     }
 }
 
@@ -12882,6 +12985,37 @@ mod tests {
             ended: Some((1, crate::model::view::TurnEnd::Completed)),
             ..ViewSnapshot::default()
         })));
+    }
+
+    #[test]
+    fn a_refused_terminal_copy_shows_the_failure_and_keeps_the_session_open() {
+        let mut drawn = Drawn::new((100, 30), None, true);
+        shown_at_rest(&mut drawn);
+        let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        drawn.app.host = Box::new(Recorder(sent.clone()));
+        for ch in "/copy".chars() {
+            drawn.key(KeyCode::Char(ch));
+        }
+        drawn.key(KeyCode::Enter);
+        assert!(
+            matches!(sent.borrow().last(), Some(Command::Copy { line, session: Origin::Session(id) }) if line == "main" && id == "s1")
+        );
+        drawn.app.apply(Update::CopyToTerminal("# Source\n".into()));
+        drawn
+            .app
+            .write_terminal_requests(|_| Err(std::io::ErrorKind::BrokenPipe.into()))
+            .unwrap();
+        drawn.draw();
+        assert!(
+            drawn
+                .transcript()
+                .contains("Could not copy: clipboard unavailable.")
+        );
+        assert!(
+            !drawn
+                .transcript()
+                .contains("Copy request sent to terminal.")
+        );
     }
 
     /// A fork opens its Session only after the host attaches it. Until then
@@ -15460,6 +15594,78 @@ mod tests {
     }
 
     #[test]
+    fn fullscreen_theme_picker_restores_visible_cursor() {
+        use crate::ui::render::testterm::Emu;
+        use crate::ui::terminal::{MouseEvent, MouseKind};
+        use crate::ui::theme::{Appearance, ColorMode};
+
+        let size = (80, 24);
+        for key in [KeyCode::Enter, KeyCode::Esc] {
+            let mut drawn = Drawn::new(size, None, true);
+            let app = &mut drawn.app;
+            let emu = &mut drawn.emu;
+            app.set_fullscreen(true);
+            app.theme_context = Some(ThemeContext {
+                mode: ColorMode::TrueColor,
+                appearance: Appearance::Dark,
+                background: None,
+                active: "system".into(),
+            });
+            let mut screen = FullScreen::new(size, true);
+            let paint = |app: &mut App, screen: &mut FullScreen, emu: &mut Emu| {
+                if app.take_reflow_request() {
+                    screen.relayout(size.0);
+                }
+                let bytes = screen.render(&app.frame(size), size, &app.palette, app);
+                emu.feed(&bytes);
+                bytes
+            };
+            paint(app, &mut screen, emu);
+            typed(app, "/theme");
+            press(app, KeyCode::Enter);
+            let picker = paint(app, &mut screen, emu);
+            assert!(picker.windows(6).any(|bytes| bytes == b"\x1b[?25l"));
+            press(app, KeyCode::Down);
+            paint(app, &mut screen, emu);
+            assert!(!emu.cursor_visible);
+            press(app, key);
+            let closed = paint(app, &mut screen, emu);
+            assert!(
+                closed.windows(6).any(|bytes| bytes == b"\x1b[?25h") && emu.cursor_visible,
+                "closing the theme picker with {key:?} must show the terminal cursor"
+            );
+            if key == KeyCode::Esc {
+                press(app, KeyCode::Esc);
+                press(app, KeyCode::Esc);
+            }
+            typed(app, "abcdef");
+            paint(app, &mut screen, emu);
+            let row = emu.cy;
+            let line = emu.row(row);
+            let start = line.find("abcdef").unwrap();
+            let column = line[..start].chars().count() + 2;
+            let event = |kind| MouseEvent {
+                kind,
+                column: column as u16,
+                row: row as u16,
+            };
+            screen.mouse(event(MouseKind::Press), app);
+            let MouseOutcome::Composer { cell, area } =
+                screen.mouse(event(MouseKind::Release), app)
+            else {
+                panic!("the draft cell must accept composer clicks");
+            };
+            screen.clear_focus();
+            app.composer.click(cell, area);
+            paint(app, &mut screen, emu);
+            assert_eq!((emu.cursor_visible, emu.cx, emu.cy), (true, column, row));
+            typed(app, "X");
+            paint(app, &mut screen, emu);
+            assert!(emu.row(row).contains("abXcdef"));
+        }
+    }
+
+    #[test]
     fn model_labels_share_highlighting_and_fullscreen_clicks_open_the_picker() {
         use crate::ui::render::panel::strip_escapes;
         use crate::ui::terminal::{MouseEvent, MouseKind};
@@ -17315,6 +17521,7 @@ mod tests {
                 text_revision: 0,
                 display: None,
                 streaming: false,
+                replaceable: false,
                 elapsed_ms: None,
                 tone: None,
                 call_id: None,
@@ -17366,9 +17573,9 @@ mod tests {
         };
         let tail = side_reply(
             &side,
-            80,
-            10,
+            (80, 10),
             Detail::Collapsed,
+            None,
             &|_| (Detail::Expanded, String::new(), String::new()),
             &app.palette,
             &app.markdown,
@@ -17708,6 +17915,7 @@ mod tests {
                         text_revision: 0,
                         display: None,
                         streaming: false,
+                        replaceable: false,
                         elapsed_ms: None,
                         tone: None,
                         call_id: None,
@@ -18515,6 +18723,7 @@ mod tests {
                 text_revision: 0,
                 display: None,
                 streaming: false,
+                replaceable: false,
                 elapsed_ms: None,
                 tone: None,
                 call_id: None,
@@ -18756,6 +18965,7 @@ mod tests {
                     text_revision: 0,
                     display: None,
                     streaming: false,
+                    replaceable: false,
                     elapsed_ms: None,
                     tone: None,
                     call_id: None,
@@ -18801,6 +19011,7 @@ mod tests {
             text: "find the leak".into(),
             text_revision: 0,
             streaming: false,
+            replaceable: false,
             elapsed_ms: None,
             tone: None,
             call_id: None,
@@ -18835,6 +19046,7 @@ mod tests {
             text: "stopped".into(),
             text_revision: 0,
             streaming: false,
+            replaceable: false,
             elapsed_ms: None,
             tone: None,
             call_id: None,
@@ -25024,6 +25236,258 @@ mod tests {
         }
     }
 
+    /// Home has no Session for `session.tool_mode.update`: the row shows and
+    /// edits the mode the client remembers for the next Session.
+    #[test]
+    fn home_tool_mode_row_edits_the_mode_remembered_for_new_sessions() {
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(
+            crate::ui::config::write(home.path(), "tool_mode", "codemode".into()),
+            None
+        );
+        let theme = test_theme();
+        let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut app = App::new(
+            Box::new(Recorder(sent.clone())),
+            MarkdownRenderer::new(&theme),
+            theme.palette.clone(),
+            home.path().to_path_buf(),
+            "/work".into(),
+        );
+        assert!(app.session_id.is_empty(), "Home has no Session");
+        assert_eq!(
+            app.tool_mode, "codemode",
+            "the row starts from the saved mode"
+        );
+
+        app.open_settings(Setting::ToolMode);
+        let row = |app: &mut App| {
+            app.frame((110, 40))
+                .live
+                .into_iter()
+                .find(|row| row.contains("Tool mode"))
+                .unwrap_or_else(|| panic!("no tool mode row"))
+        };
+        let shown = row(&mut app);
+        assert!(
+            shown.contains("Code Mode") && !shown.contains("(unavailable)"),
+            "the saved mode shows before availability is known: {shown}"
+        );
+
+        press(&mut app, KeyCode::Enter);
+        match sent.borrow().last() {
+            Some(Command::SetToolMode { mode, session }) => {
+                assert_eq!(mode.as_str(), "shell");
+                assert_eq!(session, &Origin::Home);
+            }
+            _ => panic!("Home's tool mode switch reaches the host"),
+        }
+        assert_eq!(
+            crate::ui::config::read(home.path(), "tool_mode"),
+            Some("codemode".into()),
+            "the host saves the Home choice, not the UI"
+        );
+        assert_eq!(crate::configure::save_tool_mode(home.path(), "shell"), None);
+        app.apply(Update::ToolMode {
+            mode: "shell".into(),
+            effective: "shell".into(),
+            available: vec!["normal".into(), "codemode".into(), "shell".into()],
+            saved: false,
+        });
+        assert_eq!(
+            crate::ui::config::read(home.path(), "tool_mode"),
+            Some("shell".into()),
+            "the choice is remembered for the next Session"
+        );
+        assert!(
+            row(&mut app).contains("Shell"),
+            "the row shows the remembered choice"
+        );
+    }
+
+    /// A saved mode the daemon cannot serve is marked unavailable at Home;
+    /// an unknown permission policy leaves that remembered choice alone.
+    #[test]
+    fn home_tool_mode_marks_a_saved_mode_the_daemon_cannot_serve() {
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(
+            crate::ui::config::write(home.path(), "tool_mode", "shell".into()),
+            None
+        );
+        let theme = test_theme();
+        let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut app = App::new(
+            Box::new(Recorder(sent.clone())),
+            MarkdownRenderer::new(&theme),
+            theme.palette.clone(),
+            home.path().to_path_buf(),
+            "/work".into(),
+        );
+        app.open_settings(Setting::ToolMode);
+        let row = |app: &mut App| {
+            app.frame((110, 40))
+                .live
+                .into_iter()
+                .find(|row| row.contains("Tool mode"))
+                .unwrap_or_else(|| panic!("no tool mode row"))
+        };
+        app.apply(Update::ToolMode {
+            mode: "shell".into(),
+            effective: "shell".into(),
+            available: vec!["normal".into()],
+            saved: false,
+        });
+        assert!(
+            row(&mut app).contains("Shell (unavailable)"),
+            "the daemon's advertised modes mark the saved choice"
+        );
+
+        app.apply(Update::PermissionsUnknown);
+        assert!(
+            row(&mut app).contains("Shell (unavailable)"),
+            "an unknown permission policy keeps the remembered choice"
+        );
+
+        press(&mut app, KeyCode::Enter);
+        match sent.borrow().last() {
+            Some(Command::SetToolMode { mode, session }) => {
+                assert_eq!(mode.as_str(), "normal");
+                assert_eq!(session, &Origin::Home);
+            }
+            _ => panic!("the Home switch reaches the host"),
+        }
+        assert_eq!(
+            crate::configure::save_tool_mode(home.path(), "normal"),
+            None
+        );
+        app.apply(Update::ToolMode {
+            mode: "normal".into(),
+            effective: "normal".into(),
+            available: vec!["normal".into()],
+            saved: false,
+        });
+
+        let restarted = App::new(
+            Box::new(Idle),
+            MarkdownRenderer::new(&theme),
+            theme.palette.clone(),
+            home.path().to_path_buf(),
+            "/work".into(),
+        );
+        assert_eq!(
+            restarted.tool_mode, "normal",
+            "the Home choice survives a restart"
+        );
+    }
+
+    /// A Session's row keeps its last successful `{mode, effective}` pair
+    /// until an update succeeds, so a refused update cannot look applied.
+    #[test]
+    fn a_tool_mode_update_shows_nothing_new_until_it_succeeds() {
+        let home = tempfile::tempdir().unwrap();
+        let theme = test_theme();
+        let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut app = App::new(
+            Box::new(Recorder(sent.clone())),
+            MarkdownRenderer::new(&theme),
+            theme.palette.clone(),
+            home.path().to_path_buf(),
+            "/work".into(),
+        );
+        app.session_id = "s1".into();
+        app.apply(Update::ToolMode {
+            mode: "codemode".into(),
+            effective: "normal".into(),
+            available: vec!["normal".into()],
+            saved: false,
+        });
+        app.open_settings(Setting::ToolMode);
+        press(&mut app, KeyCode::Enter);
+        match sent.borrow().last() {
+            Some(Command::SetToolMode { mode, session }) => {
+                assert_eq!(mode.as_str(), "shell");
+                assert_eq!(session, &Origin::Session("s1".into()));
+            }
+            _ => panic!("the Session switch reaches the host"),
+        }
+        let row = |app: &mut App| {
+            app.frame((110, 40))
+                .live
+                .into_iter()
+                .find(|row| row.contains("Tool mode"))
+                .unwrap_or_else(|| panic!("no tool mode row"))
+        };
+        assert!(
+            row(&mut app).contains("Code Mode (unavailable) → Normal"),
+            "the row still shows the last successful pair"
+        );
+        app.apply(Update::Notice("tool mode: the daemon refused".into()));
+        assert!(
+            row(&mut app).contains("Code Mode (unavailable) → Normal"),
+            "a refused update leaves the pair as it was"
+        );
+    }
+
+    /// Returning Home starts the row from the saved default, not from the
+    /// Session that was just left.
+    #[test]
+    fn returning_home_starts_the_tool_mode_row_from_the_saved_default() {
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(
+            crate::ui::config::write(home.path(), "tool_mode", "normal".into()),
+            None
+        );
+        let theme = test_theme();
+        let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut app = App::new(
+            Box::new(Recorder(sent.clone())),
+            MarkdownRenderer::new(&theme),
+            theme.palette.clone(),
+            home.path().to_path_buf(),
+            "/work".into(),
+        );
+        app.session_id = "s1".into();
+        app.apply(Update::ToolMode {
+            mode: "shell".into(),
+            effective: "shell".into(),
+            available: vec!["normal".into(), "shell".into()],
+            saved: false,
+        });
+        assert_eq!(app.tool_mode, "shell");
+
+        app.switch_session(String::new(), SwitchKind::New);
+        assert_eq!(
+            app.tool_mode, "normal",
+            "Home starts from the saved default"
+        );
+        assert_eq!(app.tool_mode_effective, "normal");
+
+        app.open_settings(Setting::ToolMode);
+        let row = app
+            .frame((110, 40))
+            .live
+            .into_iter()
+            .find(|row| row.contains("Tool mode"))
+            .unwrap_or_else(|| panic!("no tool mode row"));
+        assert!(
+            row.contains("Normal") && !row.contains("Shell"),
+            "the first Home frame shows the saved default: {row}"
+        );
+        press(&mut app, KeyCode::Enter);
+        match sent.borrow().last() {
+            Some(Command::SetToolMode { mode, session }) => {
+                assert_eq!(mode.as_str(), "codemode");
+                assert_eq!(session, &Origin::Home);
+            }
+            _ => panic!("the Home switch starts from the saved default"),
+        }
+        assert_eq!(
+            crate::ui::config::read(home.path(), "tool_mode"),
+            Some("normal".into()),
+            "the UI only sends the Home choice; the host saves it"
+        );
+    }
+
     /// `/keys` fills an ordinary terminal, and a followed view draws the end of
     /// a tall block, which cuts the heading that says what the report is: the
     /// report asks the view for its first row.
@@ -27116,9 +27580,13 @@ mod tests {
                 panic!("expected report panel")
             };
             let screen = report.render(110, 20, &app.palette).join("\n");
-            assert!(screen.contains(t("Error diagnostics only; no session text is available.")));
+            assert!(screen.contains(t(
+                "This report contains error diagnostics only; session text is unavailable."
+            )));
             assert!(!screen.contains(t("[ ] Include conversation")));
-            assert!(!screen.contains(t("Check the preview for sensitive text before sharing.")));
+            assert!(!screen.contains(t(
+                "Review the ZIP before sharing; it may contain sensitive text."
+            )));
             for _ in 0..6 {
                 press(&mut app, KeyCode::Down);
             }
@@ -27133,6 +27601,7 @@ mod tests {
                 reply: Reply::Failed {
                     message: "Generation cancelled".into(),
                     draft_missing: false,
+                    draft_expired: false,
                 },
             });
             press(&mut app, KeyCode::Esc);
@@ -27160,9 +27629,9 @@ mod tests {
                 panic!("expected report panel")
             };
             let screen = report.render(90, 20, &app.palette).join("\n");
-            assert!(screen.contains(t("Report this session")));
+            assert!(screen.contains(t("Create a session report")));
             assert!(screen.contains(t("Evidence · No recent session activity")));
-            assert!(screen.contains(t("Redact [x]")));
+            assert!(screen.contains(t("[x] Redact")));
             for (width, budget) in [(110, 20), (36, 20)] {
                 let screen = report.render(width, budget, &app.palette);
                 assert!(screen.len() <= budget);
@@ -27181,9 +27650,9 @@ mod tests {
                     })
                     .collect();
                 for notice in [
-                    "Diagnostics only; no conversation.",
+                    "Only diagnostics are included. No chat text.",
                     "[ ] Include conversation",
-                    "Generate/save never uploads. Share manually after saving.",
+                    "Nothing is uploaded. The ZIP stays on this computer until you share it.",
                 ] {
                     let notice: String = t(notice).chars().filter(|c| !c.is_whitespace()).collect();
                     assert!(
@@ -27217,6 +27686,7 @@ mod tests {
                 reply: Reply::Failed {
                     message: "Generation cancelled".into(),
                     draft_missing: false,
+                    draft_expired: false,
                 },
             });
             press(&mut app, KeyCode::Esc);
@@ -27296,8 +27766,8 @@ mod tests {
             panic!("expected report panel")
         };
         let notice = report.render(110, 20, &app.palette).join("\n");
-        assert!(notice.contains(t("Redact [ ]")));
-        assert!(notice.contains(t("Diagnostics only; no conversation.")));
+        assert!(notice.contains(t("[ ] Redact")));
+        assert!(notice.contains(t("Only diagnostics are included. No chat text.")));
         assert!(notice.contains(t("[ ] Include conversation")));
         app.apply(Update::ReportReply {
             panel,
@@ -27354,6 +27824,7 @@ mod tests {
             reply: Reply::Failed {
                 message: "Generation cancelled".into(),
                 draft_missing: false,
+                draft_expired: false,
             },
         });
         press(&mut app, KeyCode::Enter);
@@ -27374,8 +27845,33 @@ mod tests {
             reply: Reply::Failed {
                 message: "Report not found".into(),
                 draft_missing: true,
+                draft_expired: true,
             },
         });
+        let Some(Prompt::Report(report)) = &app.prompt else {
+            panic!("expected report panel")
+        };
+        let screen = report.render(110, 30, &app.palette).join("\n");
+        assert!(
+            screen.contains(t("The report preview expired. Prepare it again.")),
+            "{screen}"
+        );
+        assert!(screen.contains("Report not found"), "{screen}");
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Enter);
+        let Some(Prompt::Report(report)) = &app.prompt else {
+            panic!("expected report panel")
+        };
+        assert!(
+            report
+                .render(110, 30, &app.palette)
+                .join("\n")
+                .contains("Report not found"),
+            "email without a preview keeps the failure reason"
+        );
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
         app.apply(Update::Switched {
             session_id: "s2".into(),
             kind: SwitchKind::Resumed,
@@ -27404,6 +27900,125 @@ mod tests {
             })) if draft.report_id == "r2"
                 && draft.session.as_deref() == Some("s1")
                 && instructions == "omit timeline"
+        ));
+    }
+
+    #[test]
+    fn report_first_prepare_failure_keeps_its_reason_without_calling_it_expired() {
+        use crate::report::Reply;
+
+        let (mut app, _sent, _home) = asked();
+        app.session_id = "s1".into();
+        let panel = open_test_report(&mut app);
+        app.apply(Update::ReportReply {
+            panel,
+            reply: Reply::Failed {
+                message: "Session is unavailable".into(),
+                draft_missing: true,
+                draft_expired: false,
+            },
+        });
+        let Some(Prompt::Report(report)) = &app.prompt else {
+            panic!("expected report panel")
+        };
+        let screen = report.render(110, 30, &app.palette).join("\n");
+        assert!(
+            !screen.contains(t("The report preview expired. Prepare it again.")),
+            "{screen}"
+        );
+        assert!(screen.contains("Session is unavailable"), "{screen}");
+    }
+
+    #[test]
+    fn report_failure_with_a_draft_keeps_the_error_without_calling_it_expired() {
+        use crate::report::Reply;
+
+        let (mut app, _sent, _home) = asked();
+        app.session_id = "s1".into();
+        let panel = open_test_report(&mut app);
+        app.apply(Update::ReportReply {
+            panel,
+            reply: Reply::Prepared(Some("s1".into()), prepared_report("r1", "p1")),
+        });
+        app.apply(Update::ReportReply {
+            panel,
+            reply: Reply::Failed {
+                message: "Session closed".into(),
+                draft_missing: true,
+                draft_expired: false,
+            },
+        });
+        let Some(Prompt::Report(report)) = &app.prompt else {
+            panic!("expected report panel")
+        };
+        let screen = report.render(110, 30, &app.palette).join("\n");
+        assert!(
+            !screen.contains(t("The report preview expired. Prepare it again.")),
+            "{screen}"
+        );
+        assert!(screen.contains("Session closed"), "{screen}");
+    }
+
+    #[test]
+    fn space_toggles_the_focused_report_choice() {
+        use crate::report::{Action, Reply, Request};
+
+        let (mut app, sent, _home) = asked();
+        app.session_id = "s1".into();
+        let panel = open_test_report(&mut app);
+        app.apply(Update::ReportReply {
+            panel,
+            reply: Reply::Prepared(Some("s1".into()), prepared_report("r1", "p1")),
+        });
+        press(&mut app, KeyCode::Down);
+        let Some(Prompt::Report(report)) = &app.prompt else {
+            panic!("expected report panel")
+        };
+        let screen = report.render(110, 20, &app.palette).join("\n");
+        assert!(screen.contains(t(
+            "PgUp/PgDn details · ↑↓ move · Enter/Space select · Esc close"
+        )));
+        assert!(
+            screen.contains(t(
+                "Mail purpose · email text only; it does not change the ZIP"
+            )),
+            "{screen}"
+        );
+        press(&mut app, KeyCode::Char(' '));
+        assert!(matches!(
+            sent.borrow().last(),
+            Some(Command::Report(Request {
+                action: Action::Plan { redact: false, .. },
+                ..
+            }))
+        ));
+        app.apply(Update::ReportReply {
+            panel,
+            reply: Reply::Plan(prepared_report("r1", "p2").plan),
+        });
+        press(&mut app, KeyCode::Char(' '));
+        assert!(matches!(
+            sent.borrow().last(),
+            Some(Command::Report(Request {
+                action: Action::Plan { redact: true, .. },
+                ..
+            }))
+        ));
+        app.apply(Update::ReportReply {
+            panel,
+            reply: Reply::Plan(prepared_report("r1", "p3").plan),
+        });
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char(' '));
+        assert!(matches!(
+            sent.borrow().last(),
+            Some(Command::Report(Request {
+                action: Action::Plan {
+                    include_conversation: true,
+                    ..
+                },
+                ..
+            }))
         ));
     }
 
@@ -27473,6 +28088,7 @@ mod tests {
                 reply: Reply::Failed {
                     message: "offline".into(),
                     draft_missing: false,
+                    draft_expired: false,
                 },
             });
             press(&mut app, KeyCode::Enter);
@@ -27558,7 +28174,7 @@ mod tests {
                 }))
             ));
             let screen = render(&app, 90, 20);
-            assert!(screen.contains(t("Diagnostics only; no conversation.")));
+            assert!(screen.contains(t("Only diagnostics are included. No chat text.")));
             assert!(!screen.contains("redacted-excerpt-marker"));
         }
     }
@@ -27612,7 +28228,7 @@ mod tests {
                 let screen = report.render(100, 20, &app.palette).join("\n");
                 assert!(
                     screen.contains(t("(o) Investigation only"))
-                        && screen.contains(t("( ) Team-internal regression of this ZIP only"))
+                        && screen.contains(t("( ) Allow team-internal regression testing"))
                         && screen.contains(t("Open email draft"))
                 );
                 if outcome == "match" {
@@ -27660,6 +28276,7 @@ mod tests {
                         Reply::Failed {
                             message: "offline".into(),
                             draft_missing: false,
+                            draft_expired: false,
                         },
                         |_| panic!("failed generation opened mail"),
                     );
@@ -27698,9 +28315,7 @@ mod tests {
                 assert!(mail.starts_with("mailto:feedback@arcships.ai?subject=Dim%20report&body="));
                 assert!(mail.contains(&format!("%0D%0ASHA-256%3A%20{digest}")));
                 assert_eq!(
-                    mail.contains(
-                        "team-internal%20regression%20evaluation%20of%20this%20ZIP%20only"
-                    ),
+                    mail.contains("team-internal%20regression%20testing%20of%20this%20ZIP%20only"),
                     regression
                 );
                 assert_eq!(
@@ -27710,7 +28325,7 @@ mod tests {
                     regression
                 );
                 assert_eq!(
-                    mail.contains("no%20evaluation%20authorization"),
+                    mail.contains("no%20regression-testing%20authorization"),
                     !regression
                 );
                 for forbidden in [
@@ -29100,6 +29715,7 @@ mod tests {
         error.text = "The provider reported a server error: The server is overloaded. Try again later or choose another model.".into();
         error.tone = Some(crate::model::view::RowTone::Danger);
         error.failure = Some(FailureDetail {
+            plan_recovery: None,
             kind: ModelFailureKind::ServerError,
             status: Some(503),
             provider_code: Some("overloaded".into()),
@@ -29127,6 +29743,75 @@ mod tests {
             "upstream 503",
         ] {
             assert!(expanded.contains(line), "{line:?} missing: {expanded}");
+        }
+    }
+
+    #[test]
+    fn member_plan_links_use_the_known_account_after_a_read_error() {
+        use crate::model::view::{
+            FailureDetail, MemberConversationState, MemberTarget, PlanRecovery, TaskKind,
+        };
+        let mut error = (*message(false)).clone();
+        error.kind = RowKind::Error;
+        error.text = "Your plan has expired.".into();
+        error.failure = Some(FailureDetail {
+            plan_recovery: Some(PlanRecovery::Expired),
+            kind: dim_agent_types::ModelFailureKind::QuotaExhausted,
+            status: Some(402),
+            provider_code: None,
+            request_id: None,
+            attempts: 1,
+            waited_ms: 0,
+            retry_after_ms: None,
+            cause: Vec::new(),
+        });
+        let error = std::sync::Arc::new(error);
+        for fullscreen in [false, true] {
+            let mut drawn = attached();
+            drawn.app.fullscreen = fullscreen;
+            show(&mut drawn, Vec::new());
+            drawn
+                .app
+                .apply(Update::Login(Ok(Some(crate::model::session::Account {
+                    issuer: "https://enterprise.example.test".into(),
+                    subject: "test".into(),
+                    email: None,
+                    name: None,
+                }))));
+            drawn
+                .app
+                .apply(Update::Login(Err("Account read timed out".into())));
+            let mut task = background_task("member-task", "Member");
+            task.kind = TaskKind::Member(MemberTarget::Session("member".into()));
+            let mut panel = TasksPanel::new(drawn.app.snapshot.as_ref().unwrap(), None);
+            panel.open_card(task);
+            panel.member(
+                "member",
+                Box::new(ViewSnapshot {
+                    session_id: "member".into(),
+                    rows: vec![error.clone()],
+                    ..Default::default()
+                }),
+                MemberConversationState::Live,
+                None,
+            );
+            drawn.app.prompt = Some(Prompt::Tasks(panel));
+            let frame = drawn.app.frame(drawn.size);
+            let rows = if fullscreen {
+                drawn.app.rows(1, drawn.size.0 as usize)
+            } else {
+                frame.live
+            };
+            let rendered = rows.join("\n");
+            assert!(
+                rendered
+                    .contains("\x1b]8;;https://enterprise.example.test/console/subscription\x1b\\"),
+                "{rendered}"
+            );
+            assert!(
+                rendered.contains("\x1b]8;;https://enterprise.example.test/console/pricing\x1b\\"),
+                "{rendered}"
+            );
         }
     }
 
@@ -29382,6 +30067,7 @@ mod tests {
                     text: format!("ask {n}"),
                     text_revision: 0,
                     streaming: false,
+                    replaceable: false,
                     elapsed_ms: None,
                     tone: None,
                     call_id: None,

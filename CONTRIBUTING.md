@@ -37,5 +37,6 @@ explain what changed, link the affected design, and show how you verified the
 behavior. Use `Fixes #N` if the PR completes the issue or `Refs #N` if it covers
 part of it. Before requesting review, check correctness, security,
 compatibility and whether each change is necessary. The repository's
-[working conventions](AGENTS.md#working-conventions) and
-[documentation index](docs/INDEX.md) point to the design rules reviewers use.
+[working conventions](AGENTS.md#working-conventions),
+[PR review guidance](REVIEW.md) and [documentation index](docs/INDEX.md) point
+to the design and review rules reviewers use.

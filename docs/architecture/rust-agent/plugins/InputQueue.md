@@ -29,6 +29,8 @@ as an independent input. Passing checks does not reserve the held input;
 InputQueue decides conditional acceptance in sequence order
 ([Session access A.4](../../../design/contracts/session-access.md#a4-withdrawal)).
 
+An external `withdraw` can pass `steerSequence` to reuse the original operator input. The Session checks its branch, sequence and `inputId`, and reads the preceding attachment companion at that position. An explicit `steer` supplies the replacement content directly. Both paths verify ordinary uploaded files with the originating Session's `sessionFiles` service before admitting a withdrawal. A host without file storage can serve text withdrawals. See the [source contract](../../../design/appserver/session-sources.md).
+
 ### Dependencies
 
 | Service | Purpose |

@@ -11,7 +11,7 @@ use crate::host::HostError;
 use crate::images::{self, ImageKind, ImageRefusal, ImageSize, ScaledImage, Sniffed};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use dim_agent_types::{
-    ContentBlock, ImageSource, ImageSourceType, JsonObject, ToolContent, ToolResult,
+    ImageSource, ImageSourceType, JsonObject, ToolContent, ToolContentBlock, ToolResult,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -639,8 +639,8 @@ fn image_result(display: &str, size: u64, input: &Input, image: ScaledImage) -> 
     };
     ToolResult {
         content: ToolContent::Blocks(vec![
-            ContentBlock::Text { text: line },
-            ContentBlock::Image { source },
+            ToolContentBlock::Text { text: line },
+            ToolContentBlock::Image { source },
         ]),
         structured_content: Some(object(structured)),
         is_error: None,

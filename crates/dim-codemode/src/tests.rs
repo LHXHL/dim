@@ -54,10 +54,10 @@ impl NestedGate for MockGate {
                 }
                 "blocks" => Ok(ToolResult {
                     content: ToolContent::Blocks(vec![
-                        dim_agent_types::ContentBlock::Text {
+                        dim_agent_types::ToolContentBlock::Text {
                             text: "not found".into(),
                         },
-                        dim_agent_types::ContentBlock::Text {
+                        dim_agent_types::ToolContentBlock::Text {
                             text: r#"{"code":"missing"}"#.into(),
                         },
                     ]),

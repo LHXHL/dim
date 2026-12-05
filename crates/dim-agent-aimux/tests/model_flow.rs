@@ -39,6 +39,7 @@ impl TestServer {
         let router = Router::new()
             .route("/v1/chat/completions", post(respond))
             .route("/v1/responses", post(respond_responses))
+            .route("/v1/tags/responses", post(respond_tags))
             .route(
                 "/v1beta/models/test-model:streamGenerateContent",
                 post(respond_gemini),
@@ -139,6 +140,56 @@ async fn respond_responses(
         .header("content-type", "text/event-stream")
         .body(Body::from(body))
         .unwrap()
+}
+
+/// The `<thinking>` scenarios' own Responses route: each reply is the
+/// literal script its prompt names, and the shared route keeps answering
+/// the other flows unchanged.
+async fn respond_tags(State(endpoint): State<Endpoint>, Json(request): Json<Value>) -> Response {
+    endpoint.requests.lock().unwrap().push(request.clone());
+    let usage = json!({"input_tokens":3,"output_tokens":6,"total_tokens":9,
+        "output_tokens_details":{"reasoning_tokens":0}});
+    let scenario = requested_text(&request)
+        .strip_prefix("tags:")
+        .unwrap_or_default()
+        .to_owned();
+    Response::builder()
+        .header("content-type", "text/event-stream")
+        .body(Body::from(responses_tag_script(&scenario, usage)))
+        .unwrap()
+}
+
+/// One Responses text reply of streamed deltas, in the SSE framing the real
+/// provider sends.
+fn responses_text_events(deltas: &[&str], usage: Value) -> String {
+    let mut events = vec![json!({"type":"response.output_item.added","output_index":0,
+        "item":{"type":"message","id":"msg-1","role":"assistant","content":[]}})];
+    for delta in deltas {
+        events.push(
+            json!({"type":"response.output_text.delta","item_id":"msg-1","output_index":0,"delta":delta}),
+        );
+    }
+    events.push(json!({"type":"response.output_item.done","output_index":0,
+        "item":{"type":"message","id":"msg-1","role":"assistant",
+            "content":[{"type":"output_text","text":deltas.concat()}]}}));
+    events.push(
+        json!({"type":"response.completed","response":{"id":"resp-1","status":"completed","usage":usage}}),
+    );
+    sse_value(&events)
+}
+
+/// The replies of the `<thinking>` scenarios: the close tag of `convert` is
+/// split across two deltas, as the provider fragments them on the wire.
+fn responses_tag_script(scenario: &str, usage: Value) -> String {
+    let deltas: &[&str] = match scenario {
+        "convert" => &["<thinking>\nINNER-THOUGHT\n</think", "ing>\n\nFINAL-ANSWER"],
+        "inline" => &["inline <thinking>not a tag</thinking> INLINE-ANSWER"],
+        "only" => &["<thinking>EVERYTHING-INSIDE</thinking>"],
+        "thin" => &["<thi", "n\nSTILL-TEXT"],
+        "unclosed" => &["<thinkin", "g>\nNEVER-CLOSED"],
+        _ => panic!("unknown tag scenario: {scenario}"),
+    };
+    responses_text_events(deltas, usage)
 }
 
 /// Gemini replies in its own SSE framing: `thoughtsTokenCount` appears only
@@ -629,6 +680,20 @@ async fn protocol_session(
         _ => server.url.clone(),
     };
     let models = Arc::new(AimuxModels::from_config(configuration_of(&base, kind)).unwrap());
+    let agent = model_agent(models, None).await;
+    let session = agent
+        .create_session(session_config(), Default::default())
+        .await
+        .unwrap();
+    (agent, session)
+}
+
+/// A Session whose Responses route is the `<thinking>` scenarios' own: the
+/// shared route keeps serving the other flows' replies unchanged.
+async fn tagged_session(server: &TestServer) -> (MinimalHost, dim_agent_runtime::Session) {
+    let base = format!("{}/tags", server.url);
+    let models =
+        Arc::new(AimuxModels::from_config(configuration_of(&base, "openai-responses")).unwrap());
     let agent = model_agent(models, None).await;
     let session = agent
         .create_session(session_config(), Default::default())
@@ -1835,6 +1900,177 @@ async fn a_wait_for_response_headers_past_the_idle_allowance_fails_as_a_network_
     );
     server.abort();
     root.shutdown().await.unwrap();
+}
+
+/// The flattened thinking and text deltas of the main branch, in order.
+async fn thinking_text_flow(session: &dim_agent_runtime::Session) -> Vec<(String, String)> {
+    chain_events(session, "main", ..)
+        .await
+        .unwrap()
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::Thinking(data) => Some(("thinking".into(), data.delta.clone())),
+            EventKind::Text(data) => Some(("text".into(), data.delta.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A reply that opens with `<thinking>` stays the text it is on the wire:
+/// the recorded step/text holds the original bytes, and the next request
+/// carries the same bytes as its assistant message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tagged_replies_stream_verbatim_and_reach_the_next_request() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let server = TestServer::start().await;
+        let (agent, session) = tagged_session(&server).await;
+        session
+            .submit("tags:convert".into(), InputMode::Queue, "main")
+            .await
+            .unwrap();
+        session.idle("main").await.unwrap();
+        let flow = thinking_text_flow(&session).await;
+        assert!(
+            flow.iter().all(|(kind, _)| kind == "text"),
+            "nothing is thinking: {flow:?}"
+        );
+        let text: String = flow.iter().map(|(_, delta)| delta.clone()).collect();
+        assert_eq!(
+            text,
+            "<thinking>\nINNER-THOUGHT\n</thinking>\n\nFINAL-ANSWER",
+            "the recorded text is the reply byte for byte: {flow:?}"
+        );
+
+        session
+            .submit("tags:inline".into(), InputMode::Queue, "main")
+            .await
+            .unwrap();
+        session.idle("main").await.unwrap();
+
+        let requests = server.endpoint.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        for request in &requests {
+            assert_eq!(request["store"].as_bool(), Some(false), "{request}");
+        }
+        let assistant: Vec<&str> = requests[1]["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["role"] == "assistant")
+            .filter_map(|item| item["content"].as_str())
+            .collect();
+        assert_eq!(
+            assistant,
+            ["<thinking>\nINNER-THOUGHT\n</thinking>\n\nFINAL-ANSWER"],
+            "the assistant message of the next request is the reply byte for byte: {}",
+            requests[1]
+        );
+        let events = chain_events(&session, "main", ..).await.unwrap();
+        let inline: String = events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                EventKind::Text(data) => Some(data.delta.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            inline,
+            "<thinking>\nINNER-THOUGHT\n</thinking>\n\nFINAL-ANSWERinline <thinking>not a tag</thinking> INLINE-ANSWER",
+            "every reply is its literal text, a tag inside it like any other: {inline}"
+        );
+        agent.close().await.unwrap();
+        server.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+/// Incomplete tags stay the literal text they are: the split open token of
+/// `<thin` and a `<thinking>` section the reply never closes both reach the
+/// Timeline unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn incomplete_tag_replies_stream_verbatim() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let server = TestServer::start().await;
+        let (agent, session) = tagged_session(&server).await;
+        for scenario in ["thin", "unclosed"] {
+            session
+                .submit(format!("tags:{scenario}"), InputMode::Queue, "main")
+                .await
+                .unwrap();
+            session.idle("main").await.unwrap();
+        }
+        let events = chain_events(&session, "main", ..).await.unwrap();
+        let texts: Vec<String> = events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                EventKind::Text(data) => Some(data.delta.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts
+                .iter()
+                .any(|delta| delta.contains("<thin\nSTILL-TEXT")),
+            "the split open token is its letters: {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|delta| delta.contains("<thinking>\nNEVER-CLOSED")),
+            "an unclosed section keeps its tag: {texts:?}"
+        );
+        agent.close().await.unwrap();
+        server.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+/// A reply that is nothing but the tag is still a text answer: the turn
+/// completes on the first reply and the whole literal text is recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tag_only_replies_complete_as_their_verbatim_text() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let server = TestServer::start().await;
+        let (agent, session) = tagged_session(&server).await;
+        session
+            .submit("tags:only".into(), InputMode::Queue, "main")
+            .await
+            .unwrap();
+        session.idle("main").await.unwrap();
+        let events = chain_events(&session, "main", ..).await.unwrap();
+        assert!(
+            events.iter().any(|event| matches!(
+                &event.kind,
+                EventKind::Text(data) if data.delta == "<thinking>EVERYTHING-INSIDE</thinking>"
+            )),
+            "the whole reply is recorded byte for byte: {events:?}"
+        );
+        assert!(
+            matches!(
+                events
+                    .iter()
+                    .rfind(|event| matches!(event.kind, EventKind::TurnEnd(_)))
+                    .unwrap()
+                    .kind,
+                EventKind::TurnEnd(TurnEndData {
+                    outcome: TurnOutcome::Completed { .. },
+                    ..
+                })
+            ),
+            "a reply of nothing but its tag completes instead of retrying empty: {events:?}"
+        );
+        assert_eq!(
+            server.endpoint.requests.lock().unwrap().len(),
+            1,
+            "no empty-reply retry issued another request"
+        );
+        agent.close().await.unwrap();
+        server.close().await;
+    })
+    .await
+    .unwrap();
 }
 
 #[path = "model_flow/native.rs"]

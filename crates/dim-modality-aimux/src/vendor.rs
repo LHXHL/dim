@@ -359,6 +359,56 @@ pub static VENDORS: &[Vendor] = &[
         base: Base::Strip("/speechtotext/v1"),
         format: None,
     },
+    // The MiniMax H3 image models read no input files
+    // (`minimax/image_model.rs` answers `Some(false)` from
+    // `supports_file_inputs`), so the rows serve generate only. The catalog's
+    // `/anthropic` suffix is the chat base the package strips itself, and a
+    // base URL a user replaced composes the same way. Which ids the rows
+    // serve is narrowed per model in `binding`.
+    Vendor {
+        catalog: "minimax",
+        aimux: "minimax",
+        options: "minimax",
+        kinds: generate_only(true, true, false, false),
+        base: Base::AsIs,
+        format: None,
+    },
+    Vendor {
+        catalog: "minimax-cn",
+        aimux: "minimax_cn",
+        options: "minimax",
+        kinds: generate_only(true, true, false, false),
+        base: Base::AsIs,
+        format: None,
+    },
+    Vendor {
+        catalog: "minimax-coding-plan",
+        aimux: "minimax_coding_plan",
+        options: "minimax",
+        kinds: generate_only(true, true, false, false),
+        base: Base::AsIs,
+        format: None,
+    },
+    Vendor {
+        catalog: "minimax-cn-coding-plan",
+        aimux: "minimax_cn_coding_plan",
+        options: "minimax",
+        kinds: generate_only(true, true, false, false),
+        base: Base::AsIs,
+        format: None,
+    },
+    // Seedream reads an edit's input files (`supports_file_inputs` is
+    // `Some(true)`), so the row serves edit too. The package accepts any
+    // model id — relay aliases included — so the row needs no per-model
+    // narrowing.
+    Vendor {
+        catalog: "bytedance",
+        aimux: "bytedance",
+        options: "bytedance",
+        kinds: kinds(true, true, false, false),
+        base: Base::AsIs,
+        format: None,
+    },
 ];
 
 /// The row for a provider record, if this build serves its media models.
@@ -385,7 +435,9 @@ use dim_agent_types::in_word_family;
 /// Whether the model id names the Ark video word family. The Ark video API
 /// is a different route from the compatible family's `/videos`
 /// (`/contents/generations/tasks`, JSON), so the compatible binding cannot
-/// execute these models; they are refused until the per-model route exists.
+/// execute these models. The per-model routes that do are the bytedance
+/// vendor row and, for video alone, the Dim account relay's bytedance
+/// binding; aihubmix, zenmux and created providers stay refused.
 fn is_ark_video_model(model_id: &str) -> bool {
     in_word_family(model_id, "seedance")
 }
@@ -393,11 +445,31 @@ fn is_ark_video_model(model_id: &str) -> bool {
 /// Whether the model id names the Seedream image word family (`seedream`,
 /// `doubao-seedream`). A Seedream endpoint answers image URLs by default, and
 /// the compatible package reads inline bytes alone, so the compatible
-/// binding cannot execute these models; they are refused until the per-model
-/// route exists.
+/// binding cannot execute these models. The bytedance vendor row is the
+/// per-model route; the relay keeps its OpenAI image package, and every
+/// other rowless provider stays refused.
 fn is_seedream_image_model(model_id: &str) -> bool {
     in_word_family(model_id, "seedream")
 }
+
+/// The MiniMax H3 image ids the aimux minimax package serves natively
+/// (`aimux-providers` `minimax/mod.rs` `IMAGE_MODEL_IDS`), spelled byte for
+/// byte the same way. `create_provider` routes nothing else to the package,
+/// and an id outside the list falls through to the OpenAI-compatible base
+/// preset — which would execute with real credentials — so the vendor row's
+/// narrowing reads this list and no other. An aimux release that adds a
+/// MiniMax media id has to be mirrored here.
+const MINIMAX_NATIVE_IMAGE_IDS: &[&str] = &["MiniMax-H3-Image", "MiniMax-H3-Image-Highspeed"];
+
+/// The MiniMax H3 video ids the aimux minimax package serves natively
+/// (`aimux-providers` `minimax/mod.rs` `VIDEO_MODEL_IDS`), with the same
+/// mirroring contract as `MINIMAX_NATIVE_IMAGE_IDS`.
+const MINIMAX_NATIVE_VIDEO_IDS: &[&str] = &[
+    "MiniMax-H3",
+    "MiniMax-H3-Highspeed",
+    "MiniMax-H3-Lite",
+    "MiniMax-H3-Max",
+];
 
 /// The catalog image entries whose endpoint documentation names the inline
 /// response shape the compatible package reads. aihubmix publishes a
@@ -513,6 +585,13 @@ pub struct Binding {
     /// account relay plays back a request it already accepted, and its media
     /// models resolve to the OpenAI package in both resolutions.
     pub no_retry: bool,
+    /// The custom header the catalog record carries this row's credential
+    /// under, when it is not the `Authorization`/`bearer` spelling the
+    /// connection parser reads natively. MiniMax's catalog rows authenticate
+    /// with `x-api-key` while the package sends a Bearer token, so the
+    /// provider construction moves the value across (same source, same
+    /// request); rows whose auth parses natively carry `None`.
+    pub credential_header: Option<&'static str>,
 }
 
 impl Vendor {
@@ -526,7 +605,37 @@ impl Vendor {
             image_edit: self.kinds.image_edit,
             format: self.format,
             no_retry: false,
+            credential_header: match self.aimux {
+                "minimax" | "minimax_cn" | "minimax_coding_plan" | "minimax_cn_coding_plan" => {
+                    Some("x-api-key")
+                }
+                _ => None,
+            },
         }
+    }
+}
+
+/// Whether the vendor row's package is one of the four MiniMax presets, the
+/// rows whose media availability narrows per model: their aimux provider is
+/// a `MediaOverlay` that routes the native ids to the package and falls
+/// every other id back to the OpenAI-compatible base preset, which would
+/// execute the legacy `image-01`/`video-01` ids with real credentials.
+fn is_minimax_row(vendor: &Vendor) -> bool {
+    matches!(
+        vendor.aimux,
+        "minimax" | "minimax_cn" | "minimax_coding_plan" | "minimax_cn_coding_plan"
+    )
+}
+
+/// Whether the minimax row serves `model_id` for `operation`: the native
+/// ids of the operation's media kind. The legacy `image-01` and `video-01`
+/// ids name no package model, so they are refused, and speech and
+/// transcription never reach here — the row declares no such kinds.
+fn minimax_row_serves(operation: Operation, model_id: &str) -> bool {
+    match operation {
+        Operation::Image => MINIMAX_NATIVE_IMAGE_IDS.contains(&model_id),
+        Operation::Video => MINIMAX_NATIVE_VIDEO_IDS.contains(&model_id),
+        Operation::Speech | Operation::Transcription => false,
     }
 }
 
@@ -536,7 +645,12 @@ impl Vendor {
 /// A provider whose id names a vendor row resolves to it whatever the
 /// protocol says (Modality A.2): the row is its own package's decision, and
 /// xAI's providers route `openai-compatible` while serving their video
-/// through the xAI one. A rowless provider falls back to the family only
+/// through the xAI one. The four MiniMax rows are the one per-model
+/// exception: their package serves the native H3 ids alone, so the row
+/// answers available for those ids and refuses every other one — the
+/// legacy `image-01` and `video-01` included — rather than letting it fall
+/// through to the overlay's OpenAI-compatible base, which would execute
+/// with real credentials. A rowless provider falls back to the family only
 /// when the whitelist admits it — a created provider's canonical lowercase
 /// UUID, the Dim account relay, or one of the two aggregator gateways this
 /// build carries contract tests for (`aihubmix`, `zenmux`); every other
@@ -563,13 +677,16 @@ impl Vendor {
 ///
 /// Word-family and contract exclusions narrow the fallback further. A
 /// video model whose id names the Ark word family (`seedance`, `doubao-seedance`) is
-/// refused: the Ark video API is a different route from the compatible
-/// family's `/videos`, and the per-model binding that serves it is a later
-/// slice (#1927). An image model whose id names the Seedream word family
-/// (`seedream`, `doubao-seedream`) is refused by the generic fallback alone —
-/// the relay stays on the OpenAI package — because a Seedream endpoint
-/// answers image URLs by default while the compatible package reads inline
-/// bytes alone, and the per-model binding is the same later slice. The two
+/// routed to the bytedance package on the Dim account relay alone — the
+/// Ark video API is a different route from the compatible family's
+/// `/videos`, and the relay declares it in the model name (#1927); on
+/// aihubmix, zenmux and a created provider the same ids stay refused,
+/// because nothing there documents the Ark wire shape. An image model
+/// whose id names the Seedream word family (`seedream`, `doubao-seedream`)
+/// is refused by the generic fallback alone — the relay stays on the
+/// OpenAI package — because a Seedream endpoint answers image URLs by
+/// default while the compatible package reads inline bytes alone; the
+/// bytedance vendor row is its per-model route. The two
 /// whitelisted gateways answer one check more: a cataloged image entry is
 /// refused unless its endpoint documentation proves the inline shape —
 /// the inline-answering id prefixes, or the schema-verified aihubmix ids —
@@ -594,14 +711,19 @@ pub fn binding(
         None | Some(dim_agent_types::ModelProtocol::OpenaiCompatible)
     );
     if let Some(vendor) = vendor(provider_id) {
-        return if vendor.kinds.serves(operation) {
-            Ok(vendor.binding())
-        } else {
-            Err(dim_modality::AdapterError::unavailable(format!(
+        if !vendor.kinds.serves(operation) {
+            return Err(dim_modality::AdapterError::unavailable(format!(
                 "The {provider_id} provider serves no {}",
                 statement(operation)
-            )))
-        };
+            )));
+        }
+        if is_minimax_row(vendor) && !minimax_row_serves(operation, model_id) {
+            return Err(dim_modality::AdapterError::unavailable(format!(
+                "The {provider_id} provider serves the `{model_id}` model's {} through no native route",
+                statement(operation)
+            )));
+        }
+        return Ok(vendor.binding());
     }
     if !eligible_for_fallback(provider_id) {
         return Err(dim_modality::AdapterError::unavailable(format!(
@@ -609,12 +731,25 @@ pub fn binding(
             statement(operation)
         )));
     }
-    if operation == Operation::Video && is_ark_video_model(model_id) {
-        return Err(dim_modality::AdapterError::unavailable(format!(
-            "The `{model_id}` model's video generation needs its provider's own route"
-        )));
-    }
     let binding = match (compatible, operation) {
+        (true, Operation::Video)
+            if is_ark_video_model(model_id) && provider_id == "dimcode-api-oauth" =>
+        {
+            Binding {
+                package: Package::Preset("bytedance"),
+                options: "bytedance",
+                base: Base::AsIs,
+                image_edit: false,
+                format: None,
+                no_retry: true,
+                credential_header: None,
+            }
+        }
+        (true, Operation::Video) if is_ark_video_model(model_id) => {
+            return Err(dim_modality::AdapterError::unavailable(format!(
+                "The `{model_id}` model's video generation needs its provider's own route"
+            )));
+        }
         (true, Operation::Image) if provider_id == "dimcode-api-oauth" => Binding {
             package: Package::Preset("openai"),
             options: "openai",
@@ -622,6 +757,7 @@ pub fn binding(
             image_edit: true,
             format: Some("outputFormat"),
             no_retry: true,
+            credential_header: None,
         },
         (true, Operation::Image)
             if answers_inline_bytes_by_default(model_id)
@@ -653,6 +789,7 @@ pub fn binding(
             image_edit: true,
             format: Some("output_format"),
             no_retry: false,
+            credential_header: None,
         },
         (true, Operation::Video) => Binding {
             package: Package::OpenaiCompatible,
@@ -661,6 +798,7 @@ pub fn binding(
             image_edit: false,
             format: None,
             no_retry: false,
+            credential_header: None,
         },
         (true, Operation::Speech) | (true, Operation::Transcription) => Binding {
             package: Package::Preset("openai"),
@@ -669,6 +807,7 @@ pub fn binding(
             image_edit: false,
             format: None,
             no_retry: false,
+            credential_header: None,
         },
         (false, _) => {
             return Err(dim_modality::AdapterError::unavailable(format!(

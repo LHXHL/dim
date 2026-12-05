@@ -1,6 +1,18 @@
 //! Japanese model failures, retries and their details.
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
+        "This period's credits are used up." => "今期のクレジットを使い切りました。",
+        "Your plan has expired." => "プランの有効期限が切れました。",
+        "No active plan." => "有効なプランがありません。",
+        "The plan or available credits do not cover this request. Run /usage for details." => {
+            "プランまたは利用可能なクレジットではこのリクエストを処理できません。詳細は /usage を実行してください。"
+        }
+        "Buy top-up pack" => "トップアップパックを購入",
+        "Upgrade plan" => "プランをアップグレード",
+        "Renew current plan" => "現在のプランを更新",
+        "Choose another plan" => "別のプランを選ぶ",
+        "Subscribe to a plan" => "プランに申し込む",
+        "Renew / upgrade" => "更新 / アップグレード",
         "Conversation state could not be read; retry the read before submitting" => {
             "会話の状態を読み取れませんでした。送信する前に再度読み込んでください"
         }

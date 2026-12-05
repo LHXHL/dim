@@ -12,12 +12,15 @@ use aimux_core::image_model::{
 use aimux_core::shared::{AspectRatio, SharedProviderOptions, Size};
 use aimux_core::speech_model::{AudioData, SpeechCallOptions, SpeechResult};
 use aimux_core::transcription_model::{AudioInput, TranscriptionCallOptions, TranscriptionResult};
-use aimux_core::video_model::{VideoCallOptions, VideoData, VideoFile, VideoFileData, VideoResult};
+use aimux_core::video_model::{
+    VideoCallOptions, VideoData, VideoFile, VideoFileData, VideoFrameImage, VideoFrameType,
+    VideoResult,
+};
 use dim_modality::{AdapterError, Job, JobFile};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 
-use crate::vendor::Binding;
+use crate::vendor::{Binding, Package};
 
 /// The `data` a transcription puts on its task result, and the file that
 /// carries the same text (A.1).
@@ -167,32 +170,127 @@ pub fn requested_format(job: &Job) -> Option<&str> {
     text(&job.params, "outputFormat")
 }
 
+/// Whether the binding is one of the two native video routes: their
+/// packages read tiered resolutions and an adaptive ratio through their own
+/// provider options rather than the pixel size and the parsed aspect ratio
+/// the compatible family takes.
+fn native_video_route(binding: &Binding) -> bool {
+    matches!(
+        binding.package,
+        Package::Preset(
+            "bytedance"
+                | "minimax"
+                | "minimax_cn"
+                | "minimax_coding_plan"
+                | "minimax_cn_coding_plan"
+        )
+    )
+}
+
 /// One video call's options.
 pub fn video_options(job: &Job, binding: &Binding) -> Result<VideoCallOptions, AdapterError> {
     let params = &job.params;
+    let native = native_video_route(binding);
     let mut options = VideoCallOptions::new(text(params, "prompt").unwrap_or_default());
     if text(params, "prompt").is_none() {
         options.prompt = None;
     }
     options.n = 1;
-    options.aspect_ratio = text(params, "aspectRatio")
-        .map(AspectRatio::parse)
-        .transpose()
-        .map_err(invalid_input)?;
-    options.resolution = text(params, "resolution")
-        .map(Size::parse)
-        .transpose()
-        .map_err(invalid_input)?;
-    options.duration = integer(params, "durationSeconds")?.map(|value| value as u32);
+    options.duration = integer(params, "durationSeconds")?
+        .map(|seconds| {
+            u32::try_from(seconds).map_err(|_| {
+                AdapterError::invalid_input(format!(
+                    "`durationSeconds` must be at most {}",
+                    u32::MAX
+                ))
+            })
+        })
+        .transpose()?;
     options.fps = integer(params, "fps")?.map(|value| value as u32);
     options.seed = integer(params, "seed")?;
     options.generate_audio = boolean(params, "generateAudio")?;
     options.provider_options = provider_options(params, binding);
-    if let Some(file) = job.files.first() {
+    // The native routes carry no pixel parser: their resolution is the
+    // package's own tier string, so it travels in the provider options the
+    // package reads, under the caller's explicit copy of the same key.
+    match (native, text(params, "resolution")) {
+        (true, Some(resolution)) => {
+            options
+                .provider_options
+                .entry(binding.options.to_owned())
+                .or_default()
+                .entry("resolution")
+                .or_insert(Value::String(resolution.into()));
+        }
+        (true, None) => {}
+        (false, resolution) => {
+            options.resolution = resolution
+                .map(Size::parse)
+                .transpose()
+                .map_err(invalid_input)?;
+        }
+    }
+    // `adaptive` is the packages' own wire value for a frame-driven ratio,
+    // so it bypasses the `{w}:{h}` parser the compatible family's spelling
+    // keeps; a numeric ratio travels the parsed `aspect_ratio` path both
+    // packages map onto the same wire key.
+    match (
+        native && text(params, "aspectRatio") == Some("adaptive"),
+        text(params, "aspectRatio"),
+    ) {
+        (true, _) => {
+            options
+                .provider_options
+                .entry(binding.options.to_owned())
+                .or_default()
+                .entry("ratio")
+                .or_insert(Value::String("adaptive".into()));
+        }
+        (false, aspect_ratio) => {
+            options.aspect_ratio = aspect_ratio
+                .map(AspectRatio::parse)
+                .transpose()
+                .map_err(invalid_input)?;
+        }
+    }
+    // The last frame is named by value: the file of that name leaves the
+    // job's files, and any other string is the frame's own URL or data URI.
+    // What stays in the files is the frame candidates, first of them the
+    // first frame — a job whose last frame sorts first would otherwise send
+    // the same bytes in both roles.
+    let mut remaining: Vec<&dim_modality::JobFile> = job.files.iter().collect();
+    let mut last_frame = None;
+    if let Some(named) = text(params, "lastFrame") {
+        last_frame = Some(match remaining.iter().position(|file| file.name == named) {
+            Some(position) => {
+                let file = remaining.remove(position);
+                VideoFile::File {
+                    media_type: file.media_type.clone(),
+                    data: VideoFileData::Binary(read(file.path.as_path())?),
+                }
+            }
+            None => VideoFile::Url {
+                url: named.to_owned(),
+                media_type: None,
+            },
+        });
+    }
+    if native && remaining.len() > 1 {
+        return Err(AdapterError::invalid_input(
+            "this route takes one first frame and one last frame".to_owned(),
+        ));
+    }
+    if let Some(file) = remaining.first() {
         options.image = Some(VideoFile::File {
             media_type: file.media_type.clone(),
             data: VideoFileData::Binary(read(file.path.as_path())?),
         });
+    }
+    if let Some(image) = last_frame {
+        options.frame_images = Some(vec![VideoFrameImage {
+            frame_type: VideoFrameType::LastFrame,
+            image,
+        }]);
     }
     Ok(options)
 }

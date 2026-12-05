@@ -3,15 +3,24 @@
 ToolExecution owns the nonmutating `session.tool.get` method. Parameters are
 `sessionId`, `branchId`, `requestId`, `callId` and optional `through`. The reply is
 `branchId`, the fixed published `through`, and nullable `call`. A present call is
-the existing `ToolUseData` object: its turn, request and complete `ToolCall`.
-Null means no committed complete call has that identity at the cutoff; it does
-not mean an empty argument object. A partial call that never supplied arguments
-can have a terminal result and no complete call.
+the outward `ToolUseView`: its turn, request and complete `ToolCallView`, which
+carries the call's optional structured MCP identity `mcp` (`serverId` and the
+server's own `toolName`) beside `id`, `name` and `input` only when the connection
+declared `session.mcp.identity` in its `hello`; otherwise the old shape is unchanged. The identity is
+derived at this boundary from the last `context/configured` at or before the
+call's own sequence on the branch chain; a non-MCP call or a declaration whose
+metadata is incomplete carries no `mcp` key. Null means no committed complete
+call has that identity at the cutoff; it does not mean an empty argument object.
+A partial call that never supplied arguments can have a terminal result and no
+complete call.
 
 The Session part ToolMethods declares TimelineTree and SessionMethods. It queries
 the addressed branch's own facts, including ended branches, by request and call id,
 selects only the matching data and retains no event list. It never invokes the
-historical tool. Request cancellation ends the query.
+historical tool. Request cancellation ends the query. The reply's MCP identity
+comes from the same query path: the tool-use event's position selects the
+adopted declaration, so a tool set that rotated after the call does not change
+what the call reports.
 
 Clients keep request and call identity on a result whose origin is outside the
 transcript window. That result renders with its existing status and content;

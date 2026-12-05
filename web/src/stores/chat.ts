@@ -8,15 +8,17 @@ import { ConnectionLost, RpcError } from "../rpc/client"
 import type { Goal, GoalCall } from "../goal"
 import { readLoops as readLoopsReply, readStartedLoop, type Loop } from "../loop"
 import { readUploadedImage } from "../rpc/read"
-import { ROOT_BRANCH_ID, type ApprovalDecision, type ApprovalRequest, type DraftAttachments, type FileCandidate, type ModelId, type ModelProgress, type Notification, type PendingQuestion, type PermissionPreset, type ModelRetryProgress, type PermissionPolicy, type PermissionState, type QueuedInput, type QuestionAnswer, type SessionEvent, type SubmitMode, type ToolMode, type ToolModeState, type UserInput, type WithdrawResult } from "../rpc/protocol"
+import { ROOT_BRANCH_ID, type ApprovalDecision, type ApprovalRequest, type AttachmentBlock, type DraftAttachments, type OperatorBlock, type FileCandidate, type ModelId, type ModelProgress, type Notification, type PendingQuestion, type PermissionPreset, type ModelRetryProgress, type PermissionPolicy, type PermissionState, type QueuedInput, type QuestionAnswer, type SessionEvent, type SubmitMode, type ToolMode, type ToolModeState, type WithdrawResult, type WithdrawSteer } from "../rpc/protocol"
 import { readRevision, readRules } from "../rpc/general-settings"
-import { ProtocolError, readAdoptedConfiguration, type AdoptedConfiguration, readAttached, readBranches, readBranchDetail, readDefaultBranch, readPendingInputs, readPendingQuestions, readTurn, readGoal, readTool, readAck, readAttachmentPath, readBranchCreate, readCompactResult, readConfigurationOutcome, readContextUsage, readFileCandidates, readForkedSessionId, readHistory, readDisplayHistory, readModelUpdate, readMemberApproval, readPermissionState, readPermissionVersion, readSessionMethods, readToolModeState, readSessionSkills, readWithdrawResult } from "../rpc/read"
+import { ProtocolError, readAdoptedConfiguration, type AdoptedConfiguration, readAttached, readBranches, readBranchDetail, readDefaultBranch, readPendingInputs, readPendingQuestions, readTurn, readGoal, readTool, readAck, readUploadedFile, readBranchCreate, readCompactResult, readConfigurationOutcome, readContextUsage, readFileCandidates, readForkedSessionId, readHistory, readDisplayHistory, readModelUpdate, readMemberApproval, readPermissionState, readPermissionVersion, readSessionMethods, readToolModeState, readSessionSkills, readWithdrawResult } from "../rpc/read"
 import { useConnectionStore } from "./connection"
 import { useSessionsStore } from "./sessions"
 import { useUiStore } from "./ui"
 
 /** What a permission change did: written, already in place, or refused because the line changed first. */
 export type PermissionOutcome = "updated" | "unchanged" | "conflict"
+
+export type HistoryReadFailure = { message: string; at: number; code?: string }
 
 /** One line's transcript and history state. */
 export type BranchView = {
@@ -30,7 +32,7 @@ export type BranchView = {
   lastTurnEnd: number | undefined
   earlier: boolean
   loadingEarlier: boolean
-  historyError: string
+  historyError: HistoryReadFailure | undefined
 }
 
 /** What the chat page shows of one attached session. */
@@ -74,7 +76,7 @@ export type SessionView = {
   lastTurnEnd: number | undefined
   earlier: boolean
   loadingEarlier: boolean
-  historyError: string
+  historyError: HistoryReadFailure | undefined
 }
 
 /** A live update held in arrival order until the projection can apply it. */
@@ -99,7 +101,7 @@ type BranchStream = {
   before: number | undefined
   through: number
   loadingEarlier: boolean
-  historyError: string
+  historyError: HistoryReadFailure | undefined
   /** Live events and progress notices held while the projection cannot apply them yet, in arrival order. */
   queued: QueuedLive[]
 }
@@ -135,7 +137,7 @@ const HISTORY_TIMEOUT_MS = 60_000
 const PUBLISH_INTERVAL_MS = 16
 
 function stream(): BranchStream {
-  return { projection: new Projection(), opened: false, before: undefined, through: 0, loadingEarlier: false, historyError: "", liveTask: undefined, progress: undefined, syncing: false, done: false, error: "", queued: [] }
+  return { projection: new Projection(), opened: false, before: undefined, through: 0, loadingEarlier: false, historyError: undefined, liveTask: undefined, progress: undefined, syncing: false, done: false, error: "", queued: [] }
 }
 
 function idleState(): { running: boolean; stopping: boolean } {
@@ -192,7 +194,7 @@ export const useChatStore = defineStore("chat", () => {
       lines: [],
       branches: {},
       lastTurnEnd: undefined,
-      earlier: false, loadingEarlier: false, historyError: "",
+      earlier: false, loadingEarlier: false, historyError: undefined,
     })
     const channel: Channel = {
       view,
@@ -856,7 +858,7 @@ export const useChatStore = defineStore("chat", () => {
     const branch = ensureBranch(channel, branchId)
     if (branch.before === undefined || branch.loadingEarlier || branch.syncing) return
     branch.loadingEarlier = true
-    branch.historyError = ""
+    branch.historyError = undefined
     const before = branch.before
     const projection = branch.projection
     publish(channel)
@@ -866,7 +868,10 @@ export const useChatStore = defineStore("chat", () => {
       projection.prepend(loaded.projection, `before-${before}`)
       branch.before = loaded.window.before
     } catch (error) {
-      branch.historyError = error instanceof Error ? error.message : String(error)
+      branch.historyError = {
+        message: error instanceof Error ? error.message : String(error), at: Date.now(),
+        code: error instanceof RpcError ? error.appError : undefined,
+      }
     } finally {
       branch.loadingEarlier = false
       publish(channel)
@@ -1015,23 +1020,30 @@ export const useChatStore = defineStore("chat", () => {
     const total = attachments.pastes.length + attachments.images.length
     let completed = 0
     const progress = (percent: number) => attachments.onProgress?.(Math.floor((completed * 100 + percent) / total))
+    const supportsSources = views[sessionId]?.methods.includes("session.sources") === true
+    const pastes: AttachmentBlock[] = []
     for (const paste of attachments.pastes) {
-      const uploaded = await upload(sessionId, new Blob([paste], { type: "text/plain" }), "paste.txt", false, progress)
+      const file = readUploadedFile(await upload(sessionId, new Blob([paste], { type: "text/plain" }), "paste.txt", false, progress))
       completed++
-      const path = readAttachmentPath(uploaded)
-      body = `${body}${body === "" ? "" : "\n"}[Pasted text: ${path} (${paste.split("\n").length} lines)]`
+      const label = `[Pasted text: ${file.path} (${paste.split("\n").length} lines)]`
+      if (supportsSources) {
+        pastes.push({ type: "attachment", text: label, fileId: file.fileId, bytes: file.bytes, name: "paste.txt", mediaType: "text/plain" })
+      } else {
+        body = body === "" ? label : `${body}\n${label}`
+      }
     }
-    // Each recalled image keeps the draft offset it stood at; the text around
-    // them is sent as the runs those offsets split it into.
-    const content: Array<Record<string, unknown>> = []
+    // Recalled files keep their positions between the draft's text runs.
+    const content: OperatorBlock[] = []
     let cursor = 0
-    for (const { at, image } of [...(attachments.restored ?? [])].sort((left, right) => left.at - right.at)) {
-      const offset = Math.max(cursor, Math.min(at, text.length))
+    for (const block of [...(attachments.restored ?? [])].sort((left, right) => left.at - right.at)) {
+      const offset = Math.max(cursor, Math.min(block.at, text.length))
       if (offset > cursor) content.push({ type: "text", text: body.slice(cursor, offset) })
-      content.push(image)
+      if ("image" in block) content.push(block.image)
+      else content.push(supportsSources ? block.attachment : { type: "text", text: block.attachment.text })
       cursor = offset
     }
     if (cursor < body.length) content.push({ type: "text", text: body.slice(cursor) })
+    content.push(...pastes)
     for (const file of attachments.images) {
       let source = uploadedImages.get(file)?.get(sessionId)
       if (source === undefined) {
@@ -1049,7 +1061,7 @@ export const useChatStore = defineStore("chat", () => {
       content.push({ type: "image", source })
     }
     const params: Record<string, unknown> = { sessionId, branchId, submissionId: crypto.randomUUID(), mode }
-    if (!content.some((block) => block.type === "image")) params.text = body
+    if (content.every((block) => block.type === "text")) params.text = content.map((block) => block.text).join("\n")
     else params.user = { content }
     await client().call("session.submit", params, readAck)
   }
@@ -1269,9 +1281,9 @@ export const useChatStore = defineStore("chat", () => {
   }
 
   /** Writes the default branch's reasoning effort through `session.model.update`'s preferences; returns the server's outcome. */
-  /** Withdraws a queued message of `branchId`; with `steer`, the same content joins the running turn at its next boundary. */
-  async function withdrawInput(sessionId: string, branchId: string, inputId: string, steer: UserInput | undefined): Promise<WithdrawResult> {
-    return client().call("session.input.withdraw", { sessionId, branchId, inputId, ...(steer === undefined ? {} : { steer }) }, readWithdrawResult)
+  /** Withdraws a queued message of `branchId` and optionally steers its replacement into the running turn. */
+  async function withdrawInput(sessionId: string, branchId: string, inputId: string, replacement?: WithdrawSteer): Promise<WithdrawResult> {
+    return client().call("session.input.withdraw", { sessionId, branchId, inputId, ...replacement }, readWithdrawResult)
   }
 
   /** Reads the Session's tool mode, or leaves it unset when the daemon serves no mode methods. */

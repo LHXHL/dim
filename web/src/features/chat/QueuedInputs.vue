@@ -20,7 +20,10 @@ async function withdraw(item: QueuedInput, steer: boolean): Promise<void> {
   if (busy.value) return
   busy.value = true
   try {
-    const result = await chat.withdrawInput(props.sessionId, props.branchId, item.id, steer ? item.user : undefined)
+    const original = chat.views[props.sessionId]?.methods.includes("session.sources")
+      ? { steerSequence: item.sequence }
+      : { steer: item.user }
+    const result = await chat.withdrawInput(props.sessionId, props.branchId, item.id, steer ? original : undefined)
     if (result.status === "notHeld") toast.push({ tone: "info", title: t("queue.notHeld") })
   } catch (cause) {
     toast.push({ tone: "danger", title: t("command.failed"), description: cause instanceof Error ? cause.message : String(cause) })

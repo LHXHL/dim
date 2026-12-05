@@ -10,7 +10,9 @@
 use std::sync::Arc;
 
 use crate::model::shell::ShellRun;
-use crate::model::view::{CompactionPartSize, CompactionState, RowKind, RowTone, ViewRow};
+use crate::model::view::{
+    CompactionPartSize, CompactionState, PlanRecovery, RowKind, RowTone, ViewRow,
+};
 use crate::ui::transcript::tool_group::{Detail, ToolGroup, project_group};
 
 /// Which runtime block a hook row names: the two say different things and no
@@ -87,6 +89,7 @@ pub enum Block {
     Error {
         text: String,
         details: Option<crate::model::view::FailureDetail>,
+        plan_links: Vec<(&'static str, String)>,
         reportable: bool,
         expanded: bool,
     },
@@ -115,7 +118,12 @@ pub enum Block {
 ///
 /// Assistant text is not projected here: a finished answer may already be
 /// laid out by the stream planner, which the caller decides.
-pub fn project_row(rows: &[Arc<ViewRow>], index: usize, detail: Detail) -> Block {
+pub fn project_row(
+    rows: &[Arc<ViewRow>],
+    index: usize,
+    detail: Detail,
+    issuer: Option<&str>,
+) -> Block {
     let row = &rows[index];
     if let Some(id) = &row.line {
         return Block::Line {
@@ -180,6 +188,11 @@ pub fn project_row(rows: &[Arc<ViewRow>], index: usize, detail: Detail) -> Block
         RowKind::Error => Block::Error {
             text: row.text.clone(),
             details: row.failure.clone(),
+            plan_links: row
+                .failure
+                .as_ref()
+                .and_then(|failure| failure.plan_recovery)
+                .map_or_else(Vec::new, |plan| plan_links(plan, issuer)),
             reportable: row.reportable,
             expanded: detail != Detail::Collapsed,
         },
@@ -196,6 +209,60 @@ pub fn project_row(rows: &[Arc<ViewRow>], index: usize, detail: Detail) -> Block
             },
         },
     }
+}
+
+pub(crate) fn plan_links(plan: PlanRecovery, issuer: Option<&str>) -> Vec<(&'static str, String)> {
+    let entries: &[(&str, &str, &str)] = match plan {
+        PlanRecovery::Exhausted => &[
+            (
+                "Buy top-up pack",
+                "DIMCODE_ACCOUNT_PLAN_URL",
+                "subscription",
+            ),
+            ("Upgrade plan", "DIMCODE_ACCOUNT_PRICING_URL", "pricing"),
+        ],
+        PlanRecovery::Expired => &[
+            (
+                "Renew current plan",
+                "DIMCODE_ACCOUNT_PLAN_URL",
+                "subscription",
+            ),
+            (
+                "Choose another plan",
+                "DIMCODE_ACCOUNT_PRICING_URL",
+                "pricing",
+            ),
+        ],
+        PlanRecovery::NoSubscription => &[(
+            "Subscribe to a plan",
+            "DIMCODE_ACCOUNT_PRICING_URL",
+            "pricing",
+        )],
+        PlanRecovery::RenewOrUpgrade => {
+            &[("Renew / upgrade", "DIMCODE_ACCOUNT_PRICING_URL", "pricing")]
+        }
+    };
+    let issuer = issuer
+        .unwrap_or_else(|| crate::login::account_directory())
+        .trim_end_matches('/');
+    entries
+        .iter()
+        .map(|&(label, env, page)| {
+            let url = std::env::var(env)
+                .ok()
+                .and_then(|value| {
+                    let value = value.trim();
+                    if value.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                        return None;
+                    }
+                    let url = url::Url::parse(value).ok()?;
+                    (matches!(url.scheme(), "http" | "https") && url.host().is_some())
+                        .then(|| url.into())
+                })
+                .unwrap_or_else(|| format!("{issuer}/console/{page}"));
+            (label, url)
+        })
+        .collect()
 }
 
 /// Whether the call at `index` opens a group: the calls of one model
@@ -243,6 +310,7 @@ mod tests {
             text_revision: 0,
             display: None,
             streaming: false,
+            replaceable: false,
             elapsed_ms: None,
             tone: None,
             call_id: None,
@@ -268,7 +336,7 @@ mod tests {
     #[test]
     fn unknown_and_streaming_rows_draw_as_muted_status() {
         for kind in [RowKind::Other, RowKind::StreamingAssistant, RowKind::Status] {
-            let block = project_row(&shared(&[row(kind, "x")]), 0, Detail::Collapsed);
+            let block = project_row(&shared(&[row(kind, "x")]), 0, Detail::Collapsed, None);
             assert!(matches!(
                 block,
                 Block::Status {
@@ -284,7 +352,7 @@ mod tests {
         let mut warn = row(RowKind::Status, "x");
         warn.tone = Some(RowTone::Warning);
         assert!(matches!(
-            project_row(&shared(&[warn]), 0, Detail::Collapsed),
+            project_row(&shared(&[warn]), 0, Detail::Collapsed, None),
             Block::Status {
                 tone: Tone::Warning,
                 ..
@@ -310,7 +378,7 @@ mod tests {
     /// The committed text of a transcript's first group, as the terminal shows it.
     fn drawn(rows: &[ViewRow], detail: Detail, width: usize) -> Vec<String> {
         let theme = Theme::system(ColorMode::TrueColor, Appearance::Dark, None);
-        let Block::ToolGroup(group) = project_row(&shared(rows), 0, detail) else {
+        let Block::ToolGroup(group) = project_row(&shared(rows), 0, detail, None) else {
             panic!("not a group");
         };
         render_group(&group, width, &theme.palette, crate::ui::text::RUNNING_MARK)
@@ -591,7 +659,8 @@ mod tests {
         let mut parked = call("bash", json!({ "command": "rm x" }), None);
         parked.pending = true;
         parked.parked = true;
-        let Block::ToolGroup(group) = project_row(&shared(&[parked]), 0, Detail::Collapsed) else {
+        let Block::ToolGroup(group) = project_row(&shared(&[parked]), 0, Detail::Collapsed, None)
+        else {
             panic!("not a group");
         };
         assert_eq!(group.state, State::Running);
@@ -724,7 +793,7 @@ mod tests {
             json!({"command":"echo output", "path":"file.txt"}),
             Some(attack),
         )]);
-        let Block::ToolGroup(group) = project_row(&rows, 0, Detail::Expanded) else {
+        let Block::ToolGroup(group) = project_row(&rows, 0, Detail::Expanded, None) else {
             panic!("tool group")
         };
         let theme = Theme::system(ColorMode::TrueColor, Appearance::Dark, None);
@@ -1073,7 +1142,7 @@ mod tests {
     fn compaction_rows(rows: &[Arc<ViewRow>], detail: Detail) -> Vec<String> {
         let theme = Theme::system(ColorMode::TrueColor, Appearance::Dark, None);
         let markdown = MarkdownRenderer::new(&theme);
-        let block = project_row(rows, 0, detail);
+        let block = project_row(rows, 0, detail, None);
         render_block(&block, 60, &theme.palette, &markdown, false)
             .iter()
             .map(|row| {

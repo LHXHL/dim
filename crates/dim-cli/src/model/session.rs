@@ -240,11 +240,10 @@ pub enum Command {
         line: String,
         session: Origin,
     },
-    /// Reads the Session's tool mode for the `/settings` row.
     ReadToolMode,
-    /// Writes the Session's tool mode.
     SetToolMode {
         mode: String,
+        session: Origin,
     },
     /// Interrupt the run on the line the key was pressed on, unless the
     /// Session has changed since (design §14).
@@ -466,6 +465,10 @@ pub enum Command {
         report_start: bool,
     },
     Export(crate::export::Format),
+    Copy {
+        line: String,
+        session: Origin,
+    },
     /// `/compact`: ask the line the command was typed on to compact its
     /// context; a command whose line has moved is cancelled.
     Compact {
@@ -1416,7 +1419,6 @@ pub enum Update {
     Stopped {
         error: Option<String>,
     },
-    /// The Session's tool mode, chosen and in force.
     ToolMode {
         mode: String,
         effective: String,
@@ -1430,6 +1432,7 @@ pub enum Update {
         branch_id: String,
         text: String,
     },
+    CopyToTerminal(String),
     Exported {
         format: crate::export::Format,
         path: std::path::PathBuf,

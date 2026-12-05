@@ -615,7 +615,7 @@ pub struct BedrockModelConnection {
     pub headers: HashMap<String, String>,
     pub auth: BedrockAuth,
 }
-fn optional_non_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+pub(crate) fn optional_non_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: serde::Deserialize<'de>,
@@ -1597,6 +1597,61 @@ pub trait SessionFilesService: Send + Sync + 'static {
 /// The process service `sessionFiles`, provided by SessionStore, so that its
 /// consumers name no App Server type.
 pub struct SessionFiles(pub Arc<dyn SessionFilesService>);
+
+/// Validates ordinary upload references at external input and Steer admission,
+/// before either entry may append an input or withdraw the held input.
+impl SessionFiles {
+    pub async fn validate_uploads(
+        files: Option<&Self>,
+        session: &str,
+        blocks: &[ContentBlock],
+        cancel: &CancellationToken,
+    ) -> Result<(), AgentError> {
+        for block in blocks {
+            let ContentBlock::Attachment {
+                text,
+                file_id,
+                name,
+                media_type,
+                bytes,
+            } = block
+            else {
+                continue;
+            };
+            if name.is_empty()
+                || name.len() > 255
+                || name.contains(['/', '\\'])
+                || name.chars().any(char::is_control)
+                || text.is_empty()
+                || media_type.as_ref().is_some_and(|mime| mime.len() > 255)
+            {
+                return Err(AgentError::InvalidInput(
+                    "Invalid attachment display fields".into(),
+                ));
+            }
+            let files = files.ok_or_else(|| {
+                AgentError::InvalidInput("Session file service is unavailable".into())
+            })?;
+            let size = files
+                .0
+                .size(session.into(), file_id.clone(), cancel.clone())
+                .await
+                .map_err(|error| match error.code {
+                    SessionFileErrorCode::Cancelled => AgentError::Cancelled(error.message),
+                    SessionFileErrorCode::NodeUnavailable | SessionFileErrorCode::Storage => {
+                        AgentError::Storage(error.message)
+                    }
+                    _ => AgentError::InvalidInput(error.message),
+                })?;
+            if *bytes != size {
+                return Err(AgentError::InvalidInput(
+                    "Attachment byte count differs from the Session file".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
 
 pub struct IdentityContext;
 impl PrepareContext for IdentityContext {

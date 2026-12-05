@@ -15,6 +15,7 @@ use aimux_providers::PresetSettings;
 use dim_agent_aimux::MediaTransport;
 use dim_agent_capabilities::host::{ModalityConnection, ModelConnection, ModelNetwork};
 use dim_modality::AdapterError;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::vendor::{Base, Binding, Operation, Package};
@@ -58,6 +59,16 @@ impl Transport {
             }
         }
     }
+}
+
+/// The value `headers` carries under `name`, matched case-insensitively as
+/// HTTP header names are, removed with it.
+fn take_case_insensitive(headers: &mut HashMap<String, String>, name: &str) -> Option<String> {
+    let key = headers
+        .keys()
+        .find(|key| key.eq_ignore_ascii_case(name))?
+        .clone();
+    headers.remove(&key)
 }
 
 /// The base URL one binding composes from the connection's: vendor rows
@@ -115,11 +126,23 @@ pub fn provider(
             // empty key leaves the header names to that vendor; a per-call
             // header of the same name then wins (the layers merge with the
             // call last).
-            let credential = http
+            let mut credential = http
                 .bearer
                 .clone()
                 .or_else(|| http.api_key.clone())
                 .unwrap_or_default();
+            let mut headers = http.headers.clone();
+            // A row whose catalog auth is a vendor's own header name while
+            // its package sends a Bearer token bridges the value across:
+            // same source, same request. The header leaves `headers` so the
+            // call carries one credential spelling, and a credential the
+            // record resolved natively always wins over the bridge.
+            if credential.is_empty()
+                && let Some(header) = binding.credential_header
+                && let Some(value) = take_case_insensitive(&mut headers, header)
+            {
+                credential = value;
+            }
             let unavailable = |error: AiMuxError| {
                 AdapterError::unavailable(format!(
                     "The {provider_id} provider is unavailable: {error}"
@@ -131,7 +154,7 @@ pub fn provider(
                         api_key: Some(Resolvable::Value(credential)),
                         base_url,
                         headers: Some(
-                            http.headers
+                            headers
                                 .iter()
                                 .map(|(name, value)| (name.clone(), Some(value.clone())))
                                 .collect(),
@@ -151,7 +174,7 @@ pub fn provider(
                             base_url: base_url.unwrap_or_default(),
                             api_key: (!credential.is_empty()).then_some(credential),
                             headers: Some(
-                                http.headers
+                                headers
                                     .iter()
                                     .map(|(name, value)| (name.clone(), Some(value.clone())))
                                     .collect(),

@@ -997,7 +997,16 @@ async fn connect_negotiating(
         // step-down keeps the greeting as one result beside the reply check.
         let id = client.greet().await?;
         let greeting = wait.reply(&mut client, id).await;
-        match greeting.and_then(|reply| client.complete_hello(reply)) {
+        let greeting = match greeting.and_then(|reply| client.complete_hello(reply)) {
+            Err(error) if hello_invalid_params(&error) => {
+                let id = client.greet_without_features().await?;
+                wait.reply(&mut client, id)
+                    .await
+                    .and_then(|reply| client.complete_hello(reply))
+            }
+            other => other,
+        };
+        match greeting {
             Ok(_) => return Ok(Some(client)),
             Err(error)
                 if negotiate
@@ -1018,6 +1027,13 @@ fn protocol_refused(error: &crate::Error) -> bool {
         .downcast_ref::<RpcError>()
         .is_some_and(|refusal| refusal.code == -32000)
         && app_error(error) == Some("protocol_version")
+}
+
+fn hello_invalid_params(error: &crate::Error) -> bool {
+    error
+        .downcast_ref::<RpcError>()
+        .is_some_and(|refusal| refusal.code == -32602)
+        && app_error(error) == Some("invalid_params")
 }
 
 fn connection_config(
@@ -1672,5 +1688,72 @@ mod progress_note_tests {
     fn a_note_that_is_not_a_progress_note_is_no_report() {
         assert!(note("no-counter", "store-upgrade from=49 to=50").is_none());
         assert!(note("no-kind", "something-else from=49 to=50 progress=1").is_none());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod hello_fallback_tests {
+    use super::{ConnectionConfig, Server, StartupWait, connect_negotiating};
+    use crate::locale::Locale;
+    use serde_json::{Value, json};
+    use std::{os::unix::fs::PermissionsExt, path::PathBuf, time::Duration};
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::UnixListener,
+    };
+
+    #[tokio::test]
+    async fn a_hello_with_features_falls_back_once_for_an_older_daemon() {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let endpoint = home.path().join("daemon.sock");
+        let listener = UnixListener::bind(&endpoint).unwrap();
+        std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut read = BufReader::new(read).lines();
+            let first: Value =
+                serde_json::from_str(&read.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(first["params"]["features"], json!(["session.mcp.identity"]));
+            let refused = json!({"jsonrpc":"2.0","id":first["id"],"error":{
+                "code":-32602,"message":"Invalid params","data":{"appError":"invalid_params"}
+            }});
+            write
+                .write_all(format!("{refused}\n").as_bytes())
+                .await
+                .unwrap();
+            let second: Value =
+                serde_json::from_str(&read.next_line().await.unwrap().unwrap()).unwrap();
+            assert!(second["params"].get("features").is_none(), "{second}");
+            let reply = json!({"jsonrpc":"2.0","id":second["id"],"result":{
+                "instanceId":"fixture","serverVersion":"fixture","protocolVersion":4,
+                "daemonProfile":{"kind":"product"},
+                "features":["session.create","session.history","session.mcp.identity"]
+            }});
+            write
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+        });
+        let config = ConnectionConfig {
+            endpoint,
+            server: Server {
+                program: PathBuf::from("dimcode"),
+                embedded: false,
+            },
+            profile: None,
+            client_kind: "cli",
+            client_name: "dimcode",
+            protocol_version: 4,
+        };
+        let startup_note = home.path().join("dimcode.sqlite.startup");
+        let mut wait = StartupWait::new(&startup_note, Duration::from_secs(5), Locale::En);
+        let client = connect_negotiating(&config, false, false, &mut wait)
+            .await
+            .unwrap()
+            .expect("the fixture daemon answers");
+        assert!(client.offers("session.mcp.identity"));
+        drop(client);
+        server.await.unwrap();
     }
 }

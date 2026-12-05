@@ -4,7 +4,7 @@
 
 mod copy;
 pub mod terminal;
-pub use copy::{copy_local, osc52};
+pub use copy::{copy_local, native_writer, osc52, write_native};
 
 use crate::{
     Result,

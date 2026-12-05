@@ -1136,6 +1136,169 @@ async fn temporary_mcp_binds_calls_isolates_and_disposes_without_settings_writes
 }
 
 #[tokio::test]
+async fn a_real_mcp_tool_read_names_its_identity() {
+    let env = Env::new().await;
+    let session = env.session(false, PermissionPreset::FullAccess).await;
+    ready(&session).await;
+    env.turn(&session, Action::Text).await;
+    let tool = env
+        .model
+        .requests
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .tools
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|tool| {
+            tool.metadata
+                .as_ref()
+                .and_then(|metadata| metadata.mcp_original_tool_name.as_deref())
+                == Some("lookup/item")
+        })
+        .expect("the real MCP tool is adopted")
+        .name
+        .clone();
+    env.turn(
+        &session,
+        Action::Call {
+            pause: false,
+            name: Some(tool.clone()),
+        },
+    )
+    .await;
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let (request_id, call_id) = events
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::ToolUse(data) if data.call.name == tool => {
+                Some((data.request_id.clone(), data.call.id.clone()))
+            }
+            _ => None,
+        })
+        .expect("the call was written");
+    let read = temporary(
+        &session,
+        "session.tool.get",
+        json!({
+            "sessionId": session.id(),
+            "branchId": "main",
+            "requestId": request_id,
+            "callId": call_id,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read["call"]["call"]["mcp"],
+        json!({"serverId": "docs", "toolName": "lookup/item"}),
+        "{read}"
+    );
+    env.close().await;
+}
+
+#[tokio::test]
+async fn a_temporary_binding_read_keeps_identity_after_expiry() {
+    let env = Env::new().await;
+    let session = env.session(false, PermissionPreset::FullAccess).await;
+    ready(&session).await;
+    let binding = uuid::Uuid::new_v4().to_string();
+    temporary(
+        &session,
+        "session.mcp_temporary.attach",
+        json!({"bindingId":binding,"servers":{"client":configuration(&env.url,"temporary")}}),
+    )
+    .await
+    .unwrap();
+    env.turn(&session, Action::Text).await;
+    let tool = env
+        .model
+        .requests
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .tools
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|tool| {
+            tool.metadata.as_ref().is_some_and(|metadata| {
+                metadata.mcp_server_id.as_deref()
+                    == Some(format!("temporary:{binding}:client").as_str())
+            })
+        })
+        .expect("the temporary tool is adopted")
+        .name
+        .clone();
+    env.turn(
+        &session,
+        Action::Call {
+            pause: false,
+            name: Some(tool.clone()),
+        },
+    )
+    .await;
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let (request_id, call_id) = events
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::ToolUse(data) if data.call.name == tool => {
+                Some((data.request_id.clone(), data.call.id.clone()))
+            }
+            _ => None,
+        })
+        .expect("the temporary call was written");
+    let read = || {
+        temporary(
+            &session,
+            "session.tool.get",
+            json!({
+                "sessionId": session.id(),
+                "branchId": "main",
+                "requestId": request_id,
+                "callId": call_id,
+            }),
+        )
+    };
+    let expected = json!({
+        "serverId": format!("temporary:{binding}:client"),
+        "toolName": "lookup/item",
+    });
+    assert_eq!(read().await.unwrap()["call"]["call"]["mcp"], expected);
+    let deleted = env.remote.deletes.load(Ordering::SeqCst);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::resume();
+    tokio::time::timeout(FLOW_GUARD, async {
+        while env.remote.deletes.load(Ordering::SeqCst) == deleted {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the abandoned temporary binding expires");
+    assert_eq!(
+        temporary(
+            &session,
+            "session.mcp_temporary.renew",
+            json!({"bindingId":binding}),
+        )
+        .await
+        .unwrap_err()
+        .data
+        .unwrap()
+        .app_error,
+        "mcp_binding_missing"
+    );
+    assert_eq!(read().await.unwrap()["call"]["call"]["mcp"], expected);
+    env.close().await;
+}
+
+#[tokio::test]
 async fn temporary_mcp_failed_setup_cleans_up_and_an_abandoned_binding_expires() {
     let env = Env::new().await;
     let session = env.session(false, PermissionPreset::FullAccess).await;
@@ -2689,7 +2852,7 @@ async fn mcp_image_tool_results_reach_the_model_and_the_session_keeps_working() 
             ran = events.iter().any(|event| {
                 matches!(&event.kind, EventKind::ToolResult(data)
                     if matches!(&data.results[0].result.content, ToolContent::Blocks(blocks)
-                        if blocks.iter().any(|block| matches!(block, ContentBlock::Image { .. }))))
+                        if blocks.iter().any(|block| matches!(block, ToolContentBlock::Image { .. }))))
             });
             if ran {
                 break;
@@ -2704,7 +2867,7 @@ async fn mcp_image_tool_results_reach_the_model_and_the_session_keeps_working() 
         assert_eq!(result.is_error, Some(false));
         assert_eq!(result.structured_content, Some(JsonObject::from_iter([("capture".into(), json!("complete"))])));
         let ToolContent::Blocks(blocks) = &result.content else { panic!("expected image tool blocks") };
-        assert!(matches!(&blocks[..], [ContentBlock::Text {text}, ContentBlock::Text {text: omitted}, ContentBlock::Image {source}, ContentBlock::Text {text: structured}]
+        assert!(matches!(&blocks[..], [ToolContentBlock::Text {text}, ToolContentBlock::Text {text: omitted}, ToolContentBlock::Image {source}, ToolContentBlock::Text {text: structured}]
             if text == "screenshot captured" && omitted == "[Image omitted: the image cannot be sent to this model.]" && source.source_type == ImageSourceType::File && structured == r#"{"capture":"complete"}"#), "{blocks:?}");
         let bodies = requests.lock().unwrap().clone();
         let next = bodies
@@ -2839,7 +3002,7 @@ async fn a_view_mounts_its_document_and_calls_the_entry_it_came_from() {
         .unwrap();
     assert_eq!(
         chart_call.content,
-        ToolContent::Blocks(vec![ContentBlock::Text {
+        ToolContent::Blocks(vec![ToolContentBlock::Text {
             text: "chart-ok".into()
         }])
     );

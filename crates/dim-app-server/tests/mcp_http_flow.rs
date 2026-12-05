@@ -9,7 +9,7 @@ use dim_agent_capabilities::file_storage::FileStoragePlugin;
 use dim_agent_capabilities::host_platform::{ShellStatus, testing};
 use dim_agent_runtime::Names;
 use dim_agent_runtime::wait_active;
-use dim_agent_types::{ContentBlock, ToolContent};
+use dim_agent_types::{ToolContent, ToolContentBlock};
 use dim_app_server::{
     mcp::{
         McpChange, McpError, McpPlugin, McpService,
@@ -515,10 +515,10 @@ async fn http_plugin_discovers_calls_cancels_and_drains_the_remote_session() {
     assert_eq!(
         content,
         vec![
-            ContentBlock::Text {
+            ToolContentBlock::Text {
                 text: "real-http".into()
             },
-            ContentBlock::Text {
+            ToolContentBlock::Text {
                 text: "{\"cursor\":\"page-2\"}".into()
             }
         ]
@@ -843,7 +843,7 @@ async fn a_tool_call_without_a_timeout_waits_for_the_default() {
     assert!(
         blocks
             .iter()
-            .any(|block| matches!(block, ContentBlock::Text { text } if text == "slept"))
+            .any(|block| matches!(block, ToolContentBlock::Text { text } if text == "slept"))
     );
     fixture.close().await;
     stop.cancel();
@@ -1118,7 +1118,7 @@ async fn context7_live_through_rust_plugins() {
     let text = blocks
         .iter()
         .filter_map(|b| {
-            if let ContentBlock::Text { text } = b {
+            if let ToolContentBlock::Text { text } = b {
                 Some(text.as_str())
             } else {
                 None
@@ -1132,7 +1132,7 @@ async fn context7_live_through_rust_plugins() {
     let ToolContent::Blocks(blocks) = docs.content else {
         panic!("expected blocks")
     };
-    assert!(blocks.iter().any(|b|matches!(b,ContentBlock::Text{text} if text.contains("spawn") && text.contains("JoinHandle"))));
+    assert!(blocks.iter().any(|b|matches!(b,ToolContentBlock::Text{text} if text.contains("spawn") && text.contains("JoinHandle"))));
     println!("Rust Plugin resolve-library-id and query-docs passed");
     fixture.close().await;
     assert_eq!(connection.state(), McpServerState::Closed);
@@ -1574,7 +1574,7 @@ async fn an_expired_http_session_reconnects_and_retries_once() {
     };
     assert_eq!(
         content,
-        vec![ContentBlock::Text {
+        vec![ToolContentBlock::Text {
             text: "expired-once".into()
         }]
     );
@@ -1807,7 +1807,7 @@ async fn node_stdio_sdk_discovery_call_cancel_and_process_cleanup() {
         let ToolContent::Blocks(blocks) = result.content else {
             panic!("blocks")
         };
-        let ContentBlock::Text { text } = &blocks[0] else {
+        let ToolContentBlock::Text { text } = &blocks[0] else {
             panic!("text")
         };
         let value: Value = serde_json::from_str(text).unwrap();
@@ -1957,7 +1957,7 @@ async fn legacy_sse_accepts_default_message_events() {
     let ToolContent::Blocks(blocks) = result.content else {
         panic!("blocks")
     };
-    assert!(matches!(&blocks[0], ContentBlock::Text { text } if text == "4"));
+    assert!(matches!(&blocks[0], ToolContentBlock::Text { text } if text == "4"));
     fixture.close().await;
     stop.cancel();
     server.await.unwrap().unwrap();
@@ -2257,12 +2257,12 @@ async fn node_legacy_sse_sdk_discovery_call_notifications_cancel_close_and_no_re
         assert!(
             blocks
                 .iter()
-                .any(|b| matches!(b, ContentBlock::Text { text } if text == "703"))
+                .any(|b| matches!(b, ToolContentBlock::Text { text } if text == "703"))
         );
         assert!(
             blocks
                 .iter()
-                .any(|b| matches!(b, ContentBlock::Text { text } if text.contains("page-7")))
+                .any(|b| matches!(b, ToolContentBlock::Text { text } if text.contains("page-7")))
         );
         tokio::time::timeout(FLOW_GUARD, changes.changed())
             .await
@@ -2444,7 +2444,7 @@ async fn node_stdio_sdk_serves_widget_metadata_and_its_document() {
         .await
         .unwrap();
     assert!(
-        matches!(&call.content[..], [ContentBlock::Text { text }] if text == "chart 2"),
+        matches!(&call.content[..], [ToolContentBlock::Text { text }] if text == "chart 2"),
         "{:?}",
         call.content
     );

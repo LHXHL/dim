@@ -24,6 +24,8 @@ pub struct QueryStatementStats {
     /// Placeholders the statement declares. The compiler numbers every parameter
     /// it binds, so this counts the roles that reached the SQL.
     pub parameters: usize,
+    /// Rows the statement returned, when the caller records them.
+    pub rows: usize,
     pub full_scan_steps: i32,
     pub vm_steps: i32,
     pub sorts: i32,
@@ -64,6 +66,19 @@ pub(super) fn record_statement(
     parameters: &[SqlValue],
     stage: &'static str,
 ) -> Result<()> {
+    record_statement_with_rows(statistics, connection, statement, sql, parameters, 0, stage)
+}
+
+#[cfg(feature = "testing")]
+fn record_statement_with_rows(
+    statistics: &Statistics,
+    connection: &Connection,
+    statement: &rusqlite::Statement<'_>,
+    sql: &str,
+    parameters: &[SqlValue],
+    rows: usize,
+    stage: &'static str,
+) -> Result<()> {
     use rusqlite::StatementStatus;
     let mut statistics = statistics.lock().unwrap();
     let Some(statistics) = statistics.as_mut() else {
@@ -81,6 +96,7 @@ pub(super) fn record_statement(
         stage,
         plan,
         parameters: parameters.len(),
+        rows,
         full_scan_steps: statement.get_status(StatementStatus::FullscanStep),
         vm_steps: statement.get_status(StatementStatus::VmStep),
         sorts: statement.get_status(StatementStatus::Sort),
@@ -2632,12 +2648,13 @@ fn selected_properties(
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(error)?;
     #[cfg(feature = "testing")]
-    record_statement(
+    record_statement_with_rows(
         statistics,
         connection,
         &statement,
         &sql,
         &compiler.parameters,
+        encoded.len(),
         "selected_properties",
     )?;
     if encoded.len() != positions.len() {

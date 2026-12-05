@@ -18,7 +18,8 @@ pub const CHROME_ROWS: usize = 4;
 const HINT: &str = "type filter · enter select · esc back · closes at /";
 
 fn skill_hint(state: &PaletteState, rows: &[Row]) -> Option<&'static str> {
-    matches!(rows.get(state.current(rows))?.kind, Kind::Skill).then(|| t("Tab / Enter complete"))
+    matches!(rows.get(state.current(rows))?.kind, Kind::Skill { .. })
+        .then(|| t("Tab / Enter complete"))
 }
 
 /// Listed commands matching `query`, best first: the exact name, a name
@@ -104,8 +105,11 @@ pub struct Query<'a> {
 /// narrows the menu to the Skills whose names start with `de`; any other query
 /// matches commands and Skills as it always did.
 pub fn parse_query(query: &str) -> Query<'_> {
-    let trimmed = query.trim_start();
-    match trimmed.strip_prefix("skill:") {
+    let trimmed = query.strip_prefix('/').unwrap_or(query).trim_start();
+    match query
+        .strip_prefix('$')
+        .or_else(|| trimmed.strip_prefix("skill:"))
+    {
         Some(rest) => Query {
             command: "\u{0}",
             skill: rest,
@@ -131,21 +135,17 @@ impl Skill {
             Some(name) => format!("{name} · {description}"),
         }
     }
-
-    /// The row's label: the token the row fills, so the menu reads in the same
-    /// words the draft and the transcript do.
-    fn label(&self) -> String {
-        format!("{}{}", dim_agent_types::skill_token::PREFIX, self.name)
-    }
 }
 
-fn filter_skills<'a>(skills: &'a [Skill], query: &str) -> Vec<&'a Skill> {
+fn filter_skills<'a>(skills: &'a [Skill], query: &str, names_only: bool) -> Vec<&'a Skill> {
     let normalized = query.trim().to_lowercase();
-    let normalized = normalized
-        .strip_prefix('$')
-        .map(str::trim_start)
-        .unwrap_or(&normalized)
-        .to_owned();
+    let normalized = if names_only {
+        normalized.as_str()
+    } else {
+        normalized
+            .strip_prefix('$')
+            .map_or(normalized.as_str(), str::trim_start)
+    };
     if normalized.is_empty() {
         return skills.iter().collect();
     }
@@ -153,17 +153,23 @@ fn filter_skills<'a>(skills: &'a [Skill], query: &str) -> Vec<&'a Skill> {
     let mut contains = Vec::new();
     for skill in skills {
         let name = skill.name.to_lowercase();
-        let display = skill.display_name.as_deref().unwrap_or("").to_lowercase();
-        let description = skill
-            .display_description
+        let display = skill
+            .display_name
             .as_deref()
-            .unwrap_or(&skill.description)
+            .filter(|_| !names_only)
+            .unwrap_or("")
             .to_lowercase();
-        if name.starts_with(&normalized) || display.starts_with(&normalized) {
+        if name.starts_with(normalized) || display.starts_with(normalized) {
             prefix.push(skill);
-        } else if name.contains(&normalized)
-            || display.contains(&normalized)
-            || description.contains(&normalized)
+        } else if name.contains(normalized)
+            || display.contains(normalized)
+            || (!names_only
+                && skill
+                    .display_description
+                    .as_deref()
+                    .unwrap_or(&skill.description)
+                    .to_lowercase()
+                    .contains(normalized))
         {
             contains.push(skill);
         }
@@ -172,19 +178,17 @@ fn filter_skills<'a>(skills: &'a [Skill], query: &str) -> Vec<&'a Skill> {
     prefix
 }
 
-/// Palette rows for `query`: commands and skills share the list; skills lead
-/// Palette rows for `query`: commands and skills share the list; skills lead
-/// when a skill name matches and no command name does, and the `skill:`
-/// namespace leaves the commands out. A command reads `/name` and its
-/// description, a Skill `/skill:<name>` and its own.
+/// `/` lists commands and Skill references, while `$` lists only Skills by
+/// name. The `skill:` namespace also limits `/` to Skills.
 pub fn rows_for(query: &str, context: Context, skills: &[Skill]) -> Vec<Row> {
+    let dollar = query.starts_with('$');
     let parsed = parse_query(query);
     let commands = if parsed.skills_only {
         Vec::new()
     } else {
         filter_commands(parsed.command, context)
     };
-    let matched_skills = filter_skills(skills, parsed.skill);
+    let matched_skills = filter_skills(skills, parsed.skill, dollar);
     let command_rows: Vec<Row> = commands
         .iter()
         .map(|command| {
@@ -206,13 +210,20 @@ pub fn rows_for(query: &str, context: Context, skills: &[Skill]) -> Vec<Row> {
         .collect();
     let skill_rows: Vec<Row> = matched_skills
         .iter()
-        .map(|skill| Row {
-            kind: Kind::Skill,
-            label: skill.label(),
-            detail: skill.detail(),
-            key: None,
-            unavailable: false,
-            active: false,
+        .map(|skill| {
+            let reference = format!("{}{}", dim_agent_types::skill_token::PREFIX, skill.name);
+            Row {
+                label: if dollar {
+                    skill.name.clone()
+                } else {
+                    reference.clone()
+                },
+                kind: Kind::Skill { reference },
+                detail: skill.detail(),
+                key: None,
+                unavailable: false,
+                active: false,
+            }
         })
         .collect();
     if skill_rows.is_empty() {
@@ -305,7 +316,7 @@ impl PaletteState {
 
 /// The panel title: "Suggestions" only when both kinds are listed.
 fn panel_title(rows: &[Row]) -> &'static str {
-    let skills = rows.iter().any(|r| matches!(r.kind, Kind::Skill));
+    let skills = rows.iter().any(|r| matches!(r.kind, Kind::Skill { .. }));
     let commands = rows.iter().any(|r| matches!(r.kind, Kind::Command(_)));
     match (skills, commands) {
         (true, true) => "Suggestions",
@@ -330,13 +341,24 @@ pub fn render(
     let page = max_rows.saturating_sub(chrome).clamp(1, PAGE_SIZE);
     let mut content: Vec<String> = Vec::new();
     if title_visible {
-        content.push(title_plain(t(panel_title(rows)), inner, p));
+        let title = if state.query.starts_with('$') {
+            "Skills"
+        } else {
+            panel_title(rows)
+        };
+        content.push(title_plain(t(title), inner, p));
     }
     content.extend(list(state, rows, inner, page, p));
     if footer_visible {
         content.push(footer(
             &position(state, rows),
-            skill_hint(state, rows).unwrap_or(t(HINT)),
+            skill_hint(state, rows).unwrap_or_else(|| {
+                if state.query.starts_with('$') {
+                    t("Esc back")
+                } else {
+                    t(HINT)
+                }
+            }),
             inner,
             p,
         ));
@@ -363,7 +385,7 @@ pub fn render_overlay(
     };
     let page = max_rows.saturating_sub(2 + query_rows).clamp(1, 16);
     let query = truncate_cells(
-        &state.query,
+        state.query.strip_prefix('/').unwrap_or(&state.query),
         inner.saturating_sub(if query_in_border { 4 } else { 2 }),
     );
     let query_line = format!("> {query}");
@@ -382,6 +404,8 @@ pub fn render_overlay(
     let title = paint(
         if query_in_border {
             &query_line
+        } else if state.query.starts_with('$') {
+            t("Skills")
         } else {
             t("Command Palette")
         },
@@ -519,6 +543,7 @@ mod tests {
             "timeline",
             "queue",
             "export",
+            "copy",
             "earlier",
             "goal",
             "loop",
@@ -859,10 +884,14 @@ mod tests {
         let rows = rows_for("timeline", SCROLLBACK, &skills);
         assert_eq!(rows.len(), 3);
         assert!(matches!(rows[0].kind, Kind::Command(_)));
-        assert!(rows[1..].iter().all(|r| matches!(r.kind, Kind::Skill)));
+        assert!(
+            rows[1..]
+                .iter()
+                .all(|r| matches!(r.kind, Kind::Skill { .. }))
+        );
         assert_eq!(panel_title(&rows), "Suggestions");
         let only = rows_for("claude", SCROLLBACK, &skills);
-        assert!(only.iter().all(|r| matches!(r.kind, Kind::Skill)));
+        assert!(only.iter().all(|r| matches!(r.kind, Kind::Skill { .. })));
         assert_eq!(panel_title(&only), "Skills");
         let lead = rows_for("codex", SCROLLBACK, &skills);
         assert_eq!(lead.len(), 1);

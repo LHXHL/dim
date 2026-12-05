@@ -384,6 +384,16 @@ mod tests {
             }
             for key in [
                 "The response above is incomplete.",
+                "This period's credits are used up.",
+                "Your plan has expired.",
+                "No active plan.",
+                "The plan or available credits do not cover this request. Run /usage for details.",
+                "Buy top-up pack",
+                "Upgrade plan",
+                "Renew current plan",
+                "Choose another plan",
+                "Subscribe to a plan",
+                "Renew / upgrade",
                 "retrying {attempt}/{max} in {seconds} s: {reason}",
                 "Retrying {attempt}/{max} in {seconds} s · {reason} · Esc stops",
                 "kind: {kind}",

@@ -335,7 +335,7 @@ async fn accumulated_user_and_read_images_follow_model_routing() {
             .unwrap();
         assert!(
             matches!(&result.result.content, ToolContent::Blocks(blocks)
-            if blocks.iter().any(|block| matches!(block, ContentBlock::Image { source }
+            if blocks.iter().any(|block| matches!(block, ToolContentBlock::Image { source }
                 if source.data.as_ref() == Some(bytes)))),
             "the timeline keeps the image for {id}"
         );

@@ -121,6 +121,16 @@ must apply to render it: the MIME type, the content, and `_meta.ui` (CSP domains
 permissions, dedicated domain, border preference). It also returns the tool's description and input
 schema, which the host needs for `hostContext.toolInfo`.
 
+A `v3+` client opts in by sending `features: ["session.mcp.identity"]` in its `hello`; a connection
+that does not declare the feature keeps the old projection. An opted-in client does not have to parse
+the published name to find the entry. The App Server projects
+the call's adopted declaration as optional `mcp: {serverId, toolName}` on `step/tool-use-start`,
+`step/tool-use`, `step/tool-call`, approval requests, member approval descriptors, model progress
+tools and `session.tool.get`; `toolName` is the server's own name. The identity comes from the last
+`context/configured` at or before the call on the branch chain, so a tool-set rotation after the call
+does not rewrite what it reports. The published name stays the durable identity a `tool/call` fact
+carries, and the mount read keeps taking it.
+
 The reply is a snapshot of the current generation. A tool the entry no longer declares, or one that
 declares no resource, is `mcp_app_absent`; the daemon does not fall back to another tool or another
 entry.

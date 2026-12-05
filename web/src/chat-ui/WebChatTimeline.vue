@@ -14,7 +14,10 @@ import {
 import BrandMark from "../components/BrandMark.vue"
 import ConfirmDialog from "../components/ConfirmDialog.vue"
 import { retryAnnouncement, retrySeconds, retryStatus } from "../failures"
-import type { TimelineRow } from "../projection"
+import type { TimelineFailure, TimelineRow } from "../projection"
+import { useChatStore, type HistoryReadFailure } from "../stores/chat"
+import { useConnectionStore } from "../stores/connection"
+import type { ErrorReportTarget } from "../features/chat/ErrorReportHost.vue"
 import type { ModelRetryProgress } from "../rpc/protocol"
 import { useToastStore } from "../stores/toast"
 import { WebErrorBoundary, WebTimelineRow, WebUserMessageRail, createLabels } from "./components"
@@ -27,7 +30,7 @@ const props = defineProps<{
   branchId: string
   earlier?: boolean
   loadingEarlier?: boolean
-  historyError?: string
+  historyError?: HistoryReadFailure
   rows: readonly TimelineRow[]
   running: boolean
   retry?: ModelRetryProgress
@@ -36,7 +39,7 @@ const props = defineProps<{
   empty?: string
   variant?: "main" | "panel"
 }>()
-const emit = defineEmits<{ earlier: []; quote: [text: string]; branch: [text: string, cut: number]; openLine: [branchId: string] }>()
+const emit = defineEmits<{ earlier: []; quote: [text: string]; branch: [text: string, cut: number]; openLine: [branchId: string]; reportError: [target: ErrorReportTarget] }>()
 const { t } = useI18n()
 
 const FOLLOW_THRESHOLD_PX = 96
@@ -68,6 +71,17 @@ let themeObserver: MutationObserver | undefined
 function readTheme(): void {
   const root = document.documentElement
   isDark.value = root.dataset.theme === "dark" || root.classList.contains("dark")
+}
+
+const chat = useChatStore()
+const connection = useConnectionStore()
+const reportMethods = ["session.report.prepare", "session.report.plan", "session.report.generate", "session.report.cancel"]
+const canReport = computed(() => {
+  const view = props.sessionId === undefined ? undefined : chat.views[props.sessionId]
+  return connection.phase === "connected" && view?.status === "ready" && reportMethods.every(method => view.methods.includes(method))
+})
+function report(failure: TimelineFailure | HistoryReadFailure, description: string): void {
+  if (canReport.value) emit("reportError", { failure, description })
 }
 
 const labels = computed(() => createLabels())
@@ -103,6 +117,7 @@ provide(WEB_TIMELINE, {
   isDark,
   labels,
   openLine: branchId => emit("openLine", branchId),
+  canReport, report,
   actions,
   quotable: toRef(props, "quotable"),
   quote: text => emit("quote", text),
@@ -491,7 +506,8 @@ onBeforeUnmount(() => {
             <UIcon name="i-lucide-loader-circle" class="web-chat-earlier-icon animate-spin" aria-hidden="true" />{{ t("timeline.loadingEarlier") }}
           </span>
           <span v-else-if="historyError" class="web-chat-earlier-status" role="alert">
-            <span class="web-chat-earlier-error">{{ historyError }}</span>
+            <span class="web-chat-earlier-error">{{ historyError.message }}</span>
+            <button v-if="canReport" type="button" class="web-chat-earlier-action" @click="report(historyError, historyError.message)">{{ t('report.create') }}</button>
             <button type="button" class="web-chat-earlier-action" @click="loadEarlier">{{ t("timeline.retryEarlier") }}</button>
           </span>
           <button v-else type="button" class="web-chat-earlier-action" @click="loadEarlier">

@@ -1,6 +1,11 @@
 ## Summary
 
-<!-- What changes and why. Link existing design material for the affected public promises; explain any changes to them. -->
+<!-- What changes and why. Link the primary issue (`Fixes #N` / `Refs #N`) and existing design material for affected public promises; explain any changes to them. -->
+
+<!-- For non-trivial changes (skip for trivial fixes):
+- **Blocks & invariants**: list changed responsibility blocks and the key invariant each owns; note any deleted tests and their replacements.
+- **Design / structure deltas**: state any contract gap filled, invariant changed, or boundary intentionally left unchanged.
+-->
 
 ## Design rule checklist
 

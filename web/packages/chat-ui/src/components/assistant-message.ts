@@ -14,7 +14,7 @@ export interface ChatUiAssistantMessageBlock {
   status: ChatUiTimelineBlockStatus
   content: string
   toolName?: string
-  toolSource?: { kind?: string; displayMode?: 'inline' | 'fullscreen' }
+  toolSource?: { kind?: string; displayMode?: 'inline' | 'fullscreen'; mcpServerId?: string; mcpToolName?: string }
   notificationMessage?: { metadata?: unknown }
   retryNotice?: unknown
   generatedImages?: readonly GeneratedImageResult[]

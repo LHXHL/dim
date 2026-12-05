@@ -113,25 +113,50 @@ impl Worker {
                 return Err(unavailable.into());
             }
         }
-        self.client
-            .typed(method, json!({"sessionId": session}))
+        match self
+            .client
+            .typed(
+                method,
+                json!({
+                    "sessionId": session,
+                    "clientVersion": dim_agent_capabilities::build::current(),
+                }),
+            )
             .await
-            .map(|prepared| Reply::Prepared(Some(session), prepared))
+        {
+            Ok(prepared) => Ok(Reply::Prepared(Some(session), prepared)),
+            Err(error) if rejected_prepare_params(&error) => self
+                .client
+                .typed(method, json!({"sessionId": session}))
+                .await
+                .map(|prepared| Reply::Prepared(Some(session), prepared)),
+            Err(error) => Err(error),
+        }
     }
 
     pub(super) fn report_reply(&self, panel: u64, result: crate::Result<Reply>) {
         self.send(Update::ReportReply {
             panel,
-            reply: result.unwrap_or_else(|error| Reply::Failed {
-                draft_missing: session_admission_failed(&error)
-                    || matches!(
-                        dim_client::app_error(&error),
-                        Some("report_not_found" | "unknown_method" | "service_unavailable")
-                    ),
-                message: error.to_string(),
+            reply: result.unwrap_or_else(|error| {
+                let code = dim_client::app_error(&error);
+                Reply::Failed {
+                    draft_missing: session_admission_failed(&error)
+                        || matches!(
+                            code,
+                            Some("report_not_found" | "unknown_method" | "service_unavailable")
+                        ),
+                    draft_expired: matches!(code, Some("report_not_found")),
+                    message: error.to_string(),
+                }
             }),
         });
     }
+}
+
+fn rejected_prepare_params(error: &crate::Error) -> bool {
+    error
+        .downcast_ref::<dim_client::RpcError>()
+        .is_some_and(|error| error.code == -32602)
 }
 
 fn report_call(draft: &Draft, suffix: &str, mut params: Value) -> (String, Value) {
@@ -217,7 +242,26 @@ mod tests {
                 prepared(json!({"timeline":{"recent":[]}})),
             )
             .await;
-            assert_eq!(params, json!({"sessionId":"shown"}));
+            assert_eq!(
+                params,
+                json!({
+                    "sessionId": "shown",
+                    "clientVersion": dim_agent_capabilities::build::current(),
+                })
+            );
+            let rejected = exchange(
+                "session.report.prepare",
+                json!({"error":{"code":-32602,"message":"Invalid request parameters"}}),
+            )
+            .await;
+            assert_eq!(rejected["sessionId"], "shown");
+            assert!(rejected.get("clientVersion").is_some());
+            let retried = exchange(
+                "session.report.prepare",
+                prepared(json!({"timeline":{"recent":[]}})),
+            )
+            .await;
+            assert_eq!(retried, json!({"sessionId":"shown"}));
             let plan = json!({"result":{
                 "planId":"p2", "generation":{"kind":"local"},
                 "evidence":{"timeline":{"recent":[]}}, "instructionsStatus":"none"
@@ -329,6 +373,16 @@ mod tests {
                 reply: Reply::Prepared(None, _)
             }
         ));
+        worker
+            .report_request(Request {
+                panel: 2,
+                action: Action::Prepare(Target::Session("shown".into())),
+            })
+            .await;
+        assert!(
+            matches!(receiver.try_recv().unwrap(), Update::ReportReply { panel: 2, reply: Reply::Prepared(Some(session), _) } if session == "shown")
+        );
+        worker.session_id = "shown".into();
         worker
             .report_request(Request {
                 panel: 2,

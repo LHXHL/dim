@@ -593,6 +593,21 @@ impl Env {
             )
             .await
     }
+    /// A Session offering only `skills`, by name, and the `skill` and `gate` tools.
+    pub async fn session_offering(&self, cwd: &Path, skills: &[&str]) -> Result<Session> {
+        self.agent
+            .create_session(
+                SessionConfig {
+                    cwd: cwd.to_string_lossy().into_owned(),
+                    system_prompt: String::new(),
+                    tools: Some(vec!["skill".into(), "gate".into()]),
+                    skills: Some(skills.iter().map(|name| (*name).into()).collect()),
+                    ..SessionConfig::default()
+                },
+                Default::default(),
+            )
+            .await
+    }
 }
 
 pub struct Options {

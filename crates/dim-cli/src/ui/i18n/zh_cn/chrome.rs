@@ -103,6 +103,17 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "steer or delete queued messages" => "对队列消息执行 steer 或删除",
         "export this conversation" => "导出此对话",
+        "copy the last assistant message as Markdown" => "复制最后一条助手消息的 Markdown 源文",
+        "No assistant message to copy." => "没有可复制的助手消息。",
+        "Copied the last assistant message as Markdown." => {
+            "已复制最后一条助手消息的 Markdown 源文。"
+        }
+        "Copy request sent to terminal." => "已向终端发送复制请求。",
+        "Could not copy: clipboard unavailable." => "复制失败：剪贴板不可用。",
+        "Usage: /copy" => "用法：/copy",
+        "The centre moved before /copy ran; nothing was copied" => {
+            "执行 /copy 前已切换对话，未复制内容"
+        }
         "That message has already left the queue." => "该消息已离开队列。",
         "Exported {format}: {path}" => "已导出 {format}：{path}",
         "Enter output / interrupt member · x stop command · Esc close" => {
@@ -192,6 +203,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "rename this session" => "重命名此会话",
         "Renamed to {title}" => "已重命名为 {title}",
         "The Session is now untitled." => "会话现在没有标题。",
+        "The report preview expired. Prepare it again." => "报告预览已过期，请重新准备。",
         "This daemon does not support renaming Sessions" => "此守护进程不支持重命名会话",
         "Renaming failed" => "重命名失败",
         "Delete \"{name}\"?" => "删除“{name}”？",
@@ -461,16 +473,16 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "configure tool approvals" => "配置工具审批",
         "choose ask or full access" => "选择询问或完全访问",
         "open settings" => "打开设置",
-        "report the current session" => "上报当前会话",
-        "Run /report to create a report." => "输入 /report 生成报告。",
-        "No session to report." => "没有可上报的会话。",
+        "create a local report for this session" => "生成本会话的本地报告",
+        "Run /report to create a report." => "输入 /report 生成本地诊断报告。",
+        "No session to report." => "当前没有可生成报告的会话。",
         "Usage: /report" => "用法：/report",
-        "Report this session" => "上报当前会话",
-        "Report this error" => "上报此错误",
+        "Create a session report" => "生成本会话报告",
+        "Create an error report" => "生成错误报告",
         "Report ready" => "报告已生成",
         "ZIP contents: report.md, diagnostics.json" => "ZIP 内容：report.md、diagnostics.json",
         "Model · Generate locally" => "模型 · 本地生成",
-        "Local generation makes zero model requests." => "本地生成不会调用模型。",
+        "Local generation does not call a model." => "本地生成不会调用模型。",
         "Default: current-session diagnostics only." => "默认只打包当前会话的诊断信息。",
         "Email the ZIP to {email}" => "可将 ZIP 作为附件发送至 {email}",
         "Redact is off. The ZIP may contain sensitive text from recent messages." => {
@@ -479,73 +491,79 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Turn Redact off to attach recent user/assistant text to ZIP; it may contain sensitive data." => {
             "只有主动关闭脱敏，才会将近期用户和助手正文附加到 ZIP；可能含敏感信息。"
         }
-        "Diagnostics only; no conversation." => "仅包含诊断信息，不包含对话。",
-        "No conversation excerpts in this plan." => "此报告计划没有对话片段。",
+        "Only diagnostics are included. No chat text." => "只包含诊断信息，不含聊天内容。",
+        "This report has no chat text." => "本报告不含聊天内容。",
         "Conversation included; redaction does not remove all sensitive text." => {
-            "已包含对话片段；脱敏无法去除所有敏感内容。"
+            "已包含聊天内容；脱敏无法去除所有敏感信息。"
         }
-        "Conversation included without redaction." => "已包含对话片段，未开启脱敏。",
+        "Conversation included without redaction." => "已包含聊天内容，且未开启脱敏。",
         "Conversation requested; check the updated preview." => {
-            "已选择包含对话，请检查更新后的预览。"
+            "已请求包含聊天内容，请查看更新后的预览。"
         }
         "Report plan included conversation without permission." => {
-            "报告计划未经允许包含了对话，已拒绝。"
+            "报告预览未经允许包含了聊天内容，已拒绝。"
         }
-        "[ ] Include conversation" => "[ ] 包含对话",
-        "[x] Include conversation" => "[x] 包含对话",
-        "Check the preview for sensitive text before sharing." => {
-            "分享前请检查预览中是否仍有敏感内容。"
+        "[ ] Include conversation" => "[ ] 包含近期对话",
+        "[x] Include conversation" => "[x] 包含近期对话",
+        "Review the ZIP before sharing; it may contain sensitive text." => {
+            "分享前请检查 ZIP 内容，里面可能有敏感信息。"
         }
-        "Error diagnostics only; no session text is available." => {
-            "仅打包错误诊断信息；没有可收集的会话正文。"
+        "This report contains error diagnostics only; session text is unavailable." => {
+            "报告只含错误诊断信息；无法读取会话内容。"
         }
-        "Generate/save never uploads. Share manually after saving." => {
-            "生成和保存均不上传。保存后再手动分享。"
+        "Nothing is uploaded. The ZIP stays on this computer until you share it." => {
+            "不会上传任何内容。ZIP 只保存在本机，是否分享由你决定。"
         }
-        "Session model" => "会话模型",
-        "Redact [x]" => "脱敏 [x]",
-        "Redact [ ]" => "脱敏 [ ]",
-        "Options" => "选项",
+        "Current model" => "当前模型",
+        "Mail purpose · email text only; it does not change the ZIP" => {
+            "邮件用途 · 只写入邮件正文，不改变 ZIP 内容"
+        }
+        "[x] Redact" => "[x] 脱敏",
+        "[ ] Redact" => "[ ] 脱敏",
+        "Options" => "补充说明（可选）",
         "Generate report" => "生成报告",
-        "Refresh report plan" => "刷新报告计划",
+        "Refresh report plan" => "更新报告预览",
         "Prepare report again" => "重新准备报告",
-        "Evidence · Recent session activity" => "证据 · 最近的会话活动",
-        "Evidence · No recent session activity" => "证据 · 近期没有可上报的会话活动",
-        "Evidence · Observed error only" => "证据 · 只有观察到的错误",
-        "Evidence · Timeline omitted" => "证据 · 已省略时间线",
-        "Evidence · Timeline read failed" => "证据 · 无法读取时间线",
-        "Evidence · Timeline unavailable" => "证据 · 时间线不可用",
-        "Some options were unsupported." => "部分选项不受支持。",
+        "Evidence · Recent session activity" => "依据 · 最近的会话活动",
+        "Evidence · No recent session activity" => "依据 · 近期没有会话活动",
+        "Evidence · Observed error only" => "依据 · 仅观察到的错误",
+        "Evidence · Timeline omitted" => "依据 · 已省略会话记录",
+        "Evidence · Timeline read failed" => "依据 · 无法读取会话记录",
+        "Evidence · Timeline unavailable" => "依据 · 会话记录不可用",
+        "Some options were unsupported." => "部分说明未能应用。",
         "Options · for example: omit timeline, keep error codes" => {
-            "选项 · 例如 omit timeline, keep error codes"
+            "补充说明（可选）· 例如：不要时间线，保留错误码"
         }
-        "Options must fit within 1 KiB" => "选项不得超过 1 KiB",
+        "Options must fit within 1 KiB" => "补充说明不得超过 1 KiB",
         "Enter apply · Esc back" => "Enter 应用 · Esc 返回",
         "Save ZIP" => "保存 ZIP",
         "Saved ZIP" => "ZIP 已保存至",
-        "Preview ZIP files" => "预览 ZIP 内的文件",
+        "Preview ZIP files" => "预览报告文件",
         "Preview pending" => "正在准备预览",
         "Preview unavailable" => "当前无法预览",
         "↑↓/PgUp/PgDn scroll · Esc back" => "↑↓/PgUp/PgDn 滚动 · Esc 返回",
         "PgUp/PgDn details · ↑↓ move · Enter select · Esc close" => {
             "PgUp/PgDn 详情 · ↑↓ 切换 · Enter 选择 · Esc 关闭"
         }
+        "PgUp/PgDn details · ↑↓ move · Enter/Space select · Esc close" => {
+            "PgUp/PgDn 详情 · ↑↓ 切换 · Enter/空格 选择 · Esc 关闭"
+        }
         "Generated files differ from the plan preview. Email is unavailable." => {
-            "生成的文件与计划预览不一致，无法起草邮件。"
+            "生成的文件与预览不一致，无法起草邮件。"
         }
         "Email unavailable without matching plan and ZIP previews." => {
-            "计划与 ZIP 的预览必须一致，才能起草邮件。"
+            "预览与生成的 ZIP 一致后才能起草邮件。"
         }
         "(o) Investigation only" => "(o) 仅排查问题",
         "( ) Investigation only" => "( ) 仅排查问题",
-        "(o) Team-internal regression of this ZIP only" => "(o) 本附件仅限团队内部回归",
-        "( ) Team-internal regression of this ZIP only" => "( ) 本附件仅限团队内部回归",
-        "Local attachment preview" => "本机附件预览",
-        "Email is for investigating this report only, not evaluation." => {
-            "仅排查本报告所述问题，不授权评测。"
+        "(o) Allow team-internal regression testing" => "(o) 允许团队内部进行回归测试",
+        "( ) Allow team-internal regression testing" => "( ) 允许团队内部进行回归测试",
+        "Preview report files" => "预览报告文件",
+        "Email is for investigating this report only, not regression testing." => {
+            "这封邮件只用于排查本报告的问题，不用于回归测试。"
         }
-        "Team-internal regression of this ZIP only. No external providers, training, or publication." => {
-            "仅限团队内部使用此 ZIP 做回归评测；不允许交给外部模型供应商、用于训练或公开。"
+        "This ZIP may be used for team-internal regression testing. It will not be shared with external model providers, used for training, or published." => {
+            "本 ZIP 可用于团队内部回归测试；不会交给外部模型供应商，也不会用于训练或公开。"
         }
         "Open email draft" => "打开邮件草稿",
         "Email details" => "邮件信息",
@@ -571,7 +589,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Opened GitHub issue draft" => "已打开 GitHub Issue 草稿",
         "Opened Discord" => "已打开 Discord",
         "Preparing report…" => "正在准备报告…",
-        "Updating report plan…" => "正在更新报告计划…",
+        "Updating report plan…" => "正在更新报告预览…",
         "Generating report…" => "正在生成报告…",
         "Cancelling generation…" => "正在取消生成…",
         "↑↓/Tab move · Enter select · Esc close" => "↑↓/Tab 切换 · Enter 选择 · Esc 关闭",

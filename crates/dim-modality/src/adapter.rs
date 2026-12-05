@@ -266,6 +266,12 @@ pub enum RealtimeEnd {
 pub trait ModalityAdapter: Send + Sync + 'static {
     /// Whether the adapter can run now, without a reload (A.2 `available`).
     fn available(&self) -> bool;
+    /// The A.1 category names this adapter implements at all, independent of
+    /// any model (A.2 `categories`). `operations` still decides whether a
+    /// specific model is served; this read alone separates "this build has no
+    /// implementation for the category" from "no configured model, or no
+    /// serving binding".
+    fn categories(&self) -> Vec<String>;
     /// The operations this adapter serves for `model` on `protocol`, each
     /// with its parameter schema (A.2 `operations`). `protocol` is the
     /// model's route, which decides the row a provider without its own

@@ -109,11 +109,14 @@ revision pairs. A separate `operating` lock serializes every root scan with an i
 placement, so no view is built from a half-swapped directory. Files are written before the record
 and the record before the version advances.
 
-First use scans roots via blocking work; explicit refresh updates cached
-discovery. Cancellation closes the catalog; cleanup joins its reader. Reload
-creates fresh discovery caches. Read failures remain explicit and queries can
-retry unavailable settings; this is not a filesystem watcher or proof that a
-settings mutation was durably saved.
+A Session's first view rescans its own project root and replaces the cached
+snapshot when its content differs, announcing the new version, so Skills
+installed while the process runs are listed by the next Session; ordinary
+queries reuse the cached snapshots, and explicit refresh remains the operator
+path for a running Session. Scans run as blocking work. Cancellation closes the
+catalog; cleanup joins its reader. Reload creates fresh discovery caches. Read
+failures remain explicit and queries can retry unavailable settings; this is
+not a filesystem watcher or proof that a settings mutation was durably saved.
 
 ### Tests
 
@@ -169,8 +172,9 @@ sentences have no factory member yet, and get one in the change that first
 evaluates a candidate for them. Its result is
 Skills' own: the `Skill:`, `Description:`, `File:`, `Allowed tools:`
 and `Instructions:` layout and the refusals "Invalid input: skill_name must be a
-string", "Skills unavailable: …", "Skill is disabled: …" and "Unknown skill: …" are
-protocol, and the loaded body is the skill author's own text.
+string", "Skills unavailable: …", "Skill is disabled: …" and "Unknown skill: …"
+with its instruction to run `/reload-skills` and retry are protocol, and the
+loaded body is the skill author's own text.
 
 ### Dependencies
 
@@ -217,7 +221,7 @@ rebuilt at each catalog change; a leaf withdrawn on its own does not change the
 current view until then.
 
 Apply listens to `catalog_changes()` with `ctx.events().on` before its first
-query and creates the initial instances as part of Session assembly. The
+view and creates the initial instances as part of Session assembly. The
 listener only wakes the Session's tracked replacement task: rutis awaits one
 channel's listeners in turn, and every Session listens on the same channel.
 Replacement after a catalog change waits for `SessionLifecycle::activated()`,

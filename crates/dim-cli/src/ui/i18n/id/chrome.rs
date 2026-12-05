@@ -115,6 +115,19 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "+{count} more · {hint}" => "+{count} lagi · {hint}",
         "steer or delete queued messages" => "steer atau hapus pesan dalam antrean",
         "export this conversation" => "ekspor percakapan ini",
+        "copy the last assistant message as Markdown" => {
+            "salin pesan terakhir asisten sebagai Markdown"
+        }
+        "No assistant message to copy." => "Tidak ada pesan asisten untuk disalin.",
+        "Copied the last assistant message as Markdown." => {
+            "Pesan terakhir asisten telah disalin sebagai Markdown."
+        }
+        "Copy request sent to terminal." => "Permintaan salin telah dikirim ke terminal.",
+        "Could not copy: clipboard unavailable." => "Gagal menyalin: papan klip tidak tersedia.",
+        "Usage: /copy" => "Penggunaan: /copy",
+        "The centre moved before /copy ran; nothing was copied" => {
+            "Tampilan berubah sebelum /copy dijalankan. Tidak ada yang disalin."
+        }
         "That message has already left the queue." => "Pesan itu sudah keluar dari antrean.",
         "Exported {format}: {path}" => "{format} diekspor: {path}",
         // tui.rs
@@ -217,6 +230,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "rename this session" => "ganti nama sesi ini",
         "Renamed to {title}" => "Diganti namanya menjadi {title}",
         "The Session is now untitled." => "Sesi ini sekarang tanpa judul.",
+        "The report preview expired. Prepare it again." => {
+            "Pratinjau laporan sudah kedaluwarsa. Siapkan ulang."
+        }
         "This daemon does not support renaming Sessions" => {
             "Daemon ini tidak mendukung penggantian nama Sesi"
         }
@@ -843,8 +859,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Draft a GitHub issue" => "Buat draf issue GitHub",
         "Email the ZIP to {email}" => "Kirim ZIP ke {email} lewat email",
         "Enter apply · Esc back" => "Enter terapkan · Esc kembali",
-        "Error diagnostics only; no session text is available." => {
-            "Hanya diagnostik galat; tidak ada teks sesi yang tersedia."
+        "This report contains error diagnostics only; session text is unavailable." => {
+            "Laporan ini hanya berisi diagnostik error; teks sesi tidak tersedia."
         }
         "Esc back · x stop agent · ↑↓ PgUp PgDn scroll · Home/End jump" => {
             "Esc kembali · x hentikan agen · ↑↓ PgUp PgDn gulir · Home/End lompat"
@@ -859,16 +875,14 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Evidence · Timeline read failed" => "Bukti · Gagal membaca linimasa",
         "Evidence · Timeline unavailable" => "Bukti · Linimasa tidak tersedia",
         "Generate report" => "Buat laporan",
-        "Generate/save never uploads. Share manually after saving." => {
-            "Membuat dan menyimpan tidak pernah mengunggah. Bagikan sendiri setelah menyimpan."
+        "Nothing is uploaded. The ZIP stays on this computer until you share it." => {
+            "Tidak ada yang diunggah. ZIP tetap di komputer ini sampai kamu membagikannya."
         }
         "Generating report…" => "Membuat laporan…",
         "Give feedback on Discord" => "Beri masukan di Discord",
         "Input" => "Masukan",
         "Invalid report ZIP" => "ZIP laporan tidak valid",
-        "Local generation makes zero model requests." => {
-            "Pembuatan lokal tidak mengirim permintaan model."
-        }
+        "Local generation does not call a model." => "Pembuatan lokal tidak memanggil model.",
         "Model · Generate locally" => "Model · Buat secara lokal",
         "New" => "Baru",
         "No content changes." => "Tidak ada perubahan isi.",
@@ -890,15 +904,15 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Read-only: you can watch this agent or stop it." => {
             "Hanya baca: Anda bisa memantau agen ini atau menghentikannya."
         }
-        "Redact [ ]" => "Samarkan [ ]",
-        "Redact [x]" => "Samarkan [x]",
+        "[x] Redact" => "[x] Samarkan",
+        "[ ] Redact" => "[ ] Samarkan",
         "Redact is off. The ZIP may contain sensitive text from recent messages." => {
             "Penyamaran nonaktif. ZIP bisa memuat teks sensitif dari pesan terbaru."
         }
         "Refresh report plan" => "Segarkan rencana laporan",
         "Report ready" => "Laporan siap",
-        "Report this error" => "Laporkan galat ini",
-        "Report this session" => "Laporkan sesi ini",
+        "Create an error report" => "Buat laporan error",
+        "Create a session report" => "Buat laporan sesi",
         "Resetting {field}; the old text is kept in {path}" => {
             "Mengatur ulang {field}; teks lama disimpan di {path}"
         }
@@ -907,10 +921,10 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Running…" => "Berjalan…",
         "Save ZIP" => "Simpan ZIP",
         "Saved ZIP" => "ZIP tersimpan",
-        "Diagnostics only; no conversation." => "Hanya diagnostik; tanpa percakapan.",
-        "No conversation excerpts in this plan." => {
-            "Tidak ada kutipan percakapan dalam rencana ini."
+        "Only diagnostics are included. No chat text." => {
+            "Hanya diagnostik yang disertakan. Tanpa teks percakapan."
         }
+        "This report has no chat text." => "Laporan ini tidak berisi teks percakapan.",
         "Conversation included; redaction does not remove all sensitive text." => {
             "Percakapan disertakan; penyamaran tidak menghapus semua teks sensitif."
         }
@@ -923,8 +937,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "[ ] Include conversation" => "[ ] Sertakan percakapan",
         "[x] Include conversation" => "[x] Sertakan percakapan",
-        "Check the preview for sensitive text before sharing." => {
-            "Periksa pratinjau untuk teks sensitif sebelum membagikan."
+        "Review the ZIP before sharing; it may contain sensitive text." => {
+            "Periksa ZIP sebelum membagikannya; file ini mungkin berisi teks sensitif."
         }
         "Preview ZIP files" => "Pratinjau file ZIP",
         "Preview pending" => "Pratinjau tertunda",
@@ -932,6 +946,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "↑↓/PgUp/PgDn scroll · Esc back" => "↑↓/PgUp/PgDn gulir · Esc kembali",
         "PgUp/PgDn details · ↑↓ move · Enter select · Esc close" => {
             "PgUp/PgDn detail · ↑↓ pindah · Enter pilih · Esc tutup"
+        }
+        "PgUp/PgDn details · ↑↓ move · Enter/Space select · Esc close" => {
+            "PgUp/PgDn detail · ↑↓ pindah · Enter/Spasi pilih · Esc tutup"
         }
         "Generated files differ from the plan preview. Email is unavailable." => {
             "File yang dihasilkan berbeda dari pratinjau rencana. Email tidak tersedia."
@@ -941,18 +958,18 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "(o) Investigation only" => "(o) Hanya investigasi",
         "( ) Investigation only" => "( ) Hanya investigasi",
-        "(o) Team-internal regression of this ZIP only" => {
-            "(o) Hanya regresi internal tim untuk ZIP ini"
+        "(o) Allow team-internal regression testing" => {
+            "(o) Izinkan pengujian regresi internal tim"
         }
-        "( ) Team-internal regression of this ZIP only" => {
-            "( ) Hanya regresi internal tim untuk ZIP ini"
+        "( ) Allow team-internal regression testing" => {
+            "( ) Izinkan pengujian regresi internal tim"
         }
-        "Local attachment preview" => "Pratinjau lampiran lokal",
-        "Email is for investigating this report only, not evaluation." => {
-            "Email hanya untuk menyelidiki laporan ini, bukan untuk evaluasi."
+        "Preview report files" => "Pratinjau file laporan",
+        "Email is for investigating this report only, not regression testing." => {
+            "Email hanya untuk menyelidiki laporan ini, bukan pengujian regresi."
         }
-        "Team-internal regression of this ZIP only. No external providers, training, or publication." => {
-            "Hanya regresi internal tim untuk ZIP ini. Tanpa penyedia eksternal, pelatihan, atau publikasi."
+        "This ZIP may be used for team-internal regression testing. It will not be shared with external model providers, used for training, or published." => {
+            "ZIP ini boleh dipakai untuk pengujian regresi internal tim. ZIP ini tidak akan diberikan kepada penyedia eksternal, digunakan untuk pelatihan, atau dipublikasikan."
         }
         "Open email draft" => "Buka draf email",
         "Email details" => "Detail email",
@@ -970,7 +987,10 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Saved ZIP missing, unreadable, or changed. Save a new copy." => {
             "ZIP yang tersimpan hilang, tidak dapat dibaca, atau berubah. Simpan salinan baru."
         }
-        "Session model" => "Model sesi",
+        "Current model" => "Model saat ini",
+        "Mail purpose · email text only; it does not change the ZIP" => {
+            "Tujuan email · hanya teks email; tidak mengubah ZIP"
+        }
         "Skills instructions" => "Instruksi skill",
         "Some options were unsupported." => "Sebagian opsi tidak didukung.",
         "Tab also picks tool headers · Enter/Space toggle the focused tool" => {
@@ -989,7 +1009,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "agent result" => "hasil agen",
         "built-in" => "bawaan",
         "custom" => "kustom",
-        "report the current session" => "laporkan sesi saat ini",
+        "create a local report for this session" => "buat laporan lokal untuk sesi ini",
         "skills replaces the marker and call shape; the skill tool and list stay · r reset" => {
             "skills mengganti penanda dan bentuk pemanggilan; tool skill dan daftarnya tetap · r atur ulang"
         }

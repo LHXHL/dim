@@ -24,6 +24,13 @@ use tokio_tungstenite::tungstenite::handshake::server::{
 
 const CREDENTIAL: &str = "test-credential";
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR-stub-image";
+// A 512x288 IHDR stub the MiniMax frame validation accepts: it probes the
+// PNG header the way a real encode starts (signature, length, `IHDR`, then
+// the big-endian width and height), so these bytes satisfy the 256-5760 px
+// and 0.4-2.5 aspect bounds while the `PNG` marker above reads as a width
+// outside them and stays the payload for the routes that never probe it.
+const FRAME_PNG: &[u8] =
+    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x02\x00\x00\x00\x01\x20\x08\x06-frame";
 const MP3: &[u8] = b"ID3\x04\x00\x00\x00\x00\x00\x00-stub-audio";
 const VIDEO: &[u8] = b"stub-mp4-bytes-for-the-video-download";
 
@@ -2003,6 +2010,1959 @@ async fn a_non_whole_word_seedance_id_is_neither_listed_nor_submitted() {
         "no video start reaches the gateway"
     );
 
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+// ── The native-route stub and the Dim account relay fixture (#1927) ─────────
+//
+// The stub above answers the compatible family's shapes; the Ark video
+// protocol and the MiniMax H3 media endpoints are their own routes, served
+// here at the host root the packages append their paths to.
+
+use dim_app_server::managed_provider::{
+    AccountSnapshot, CredentialLease, LeaseOwner, ManagedCatalog, ManagedError, ManagedFuture,
+    ManagedModel, ManagedProvider, ManagedProviderRow, ProviderDescriptor, WebSearchRequest,
+    WebSearchResponse,
+    management::{
+        BrowserLogin, BrowserLoginBegin, DeviceLogin, LoginBegin, LoginState,
+        ManagedBrowserLoginComplete, ManagedLoginAttempt, Usage,
+    },
+};
+use dim_app_server::model_catalog::ModelEntry;
+use rutis::host::BoxFuture;
+use std::sync::{Mutex as StdMutex, Weak};
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
+
+struct MediaStub {
+    /// The host root (`http://127.0.0.1:PORT`): the native packages append
+    /// their own paths to it after stripping the chat suffixes.
+    root: String,
+    requests: Arc<Mutex<Vec<Recorded>>>,
+}
+
+async fn media_stub(pending: usize) -> MediaStub {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let polls = Arc::new(AtomicUsize::new(0));
+    let state = StubState {
+        requests: requests.clone(),
+        polls,
+        pending,
+        base: format!("http://{address}"),
+    };
+    let app = Router::new().fallback(media_handle).with_state(state);
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    MediaStub {
+        root: format!("http://{address}"),
+        requests,
+    }
+}
+
+async fn media_handle(State(state): State<StubState>, request: Request) -> Response {
+    let method = request.method().as_str().to_owned();
+    let path = request.uri().path().to_owned();
+    let query = request.uri().query().unwrap_or_default().to_owned();
+    let headers = request
+        .headers()
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_owned(),
+                value.to_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    let body = axum::body::to_bytes(request.into_body(), 1 << 20)
+        .await
+        .unwrap()
+        .to_vec();
+    state.requests.lock().unwrap().push(Recorded {
+        method: method.clone(),
+        path: path.clone(),
+        query,
+        headers,
+        body: body.clone(),
+    });
+    match (method.as_str(), path.as_str()) {
+        // The Ark asynchronous task protocol (#1927).
+        ("POST", "/contents/generations/tasks") => {
+            json_reply(StatusCode::OK, json!({"id": "ark-task-1"}))
+        }
+        ("GET", "/contents/generations/tasks/ark-task-1") => {
+            let poll = state.polls.fetch_add(1, Ordering::SeqCst) + 1;
+            if poll <= state.pending {
+                json_reply(
+                    StatusCode::OK,
+                    json!({"id": "ark-task-1", "status": "running"}),
+                )
+            } else {
+                json_reply(
+                    StatusCode::OK,
+                    json!({"id": "ark-task-1", "status": "succeeded",
+                        "content": {"video_url": format!("{}/video.mp4", state.base)}}),
+                )
+            }
+        }
+        // The MiniMax H3 media endpoints (#1928).
+        ("POST", "/v2/video_generation") => json_reply(
+            StatusCode::OK,
+            json!({"task_id": "mm-task-1", "base_resp": {"status_code": 0, "status_msg": ""}}),
+        ),
+        ("GET", "/v2/query/video_generation/mm-task-1") => {
+            let poll = state.polls.fetch_add(1, Ordering::SeqCst) + 1;
+            if poll <= state.pending {
+                json_reply(
+                    StatusCode::OK,
+                    json!({"id": "mm-task-1", "status": "running",
+                        "base_resp": {"status_code": 0, "status_msg": ""}}),
+                )
+            } else {
+                json_reply(
+                    StatusCode::OK,
+                    json!({"id": "mm-task-1", "status": "succeeded",
+                        "content": {"url": format!("{}/video.mp4", state.base)},
+                        "base_resp": {"status_code": 0, "status_msg": ""}}),
+                )
+            }
+        }
+        // The Ark image endpoint answers URLs by default (#1927).
+        ("POST", "/images/generations") => json_reply(
+            StatusCode::OK,
+            json!({"created": 1, "data": [{"url": format!("{}/image.png", state.base)}]}),
+        ),
+        // The MiniMax H3 image endpoint answers one URL per call (#1928).
+        ("POST", "/v1/images/generations") => json_reply(
+            StatusCode::OK,
+            json!({"data": [{"url": format!("{}/image.png", state.base)}],
+                "base_resp": {"status_code": 0, "status_msg": ""}}),
+        ),
+        ("GET", "/image.png") => {
+            (StatusCode::OK, [("content-type", "image/png")], PNG).into_response()
+        }
+        ("GET", "/video.mp4") => {
+            (StatusCode::OK, [("content-type", "video/mp4")], VIDEO).into_response()
+        }
+        _ => json_reply(
+            StatusCode::NOT_FOUND,
+            json!({"error": {"message": "no route"}}),
+        ),
+    }
+}
+
+/// The Dim account relay as the dim-oauth plugin would install it (#1927):
+/// a signed-in managed account whose catalog declares the media entries
+/// dimcode serves, in the shape the live relay's listing carries them.
+struct RelayFixture {
+    base_url: String,
+    account: StdMutex<AccountSnapshot>,
+    watch: watch::Sender<Option<bool>>,
+}
+
+impl LeaseOwner for RelayFixture {
+    fn release(&self, _: &str) {}
+}
+
+struct RelayProvider(Arc<RelayFixture>);
+
+impl RelayProvider {
+    fn lease(&self) -> CredentialLease {
+        CredentialLease::new(
+            self.0.account.lock().unwrap().clone(),
+            dim_agent_capabilities::host::ModelProtocol::OpenaiCompatible,
+            self.0.base_url.clone(),
+            Default::default(),
+            CREDENTIAL.into(),
+            "relay-lease-1".into(),
+            Arc::downgrade(&self.0) as Weak<dyn LeaseOwner>,
+        )
+    }
+}
+
+fn relay_ready<T: Send + 'static>(value: Result<T, ManagedError>) -> ManagedFuture<T> {
+    Box::pin(async move { value })
+}
+
+impl ManagedProvider for RelayProvider {
+    fn providers(&self) -> Vec<ProviderDescriptor> {
+        vec![ProviderDescriptor {
+            provider_id: "dimcode-api-oauth".into(),
+            display_name: "Dim account".into(),
+            login_methods: vec!["browser".into()],
+            default_directory: Some("https://accounts.example".into()),
+        }]
+    }
+    fn status(&self, _: &str) -> ManagedFuture<AccountSnapshot> {
+        relay_ready(Ok(self.0.account.lock().unwrap().clone()))
+    }
+    fn subscribe_account(&self) -> watch::Receiver<Option<bool>> {
+        self.0.watch.subscribe()
+    }
+    fn recover(&self, _: &str) -> ManagedFuture<AccountSnapshot> {
+        relay_ready(Ok(self.0.account.lock().unwrap().clone()))
+    }
+    fn begin_browser(&self, _: BrowserLoginBegin) -> ManagedFuture<BrowserLogin> {
+        relay_ready(Err(ManagedError::InvalidInput))
+    }
+    fn complete_browser(&self, _: ManagedBrowserLoginComplete) -> ManagedFuture<AccountSnapshot> {
+        relay_ready(Err(ManagedError::InvalidInput))
+    }
+    fn begin_device(&self, _: LoginBegin) -> ManagedFuture<DeviceLogin> {
+        relay_ready(Err(ManagedError::InvalidInput))
+    }
+    fn attempt_status(&self, _: &ManagedLoginAttempt) -> Result<LoginState, ManagedError> {
+        Ok(LoginState::Failed {
+            error: "no interactive login in a fixture".into(),
+        })
+    }
+    fn cancel_attempt(&self, _: ManagedLoginAttempt) -> ManagedFuture<()> {
+        relay_ready(Ok(()))
+    }
+    fn logout(&self, _: &str) -> ManagedFuture<AccountSnapshot> {
+        relay_ready(Err(ManagedError::InvalidInput))
+    }
+    fn usage(&self, _: &str) -> ManagedFuture<Usage> {
+        relay_ready(Err(ManagedError::InvalidInput))
+    }
+    fn web_search(
+        &self,
+        _: WebSearchRequest,
+        _: CancellationToken,
+    ) -> ManagedFuture<WebSearchResponse> {
+        relay_ready(Err(ManagedError::InvalidInput))
+    }
+    fn catalog(&self, _: &str, _: CancellationToken) -> ManagedFuture<ManagedCatalog> {
+        let entry = |model_id: &str, capabilities: &[&str]| {
+            let entry: ModelEntry = serde_json::from_value(json!({
+                "modelId": model_id,
+                "displayName": model_id,
+                "status": "active",
+                "capabilities": {"modalities":["text","image"],"toolCalling":false,"streaming":true,
+                    "structuredOutput":false,"vision":true,"audio":false,"reasoning":false,
+                    "contextWindow":131072,"maxOutputTokens":8192},
+                "metadata": {"raw": {"modalityCapabilities": capabilities}},
+            }))
+            .unwrap();
+            ManagedModel {
+                entry,
+                protocol: dim_agent_capabilities::host::ModelProtocol::OpenaiCompatible,
+                unavailable_reason: None,
+                zdr: false,
+            }
+        };
+        relay_ready(Ok(ManagedCatalog {
+            account: self.0.account.lock().unwrap().clone(),
+            models: vec![
+                entry("seedance-2.0", &["video.generate"]),
+                entry("seedream-5.0", &["image.generate", "image.edit"]),
+                entry("minimax-h3", &["video.generate"]),
+            ],
+        }))
+    }
+    fn credential(&self, _: &str, _: &str) -> ManagedFuture<CredentialLease> {
+        relay_ready(Ok(self.lease()))
+    }
+    fn recover_rejected(&self, _: &CredentialLease) -> ManagedFuture<CredentialLease> {
+        relay_ready(Err(ManagedError::TokenMissing))
+    }
+    fn finish_rejected(&self, _: &CredentialLease) -> ManagedFuture<()> {
+        relay_ready(Ok(()))
+    }
+    fn quiesce(&self) -> BoxFuture<'static, ()> {
+        Box::pin(async {})
+    }
+}
+
+struct RelayPlugin(Arc<RelayFixture>);
+
+impl rutis::Plugin for RelayPlugin {
+    type Deps = ();
+    fn name(&self) -> &str {
+        "RelayFixture"
+    }
+    async fn apply(&self, ctx: &rutis::Ctx, (): ()) -> rutis::Result {
+        ctx.provide_as::<dyn ManagedProvider>(Arc::new(RelayProvider(self.0.clone())))?;
+        Ok(())
+    }
+}
+
+/// The product install with the Dim account relay signed in, pointed at
+/// `base_url` the way the relay's deployment declares its own.
+async fn start_in_relay(home: PathBuf, base_url: &str) -> RunningServer {
+    let fixture = Arc::new(RelayFixture {
+        base_url: base_url.to_owned(),
+        account: StdMutex::new(
+            serde_json::from_value(json!({
+                "credentialEpoch": "fixture-epoch", "generation": 1,
+                "account": {"issuer": "https://accounts.example", "subject": "fixture",
+                    "grantedScopes": []}
+            }))
+            .unwrap(),
+        ),
+        watch: watch::channel(Some(true)).0,
+    });
+    let provider = fixture.clone();
+    let config = ServerConfig {
+        product_home: Some(home.clone()),
+        target_home: Some(home.join("native")),
+        unix_path: Some(
+            std::path::PathBuf::from("/tmp")
+                .join(format!("dim-c5b-flow-{}/server.sock", uuid::Uuid::new_v4())),
+        ),
+        managed_provider: Some(ManagedProviderRow(Arc::new(move |builtins, _| {
+            let provider = provider.clone();
+            builtins
+                .builtins
+                .register::<Value, _, _>("RelayFixture", move |_| {
+                    Ok(RelayPlugin(provider.clone()))
+                });
+            "RelayFixture".to_owned()
+        }))),
+        ..Default::default()
+    };
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(Arc::new(
+        dim_agent_runtime::MemoryTimelineStore::default(),
+    )));
+    dim_agent_capabilities::defaults::install(&mut builder);
+    dim_agent_capabilities::defaults::mock_model_hosts(&mut builder);
+    dim_agent_capabilities::defaults::tool_host(&mut builder, Arc::new(MockTools));
+    dim_app_server::collaboration::install(&mut builder);
+    dim_modality_aimux::install(&mut builder);
+    dim_modality::install(&mut builder);
+    serve(builder, config).await.unwrap()
+}
+
+fn ark_shape_assertions(body: &Value, first: &[u8], last: &[u8]) {
+    assert_eq!(
+        body["content"][0]["type"], "text",
+        "the prompt leads: {body}"
+    );
+    assert_eq!(
+        body["resolution"], "720p",
+        "the top-level resolution maps into the Ark wire key: {body}"
+    );
+    assert_eq!(body["ratio"], "16:9", "the numeric ratio wire key: {body}");
+    assert_eq!(
+        body["duration"], 4,
+        "durationSeconds is the wire duration: {body}"
+    );
+    assert_eq!(
+        body["generate_audio"], true,
+        "generateAudio is the wire generate_audio: {body}"
+    );
+    let images: Vec<&Value> = body["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["type"] == "image_url")
+        .collect();
+    assert_eq!(
+        images.len(),
+        2,
+        "one first frame and one last frame: {body}"
+    );
+    let first_frame = images
+        .iter()
+        .find(|item| item["role"] == "first_frame")
+        .unwrap_or_else(|| panic!("no first_frame content item: {body}"));
+    let last_frame = images
+        .iter()
+        .find(|item| item["role"] == "last_frame")
+        .unwrap_or_else(|| panic!("no last_frame content item: {body}"));
+    let data_uri = |bytes: &[u8]| {
+        format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        )
+    };
+    assert_eq!(first_frame["image_url"]["url"], data_uri(first));
+    assert_eq!(last_frame["image_url"]["url"], data_uri(last));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_relay_serves_a_seedance_video_on_the_ark_route() {
+    // #1927: the Dim account relay declares the Ark route in the model
+    // name, so its seedance ids execute the asynchronous task protocol the
+    // official endpoint documents.
+    let stub = media_stub(1).await;
+    let home = home("relay-ark");
+    let server = start_in_relay(home.clone(), &stub.root).await;
+    let mut client = Client::new(&server).await;
+    let refreshed = client
+        .rpc(
+            "provider.refresh",
+            json!({"providerId": "dimcode-api-oauth"}),
+        )
+        .await;
+    assert_ok(&refreshed);
+
+    let first = [PNG, b"-first"].concat();
+    let last = [PNG, b"-last"].concat();
+    let task_id = submit(
+        &mut client,
+        "video",
+        "generate",
+        json!({"prompt": "a paper boat on a pond", "resolution": "720p", "durationSeconds": 4,
+            "aspectRatio": "16:9", "generateAudio": true, "lastFrame": "last.png"}),
+        json!([
+            {"name": "last.png", "media_type": "image/png",
+                "data_base64": base64::engine::general_purpose::STANDARD.encode(&last)},
+            {"name": "first.png", "media_type": "image/png",
+                "data_base64": base64::engine::general_purpose::STANDARD.encode(&first)},
+        ]),
+        model("dimcode-api-oauth", "seedance-2.0"),
+    )
+    .await;
+    let task = wait_state(&mut client, &task_id, &["succeeded"]).await;
+    assert_no_credential(&task);
+    assert_eq!(
+        read_result(&mut client, &task_id, "video-1.mp4").await,
+        VIDEO,
+        "the succeeded task's video_url downloads and lands: {}",
+        task["result"]["files"]
+    );
+
+    {
+        let requests = stub.requests.lock().unwrap();
+        let create = requests
+            .iter()
+            .find(|request| {
+                request.method == "POST" && request.path == "/contents/generations/tasks"
+            })
+            .expect("the stub saw the Ark task creation");
+        let body: Value = serde_json::from_slice(&create.body).unwrap();
+        assert_eq!(body["model"], "seedance-2.0");
+        ark_shape_assertions(&body, &first, &last);
+        assert!(
+            requests.iter().any(|request| request.method == "GET"
+                && request.path == "/contents/generations/tasks/ark-task-1"),
+            "the task id polls the Ark status route"
+        );
+        assert!(
+            requests.iter().any(|request| request.path == "/video.mp4"),
+            "the result downloads from the task's video_url"
+        );
+    }
+
+    // The relay alias names the Seedance 2.0 family, whose documented range is
+    // 4-15 seconds. The upper end reaches the create path; both values outside
+    // it fail locally before any create request.
+    let task_id = submit(
+        &mut client,
+        "video",
+        "generate",
+        json!({"prompt": "a paper boat on a pond", "durationSeconds": 15}),
+        json!([]),
+        model("dimcode-api-oauth", "seedance-2.0"),
+    )
+    .await;
+    let task = wait_state(&mut client, &task_id, &["succeeded"]).await;
+    assert_no_credential(&task);
+    for seconds in [3, 16] {
+        let refused = client
+            .rpc(
+                "modality.task.submit",
+                json!({"category": "video", "operation": "generate",
+                    "params": {"prompt": "a paper boat on a pond", "durationSeconds": seconds},
+                    "files": [], "model": model("dimcode-api-oauth", "seedance-2.0")}),
+            )
+            .await;
+        assert_eq!(
+            app_error(&refused),
+            "invalid_input",
+            "the relay alias refuses durationSeconds={seconds} outside the 2.0 family: {refused}"
+        );
+    }
+    assert_eq!(
+        stub.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(
+                |request| request.method == "POST" && request.path == "/contents/generations/tasks"
+            )
+            .count(),
+        2,
+        "4 and 15 seconds reach the create path; 3 and 16 seconds send nothing"
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_bytedance_row_serves_a_seedance_video_on_the_ark_route() {
+    // #1927: the official bytedance vendor row is the same package's other
+    // entry point.
+    let stub = media_stub(1).await;
+    let home = home("bytedance-ark");
+    let server = start_in(home.clone()).await;
+    let mut client = Client::new(&server).await;
+    point_at_stub(&mut client, "bytedance", &stub.root).await;
+
+    let first = [PNG, b"-first"].concat();
+    let last = [PNG, b"-last"].concat();
+    let task_id = submit(
+        &mut client,
+        "video",
+        "generate",
+        json!({"prompt": "a paper boat on a pond", "resolution": "720p", "durationSeconds": 4,
+            "aspectRatio": "16:9", "generateAudio": true, "lastFrame": "last.png"}),
+        json!([
+            {"name": "last.png", "media_type": "image/png",
+                "data_base64": base64::engine::general_purpose::STANDARD.encode(&last)},
+            {"name": "first.png", "media_type": "image/png",
+                "data_base64": base64::engine::general_purpose::STANDARD.encode(&first)},
+        ]),
+        model("bytedance", "doubao-seedance-1-0-pro-250528"),
+    )
+    .await;
+    let task = wait_state(&mut client, &task_id, &["succeeded"]).await;
+    assert_no_credential(&task);
+    assert_eq!(
+        read_result(&mut client, &task_id, "video-1.mp4").await,
+        VIDEO,
+        "the succeeded task's video_url downloads and lands: {}",
+        task["result"]["files"]
+    );
+
+    {
+        let requests = stub.requests.lock().unwrap();
+        let create = requests
+            .iter()
+            .find(|request| {
+                request.method == "POST" && request.path == "/contents/generations/tasks"
+            })
+            .expect("the stub saw the Ark task creation");
+        assert_eq!(
+            create.header("authorization"),
+            Some("Bearer test-credential"),
+            "the row's Authorization credential reaches the endpoint"
+        );
+        let body: Value = serde_json::from_slice(&create.body).unwrap();
+        assert_eq!(body["model"], "doubao-seedance-1-0-pro-250528");
+        ark_shape_assertions(&body, &first, &last);
+    }
+
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_bytedance_seedance_duration_is_gated_by_the_models_own_range() {
+    // Review 6168446740: the advertised range is the selected model's own.
+    // Seedance 1.0 pro documents 2-12 seconds, so both ends reach the create
+    // request and both values outside fail locally before anything is sent.
+    let stub = media_stub(0).await;
+    let home = home("bytedance-duration");
+    let server = start_in(home.clone()).await;
+    let mut client = Client::new(&server).await;
+    point_at_stub(&mut client, "bytedance", &stub.root).await;
+
+    let creates = || {
+        stub.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| {
+                request.method == "POST" && request.path == "/contents/generations/tasks"
+            })
+            .count()
+    };
+    for seconds in [2, 12] {
+        let task_id = submit(
+            &mut client,
+            "video",
+            "generate",
+            json!({"prompt": "a paper boat on a pond", "durationSeconds": seconds}),
+            json!([]),
+            model("bytedance", "doubao-seedance-1-0-pro-250528"),
+        )
+        .await;
+        let task = wait_state(&mut client, &task_id, &["succeeded"]).await;
+        assert_no_credential(&task);
+    }
+    assert_eq!(creates(), 2, "2 and 12 seconds reach the create path");
+
+    for seconds in [1, 60] {
+        let refused = client
+            .rpc(
+                "modality.task.submit",
+                json!({"category": "video", "operation": "generate",
+                    "params": {"prompt": "a paper boat on a pond", "durationSeconds": seconds},
+                    "files": [], "model": model("bytedance", "doubao-seedance-1-0-pro-250528")}),
+            )
+            .await;
+        assert_eq!(
+            app_error(&refused),
+            "invalid_input",
+            "durationSeconds={seconds} is outside Seedance 1.0 pro's range: {refused}"
+        );
+    }
+    assert_eq!(
+        creates(),
+        2,
+        "1 and 60 seconds fail locally and send no create request"
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_registered_ark_endpoint_keeps_its_duration_within_the_wire_range() {
+    // Review 6170738534: an Ark endpoint id outside the documented Seedance
+    // families has no model-specific duration limit, so its schema states
+    // only the wire type's range. An ordinary value reaches the create body
+    // unchanged; a value beyond the wire type is refused at submission with
+    // no create request.
+    let stub = media_stub(1).await;
+    let home = home("ark-endpoint-duration");
+    let server = start_in(home.clone()).await;
+    let mut client = Client::new(&server).await;
+    point_at_stub(&mut client, "bytedance", &stub.root).await;
+
+    let endpoint = "ep-20261203120000-abc123";
+    let list = client.rpc("provider.list", json!({})).await;
+    assert_ok(&list);
+    let version = list["result"]["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|provider| provider["providerId"] == "bytedance")
+        .unwrap()["version"]
+        .as_u64()
+        .unwrap();
+    let added = client
+        .rpc(
+            "provider.models.create",
+            json!({"providerId": "bytedance", "expectedVersion": version,
+                "model": {"modelId": endpoint, "displayName": endpoint, "status": "active",
+                    "capabilities": {"modalities": ["image"], "toolCalling": false,
+                        "streaming": true, "structuredOutput": false, "vision": false,
+                        "audio": false, "reasoning": false},
+                    "metadata": {"raw": {"modalityCapabilities": ["video.generate"]}}}}),
+        )
+        .await;
+    assert_ok(&added);
+
+    let creates = || {
+        stub.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| {
+                request.method == "POST" && request.path == "/contents/generations/tasks"
+            })
+            .count()
+    };
+    assert_eq!(creates(), 0, "the endpoint is registered before any create");
+
+    let beyond = u32::MAX as u64 + 1;
+    let refused = client
+        .rpc(
+            "modality.task.submit",
+            json!({"category": "video", "operation": "generate",
+                "params": {"prompt": "a paper boat on a pond", "durationSeconds": beyond},
+                "files": [], "model": model("bytedance", endpoint)}),
+        )
+        .await;
+    assert_eq!(
+        app_error(&refused),
+        "invalid_input",
+        "durationSeconds={beyond} is beyond the wire range: {refused}"
+    );
+    assert_eq!(
+        creates(),
+        0,
+        "a value beyond the wire range sends no create request"
+    );
+
+    let task_id = submit(
+        &mut client,
+        "video",
+        "generate",
+        json!({"prompt": "a paper boat on a pond", "durationSeconds": 5}),
+        json!([]),
+        model("bytedance", endpoint),
+    )
+    .await;
+    let task = wait_state(&mut client, &task_id, &["succeeded"]).await;
+    assert_no_credential(&task);
+
+    {
+        let requests = stub.requests.lock().unwrap();
+        let create = requests
+            .iter()
+            .find(|request| {
+                request.method == "POST" && request.path == "/contents/generations/tasks"
+            })
+            .expect("the stub saw the Ark task creation");
+        let body: Value = serde_json::from_slice(&create.body).unwrap();
+        assert_eq!(body["model"], endpoint);
+        assert_eq!(
+            body["duration"], 5,
+            "an ordinary duration reaches the create body unchanged: {body}"
+        );
+    }
+    assert_eq!(
+        creates(),
+        1,
+        "the ordinary duration reaches the create path"
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_minimax_row_serves_an_h3_video_on_its_native_route() {
+    // #1928: the minimax vendor rows' native H3 models execute the
+    // `/v2/video_generation` protocol with the credential bridged onto the
+    // Bearer scheme the package sends.
+    let stub = media_stub(1).await;
+    let home = home("minimax-h3");
+    let server = start_in(home.clone()).await;
+    let mut client = Client::new(&server).await;
+    point_at_stub(&mut client, "minimax", &stub.root).await;
+
+    let first = [FRAME_PNG, b"-first"].concat();
+    let last = [FRAME_PNG, b"-last"].concat();
+    let task_id = submit(
+        &mut client,
+        "video",
+        "generate",
+        json!({"prompt": "a paper boat on a pond", "resolution": "768P", "durationSeconds": 4,
+            "aspectRatio": "adaptive", "lastFrame": "last.png"}),
+        json!([
+            {"name": "last.png", "media_type": "image/png",
+                "data_base64": base64::engine::general_purpose::STANDARD.encode(&last)},
+            {"name": "first.png", "media_type": "image/png",
+                "data_base64": base64::engine::general_purpose::STANDARD.encode(&first)},
+        ]),
+        model("minimax", "MiniMax-H3"),
+    )
+    .await;
+    let task = wait_state(&mut client, &task_id, &["succeeded"]).await;
+    assert_no_credential(&task);
+    assert_eq!(
+        read_result(&mut client, &task_id, "video-1.mp4").await,
+        VIDEO,
+        "the succeeded task's url downloads and lands: {}",
+        task["result"]["files"]
+    );
+
+    {
+        let requests = stub.requests.lock().unwrap();
+        let create = requests
+            .iter()
+            .find(|request| request.method == "POST" && request.path == "/v2/video_generation")
+            .expect("the stub saw the MiniMax task creation");
+        assert_eq!(
+            create.header("authorization"),
+            Some("Bearer test-credential"),
+            "the catalog's x-api-key credential bridges onto the Bearer scheme"
+        );
+        assert_eq!(
+            create.header("x-api-key"),
+            None,
+            "the custom spelling leaves the wire once bridged"
+        );
+        let body: Value = serde_json::from_slice(&create.body).unwrap();
+        assert_eq!(body["model"], "MiniMax-H3");
+        assert_eq!(
+            body["content"][0]["type"], "text",
+            "the prompt leads: {body}"
+        );
+        assert_eq!(
+            body["resolution"], "768P",
+            "the top-level resolution maps into the MiniMax wire key: {body}"
+        );
+        assert_eq!(
+            body["duration"], 4,
+            "durationSeconds is the wire duration: {body}"
+        );
+        assert_eq!(
+            body["ratio"], "adaptive",
+            "the adaptive ratio travels the provider options: {body}"
+        );
+        let last_frame = body["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["role"] == "last_frame")
+            .unwrap_or_else(|| panic!("no last_frame content item: {body}"));
+        assert!(
+            last_frame["image_url"]["url"]
+                .as_str()
+                .is_some_and(|url| url.starts_with("data:image/png;base64,")),
+            "the last frame travels as a data URI: {body}"
+        );
+        assert!(
+            requests.iter().any(|request| request.method == "GET"
+                && request.path == "/v2/query/video_generation/mm-task-1"),
+            "the task id polls the MiniMax status route"
+        );
+    }
+
+    // The per-model tier gates the duration before anything reaches the
+    // endpoint: MiniMax-H3 takes four seconds or more, MiniMax-H3-Max five.
+    for (model_id, seconds) in [("MiniMax-H3", 3), ("MiniMax-H3-Max", 4)] {
+        let refused = client
+            .rpc(
+                "modality.task.submit",
+                json!({"category": "video", "operation": "generate",
+                    "params": {"prompt": "a paper boat", "resolution": "768P", "durationSeconds": seconds},
+                    "files": [], "model": model("minimax", model_id)}),
+            )
+            .await;
+        assert_eq!(
+            app_error(&refused),
+            "invalid_input",
+            "{model_id} durationSeconds={seconds} is below the tier floor: {refused}"
+        );
+    }
+    assert_eq!(
+        stub.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request.method == "POST" && request.path == "/v2/video_generation")
+            .count(),
+        1,
+        "the refused submissions send nothing upstream"
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_bytedance_row_serves_a_seedream_image_and_downloads_it() {
+    // #1927: the official bytedance row's Seedream image ids answer URLs by
+    // default, and the package downloads them itself — the reason the
+    // compatible package never served these endpoints.
+    let stub = media_stub(0).await;
+    let home = home("bytedance-image");
+    let server = start_in(home.clone()).await;
+    let mut client = Client::new(&server).await;
+    point_at_stub(&mut client, "bytedance", &stub.root).await;
+
+    let task_id = submit(
+        &mut client,
+        "image",
+        "generate",
+        json!({"prompt": "a red cube"}),
+        json!([]),
+        model("bytedance", "doubao-seedream-4-0-250828"),
+    )
+    .await;
+    let task = wait_state(&mut client, &task_id, &["succeeded"]).await;
+    assert_no_credential(&task);
+    assert_eq!(task["result"]["files"][0]["media_type"], "image/png");
+    assert_eq!(task["result"]["files"][0]["sha256"], sha256(PNG));
+
+    {
+        let requests = stub.requests.lock().unwrap();
+        let create = requests
+            .iter()
+            .find(|request| request.method == "POST" && request.path == "/images/generations")
+            .expect("the stub saw the image generation");
+        assert_eq!(
+            create.header("authorization"),
+            Some("Bearer test-credential")
+        );
+        let body: Value = serde_json::from_slice(&create.body).unwrap();
+        assert_eq!(body["model"], "doubao-seedream-4-0-250828");
+        assert!(
+            requests.iter().any(|request| request.path == "/image.png"),
+            "the package downloads the URL the endpoint answered"
+        );
+    }
+
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_daemon_validation_follows_the_seedream_image_schema() {
+    // #1927: the Seedream route states only what its package accepts; every
+    // unsupported value fails at submit and sends nothing upstream, while a
+    // plain generation and a prompted, mask-free reference edit still run.
+    let stub = media_stub(0).await;
+    let home = home("seedream-schema");
+    let server = start_in(home.clone()).await;
+    let mut client = Client::new(&server).await;
+    point_at_stub(&mut client, "bytedance", &stub.root).await;
+
+    let creates = || {
+        stub.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request.method == "POST" && request.path == "/images/generations")
+            .count()
+    };
+    let reference = base64::engine::general_purpose::STANDARD.encode([PNG, b"-reference"].concat());
+    let reference_file = json!([{"name": "reference.png", "media_type": "image/png",
+        "data_base64": reference}]);
+    for (operation, params, files, why) in [
+        (
+            "generate",
+            json!({"prompt": "a red cube", "n": 2}),
+            json!([]),
+            "Seedream takes one image per call",
+        ),
+        (
+            "generate",
+            json!({"prompt": "a red cube", "aspectRatio": "16:9"}),
+            json!([]),
+            "the Seedream route names no aspect ratio",
+        ),
+        (
+            "edit",
+            json!({"prompt": "a red cube", "mask": "reference.png"}),
+            reference_file.clone(),
+            "Seedream takes no mask",
+        ),
+        (
+            "edit",
+            json!({}),
+            reference_file.clone(),
+            "a Seedream edit requires a prompt",
+        ),
+    ] {
+        let refused = client
+            .rpc(
+                "modality.task.submit",
+                json!({"category": "image", "operation": operation, "params": params,
+                    "files": files, "model": model("bytedance", "doubao-seedream-4-0-250828")}),
+            )
+            .await;
+        assert_eq!(
+            app_error(&refused),
+            "invalid_input",
+            "{why} — refused before anything is written: {refused}"
+        );
+    }
+    assert_eq!(creates(), 0, "every schema refusal sends nothing upstream");
+
+    let task_id = submit(
+        &mut client,
+        "image",
+        "generate",
+        json!({"prompt": "a red cube"}),
+        json!([]),
+        model("bytedance", "doubao-seedream-4-0-250828"),
+    )
+    .await;
+    let task = wait_state(&mut client, &task_id, &["succeeded"]).await;
+    assert_no_credential(&task);
+
+    let task_id = submit(
+        &mut client,
+        "image",
+        "edit",
+        json!({"prompt": "a red cube"}),
+        reference_file,
+        model("bytedance", "doubao-seedream-4-0-250828"),
+    )
+    .await;
+    let task = wait_state(&mut client, &task_id, &["succeeded"]).await;
+    assert_no_credential(&task);
+    assert_eq!(
+        creates(),
+        2,
+        "one generation and one reference edit reach the endpoint"
+    );
+
+    {
+        let requests = stub.requests.lock().unwrap();
+        let bodies: Vec<Value> = requests
+            .iter()
+            .filter(|request| request.method == "POST" && request.path == "/images/generations")
+            .map(|request| serde_json::from_slice(&request.body).unwrap())
+            .collect();
+        assert!(
+            bodies[0].get("image").is_none(),
+            "a generation sends no reference image: {}",
+            bodies[0]
+        );
+        assert_eq!(
+            bodies[1]["prompt"], "a red cube",
+            "the edit prompt travels: {}",
+            bodies[1]
+        );
+        assert!(
+            bodies[1].get("image").is_some() && bodies[1].get("mask").is_none(),
+            "the reference image travels and no mask does: {}",
+            bodies[1]
+        );
+    }
+
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_daemon_validation_follows_the_h3_image_schema() {
+    // #1928: the MiniMax H3 image route states only what its package accepts;
+    // n = 1, no seed, no mask and a prompt are enforced before anything is
+    // sent, and a plain generation still runs.
+    let stub = media_stub(0).await;
+    let home = home("h3-image-schema");
+    let server = start_in(home.clone()).await;
+    let mut client = Client::new(&server).await;
+    point_at_stub(&mut client, "minimax", &stub.root).await;
+
+    let creates = || {
+        stub.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request.method == "POST" && request.path == "/v1/images/generations")
+            .count()
+    };
+    for (params, why) in [
+        (
+            json!({"prompt": "a red cube", "n": 2}),
+            "MiniMax H3 takes one image per call",
+        ),
+        (
+            json!({"prompt": "a red cube", "seed": 1}),
+            "the MiniMax H3 route names no seed",
+        ),
+        (
+            json!({"prompt": "a red cube", "mask": "reference.png"}),
+            "the MiniMax H3 route takes no mask",
+        ),
+        (json!({}), "a MiniMax H3 generation requires a prompt"),
+    ] {
+        let refused = client
+            .rpc(
+                "modality.task.submit",
+                json!({"category": "image", "operation": "generate", "params": params,
+                    "files": [], "model": model("minimax", "MiniMax-H3-Image")}),
+            )
+            .await;
+        assert_eq!(
+            app_error(&refused),
+            "invalid_input",
+            "{why} — refused before anything is written: {refused}"
+        );
+    }
+    assert_eq!(creates(), 0, "every schema refusal sends nothing upstream");
+
+    let task_id = submit(
+        &mut client,
+        "image",
+        "generate",
+        json!({"prompt": "a red cube", "aspectRatio": "1:1"}),
+        json!([]),
+        model("minimax", "MiniMax-H3-Image"),
+    )
+    .await;
+    let task = wait_state(&mut client, &task_id, &["succeeded"]).await;
+    assert_no_credential(&task);
+    assert_eq!(creates(), 1, "one generation reaches the endpoint");
+
+    {
+        let requests = stub.requests.lock().unwrap();
+        let create = requests
+            .iter()
+            .find(|request| request.method == "POST" && request.path == "/v1/images/generations")
+            .expect("the stub saw the MiniMax image generation");
+        let body: Value = serde_json::from_slice(&create.body).unwrap();
+        assert_eq!(body["model"], "MiniMax-H3-Image");
+        assert_eq!(body["prompt"], "a red cube");
+        assert_eq!(body["n"], 1, "the package sends one image: {body}");
+        assert_eq!(body["aspect_ratio"], "1:1", "the ratio travels: {body}");
+        assert!(body.get("seed").is_none(), "no seed travels: {body}");
+    }
+
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_daemon_validation_follows_the_route_schema() {
+    // #1928: the schema a submission validates against is the route's own:
+    // the MiniMax route enumerates its ratios and resolutions and names no
+    // fps or pixel resolution at all, while the compatible family keeps
+    // accepting its pixel spelling.
+    let stub = media_stub(0).await;
+    let home = home("route-schema");
+    let server = start_in(home.clone()).await;
+    let mut client = Client::new(&server).await;
+    point_at_stub(&mut client, "minimax", &stub.root).await;
+
+    for (params, why) in [
+        (
+            json!({"prompt": "a boat", "fps": 24}),
+            "the route names no fps",
+        ),
+        (
+            json!({"prompt": "a boat", "resolution": "1280x720"}),
+            "the resolution is a tier, not pixels",
+        ),
+        (
+            json!({"prompt": "a boat", "durationSeconds": 3}),
+            "four seconds is the H3 floor",
+        ),
+        (
+            json!({"prompt": "a boat", "aspectRatio": "2:1"}),
+            "the ratio enum is closed",
+        ),
+    ] {
+        let refused = client
+            .rpc(
+                "modality.task.submit",
+                json!({"category": "video", "operation": "generate",
+                    "params": params, "files": [], "model": model("minimax", "MiniMax-H3")}),
+            )
+            .await;
+        assert_eq!(
+            app_error(&refused),
+            "invalid_input",
+            "{why} — refused before anything is written: {refused}"
+        );
+    }
+    assert!(
+        stub.requests.lock().unwrap().is_empty(),
+        "every schema refusal sends nothing upstream"
+    );
+
+    // `adaptive` is the one value the enum admits beyond the numeric ratios,
+    // so its submission passes validation and starts the task.
+    let accepted = client
+        .rpc(
+            "modality.task.submit",
+            json!({"category": "video", "operation": "generate",
+                "params": {"prompt": "a paper boat on a pond", "durationSeconds": 4, "aspectRatio": "adaptive"},
+                "files": [], "model": model("minimax", "MiniMax-H3")}),
+        )
+        .await;
+    assert_ok(&accepted);
+
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_pixel_resolution_still_validates_on_the_compatible_route() {
+    // The generic route's schema keeps the pixel spelling: the per-route
+    // schemas replace it on the native routes alone.
+    let stub = stub(1).await;
+    let home = home("pixel-schema");
+    let server = start_in_relay(home.clone(), &stub.base_url).await;
+    let mut client = Client::new(&server).await;
+    let refreshed = client
+        .rpc(
+            "provider.refresh",
+            json!({"providerId": "dimcode-api-oauth"}),
+        )
+        .await;
+    assert_ok(&refreshed);
+
+    let accepted = client
+        .rpc(
+            "modality.task.submit",
+            json!({"category": "video", "operation": "generate",
+                "params": {"prompt": "a boat", "resolution": "1280x720"},
+                "files": [], "model": model("dimcode-api-oauth", "minimax-h3")}),
+        )
+        .await;
+    // minimax-h3 names no seedance word, so the video routes the generic
+    // way; the pixel resolution passes its schema.
+    assert_ok(&accepted);
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_adaptive_ratio_reaches_the_minimax_wire_through_the_provider_options() {
+    // #1928: `adaptive` is the package's own wire value for a frame-driven
+    // ratio, so it bypasses the numeric parser and travels the provider
+    // options (`dim` writes it there the way §2.4 pins); with frames the
+    // package demands adaptive, which is exactly what arrives.
+    let stub = media_stub(0).await;
+    let home = home("minimax-adaptive");
+    let server = start_in(home.clone()).await;
+    let mut client = Client::new(&server).await;
+    point_at_stub(&mut client, "minimax", &stub.root).await;
+
+    let first = [FRAME_PNG, b"-first"].concat();
+    let files = json!([{"name": "first.png", "media_type": "image/png",
+        "data_base64": base64::engine::general_purpose::STANDARD.encode(&first)}]);
+    let task_id = submit(
+        &mut client,
+        "video",
+        "generate",
+        json!({"prompt": "a paper boat", "durationSeconds": 4, "aspectRatio": "adaptive"}),
+        files,
+        model("minimax", "MiniMax-H3"),
+    )
+    .await;
+    let task = wait_state(&mut client, &task_id, &["succeeded"]).await;
+    assert_eq!(state_of(&task), "succeeded", "{task}");
+
+    {
+        let requests = stub.requests.lock().unwrap();
+        let create = requests
+            .iter()
+            .find(|request| request.method == "POST" && request.path == "/v2/video_generation")
+            .expect("the stub saw the MiniMax task creation");
+        let body: Value = serde_json::from_slice(&create.body).unwrap();
+        assert_eq!(
+            body["ratio"], "adaptive",
+            "the adaptive ratio travels the provider options onto the wire: {body}"
+        );
+    }
+
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_adaptive_ratio_reaches_the_ark_wire_verbatim() {
+    // The Ark package forwards its ratio verbatim: `adaptive` passes
+    // through, and a numeric ratio travels the parsed path onto the same
+    // wire key.
+    let stub = media_stub(0).await;
+    let home = home("ark-adaptive");
+    let server = start_in(home.clone()).await;
+    let mut client = Client::new(&server).await;
+    point_at_stub(&mut client, "bytedance", &stub.root).await;
+
+    let first = [PNG, b"-first"].concat();
+    for (aspect_ratio, expected) in [("adaptive", "adaptive"), ("16:9", "16:9")] {
+        let files = json!([{"name": "first.png", "media_type": "image/png",
+            "data_base64": base64::engine::general_purpose::STANDARD.encode(&first)}]);
+        let task_id = submit(
+            &mut client,
+            "video",
+            "generate",
+            json!({"prompt": "a paper boat", "durationSeconds": 4, "aspectRatio": aspect_ratio}),
+            files,
+            model("bytedance", "doubao-seedance-1-0-pro-250528"),
+        )
+        .await;
+        let task = wait_state(&mut client, &task_id, &["succeeded", "failed"]).await;
+        assert_eq!(state_of(&task), "succeeded", "{task}");
+        let requests = stub.requests.lock().unwrap();
+        let create = requests
+            .iter()
+            .rfind(|request| {
+                request.method == "POST" && request.path == "/contents/generations/tasks"
+            })
+            .expect("the stub saw the creation");
+        let body: Value = serde_json::from_slice(&create.body).unwrap();
+        assert_eq!(
+            body["ratio"], expected,
+            "{aspect_ratio} on the wire: {body}"
+        );
+    }
+
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_last_frame_names_a_url_and_consumes_no_file() {
+    // #1927: a `lastFrame` value that matches no file name travels as the
+    // URL it already is, and every file it did not consume stays an input.
+    let stub = media_stub(0).await;
+    let home = home("lastframe-url");
+    let server = start_in(home.clone()).await;
+    let mut client = Client::new(&server).await;
+    point_at_stub(&mut client, "bytedance", &stub.root).await;
+
+    let first = [PNG, b"-first"].concat();
+    let url = "https://frames.example/last.png";
+    let task_id = submit(
+        &mut client,
+        "video",
+        "generate",
+        json!({"prompt": "a paper boat", "durationSeconds": 4, "aspectRatio": "16:9",
+            "lastFrame": url}),
+        json!([{"name": "first.png", "media_type": "image/png",
+            "data_base64": base64::engine::general_purpose::STANDARD.encode(&first)}]),
+        model("bytedance", "doubao-seedance-1-0-pro-250528"),
+    )
+    .await;
+    let task = wait_state(&mut client, &task_id, &["succeeded"]).await;
+    assert_eq!(state_of(&task), "succeeded", "{task}");
+
+    {
+        let requests = stub.requests.lock().unwrap();
+        let create = requests
+            .iter()
+            .find(|request| {
+                request.method == "POST" && request.path == "/contents/generations/tasks"
+            })
+            .expect("the stub saw the Ark task creation");
+        let body: Value = serde_json::from_slice(&create.body).unwrap();
+        let last_frame = body["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["role"] == "last_frame")
+            .unwrap_or_else(|| panic!("no last_frame content item: {body}"));
+        assert_eq!(
+            last_frame["image_url"]["url"], url,
+            "the URL travels as itself, never downloaded: {body}"
+        );
+        let images: Vec<&Value> = body["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["type"] == "image_url")
+            .collect();
+        assert_eq!(
+            images.len(),
+            2,
+            "exactly the first frame and the URL last frame travel: {body}"
+        );
+    }
+
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_video_with_two_unclaimed_inputs_refuses_before_any_request() {
+    // #1927: the route takes one first frame and one named last frame; a
+    // second unclaimed input refuses at the boundary, and nothing billable
+    // ever reaches the endpoint.
+    let stub = media_stub(0).await;
+    let home = home("multi-input");
+    let server = start_in(home.clone()).await;
+    let mut client = Client::new(&server).await;
+    point_at_stub(&mut client, "bytedance", &stub.root).await;
+
+    let encode = base64::engine::general_purpose::STANDARD.encode(PNG);
+    let task_id = submit(
+        &mut client,
+        "video",
+        "generate",
+        json!({"prompt": "a paper boat", "durationSeconds": 4, "aspectRatio": "16:9"}),
+        json!([
+            {"name": "one.png", "media_type": "image/png", "data_base64": encode},
+            {"name": "two.png", "media_type": "image/png", "data_base64": encode},
+            {"name": "three.png", "media_type": "image/png", "data_base64": encode},
+        ]),
+        model("bytedance", "doubao-seedance-1-0-pro-250528"),
+    )
+    .await;
+    let task = wait_state(&mut client, &task_id, &["failed"]).await;
+    assert_eq!(
+        task["error"]["code"], "invalid_input",
+        "the input boundary refuses before billing: {task}"
+    );
+    assert!(
+        task["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("first frame"),
+        "the refusal names the input boundary: {task}"
+    );
+    assert!(
+        stub.requests.lock().unwrap().is_empty(),
+        "the refused submission sends nothing upstream: {:?}",
+        stub.requests.lock().unwrap()
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn capabilities_list_the_h3_models_available_and_the_legacy_ids_unavailable() {
+    // #1928: the end-to-end counterpart of the narrowing pin — the catalog
+    // entries declare the H3 operations, the vendor rows bind them, and the
+    // legacy ids carry their declaration yet resolve to no binding.
+    let stub = stub(0).await;
+    let home = home("h3-capabilities");
+    let server = start_in(home.clone()).await;
+    let mut client = Client::new(&server).await;
+    point_at_stub(&mut client, "minimax", &stub.base_url).await;
+
+    let capabilities = client.rpc("modality.capabilities", json!({})).await;
+    assert_ok(&capabilities);
+    let video_generate = capabilities["result"]["categories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|category| category["category"] == "video")
+        .unwrap()["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|operation| operation["operation"] == "generate")
+        .unwrap()
+        .clone();
+    let options = video_generate["options"].as_array().unwrap();
+    for model_id in [
+        "MiniMax-H3",
+        "MiniMax-H3-Highspeed",
+        "MiniMax-H3-Lite",
+        "MiniMax-H3-Max",
+    ] {
+        assert!(
+            options.iter().any(|option| {
+                option["providerId"] == "minimax"
+                    && option["modelId"] == model_id
+                    && option["available"] == true
+            }),
+            "minimax/{model_id} is an available video.generate option: {capabilities}"
+        );
+    }
+    assert!(
+        options.iter().any(|option| {
+            option["providerId"] == "minimax"
+                && option["modelId"] == "video-01"
+                && option["available"] == false
+        }),
+        "minimax/video-01 stays unavailable: {capabilities}"
+    );
+    let image_generate = capabilities["result"]["categories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|category| category["category"] == "image")
+        .unwrap()["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|operation| operation["operation"] == "generate")
+        .unwrap()
+        .clone();
+    let image_options = image_generate["options"].as_array().unwrap();
+    for model_id in ["MiniMax-H3-Image", "MiniMax-H3-Image-Highspeed"] {
+        assert!(
+            image_options.iter().any(|option| {
+                option["providerId"] == "minimax"
+                    && option["modelId"] == model_id
+                    && option["available"] == true
+            }),
+            "minimax/{model_id} is an available image.generate option: {capabilities}"
+        );
+    }
+    assert!(
+        image_options.iter().any(|option| {
+            option["providerId"] == "minimax"
+                && option["modelId"] == "image-01"
+                && option["available"] == false
+        }),
+        "minimax/image-01 stays unavailable: {capabilities}"
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+fn operation_entry<'a>(snapshot: &'a Value, category: &str, operation: &str) -> &'a Value {
+    let categories = snapshot["result"]["categories"].as_array().unwrap();
+    let entry = categories
+        .iter()
+        .find(|entry| entry["category"] == category)
+        .unwrap_or_else(|| panic!("no {category} category: {snapshot}"));
+    entry["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["operation"] == operation)
+        .unwrap_or_else(|| panic!("no {category}.{operation}: {snapshot}"))
+}
+
+/// A product build that implements a category reports a missing model as a
+/// configuration fact, not as a build fact (#2241).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_product_build_without_a_provider_reports_configuration() {
+    let home = home("availability-fresh");
+    let server = start_in(home.clone()).await;
+    let mut client = Client::new(&server).await;
+    let capabilities = client.rpc("modality.capabilities", json!({})).await;
+    assert_ok(&capabilities);
+    for (category, operation) in [
+        ("image", "generate"),
+        ("video", "generate"),
+        ("speech", "synthesize"),
+        ("speech", "transcribe"),
+        ("realtime", "voice"),
+    ] {
+        let entry = operation_entry(&capabilities, category, operation);
+        assert_eq!(entry["available"], false, "{category}.{operation}");
+        assert_eq!(
+            entry["reasons"],
+            json!([{"dimension": "configuration",
+                "detail": format!("No configured model serves {category}.{operation}")}]),
+            "{category}.{operation}"
+        );
+        assert_eq!(entry["options"], json!([]), "{category}.{operation}");
+    }
+    let music = operation_entry(&capabilities, "music", "generate");
+    assert_eq!(
+        music["reasons"],
+        json!([{"dimension": "build", "detail": "Not in this build"}]),
+        "a category no adapter implements keeps the build fact"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// A home whose only image model is the bundled generation-only Recraft
+/// preset: generation is served, while edit has no declared candidate and is
+/// a configuration fact in the listing and at submit (#2241 review).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_generation_only_image_model_leaves_edit_unconfigured() {
+    let stub = stub(0).await;
+    let home = home("availability-image-generation-only");
+    let server = start_in(home.clone()).await;
+    let mut client = Client::new(&server).await;
+    point_at_stub(&mut client, "recraft", &stub.base_url).await;
+    let capabilities = client.rpc("modality.capabilities", json!({})).await;
+    assert_ok(&capabilities);
+    let generate = operation_entry(&capabilities, "image", "generate");
+    assert_eq!(generate["available"], true, "{generate}");
+    assert!(
+        generate["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|option| {
+                option["providerId"] == "recraft"
+                    && option["modelId"] == "recraft"
+                    && option["available"] == true
+            }),
+        "the generation-only preset serves image.generate: {generate}"
+    );
+    let edit = operation_entry(&capabilities, "image", "edit");
+    assert_eq!(edit["available"], false, "{edit}");
+    assert_eq!(
+        edit["reasons"],
+        json!([{"dimension": "configuration",
+            "detail": "No configured model serves image.edit"}]),
+        "no model declares the operation: {edit}"
+    );
+    assert_eq!(edit["options"], json!([]), "{edit}");
+    assert!(edit["effective"].is_null(), "{edit}");
+    let refused = client
+        .rpc(
+            "modality.task.submit",
+            json!({"category": "image", "operation": "edit",
+                "params": {"prompt": "a cat"}, "files": []}),
+        )
+        .await;
+    assert_eq!(app_error(&refused), "unavailable", "{refused}");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("configuration: No configured model serves image.edit"),
+        "the submit names the missing configuration, not a binding: {refused}"
+    );
+    assert_eq!(stub.starts("/v1/images/generations"), 0);
+    assert_eq!(stub.starts("/v1/images/edits"), 0);
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// A compatible provider whose only model declares `image.edit`: generation
+/// has no declared candidate, so the operation and its submit report a
+/// configuration fact rather than the binding's answer (#2241 review).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_edit_only_compatible_provider_leaves_generation_unconfigured() {
+    let home = home("availability-image-edit-only");
+    let server = start_in(home.clone()).await;
+    let mut client = Client::new(&server).await;
+    let created = "018ec73f-0000-7000-8000-0000000000ca";
+    assert_ok(
+        &client
+            .rpc(
+                "provider.create",
+                json!({
+                    "providerId": created,
+                    "displayName": "Edit fixture",
+                    "connection": {"driverKind": "openai-compatible", "baseUrl": "http://127.0.0.1:1/v1", "auth": {"type": "anonymous"}},
+                    "models": [{
+                        "modelId": "editor",
+                        "displayName": "editor",
+                        "status": "active",
+                        "capabilities": {"modalities":["image"],"toolCalling":false,"streaming":true,
+                            "structuredOutput":false,"vision":false,"audio":false,"reasoning":false},
+                        "metadata": {"raw": {"modalityCapabilities": ["image.edit"]}}
+                    }],
+                    "enabled": true
+                }),
+            )
+            .await,
+    );
+    let capabilities = client.rpc("modality.capabilities", json!({})).await;
+    assert_ok(&capabilities);
+    let generate = operation_entry(&capabilities, "image", "generate");
+    assert_eq!(generate["available"], false, "{generate}");
+    assert_eq!(
+        generate["reasons"],
+        json!([{"dimension": "configuration",
+            "detail": "No configured model serves image.generate"}]),
+        "{generate}"
+    );
+    assert_eq!(generate["options"], json!([]), "{generate}");
+    let refused = client
+        .rpc(
+            "modality.task.submit",
+            json!({"category": "image", "operation": "generate",
+                "params": {"prompt": "a cat"}, "files": []}),
+        )
+        .await;
+    assert_eq!(app_error(&refused), "unavailable", "{refused}");
+    let message = refused["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("configuration: No configured model serves image.generate"),
+        "the submit names the missing configuration: {refused}"
+    );
+    assert!(
+        !message.contains("No available adapter serves"),
+        "no binding error answers for a model that never declared the operation: {refused}"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// The relay's declared media models are candidates, and a category it does
+/// not configure is a configuration fact (#2241).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_relay_reports_an_implemented_category_without_a_candidate() {
+    let stub = media_stub(0).await;
+    let home = home("availability-relay");
+    let server = start_in_relay(home.clone(), &stub.root).await;
+    let mut client = Client::new(&server).await;
+    assert_ok(
+        &client
+            .rpc(
+                "provider.refresh",
+                json!({"providerId": "dimcode-api-oauth"}),
+            )
+            .await,
+    );
+    let capabilities = client.rpc("modality.capabilities", json!({})).await;
+    assert_ok(&capabilities);
+    let video = operation_entry(&capabilities, "video", "generate");
+    assert_eq!(video["available"], true, "{video}");
+    let options = video["options"].as_array().unwrap();
+    for model_id in ["seedance-2.0", "minimax-h3"] {
+        assert!(
+            options.iter().any(|option| {
+                option["providerId"] == "dimcode-api-oauth"
+                    && option["modelId"] == model_id
+                    && option["available"] == true
+            }),
+            "the relay's {model_id} serves video.generate: {video}"
+        );
+    }
+    for operation in ["synthesize", "transcribe"] {
+        let entry = operation_entry(&capabilities, "speech", operation);
+        assert_eq!(
+            entry["reasons"],
+            json!([{"dimension": "configuration",
+                "detail": format!("No configured model serves speech.{operation}")}]),
+            "no relay entry declares this operation: {entry}"
+        );
+    }
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// A created provider's media model routes outside the OpenAI-compatible
+/// family: the declared candidate exists, but the binding does not serve it,
+/// which is an adapter fact (#2241).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_candidate_the_family_does_not_serve_reports_the_adapter_reason() {
+    let home = home("availability-unserved");
+    let server = start_in(home.clone()).await;
+    let mut client = Client::new(&server).await;
+    let created = "018ec73f-0000-7000-8000-0000000000c7";
+    let descriptor = |model_id: &str, operations: Value| {
+        json!({
+            "modelId": model_id,
+            "displayName": model_id,
+            "status": "active",
+            "capabilities": {"modalities":["image"],"toolCalling":false,"streaming":true,
+                "structuredOutput":false,"vision":false,"audio":false,"reasoning":false},
+            "metadata": {"raw": {"modalityCapabilities": operations}}
+        })
+    };
+    assert_ok(
+        &client
+            .rpc(
+                "provider.create",
+                json!({
+                    "providerId": created,
+                    "displayName": "Created",
+                    "connection": {"driverKind": "gemini", "baseUrl": "http://127.0.0.1:1/v1beta", "auth": {"type": "anonymous"}},
+                    "models": [
+                        descriptor("custom-video", json!(["video.generate"])),
+                        descriptor("custom-speech", json!(["speech.synthesize"])),
+                        descriptor("custom-edit", json!(["image.edit"]))
+                    ],
+                    "enabled": true
+                }),
+            )
+            .await,
+    );
+    let capabilities = client.rpc("modality.capabilities", json!({})).await;
+    assert_ok(&capabilities);
+    for (category, operation, model_id) in [
+        ("video", "generate", "custom-video"),
+        ("speech", "synthesize", "custom-speech"),
+    ] {
+        let entry = operation_entry(&capabilities, category, operation);
+        assert_eq!(entry["available"], false, "{entry}");
+        assert_eq!(
+            entry["reasons"],
+            json!([{"dimension": "adapter",
+                "detail": format!("No available adapter serves {category}.{operation}")}]),
+            "the candidate exists but its binding does not serve the operation: {entry}"
+        );
+        assert_eq!(
+            entry["options"],
+            json!([{"providerId": created, "modelId": model_id, "available": false,
+                "reason": {"dimension": "adapter", "detail": "No available adapter serves the model"}}]),
+            "{entry}"
+        );
+    }
+    let edit = operation_entry(&capabilities, "image", "edit");
+    assert_eq!(edit["available"], false, "{edit}");
+    assert_eq!(
+        edit["reasons"],
+        json!([{"dimension": "adapter",
+            "detail": "The adapter serves no image model Provider lists"}]),
+        "the declared candidate's binding refuses the operation: {edit}"
+    );
+    assert_eq!(
+        edit["options"],
+        json!([{"providerId": created, "modelId": "custom-edit", "available": false,
+            "reason": {"dimension": "adapter", "detail": "No available adapter serves the model"}}]),
+        "{edit}"
+    );
+    assert!(edit["effective"].is_null(), "{edit}");
+    let refused = client
+        .rpc(
+            "modality.task.submit",
+            json!({"category": "image", "operation": "edit",
+                "params": {"prompt": "a cat"}, "files": [],
+                "model": model(created, "custom-edit")}),
+        )
+        .await;
+    assert_eq!(app_error(&refused), "unavailable", "{refused}");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("adapter: The adapter serves no image model Provider lists"),
+        "the submit reports the binding fact: {refused}"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// The relay declares media models but no realtime capability: the adapter
+/// answers realtime.voice for every model, yet nothing is configured for the
+/// category, so each realtime operation is a configuration fact (#2241 F1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relay_home_without_a_realtime_declaration_reports_configuration() {
+    let stub = media_stub(0).await;
+    let home = home("availability-relay-realtime");
+    let server = start_in_relay(home.clone(), &stub.root).await;
+    let mut client = Client::new(&server).await;
+    assert_ok(
+        &client
+            .rpc(
+                "provider.refresh",
+                json!({"providerId": "dimcode-api-oauth"}),
+            )
+            .await,
+    );
+    let capabilities = client.rpc("modality.capabilities", json!({})).await;
+    assert_ok(&capabilities);
+    for operation in ["voice", "transcribe", "avatar"] {
+        let entry = operation_entry(&capabilities, "realtime", operation);
+        assert_eq!(entry["available"], false, "{entry}");
+        assert_eq!(
+            entry["reasons"],
+            json!([{"dimension": "configuration",
+                "detail": format!("No configured model serves realtime.{operation}")}]),
+            "no model declares the category: {entry}"
+        );
+        assert_eq!(entry["options"], json!([]), "{entry}");
+    }
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// A model whose entry declares `realtime.avatar` with a transport is a
+/// candidate, but the binding serves `realtime.voice` alone: the option
+/// follows the transport declaration, the operation reports the adapter fact
+/// and selects no effective model, and the open refuses it before any
+/// provider connection (#2241 F1, review).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_declared_realtime_operation_the_binding_does_not_serve_reports_the_adapter_reason() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let home = home("availability-realtime-declared");
+    let server = start_in(home.clone()).await;
+    let mut client = Client::new(&server).await;
+    let created = "018ec73f-0000-7000-8000-0000000000c8";
+    assert_ok(
+        &client
+            .rpc(
+                "provider.create",
+                json!({
+                    "providerId": created,
+                    "displayName": "Realtime fixture",
+                    "connection": {"driverKind": "openai-compatible", "baseUrl": format!("http://{address}/v1"), "auth": {"type": "anonymous"}},
+                    "models": [{
+                        "modelId": "avatar",
+                        "displayName": "avatar",
+                        "status": "active",
+                        "capabilities": {"modalities":["audio"],"toolCalling":false,"streaming":true,
+                            "structuredOutput":false,"vision":false,"audio":true,"reasoning":false},
+                        "metadata": {"raw": {"modalityCapabilities": ["realtime.avatar"],
+                            "realtime": {"protocol":"openai-realtime","path":"/realtime"}}}
+                    }],
+                    "enabled": true
+                }),
+            )
+            .await,
+    );
+    let capabilities = client.rpc("modality.capabilities", json!({})).await;
+    assert_ok(&capabilities);
+    let avatar = operation_entry(&capabilities, "realtime", "avatar");
+    assert_eq!(avatar["available"], false, "{avatar}");
+    assert_eq!(
+        avatar["reasons"],
+        json!([{"dimension": "adapter",
+            "detail": "No available adapter serves realtime.avatar"}]),
+        "{avatar}"
+    );
+    assert_eq!(
+        avatar["options"],
+        json!([{"providerId": created, "modelId": "avatar", "available": false,
+            "reason": {"dimension": "adapter", "detail": "No available adapter serves the model"}}]),
+        "the option follows the transport declaration and its own binding: {avatar}"
+    );
+    assert!(avatar["effective"].is_null(), "{avatar}");
+    for operation in ["voice", "transcribe"] {
+        let entry = operation_entry(&capabilities, "realtime", operation);
+        assert_eq!(entry["available"], false, "{entry}");
+        assert_eq!(entry["reasons"][0]["dimension"], "adapter", "{entry}");
+        assert_eq!(
+            entry["reasons"][0]["detail"],
+            format!("No available adapter serves realtime.{operation}"),
+            "{entry}"
+        );
+    }
+    let refused = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.rpc(
+            "modality.realtime.open",
+            json!({"operation": "avatar", "model": {"providerId": created, "modelId": "avatar"}, "params": {}}),
+        ),
+    )
+    .await
+    .expect("the refusal is local, not a connection wait");
+    assert_eq!(app_error(&refused), "unavailable", "{refused}");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("No available adapter serves"),
+        "{refused}"
+    );
+    assert!(
+        listener.accept().is_err(),
+        "the refused open starts no provider connection"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// A video-only home has no declared image model, even though the family
+/// binding would answer image operations for its model: the image category is
+/// a configuration fact, not an adapter one (#2241 F1 sweep).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_implemented_image_category_without_an_image_model_reports_configuration() {
+    let home = home("availability-image-model");
+    let server = start_in(home.clone()).await;
+    let mut client = Client::new(&server).await;
+    let created = "018ec73f-0000-7000-8000-0000000000c9";
+    assert_ok(
+        &client
+            .rpc(
+                "provider.create",
+                json!({
+                    "providerId": created,
+                    "displayName": "Video fixture",
+                    "connection": {"driverKind": "openai-compatible", "baseUrl": "http://127.0.0.1:1/v1", "auth": {"type": "anonymous"}},
+                    "models": [{
+                        "modelId": "clip",
+                        "displayName": "clip",
+                        "status": "active",
+                        "capabilities": {"modalities":["image"],"toolCalling":false,"streaming":true,
+                            "structuredOutput":false,"vision":false,"audio":false,"reasoning":false},
+                        "metadata": {"raw": {"modalityCapabilities": ["video.generate"]}}
+                    }],
+                    "enabled": true
+                }),
+            )
+            .await,
+    );
+    let capabilities = client.rpc("modality.capabilities", json!({})).await;
+    assert_ok(&capabilities);
+    let image = operation_entry(&capabilities, "image", "generate");
+    assert_eq!(image["available"], false, "{image}");
+    assert_eq!(
+        image["reasons"],
+        json!([{"dimension": "configuration",
+            "detail": "No configured model serves image.generate"}]),
+        "no model declares an image operation: {image}"
+    );
+    assert_eq!(image["options"], json!([]), "{image}");
+    let video = operation_entry(&capabilities, "video", "generate");
+    assert_eq!(
+        video["available"], true,
+        "the declared video model is served: {video}"
+    );
     server.shutdown();
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();

@@ -21,16 +21,38 @@ use crate::model::shell::ShellRun;
 use crate::model::view::{
     ApprovalView, CompactionDetail, CompactionDetailState, CompactionPart, CompactionPartSize,
     CompactionState, CompactionView, Dispatch, FailureDetail, LineCut, LineState, LineView,
-    MemberCard, MemberConversationState, MemberTarget, QueuedInput, RetryView, RowKind, RowTone,
-    TaskFinish, TaskKind, TaskOutcome, TaskTarget, TaskView, TurnEnd, ViewRow, ViewSnapshot,
-    WorkflowAction, WorkflowView,
+    MemberCard, MemberConversationState, MemberTarget, PlanRecovery, QueuedInput, RetryView,
+    RowKind, RowTone, TaskFinish, TaskKind, TaskOutcome, TaskTarget, TaskView, TurnEnd, ViewRow,
+    ViewSnapshot, WorkflowAction, WorkflowView,
 };
 use crate::wire::{
     ActivityState, Event, EventContent, Progress, ReportState, WorkflowEvent, WorkflowEventKind,
     WorkflowPage, WorkflowRun, WorkflowState, WorkflowStatus,
 };
 
+mod tags;
 mod thinking;
+
+use tags::{ScanState, Scanner};
+
+/// The tagged scan of one assistant text row: everything the row received
+/// and its incremental scan. The state stays only while the row can still
+/// merge with an earlier page — the scan undecided or open, its tag closed,
+/// or its flush still joinable into one; a row whose scan is literal text
+/// drops it, since such a row scans to itself. The thought row carries the
+/// deterministic id `scan-thought-{row_id}`, so its place is never tracked
+/// here: a merge or a trim relocates rows without touching the scan, and
+/// whichever fragment drew the row is the one the scan keeps writing.
+struct RowScan {
+    raw: String,
+    scanner: Scanner,
+    /// How much of the scan's answer the text row already carries.
+    shown_answer: usize,
+    /// How much of the scan's thought the thought row already carries.
+    shown_thought: usize,
+    /// The thought's bounded excerpt, as the folded row shows it.
+    excerpt: thinking::Excerpt,
+}
 
 /// Reasoning that is still arriving: the row shows what the Timeline holds
 /// plus the progress not written yet.
@@ -75,6 +97,39 @@ pub struct Projection {
     rows: Vec<Arc<ViewRow>>,
     /// The assistant row each model request streams into.
     assistant_rows: HashMap<String, usize>,
+    /// The tagged scan of each assistant text row that is still open, by the
+    /// row's id: a completed scan keeps its entry only while its grouping
+    /// can still merge with an earlier page.
+    scan_rows: HashMap<String, RowScan>,
+    /// Each surviving assistant text row's block number within its request:
+    /// the count of the request's block ends — a tool use or the model
+    /// output's end — that precede the block. A page of history starts
+    /// counting at zero, so a prepend renumbers the newer side's rows by the
+    /// older page's counts; the numbers and ids then agree with what the
+    /// same events project in one pass.
+    text_rows: HashMap<String, (String, u64)>,
+    /// Text rows whose block may have started before the loaded history: no
+    /// boundary of the block was visible, so its first visible event need
+    /// not be the request's first text. The row scans its bytes for now, and
+    /// the read that declares the branch's history incomplete settles it.
+    candidates: HashSet<String>,
+    /// Text rows the loaded history proved fragments: the block began before
+    /// it, so the row shows its bytes literally and only a page that brings
+    /// the start can group a tag from it.
+    fragments: HashSet<String>,
+    /// Requests whose start or an interrupting durable event the loaded
+    /// history already showed: a text row opened after one of them is a
+    /// block start the projection can see. Queued inputs, background exec
+    /// and collaboration facts are not such boundaries — they appear in the
+    /// stream without ending a text block.
+    started: HashSet<String>,
+    /// The loaded history showed a turn or model boundary: the blocks that
+    /// follow begin after it, whatever request carries them.
+    turn_started: bool,
+    /// The block ends each model request carried so far. The count survives
+    /// the rows it ended: it numbers the blocks, and it tells a prepend how
+    /// the newer page's rows renumber.
+    text_closes: HashMap<String, u64>,
     /// The reasoning row each model request streams into while it is open.
     thinking_rows: HashMap<String, OpenThought>,
     thinking_characters: HashMap<String, u64>,
@@ -251,14 +306,26 @@ impl Projection {
     /// Records that the loaded history of `branch` starts after the branch's
     /// own start: the cuts that count it show nothing until a later read
     /// reaches the start, and the counts folded until now stop counting it.
+    /// A text block whose own start the page never showed shows its bytes
+    /// literally: no tag can group from a start that is not there. The rows
+    /// are the line this projection draws; another line's declaration only
+    /// updates the cut counts.
     pub fn missing_history(&mut self, branch: &str) {
-        if !self.incomplete.insert(branch.to_owned()) {
+        if self.incomplete.insert(branch.to_owned()) {
+            for index in 0..self.lines.len() {
+                if self.counts(index, branch) {
+                    self.lines[index].cut = None;
+                }
+            }
+        }
+        if !self.owns(branch) {
             return;
         }
-        for index in 0..self.lines.len() {
-            if self.counts(index, branch) {
-                self.lines[index].cut = None;
-            }
+        let fragments: Vec<String> = self.candidates.iter().cloned().collect();
+        for row_id in fragments {
+            self.candidates.remove(&row_id);
+            self.fragments.insert(row_id.clone());
+            self.ungroup(&row_id);
         }
     }
 
@@ -279,10 +346,27 @@ impl Projection {
     }
 
     /// Records that the loaded history of `branch` reaches its own start, and
-    /// folds the counts of the cuts that were waiting for it.
+    /// folds the counts of the cuts that were waiting for it. Every block
+    /// start of the line this projection draws is visible from here on, so no
+    /// row is a fragment any more; another line's declaration only folds the
+    /// cuts.
     pub fn whole_history(&mut self, branch: &str) {
         if self.incomplete.remove(branch) {
             self.resolve_cuts();
+        }
+        if !self.owns(branch) {
+            return;
+        }
+        let proven: Vec<String> = self
+            .candidates
+            .iter()
+            .chain(self.fragments.iter())
+            .cloned()
+            .collect();
+        self.candidates.clear();
+        self.fragments.clear();
+        for row_id in proven {
+            self.rescan(&row_id);
         }
     }
 
@@ -527,8 +611,11 @@ impl Projection {
                     row.display = label;
                 }
             }
-            EventContent::ModelStart(_) => {}
+            EventContent::ModelStart(data) => {
+                self.started.insert(data.request_id.clone());
+            }
             EventContent::Thinking(data) | EventContent::SettledThinking(data, _) => {
+                self.started.insert(data.request_id.clone());
                 *self
                     .thinking_characters
                     .entry(data.request_id.clone())
@@ -537,6 +624,20 @@ impl Projection {
                 self.showed_thinking.remove(&data.request_id);
                 if self.replaced_thought(&data.request_id, &event.id) {
                     self.discard_thinking(&data.request_id);
+                }
+                // A thought event cuts the request's text block: the text
+                // that follows opens a block of its own, the boundary the
+                // Timeline's block identity contract draws at a durable
+                // event of another kind. The close counts once per thought
+                // block — a settled aggregate is one, and of a streaming
+                // block only its first delta counts, since one block
+                // intervenes once whichever events it arrived as.
+                let first_thinking = self
+                    .thinking_rows
+                    .get(&data.request_id)
+                    .is_none_or(|thought| thought.written.is_empty());
+                if first_thinking {
+                    self.close_assistant(&data.request_id);
                 }
                 let index = self.open_thinking(&data.request_id);
                 let thought = self
@@ -553,7 +654,7 @@ impl Projection {
                 let excerpt = thought.excerpt.text();
                 let text = thought.written.clone();
                 let row = self.row(index);
-                Self::write_text(row, text);
+                write_text(row, text);
                 row.display = Some(excerpt);
                 if first {
                     row.provisional_id = Some(std::mem::replace(
@@ -573,22 +674,92 @@ impl Projection {
                 } else {
                     self.close_thinking(&data.request_id, event.create_at);
                 }
+                let mut fresh = false;
+                let mut fragment = false;
                 let index = match self.assistant_rows.get(&data.request_id) {
                     Some(index) => *index,
                     None => {
-                        let index = self.push(
-                            format!("assistant-{}", data.request_id),
-                            RowKind::StreamingAssistant,
-                            String::new(),
-                        );
+                        let block = self.text_closes.get(&data.request_id).copied().unwrap_or(0);
+                        let ordinal = assistant_row_id(&data.request_id, block);
+                        // A block is the durable id of its first event when
+                        // the event carries one; the ordinal spelling stays
+                        // for events that carry none, and the row hands its
+                        // transient id to the display as provisional so state
+                        // keyed by it crosses the rename.
+                        let row_id = if event.id.is_empty() {
+                            ordinal.clone()
+                        } else {
+                            format!("assistant-{}", event.id)
+                        };
+                        let index =
+                            self.push(row_id.clone(), RowKind::StreamingAssistant, String::new());
                         self.row(index).streaming = true;
+                        if row_id != ordinal {
+                            self.row(index).provisional_id = Some(ordinal);
+                        }
+                        // A block whose own beginning the page did not show
+                        // may continue one from before it: its bytes stay
+                        // literal until a read proves the start.
+                        if block == 0
+                            && !self.turn_started
+                            && !self.started.contains(&data.request_id)
+                        {
+                            if self.incomplete.contains(branch_id) {
+                                fragment = true;
+                            } else {
+                                self.candidates.insert(row_id.clone());
+                            }
+                        }
                         self.assistant_rows.insert(data.request_id.clone(), index);
+                        self.text_rows
+                            .insert(row_id, (data.request_id.clone(), block));
+                        fresh = true;
                         index
                     }
                 };
-                self.row(index).text.push_str(&data.delta);
+                let row_id = self.rows[index].row_id.clone();
+                if let Some(state) = self.scan_rows.get_mut(&row_id) {
+                    state.raw.push_str(&data.delta);
+                    state.scanner.advance(data.delta.as_bytes());
+                } else if fresh {
+                    // A scan reads the reply's own beginning: the delta that
+                    // opens the row. A row that already carries text is past
+                    // that decision, so a later delta appends as the literal
+                    // text it is, whatever it opens with.
+                    let mut scanner = Scanner::default();
+                    scanner.advance(data.delta.as_bytes());
+                    if scanner.split(false).state != ScanState::Literal {
+                        self.scan_rows.insert(
+                            row_id.clone(),
+                            RowScan {
+                                raw: data.delta.clone(),
+                                scanner,
+                                shown_answer: 0,
+                                shown_thought: 0,
+                                excerpt: thinking::Excerpt::default(),
+                            },
+                        );
+                    }
+                }
+                if self.scan_rows.contains_key(&row_id) {
+                    self.apply_scan(&row_id, false, false);
+                    if self
+                        .scan_rows
+                        .get(&row_id)
+                        .is_some_and(|state| state.scanner.split(false).state == ScanState::Literal)
+                    {
+                        self.scan_rows.remove(&row_id);
+                    }
+                } else {
+                    self.row(index).text.push_str(&data.delta);
+                }
+                if fragment {
+                    self.fragments.insert(row_id.clone());
+                    self.ungroup(&row_id);
+                }
             }
             EventContent::ToolUse(data) => {
+                self.started.insert(data.request_id.clone());
                 self.showed.insert(data.request_id.clone());
                 self.showed_thinking.remove(&data.request_id);
                 if self.empty_thought(&data.request_id) {
@@ -611,6 +782,7 @@ impl Projection {
                     .insert((data.request_id.clone(), data.call.id.clone()), index);
             }
             EventContent::ToolUseStart(data) => {
+                self.started.insert(data.request_id.clone());
                 if self.empty_thought(&data.request_id) {
                     self.discard_thinking(&data.request_id);
                     if self.showed_thinking.remove(&data.request_id) {
@@ -619,11 +791,17 @@ impl Projection {
                 } else {
                     self.close_thinking(&data.request_id, event.create_at);
                 }
+                // The call the model started is a durable event of another
+                // kind: the text block it follows ended here, and the next
+                // text opens a block that scans its own beginning.
+                self.close_assistant(&data.request_id);
             }
             EventContent::ToolCompleted(data) => {
+                self.started.insert(data.request_id.clone());
                 self.complete_tool(&data.request_id, &data.call_id, &data.result, true);
             }
             EventContent::ToolResult(data) => {
+                self.started.insert(data.request_id.clone());
                 for result in &data.results {
                     self.complete_tool(
                         &data.request_id,
@@ -667,6 +845,8 @@ impl Projection {
                 );
             }
             EventContent::ModelEnd(data) => {
+                self.started.insert(data.request_id.clone());
+                self.turn_started = true;
                 let replaced = self.empty_thought(&data.request_id)
                     && match &data.outcome {
                         ModelOutputOutcome::Failed {
@@ -702,18 +882,36 @@ impl Projection {
                     budget,
                 } = &data.outcome
                 {
-                    let line = match (presentation, failure) {
-                        (Some(presentation), _) => {
+                    let plan = presentation
+                        .as_ref()
+                        .and_then(PlanRecovery::from_presentation);
+                    let line = match (presentation, failure, plan) {
+                        (_, Some(failure), Some(plan)) => {
+                            use crate::ui::i18n::t;
+                            let mut text = if incomplete {
+                                format!("{} ", t("The response above is incomplete."))
+                            } else {
+                                String::new()
+                            };
+                            text.push_str(t(match plan {
+                                PlanRecovery::Exhausted => "This period's credits are used up.",
+                                PlanRecovery::Expired => "Your plan has expired.",
+                                PlanRecovery::NoSubscription => "No active plan.",
+                                PlanRecovery::RenewOrUpgrade => "The plan or available credits do not cover this request. Run /usage for details.",
+                            }));
+                            Some((text, Some(failure_detail(failure, Some(plan)))))
+                        }
+                        (Some(presentation), _, _) => {
                             Some((presentation_line(presentation, error), None))
                         }
-                        (None, Some(failure)) => Some((
+                        (None, Some(failure), _) => Some((
                             failure_line(failure, incomplete),
-                            Some(failure_detail(failure)),
+                            Some(failure_detail(failure, None)),
                         )),
-                        (None, None) if budget.is_none() => {
+                        (None, None, _) if budget.is_none() => {
                             Some((format!("model failed: {error}"), None))
                         }
-                        (None, None) => None,
+                        (None, None, _) => None,
                     };
                     if let Some((text, detail)) = line {
                         self.push_error(text, detail);
@@ -721,7 +919,11 @@ impl Projection {
                     }
                 }
             }
+            EventContent::TurnStart(_) => {
+                self.turn_started = true;
+            }
             EventContent::TurnEnd(data) => {
+                self.turn_started = true;
                 let open: Vec<String> = self.thinking_rows.keys().cloned().collect();
                 for request_id in open {
                     self.close_thinking(&request_id, event.create_at);
@@ -742,7 +944,6 @@ impl Projection {
             | EventContent::BranchEnded(_)
             | EventContent::PermissionChanged(_)
             | EventContent::InputWithdraw(_)
-            | EventContent::TurnStart(_)
             | EventContent::ModelUsage(_)
             | EventContent::ToolStart(_)
             | EventContent::Other => {}
@@ -836,11 +1037,12 @@ impl Projection {
             .filter(|input| input.mode != InputMode::Steer && input.has_raw_blocks == Some(false))
     }
 
-    /// The content of a held operator message for user queue actions.
-    pub fn held_input(&self, input_id: &str) -> Option<&UserInput> {
-        self.user_queue()
-            .find(|input| input.input_id == input_id && !input.applied)
-            .and_then(|input| input.user.as_ref())
+    /// The original event sequence and content of a held operator message.
+    pub fn held_input(&self, input_id: &str) -> Option<(u64, &UserInput)> {
+        let input = self
+            .user_queue()
+            .find(|input| input.input_id == input_id && !input.applied)?;
+        Some((input.sequence, input.user.as_ref()?))
     }
 
     pub fn add_approval(
@@ -891,7 +1093,10 @@ impl Projection {
         branch_id: &str,
         request_id: &str,
         detail: Option<
-            Result<dim_agent_types::MemberApprovalDescriptor, crate::member_approval::DetailError>,
+            Result<
+                dim_agent_types::MemberApprovalDescriptorView,
+                crate::member_approval::DetailError,
+            >,
         >,
     ) {
         if let Some(approval) = self
@@ -1349,6 +1554,168 @@ impl Projection {
     pub fn prepend(&mut self, mut older: Self) {
         older.name_agents(self.agent_names.clone(), Vec::new());
         self.name_agents(older.agent_names.clone(), Vec::new());
+        // The older page precedes this one: a turn or model start or end it
+        // saw came before every row here, so the blocks that follow begin
+        // after it too.
+        let older_turn_started = older.turn_started;
+        self.turn_started |= older.turn_started;
+        self.started.extend(older.started.iter().cloned());
+        // The newer page numbers a request's text blocks from the ends it
+        // saw itself, so its rows renumber by the older page's counts; only
+        // a block whose continuation crosses the boundary keeps its number.
+        // Which end of the boundary a tool use or the output end sits on
+        // does not matter: the close counts the same either way.
+        let mut continuing: HashMap<String, bool> = HashMap::new();
+        for (row_id, (request, block)) in &self.text_rows {
+            // A row the durable id of its first event keys is never a
+            // continuation: the block's first event is in this page, so the
+            // block starts here. Only the ordinal spelling — the fallback a
+            // first event without id leaves — can continue an older block.
+            if *row_id != assistant_row_id(request, *block) {
+                continue;
+            }
+            *continuing.entry(request.clone()).or_insert(false) |= *block == 0;
+        }
+        let open: Vec<(String, String)> = older
+            .assistant_rows
+            .iter()
+            .map(|(request, index)| (request.clone(), older.rows[*index].row_id.clone()))
+            .collect();
+        // The renames compute from the ids the newer page assigned, so the
+        // whole map settles before anything moves: renaming in place could
+        // hand one row's new id to another row that still carries it as its
+        // old one, and the order the map happens to iterate would decide
+        // which scan and text state survives. Rows, scan states and block
+        // numbers all rebuild from the finished map instead.
+        let mut renames: HashMap<String, String> = HashMap::new();
+        for (row_id, (request, block)) in &self.text_rows {
+            // A row keyed by the durable id of its first event is already the
+            // block's identity; only the ordinal spelling renumbers.
+            if *row_id != assistant_row_id(request, *block) {
+                continue;
+            }
+            let shift = older.text_closes.get(request).copied().unwrap_or(0);
+            if shift == 0 {
+                continue;
+            }
+            let new_id = assistant_row_id(request, block + shift);
+            renames.insert(
+                format!("scan-thought-{row_id}"),
+                format!("scan-thought-{new_id}"),
+            );
+            renames.insert(row_id.clone(), new_id);
+        }
+        // A block the boundary cuts opens in the older page and continues in
+        // the newer one, so the older page's open row and the newer page's
+        // first text row of the same request are one block. When their ids
+        // do not already collide — the ordinal spelling meets the durable id
+        // of the first event, which only the earlier fragment saw — the
+        // newer fragment takes the older row's id and yields its own as
+        // provisional, so the block keeps the identity its first event gave
+        // it and display state keyed by either id crosses the merge.
+        let mut provisionals: HashMap<String, String> = HashMap::new();
+        // The start this merge proves: the older fragment is where the block
+        // began, so the surviving row inherits its state, not the newer
+        // fragment's.
+        let mut starts: Vec<(String, bool, bool)> = Vec::new();
+        for (request, row_id) in &open {
+            let Some((continuation, _)) =
+                self.text_rows
+                    .iter()
+                    .find(|(_, (continued_request, block))| {
+                        continued_request == request && *block == 0
+                    })
+            else {
+                continue;
+            };
+            let shift = older.text_closes.get(request).copied().unwrap_or(0);
+            let collides = if renames.contains_key(continuation.as_str()) {
+                assistant_row_id(request, shift) == *row_id
+            } else {
+                *continuation == *row_id
+            };
+            // A colliding pair is one block already: the fragments share the
+            // durable id of the block's first event, or both fall back to the
+            // same ordinal. Only the rename work is skipped then; the
+            // surviving row takes the older fragment's start state either
+            // way, so whether the ids happen to collide cannot decide it.
+            if !collides {
+                // Two fragments that each carry the durable id of a different
+                // first event are different blocks when the newer one's page
+                // showed its start; a newer row whose start the page never
+                // showed continues an older block whatever id it streamed under.
+                if *continuation != assistant_row_id(request, 0)
+                    && *row_id != assistant_row_id(request, shift)
+                    && !self.candidates.contains(continuation)
+                    && !self.fragments.contains(continuation)
+                {
+                    continue;
+                }
+                renames.insert(
+                    format!("scan-thought-{continuation}"),
+                    format!("scan-thought-{row_id}"),
+                );
+                renames.insert(continuation.clone(), row_id.clone());
+                provisionals.insert(row_id.clone(), continuation.clone());
+                provisionals.insert(
+                    format!("scan-thought-{row_id}"),
+                    format!("scan-thought-{continuation}"),
+                );
+            }
+            starts.push((
+                row_id.clone(),
+                older.candidates.contains(row_id),
+                older.fragments.contains(row_id),
+            ));
+        }
+        for row in self.rows.iter_mut() {
+            let row = Arc::make_mut(row);
+            if let Some(new_id) = renames.get(&row.row_id) {
+                if let Some(provisional) = provisionals.get(new_id) {
+                    row.provisional_id = Some(provisional.clone());
+                }
+                row.row_id = new_id.clone();
+            }
+        }
+        for set in [&mut self.candidates, &mut self.fragments] {
+            *set = std::mem::take(set)
+                .into_iter()
+                .map(|row_id| renames.get(&row_id).cloned().unwrap_or(row_id))
+                .collect();
+        }
+        for (row_id, candidate, fragment) in starts {
+            self.candidates.remove(&row_id);
+            self.fragments.remove(&row_id);
+            if fragment {
+                self.fragments.insert(row_id);
+            } else if candidate {
+                self.candidates.insert(row_id);
+            }
+        }
+        self.scan_rows = std::mem::take(&mut self.scan_rows)
+            .into_iter()
+            .map(|(row_id, state)| {
+                let key = renames.get(&row_id).cloned().unwrap_or(row_id);
+                (key, state)
+            })
+            .collect();
+        self.text_rows = std::mem::take(&mut self.text_rows)
+            .into_iter()
+            .map(|(row_id, (request, block))| {
+                let shift = older.text_closes.get(&request).copied().unwrap_or(0);
+                let key = renames.get(&row_id).cloned().unwrap_or(row_id);
+                (key, (request, block + shift))
+            })
+            .collect();
+        // A scan-thought row in the older page that has its answer row in
+        // the newer one duplicates the newer row's thought; the merged scan
+        // rewrites whichever survives, so the older copy only goes. Scan
+        // states ride along: a merged row's two fragments scan again as one,
+        // and any other older row keeps the state it arrived with. Rows
+        // collide only when one continues the other across the boundary: a
+        // settled row's block can never grow again, so its id never meets
+        // another fragment.
+        let mut scan_merges: Vec<(String, String, bool)> = Vec::new();
         older.rows.retain(|row| {
             if let Some(existing) = self
                 .rows
@@ -1359,8 +1726,13 @@ impl Projection {
                     row.kind,
                     RowKind::AssistantMessage | RowKind::StreamingAssistant
                 ) {
-                    let existing = Arc::make_mut(existing);
-                    Self::write_text(existing, format!("{}{}", row.text, existing.text));
+                    let scan = older.scan_rows.get(&row.row_id);
+                    scan_merges.push((
+                        row.row_id.clone(),
+                        scan.map(|state| state.raw.clone())
+                            .unwrap_or_else(|| row.text.clone()),
+                        existing.streaming,
+                    ));
                 } else if row.kind == RowKind::ToolCall && row.batch == existing.batch {
                     let existing = Arc::make_mut(existing);
                     existing.tool_lookup_done |= row.tool_lookup_done;
@@ -1374,12 +1746,73 @@ impl Projection {
                 true
             }
         });
+        let merged: HashSet<String> = scan_merges
+            .iter()
+            .map(|(row_id, ..)| row_id.clone())
+            .collect();
+        // A row this page brings whole — nothing newer holds a fragment of
+        // its block — keeps the start state the page replayed with. The
+        // host's next declaration of an incomplete prefix settles the row,
+        // and a page that shows the start can still group it. A row the two
+        // sides joined took the older fragment's state in `starts` instead.
+        let arrived: HashSet<String> = older.rows.iter().map(|row| row.row_id.clone()).collect();
+        for row_id in &older.candidates {
+            if arrived.contains(row_id) {
+                self.candidates.insert(row_id.clone());
+            }
+        }
+        for row_id in &older.fragments {
+            if arrived.contains(row_id) {
+                self.fragments.insert(row_id.clone());
+            }
+        }
+        // The page can prove a block this side first saw is no fragment: its
+        // number now counts a block end before it, or a start the page
+        // brought precedes the row. A turn start or a request's start in this
+        // page is after the rows the page itself brought, so it proves only
+        // the rows that were already here, and never one the page joined its
+        // own bytes to.
+        let proven: Vec<String> = self
+            .candidates
+            .iter()
+            .chain(self.fragments.iter())
+            .filter(|row_id| {
+                let resident = !arrived.contains(*row_id) && !merged.contains(*row_id);
+                self.text_rows
+                    .get(*row_id)
+                    .is_some_and(|(_, block)| *block > 0)
+                    || resident
+                        && (older_turn_started
+                            || self
+                                .text_rows
+                                .get(*row_id)
+                                .is_some_and(|(request, _)| older.started.contains(request)))
+            })
+            .cloned()
+            .collect();
+        // The close the newer page carried belongs to the older page's open
+        // row when the block never continued there: the tool use or output
+        // end crossed the boundary alone, and the row settles the way it
+        // does when the events fold in one pass.
+        let closes: Vec<String> = open
+            .into_iter()
+            .filter(|(request, row_id)| {
+                !merged.contains(row_id)
+                    && self.text_closes.get(request).copied().unwrap_or(0) > 0
+                    && !continuing.get(request).copied().unwrap_or(false)
+            })
+            .map(|(_, row_id)| row_id)
+            .collect();
+        for (row_id, state) in older.scan_rows {
+            if !merged.contains(&row_id) {
+                self.scan_rows.entry(row_id).or_insert(state);
+            }
+        }
+        for (row_id, entry) in older.text_rows {
+            self.text_rows.entry(row_id).or_insert(entry);
+        }
         let count = older.rows.len();
-        for map in [
-            &mut self.assistant_rows,
-            &mut self.input_rows,
-            &mut self.cards,
-        ] {
+        for map in [&mut self.input_rows, &mut self.cards] {
             for index in map.values_mut() {
                 *index += count;
             }
@@ -1395,6 +1828,78 @@ impl Projection {
         }
         older.rows.append(&mut self.rows);
         self.rows = older.rows;
+        // A block is one byte stream whichever pages its events landed in:
+        // the fragments the two sides kept concatenate in order, and the
+        // joined text scans again as one, exactly the pass the live fold
+        // makes over the same events. The thought row a fragment already
+        // drew is the merged scan's row — it carries the deterministic id,
+        // so `apply_scan` finds and rewrites it instead of drawing another.
+        // A block the loaded history proved a fragment joins as the literal
+        // text it is; grouping waits for a page that brings its start.
+        for (row_id, older_raw, streaming) in scan_merges {
+            let newer_raw = match self.scan_rows.remove(&row_id) {
+                Some(state) => state.raw,
+                None => self
+                    .rows
+                    .iter()
+                    .find(|row| row.row_id == row_id)
+                    .map(|row| row.text.clone())
+                    .unwrap_or_default(),
+            };
+            let raw = format!("{older_raw}{newer_raw}");
+            if self.fragments.contains(&row_id) {
+                if let Some(index) = self.row_index(&row_id) {
+                    let row = self.row(index);
+                    row.streaming = streaming;
+                    write_text(row, raw);
+                }
+                if let Some(at) = self.row_index(&format!("scan-thought-{row_id}")) {
+                    self.remove_row(at);
+                }
+                continue;
+            }
+            let mut scanner = Scanner::default();
+            scanner.advance(raw.as_bytes());
+            let literal = scanner.split(!streaming).state == ScanState::Literal;
+            self.scan_rows.insert(
+                row_id.clone(),
+                RowScan {
+                    raw,
+                    scanner,
+                    shown_answer: 0,
+                    shown_thought: 0,
+                    excerpt: thinking::Excerpt::default(),
+                },
+            );
+            self.apply_scan(&row_id, !streaming, true);
+            if literal {
+                self.scan_rows.remove(&row_id);
+            }
+        }
+        for row_id in closes {
+            if let Some(index) = self.row_index(&row_id) {
+                self.row(index).streaming = false;
+                self.row(index).kind = RowKind::AssistantMessage;
+                self.settle_scan(&row_id);
+            }
+        }
+        for row_id in proven {
+            self.candidates.remove(&row_id);
+            self.fragments.remove(&row_id);
+            self.rescan(&row_id);
+        }
+        for (request, count) in older.text_closes {
+            *self.text_closes.entry(request).or_default() += count;
+        }
+        self.assistant_rows.clear();
+        for (index, row) in self.rows.iter().enumerate() {
+            if row.kind != RowKind::StreamingAssistant {
+                continue;
+            }
+            if let Some((request, _)) = self.text_rows.get(&row.row_id) {
+                self.assistant_rows.insert(request.clone(), index);
+            }
+        }
     }
 
     pub fn trim(&mut self, limit: usize) {
@@ -1440,6 +1945,15 @@ impl Projection {
                 }
                 None => false,
             });
+        let present: HashSet<&str> = self.rows.iter().map(|row| row.row_id.as_str()).collect();
+        self.text_rows
+            .retain(|row_id, _| present.contains(row_id.as_str()));
+        self.scan_rows
+            .retain(|row_id, _| present.contains(row_id.as_str()));
+        self.candidates
+            .retain(|row_id| present.contains(row_id.as_str()));
+        self.fragments
+            .retain(|row_id| present.contains(row_id.as_str()));
     }
 
     pub fn tasks(&self) -> &[TaskView] {
@@ -1468,7 +1982,7 @@ impl Projection {
         &mut self,
         request: &str,
         call: &str,
-        origin: Option<dim_agent_types::ToolUseData>,
+        origin: Option<dim_agent_types::ToolUseView>,
     ) {
         if let Some(index) = self.rows.iter().position(|row| {
             row.batch.as_deref() == Some(request) && row.call_id.as_deref() == Some(call)
@@ -1921,18 +2435,8 @@ impl Projection {
         Arc::make_mut(&mut self.rows[index])
     }
 
-    /// Writes a row's streaming text: appends keep the revision stable, any
-    /// other change bumps it, so a consumer feeding the text incrementally
-    /// can tell a retraction or replacement from growth (#2301).
-    fn write_text(row: &mut ViewRow, text: String) {
-        if !text.starts_with(&row.text) {
-            row.text_revision += 1;
-        }
-        row.text = text;
-    }
-
-    fn push(&mut self, row_id: String, kind: RowKind, text: String) -> usize {
-        self.rows.push(Arc::new(ViewRow {
+    fn blank_row(row_id: String, kind: RowKind, text: String) -> ViewRow {
+        ViewRow {
             row_id,
             provisional_id: None,
             kind,
@@ -1940,6 +2444,7 @@ impl Projection {
             text_revision: 0,
             display: None,
             streaming: false,
+            replaceable: false,
             elapsed_ms: None,
             tone: None,
             call_id: None,
@@ -1961,8 +2466,185 @@ impl Projection {
             compaction: None,
             failure: None,
             reportable: false,
-        }));
+        }
+    }
+
+    fn push(&mut self, row_id: String, kind: RowKind, text: String) -> usize {
+        self.rows
+            .push(Arc::new(Self::blank_row(row_id, kind, text)));
         self.rows.len() - 1
+    }
+
+    /// Insert a row before the row at `index`, shifting every index the
+    /// projection tracks. Scan-thought rows go in ahead of their answer row.
+    fn insert_row(&mut self, index: usize, row: ViewRow) -> usize {
+        self.rows.insert(index, Arc::new(row));
+        for value in self.assistant_rows.values_mut() {
+            if *value >= index {
+                *value += 1;
+            }
+        }
+        for thought in self.thinking_rows.values_mut() {
+            if thought.index >= index {
+                thought.index += 1;
+            }
+        }
+        for value in self.tool_rows.values_mut() {
+            if *value >= index {
+                *value += 1;
+            }
+        }
+        for value in self.compaction_rows.values_mut() {
+            if *value >= index {
+                *value += 1;
+            }
+        }
+        for value in self.input_rows.values_mut() {
+            if *value >= index {
+                *value += 1;
+            }
+        }
+        for value in self.cards.values_mut() {
+            if *value >= index {
+                *value += 1;
+            }
+        }
+        index
+    }
+
+    /// An assistant row's scan after another delta or a merge: the answer
+    /// row carries the scan's answer, and the thought row — inserted before
+    /// the answer the first time the scan exposes thought — carries the
+    /// tag's content. The scan's output grows only forward, so each row
+    /// appends the bytes it has not shown yet; `rewrite` is the exception,
+    /// for the scan a merge or a settlement replaces, whose ranges no longer
+    /// extend what the rows show. The thought row's id derives from the
+    /// answer row's, so whichever fragment of the block drew it — the live
+    /// fold or either side of a page merge — is the row the scan keeps
+    /// writing, and a merge never draws the thought twice.
+    fn apply_scan(&mut self, row_id: &str, complete: bool, rewrite: bool) {
+        if self.row_index(row_id).is_none() {
+            return;
+        }
+        let Some((split, answer_piece, thought_piece, thought_len)) =
+            self.scan_rows.get_mut(row_id).map(|state| {
+                let split = state.scanner.split(complete);
+                let answer = scan_piece(&state.raw, split.answer, &mut state.shown_answer, rewrite);
+                let thought =
+                    scan_piece(&state.raw, split.thought, &mut state.shown_thought, rewrite);
+                match &thought {
+                    ScanPiece::Skip => {}
+                    ScanPiece::Append(text) => state.excerpt.push(text),
+                    ScanPiece::Replace(text) => {
+                        state.excerpt = thinking::Excerpt::default();
+                        state.excerpt.push(text);
+                    }
+                }
+                (split, answer, thought, split.thought.1 - split.thought.0)
+            })
+        else {
+            return;
+        };
+        let excerpt = self
+            .scan_rows
+            .get(row_id)
+            .map(|state| state.excerpt.text())
+            .unwrap_or_default();
+        let index = self.row_index(row_id).expect("the answer row remains");
+        let settled = split.state != ScanState::Undecided && split.state != ScanState::Open;
+        let thought_id = format!("scan-thought-{row_id}");
+        let mut thought_index = self.row_index(&thought_id);
+        if thought_len == 0 {
+            if let Some(at) = thought_index {
+                self.remove_row(at);
+                thought_index = None;
+            }
+        } else if thought_index.is_none() {
+            let mut thought = Self::blank_row(thought_id, RowKind::Thinking, String::new());
+            thought.streaming = !settled;
+            thought_index = Some(self.insert_row(index, thought));
+        }
+        if let Some(at) = thought_index {
+            let row = self.row(at);
+            write_piece(row, thought_piece);
+            row.streaming = !settled;
+            // An open tag's thought may still turn out to be the row's
+            // literal answer, so the streaming display keeps it out of
+            // native history until the scan settles.
+            row.replaceable = !settled;
+            row.display = Some(excerpt);
+        }
+        let index = self.row_index(row_id).expect("the answer row remains");
+        let row = self.row(index);
+        write_piece(row, answer_piece);
+    }
+
+    /// Takes back a scan whose block start the loaded history never showed:
+    /// the answer row carries the bytes it scanned, the thought row goes,
+    /// and later bytes append as the literal text they are.
+    fn ungroup(&mut self, row_id: &str) {
+        let Some(state) = self.scan_rows.get_mut(row_id) else {
+            return;
+        };
+        state.scanner.flush();
+        self.apply_scan(row_id, false, true);
+        self.scan_rows.remove(row_id);
+    }
+
+    /// Scans a row again as one block: a page that brought its start or a
+    /// block end before it proves the bytes it showed literally are the
+    /// block's own from its first text. A leading tag groups now, exactly as
+    /// the same events project in one pass.
+    fn rescan(&mut self, row_id: &str) {
+        let Some(index) = self.row_index(row_id) else {
+            return;
+        };
+        let raw = self
+            .scan_rows
+            .get(row_id)
+            .map(|state| state.raw.clone())
+            .unwrap_or_else(|| self.rows[index].text.clone());
+        let mut scanner = Scanner::default();
+        scanner.advance(raw.as_bytes());
+        if scanner.split(false).state == ScanState::Literal {
+            return;
+        }
+        let streaming = self.rows[index].streaming;
+        self.scan_rows.insert(
+            row_id.to_owned(),
+            RowScan {
+                raw,
+                scanner,
+                shown_answer: 0,
+                shown_thought: 0,
+                excerpt: thinking::Excerpt::default(),
+            },
+        );
+        if streaming {
+            self.apply_scan(row_id, false, true);
+        } else {
+            self.settle_scan(row_id);
+        }
+    }
+
+    /// The scan a row ends with: the row settles, and a scan that never
+    /// closed its tag yields its literal bytes.
+    fn settle_scan(&mut self, row_id: &str) {
+        let keep = self
+            .scan_rows
+            .get_mut(row_id)
+            .map(|state| state.scanner.split(true).state != ScanState::Literal);
+        let Some(keep) = keep else {
+            return;
+        };
+        self.apply_scan(row_id, true, true);
+        if !keep {
+            self.scan_rows.remove(row_id);
+        }
+    }
+
+    fn row_index(&self, row_id: &str) -> Option<usize> {
+        self.rows.iter().position(|row| row.row_id == row_id)
     }
 
     pub fn mark_reportable_error(&mut self, previous_rows: usize) -> bool {
@@ -2050,7 +2732,7 @@ impl Projection {
         let mut excerpt = thought.excerpt.clone();
         excerpt.push(&progress.thinking);
         let row = self.row(index);
-        Self::write_text(row, text);
+        write_text(row, text);
         row.display = Some(excerpt.text());
     }
 
@@ -2144,7 +2826,7 @@ impl Projection {
             thought.excerpt.finish();
             let row = self.row(thought.index);
             row.streaming = false;
-            Self::write_text(row, thought.written);
+            write_text(row, thought.written);
             row.display = Some(thought.excerpt.text());
             row.elapsed_ms = thought
                 .started_at
@@ -2153,9 +2835,12 @@ impl Projection {
     }
 
     fn close_assistant(&mut self, request_id: &str) {
+        *self.text_closes.entry(request_id.to_owned()).or_default() += 1;
         if let Some(index) = self.assistant_rows.remove(request_id) {
             self.row(index).streaming = false;
             self.row(index).kind = RowKind::AssistantMessage;
+            let row_id = self.rows[index].row_id.clone();
+            self.settle_scan(&row_id);
         }
     }
 
@@ -2270,6 +2955,57 @@ fn compaction_view(outcome: &ContextCompactionResult) -> CompactionView {
         state,
         text: text.into(),
         insufficient,
+    }
+}
+
+/// The bytes a scan range asks a row to write: nothing when the row
+/// already shows the whole range, the tail it lacks when the range extends
+/// what the row showed, or the range itself when a rewrite replaces the row.
+enum ScanPiece {
+    Skip,
+    Append(String),
+    Replace(String),
+}
+
+fn scan_piece(raw: &str, range: (usize, usize), shown: &mut usize, rewrite: bool) -> ScanPiece {
+    let len = range.1 - range.0;
+    if rewrite {
+        *shown = len;
+        return ScanPiece::Replace(raw[range.0..range.1].to_string());
+    }
+    let pending = len.saturating_sub(*shown);
+    *shown = len;
+    if pending == 0 {
+        return ScanPiece::Skip;
+    }
+    ScanPiece::Append(raw[range.1 - pending..range.1].to_string())
+}
+
+/// Writes a row's streaming text: appends keep the revision stable, any
+/// other change bumps it, so a consumer feeding the text incrementally
+/// can tell a retraction or replacement from growth (#2301).
+fn write_text(row: &mut ViewRow, text: String) {
+    if !text.starts_with(&row.text) {
+        row.text_revision += 1;
+    }
+    row.text = text;
+}
+
+fn write_piece(row: &mut ViewRow, piece: ScanPiece) {
+    match piece {
+        ScanPiece::Skip => {}
+        ScanPiece::Append(text) => row.text.push_str(&text),
+        ScanPiece::Replace(text) => write_text(row, text),
+    }
+}
+
+/// The row id of a request's `block`-th assistant text block. The first
+/// block keeps the bare request id it has always carried.
+fn assistant_row_id(request: &str, block: u64) -> String {
+    if block == 0 {
+        format!("assistant-{request}")
+    } else {
+        format!("assistant-{request}-{block}")
     }
 }
 
@@ -2411,13 +3147,10 @@ const SKILL_BLOCK: &str = "<dim-skill name=\"";
 /// The text of `blocks` verbatim, one block per line. For the model's own
 /// text — a tool result, a provider message — where a marker is part of what
 /// it said (`<dim-hooks …>` in a tool result stays as written).
-fn text_of(blocks: &[ContentBlock]) -> String {
+fn text_of(blocks: &[dim_agent_types::ToolContentBlock]) -> String {
     blocks
         .iter()
-        .filter_map(|block| match block {
-            ContentBlock::Text { text } => Some(text.as_str()),
-            ContentBlock::Image { .. } => None,
-        })
+        .filter_map(dim_agent_types::ToolContentBlock::text)
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -2433,12 +3166,9 @@ pub(crate) fn user_text(blocks: &[ContentBlock]) -> String {
         .enumerate()
         .filter(|(index, block)| match block {
             ContentBlock::Text { text } => !markup::runtime_context(*index, text),
-            ContentBlock::Image { .. } => true,
+            _ => true,
         })
-        .filter_map(|(_, block)| match block {
-            ContentBlock::Text { text } => Some(text.as_str()),
-            ContentBlock::Image { .. } => None,
-        })
+        .filter_map(|(_, block)| block.text())
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -2493,7 +3223,7 @@ pub(crate) fn context_lines(blocks: &[ContentBlock]) -> Vec<String> {
                     None
                 }
             }
-            ContentBlock::Image { .. } => None,
+            _ => None,
         })
         .collect()
 }
@@ -2532,7 +3262,7 @@ pub(crate) fn hook_follow_up_label(lines: usize) -> String {
 fn recallable(blocks: &[ContentBlock]) -> bool {
     blocks.iter().enumerate().all(|(index, block)| match block {
         ContentBlock::Text { text } => index == 0 || markup::runtime_context(index, text),
-        ContentBlock::Image { .. } => false,
+        _ => false,
     })
 }
 
@@ -2562,7 +3292,9 @@ fn user_display(blocks: &[ContentBlock]) -> Option<String> {
     for (index, block) in blocks.iter().enumerate() {
         match block {
             ContentBlock::Text { text } if markup::runtime_context(index, text) => {}
-            ContentBlock::Text { text } => lines.push(text.clone()),
+            ContentBlock::Text { text } | ContentBlock::Attachment { text, .. } => {
+                lines.push(text.clone())
+            }
             ContentBlock::Image { .. } => {
                 images += 1;
                 lines.push(crate::images::marker(images, ""));
@@ -2657,8 +3389,9 @@ fn run_finish(run: &crate::wire::WorkflowRun) -> Option<TaskFinish> {
     })
 }
 
-fn failure_detail(failure: &ModelFailure) -> FailureDetail {
+fn failure_detail(failure: &ModelFailure, plan_recovery: Option<PlanRecovery>) -> FailureDetail {
     FailureDetail {
+        plan_recovery,
         kind: failure.kind,
         status: failure.status,
         provider_code: failure.provider_code.clone(),
@@ -2751,6 +3484,16 @@ mod tests {
             "type": "step",
             "name": "model-start",
             "data": { "turn_id": "t1", "request_id": "r1" },
+        })
+    }
+
+    fn model_start_req(sequence: u64, request: &str) -> serde_json::Value {
+        serde_json::json!({
+            "sequence": sequence,
+            "create_at": sequence * 1000,
+            "type": "step",
+            "name": "model-start",
+            "data": { "turn_id": "t1", "request_id": request },
         })
     }
 
@@ -3067,6 +3810,1072 @@ mod tests {
         let rows = projection.snapshot().rows;
         assert!(!rows[0].streaming);
         assert_eq!(rows[0].text, "");
+    }
+
+    fn output_end(sequence: u64) -> serde_json::Value {
+        serde_json::json!({
+            "sequence": sequence,
+            "create_at": sequence * 1000,
+            "type": "step",
+            "name": "model-output-end",
+            "data": { "turn_id": "t1", "request_id": "r1", "status": "completed", "finish_reason": "end_turn" },
+        })
+    }
+
+    fn tool_use(sequence: u64, call: &str) -> serde_json::Value {
+        serde_json::json!({
+            "sequence": sequence,
+            "create_at": sequence * 1000,
+            "type": "step",
+            "name": "tool-use",
+            "data": { "turn_id": "t1", "request_id": "r1",
+                "call": {"id": call, "name": "echo", "input": {}}},
+        })
+    }
+
+    /// A reply that opens with `<thinking>` draws its tag as a thought row
+    /// ahead of the answer, and the answer row keeps only what follows the
+    /// close tag — the Timeline's bytes themselves never change, this is
+    /// only how the transcript groups them.
+    #[test]
+    fn a_leading_tag_groups_into_a_thought_row_and_its_answer() {
+        let mut projection = Projection::default();
+        apply(
+            &mut projection,
+            &[
+                step_with_id(2, "text-1", "text", "<thinking>\nINNER-THOUGHT\n</think"),
+                step_with_id(3, "text-1", "text", "ing>\n\nFINAL-ANSWER"),
+                output_end(4),
+            ],
+        );
+        let rows = projection.snapshot().rows;
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0].kind, RowKind::Thinking, "{rows:?}");
+        assert_eq!(rows[0].text, "\nINNER-THOUGHT\n");
+        assert!(!rows[0].streaming);
+        assert_eq!(rows[1].kind, RowKind::AssistantMessage, "{rows:?}");
+        assert_eq!(rows[1].text, "\n\nFINAL-ANSWER");
+    }
+
+    /// While the reply still arrives, the undecided lead-in and the close
+    /// tag's tail stay out of both rows; what the tag holds streams as the
+    /// thought.
+    #[test]
+    fn a_streaming_tag_shows_its_thought_before_the_close() {
+        let mut projection = Projection::default();
+        apply(
+            &mut projection,
+            &[step_with_id(2, "text-1", "text", "<thinking>partial</th")],
+        );
+        let rows = projection.snapshot().rows;
+        let thought = rows
+            .iter()
+            .find(|row| row.kind == RowKind::Thinking)
+            .expect("a thought row");
+        assert_eq!(thought.text, "partial");
+        let answer = rows
+            .iter()
+            .find(|row| row.kind == RowKind::StreamingAssistant)
+            .expect("the answer row");
+        assert_eq!(answer.text, "");
+    }
+
+    /// Whitespace ahead of the tag is inside it when the tag is certain, and
+    /// the literal text it is when the first real byte is not the tag.
+    #[test]
+    fn leading_whitespace_joins_the_tag_or_stays_verbatim() {
+        let mut tagged = Projection::default();
+        apply(
+            &mut tagged,
+            &[
+                step_with_id(2, "text-1", "text", "\n  <thinking>w</thinking>a"),
+                output_end(3),
+            ],
+        );
+        let rows = tagged.snapshot().rows;
+        assert_eq!(rows[0].text, "w");
+        assert_eq!(rows[1].text, "a");
+
+        let mut plain = Projection::default();
+        apply(
+            &mut plain,
+            &[
+                step_with_id(2, "text-1", "text", "\n  plain"),
+                output_end(3),
+            ],
+        );
+        let rows = plain.snapshot().rows;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].text, "\n  plain");
+    }
+
+    /// A tag that follows text, one the text breaks, one the reply never
+    /// closes, and the split token of `<thin` are all the literal text they
+    /// are: no thought row, every byte on the answer row.
+    #[test]
+    fn tags_that_are_not_the_reply_stay_verbatim() {
+        for (reply, name) in [
+            (
+                "inline <thinking>not a tag</thinking> ANSWER",
+                "a tag inside the text",
+            ),
+            ("<thinkinXmore", "a broken open tag"),
+            ("<thinking>\nNEVER-CLOSED", "an unclosed section"),
+            ("<thin\nSTILL-TEXT", "a split open token"),
+            ("<thinking>abc</th", "an unfinished close tail"),
+        ] {
+            let mut projection = Projection::default();
+            apply(
+                &mut projection,
+                &[step_with_id(2, "text-1", "text", reply), output_end(3)],
+            );
+            let rows = projection.snapshot().rows;
+            assert_eq!(rows.len(), 1, "{name}: {rows:?}");
+            assert_eq!(rows[0].kind, RowKind::AssistantMessage, "{name}: {rows:?}");
+            assert_eq!(rows[0].text, reply, "{name}: {rows:?}");
+        }
+    }
+
+    /// The two pages of a split reply join as one scan: the open token the
+    /// first page cut still groups with the rest the second page carries.
+    #[test]
+    fn a_tag_split_across_history_pages_groups_as_one() {
+        let mut newer = Projection::default();
+        apply(
+            &mut newer,
+            &[
+                step_with_id(5, "text-1", "text", "king>\nINNER\n</thinking>ANSWER"),
+                output_end(6),
+            ],
+        );
+        let mut older = Projection::default();
+        apply(&mut older, &[step_with_id(2, "text-1", "text", "<thin")]);
+        newer.prepend(older);
+        let rows = newer.snapshot().rows;
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0].kind, RowKind::Thinking, "{rows:?}");
+        assert_eq!(rows[0].text, "\nINNER\n");
+        assert_eq!(rows[1].text, "ANSWER");
+    }
+
+    /// A literal fragment prepended before a grouped one keeps the literal
+    /// bytes the scan of the joined text decides: the first byte settles it.
+    #[test]
+    fn a_literal_prefix_stays_literal_across_pages() {
+        let mut newer = Projection::default();
+        apply(
+            &mut newer,
+            &[
+                step_with_id(5, "text-1", "text", "thinking>inside</thinking> rest"),
+                output_end(6),
+            ],
+        );
+        let mut older = Projection::default();
+        apply(&mut older, &[step_with_id(2, "text-1", "text", "plain <")]);
+        newer.prepend(older);
+        let rows = newer.snapshot().rows;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].text, "plain <thinking>inside</thinking> rest");
+    }
+
+    /// A delta that opens with a tag, with part of one, or with a lone
+    /// `<` after literal text already arrived is still answer text: the
+    /// scan's start decision reads the reply's own beginning, never a
+    /// delta's. The earlier bytes stay on the row, nothing groups.
+    #[test]
+    fn a_delta_starting_with_a_tag_never_reopens_the_scan() {
+        for prefix in ["<thinking>", "<thin", "<"] {
+            let tail = match prefix {
+                "<thinking>" => "quoted</thinking> as an example",
+                "<thin" => "king>quoted</thinking> as an example",
+                _ => "thinking>quoted</thinking> as an example",
+            };
+            let mut projection = Projection::default();
+            apply(
+                &mut projection,
+                &[
+                    step_with_id(2, "text-1", "text", "The reply opens with "),
+                    step_with_id(3, "text-1", "text", prefix),
+                    step_with_id(4, "text-1", "text", tail),
+                    output_end(5),
+                ],
+            );
+            let rows = projection.snapshot().rows;
+            assert_eq!(rows.len(), 1, "{prefix}: {rows:?}");
+            assert_eq!(
+                rows[0].kind,
+                RowKind::AssistantMessage,
+                "{prefix}: {rows:?}"
+            );
+            assert_eq!(
+                rows[0].text, "The reply opens with <thinking>quoted</thinking> as an example",
+                "{prefix}: {rows:?}"
+            );
+        }
+    }
+
+    /// The scan's start decision belongs to the reply's first bytes, so the
+    /// delta boundaries the bytes arrive in can never change the projected
+    /// rows: every byte-boundary split of a few fixed replies, and a few
+    /// three-way splits of each, projects exactly the rows the reply in one
+    /// piece does. The replies are plain ASCII, so every byte boundary is a
+    /// valid split point.
+    #[test]
+    fn delta_boundaries_never_change_the_projected_rows() {
+        let replies = [
+            "<thinking>\nINNER\n</thinking>\n\nFINAL",
+            "<thinking>\nNEVER-CLOSED",
+            "<thin\nSTILL-TEXT",
+            "The reply opens with <thinking>quoted</thinking> as an example",
+            "\n  <thinking>w</thinking>a",
+        ];
+        for reply in replies {
+            let mut whole = Projection::default();
+            apply(
+                &mut whole,
+                &[step_with_id(2, "text-1", "text", reply), output_end(3)],
+            );
+            let expected: Vec<(RowKind, String)> = whole
+                .snapshot()
+                .rows
+                .iter()
+                .map(|row| (row.kind, row.text.clone()))
+                .collect();
+            for at in 0..reply.len() {
+                let mut split = Projection::default();
+                apply(
+                    &mut split,
+                    &[
+                        step_with_id(2, "text-1", "text", &reply[..at]),
+                        step_with_id(3, "text-1", "text", &reply[at..]),
+                        output_end(4),
+                    ],
+                );
+                let rows: Vec<(RowKind, String)> = split
+                    .snapshot()
+                    .rows
+                    .iter()
+                    .map(|row| (row.kind, row.text.clone()))
+                    .collect();
+                assert_eq!(rows, expected, "{reply:?} split at byte {at}");
+            }
+            for first in [1, reply.len() / 3, reply.len() / 2] {
+                for second in [reply.len() / 2 + 1, reply.len() * 2 / 3, reply.len() - 1] {
+                    if first >= second {
+                        continue;
+                    }
+                    let mut split = Projection::default();
+                    apply(
+                        &mut split,
+                        &[
+                            step_with_id(2, "text-1", "text", &reply[..first]),
+                            step_with_id(3, "text-1", "text", &reply[first..second]),
+                            step_with_id(4, "text-1", "text", &reply[second..]),
+                            output_end(5),
+                        ],
+                    );
+                    let rows: Vec<(RowKind, String)> = split
+                        .snapshot()
+                        .rows
+                        .iter()
+                        .map(|row| (row.kind, row.text.clone()))
+                        .collect();
+                    assert_eq!(
+                        rows, expected,
+                        "{reply:?} split at bytes {first} and {second}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A page join that lands in the middle of a tag scans the joined text
+    /// as one, and the literal bytes the newer page already carried survive
+    /// the join: the open token's first half sits in the earlier page, and
+    /// the deltas that complete it arrive beside more literal text.
+    #[test]
+    fn a_mid_tag_page_join_keeps_the_literal_text_whole() {
+        let mut newer = Projection::default();
+        apply(
+            &mut newer,
+            &[
+                step_with_id(5, "text-1", "text", "king>first</thinking> "),
+                step_with_id(6, "text-1", "text", "The reply opens with "),
+                step_with_id(
+                    7,
+                    "text-1",
+                    "text",
+                    "<thinking>quoted</thinking> as an example",
+                ),
+                output_end(8),
+            ],
+        );
+        let mut older = Projection::default();
+        apply(
+            &mut older,
+            &[step_with_id(2, "text-1", "text", "Lead <thin")],
+        );
+        newer.prepend(older);
+        let rows = newer.snapshot().rows;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(
+            rows[0].text,
+            "Lead <thinking>first</thinking> The reply opens with <thinking>quoted</thinking> as an example",
+            "{rows:?}"
+        );
+    }
+
+    /// Each text block of one request draws its own rows and scans its own
+    /// beginning: the block after a tool use is no continuation of the
+    /// block before it, so its tag groups as if the request had just begun.
+    #[test]
+    fn tagged_text_blocks_apart_from_a_tool_use_scan_their_own_beginnings() {
+        let mut projection = Projection::default();
+        apply(
+            &mut projection,
+            &[
+                step_with_id(2, "text-1", "text", "<thinking>x</thinking>answer1"),
+                tool_use(3, "call"),
+                step_with_id(4, "text-2", "text", "<thinking>y</thinking>answer2"),
+                output_end(5),
+            ],
+        );
+        let rows = projection.snapshot().rows;
+        let rows: Vec<(RowKind, String)> = rows
+            .iter()
+            .map(|row| (row.kind, row.text.clone()))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                (RowKind::Thinking, "x".to_owned()),
+                (RowKind::AssistantMessage, "answer1".to_owned()),
+                (RowKind::ToolCall, String::new()),
+                (RowKind::Thinking, "y".to_owned()),
+                (RowKind::AssistantMessage, "answer2".to_owned()),
+            ],
+            "{rows:?}"
+        );
+    }
+
+    /// The same split with a plain second block: the first block's scan
+    /// ends with its row, and the plain text of the next one lands on its
+    /// own row, verbatim.
+    #[test]
+    fn plain_text_after_a_tool_use_lands_on_its_own_row_verbatim() {
+        let mut projection = Projection::default();
+        apply(
+            &mut projection,
+            &[
+                step_with_id(2, "text-1", "text", "<thinking>x</thinking>answer1"),
+                tool_use(3, "call"),
+                step_with_id(4, "text-2", "text", "plain answer2"),
+                output_end(5),
+            ],
+        );
+        let rows = projection.snapshot().rows;
+        let rows: Vec<(RowKind, String)> = rows
+            .iter()
+            .map(|row| (row.kind, row.text.clone()))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                (RowKind::Thinking, "x".to_owned()),
+                (RowKind::AssistantMessage, "answer1".to_owned()),
+                (RowKind::ToolCall, String::new()),
+                (RowKind::AssistantMessage, "plain answer2".to_owned()),
+            ],
+            "{rows:?}"
+        );
+    }
+
+    /// The two text blocks of one request stay apart when history pages
+    /// split inside the tool use between them: whichever side of the
+    /// boundary the tool use lands on, the joined transcript is the one the
+    /// same events project in one pass, and the block the boundary cut off
+    /// settles as if its close arrived in line.
+    #[test]
+    fn a_page_split_across_a_tool_use_keeps_the_text_blocks_apart() {
+        for boundary_before_use in [true, false] {
+            let first = [
+                step_with_id(2, "text-1", "text", "<thinking>x</thinking>answer1"),
+                tool_use(3, "call"),
+            ];
+            let second = [
+                step_with_id(4, "text-2", "text", "<thinking>y</thinking>answer2"),
+                output_end(5),
+            ];
+            let (older_events, newer_events) = if boundary_before_use {
+                (&first[..1], &second[..])
+            } else {
+                (&first[..], &second[..])
+            };
+            let mut older = Projection::default();
+            apply(&mut older, older_events);
+            let mut newer = Projection::default();
+            if boundary_before_use {
+                apply(&mut newer, &[first[1].clone()]);
+            }
+            apply(&mut newer, newer_events);
+            newer.prepend(older);
+            let rows = newer.snapshot().rows;
+            let rows: Vec<(RowKind, String)> = rows
+                .iter()
+                .map(|row| (row.kind, row.text.clone()))
+                .collect();
+            assert_eq!(
+                rows,
+                vec![
+                    (RowKind::Thinking, "x".to_owned()),
+                    (RowKind::AssistantMessage, "answer1".to_owned()),
+                    (RowKind::ToolCall, String::new()),
+                    (RowKind::Thinking, "y".to_owned()),
+                    (RowKind::AssistantMessage, "answer2".to_owned()),
+                ],
+                "boundary_before_use={boundary_before_use}: {rows:?}"
+            );
+        }
+    }
+
+    /// A grouped block closed before the page boundary stays its own rows
+    /// when the join carries the literal block that followed it: the closed
+    /// row never reopens, and the literal text lands beside it, whole.
+    #[test]
+    fn a_closed_grouped_row_stays_apart_from_the_literal_text_after_it() {
+        let mut older = Projection::default();
+        apply(
+            &mut older,
+            &[
+                step_with_id(2, "text-1", "text", "<thinking>x</thinking>answer1"),
+                tool_use(3, "call"),
+            ],
+        );
+        let mut newer = Projection::default();
+        apply(
+            &mut newer,
+            &[
+                step_with_id(4, "text-2", "text", "plain lead"),
+                output_end(5),
+            ],
+        );
+        newer.prepend(older);
+        let rows = newer.snapshot().rows;
+        let rows: Vec<(RowKind, String)> = rows
+            .iter()
+            .map(|row| (row.kind, row.text.clone()))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                (RowKind::Thinking, "x".to_owned()),
+                (RowKind::AssistantMessage, "answer1".to_owned()),
+                (RowKind::ToolCall, String::new()),
+                (RowKind::AssistantMessage, "plain lead".to_owned()),
+            ],
+            "{rows:?}"
+        );
+    }
+
+    /// A native thought between two text blocks cuts them: the block after
+    /// the thought is a block of its own, scans its own beginning, and
+    /// groups the tag it opens with. The block's rows carry the durable ids
+    /// of the events that opened them, a continuation without an id lands on
+    /// the row its block opened, and the paged projection of the same events
+    /// — cut right through the thought — lands on the same rows.
+    #[test]
+    fn a_thought_between_text_blocks_starts_a_block_that_scans_anew() {
+        let events = [
+            step_with_id(2, "text-1", "text", "<thinking>x</thinking>answer1"),
+            thinking_step(3, "th-1", "r1", "a thought"),
+            step_with_id(4, "text-2", "text", "<thinking>y</thinking>answer"),
+            step(5, "text", "2 continues"),
+            output_end(6),
+        ];
+        let mut live = Projection::default();
+        apply(&mut live, &events);
+        let rows = live.snapshot().rows;
+        let rows: Vec<(RowKind, String, String)> = rows
+            .iter()
+            .map(|row| (row.kind, row.text.clone(), row.row_id.clone()))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    RowKind::Thinking,
+                    "x".to_owned(),
+                    "scan-thought-assistant-text-1".to_owned()
+                ),
+                (
+                    RowKind::AssistantMessage,
+                    "answer1".to_owned(),
+                    "assistant-text-1".to_owned()
+                ),
+                (
+                    RowKind::Thinking,
+                    "a thought".to_owned(),
+                    "thinking-th-1".to_owned()
+                ),
+                (
+                    RowKind::Thinking,
+                    "y".to_owned(),
+                    "scan-thought-assistant-text-2".to_owned()
+                ),
+                (
+                    RowKind::AssistantMessage,
+                    "answer2 continues".to_owned(),
+                    "assistant-text-2".to_owned()
+                ),
+            ],
+            "{rows:?}"
+        );
+        let merged = project_split(&events, &[3]);
+        assert_eq!(shapes(&merged), shapes(&live));
+    }
+
+    /// A block is the durable id of its first event, so prepending an
+    /// earlier page — one that holds the request's first block, still open
+    /// at the boundary — changes nothing about the blocks the newer page
+    /// already drew: their rows keep their keys, and the continuation the
+    /// boundary cut takes the earlier fragment's key, yielding the ordinal
+    /// it streamed under as provisional so display state keyed by either id
+    /// crosses the merge.
+    #[test]
+    fn a_prepend_keeps_each_block_keyed_by_its_first_event() {
+        let mut newer = Projection::default();
+        apply(
+            &mut newer,
+            &[
+                step(3, "text", "inking>answer1"),
+                tool_use(4, "c1"),
+                step_with_id(5, "text-b", "text", "<thinking>b</thinking>answerB"),
+                tool_use(6, "c2"),
+                step_with_id(7, "text-c", "text", "plainC"),
+                output_end(8),
+            ],
+        );
+        let before: Vec<String> = newer
+            .snapshot()
+            .rows
+            .iter()
+            .map(|row| row.row_id.clone())
+            .collect();
+        assert!(
+            before.contains(&"assistant-text-b".to_owned()),
+            "{before:?}"
+        );
+        assert!(
+            before.contains(&"assistant-text-c".to_owned()),
+            "{before:?}"
+        );
+        let mut older = Projection::default();
+        apply(
+            &mut older,
+            &[step_with_id(2, "text-1", "text", "<thinking>one</th")],
+        );
+        newer.prepend(older);
+        let rows = newer.snapshot().rows;
+        let boundary = rows
+            .iter()
+            .find(|row| row.row_id == "assistant-text-1")
+            .unwrap_or_else(|| panic!("the merged block carries its first event's id: {rows:?}"));
+        assert_eq!(boundary.text, "answer1");
+        assert_eq!(
+            boundary.provisional_id.as_deref(),
+            Some("assistant-r1"),
+            "the ordinal the fragment streamed under crosses as provisional"
+        );
+        let after: Vec<String> = rows.iter().map(|row| row.row_id.clone()).collect();
+        assert!(
+            after.contains(&"assistant-text-b".to_owned()),
+            "the deeper block keeps its key across the prepend: {after:?}"
+        );
+        assert!(
+            after.contains(&"assistant-text-c".to_owned()),
+            "the deeper block keeps its key across the prepend: {after:?}"
+        );
+        let mut live = Projection::default();
+        apply(
+            &mut live,
+            &[
+                step_with_id(2, "text-1", "text", "<thinking>one</th"),
+                step(3, "text", "inking>answer1"),
+                tool_use(4, "c1"),
+                step_with_id(5, "text-b", "text", "<thinking>b</thinking>answerB"),
+                tool_use(6, "c2"),
+                step_with_id(7, "text-c", "text", "plainC"),
+                output_end(8),
+            ],
+        );
+        assert_eq!(shapes(&newer), shapes(&live));
+    }
+
+    /// The scan of a streaming row consumes every byte once. The work a
+    /// delta's scan performs is the bytes the scanner consumes, so the scan
+    /// of a whole reply costs at most the reply's length plus one close tag's
+    /// worth of slack per delta — never the running total again per delta.
+    #[test]
+    fn a_streaming_scan_consumes_each_byte_once() {
+        let mut reply = String::from("<thinking>");
+        for piece in 0..128 {
+            reply.push_str(&format!("reasoning piece {piece} of the reply, "));
+        }
+        reply.push_str("</thinking>and the final answer");
+        let deltas: Vec<&str> = reply
+            .as_bytes()
+            .chunks(7)
+            .map(str::from_utf8)
+            .collect::<Result<_, _>>()
+            .unwrap();
+        super::tags::take_scanned_bytes();
+        let mut projection = Projection::default();
+        for (piece, delta) in deltas.iter().enumerate() {
+            apply(
+                &mut projection,
+                &[step_with_id(2 + piece as u64, "text-1", "text", delta)],
+            );
+        }
+        apply(&mut projection, &[output_end(2 + deltas.len() as u64)]);
+        let scanned = super::tags::take_scanned_bytes();
+        let bound = (reply.len() + deltas.len() * ("</thinking>".len() - 1)) as u64;
+        assert!(
+            scanned <= bound,
+            "scanned {scanned} bytes for {} bytes in {} deltas, bound {bound}",
+            reply.len(),
+            deltas.len()
+        );
+        let rows = projection.snapshot().rows;
+        let thought = rows
+            .iter()
+            .find(|row| row.kind == RowKind::Thinking)
+            .expect("the tag groups");
+        assert!(thought.text.starts_with("reasoning piece 0"));
+        assert!(rows.iter().any(|row| row.text == "and the final answer"));
+    }
+
+    /// A page that begins inside a text block never shows that block's first
+    /// byte: the tag in it is the literal example it is, and the thought the
+    /// provisional scan drew goes away with the read's declaration.
+    #[test]
+    fn a_page_that_starts_inside_a_block_keeps_its_leading_tag_literal() {
+        for reply in [
+            "<thinking>example</thinking> after the block began",
+            "<thinking>never closed by the model",
+        ] {
+            let mut projection = Projection::default();
+            apply(
+                &mut projection,
+                &[step_with_id(2, "text-1", "text", reply), output_end(3)],
+            );
+            projection.missing_history("main");
+            let rows = projection.snapshot().rows;
+            let rows: Vec<(RowKind, String)> = rows
+                .iter()
+                .map(|row| (row.kind, row.text.clone()))
+                .collect();
+            assert_eq!(
+                rows,
+                vec![(RowKind::AssistantMessage, reply.to_owned())],
+                "{reply:?}: the fragment is its literal bytes: {rows:?}"
+            );
+        }
+    }
+
+    /// A page cut inside a block merges with the earlier page that holds its
+    /// start: both fragments carry durable ids, but the newer one's start was
+    /// never visible, so the older fragment is where the block began. The
+    /// joined block groups the tag its first page shows, keeps the first
+    /// event's id, and the rewritten answer carries the revision signal the
+    /// streaming consumers rewind on.
+    #[test]
+    fn an_earlier_page_that_holds_the_start_groups_the_joined_block() {
+        let mut newer = Projection::default();
+        apply(
+            &mut newer,
+            &[step_with_id(5, "text-2", "text", " more"), output_end(6)],
+        );
+        newer.missing_history("main");
+        let literal = newer.snapshot().rows;
+        assert_eq!(
+            literal
+                .iter()
+                .map(|row| (row.kind, row.text.clone()))
+                .collect::<Vec<_>>(),
+            vec![(RowKind::AssistantMessage, " more".to_owned())],
+            "the fragment shows its bytes before the earlier page arrives: {literal:?}"
+        );
+
+        let mut older = Projection::default();
+        apply(
+            &mut older,
+            &[
+                model_start(1),
+                step_with_id(2, "text-1", "text", "<thinking>x</thinking>answer"),
+            ],
+        );
+        newer.prepend(older);
+        let rows = newer.snapshot().rows;
+        let rows: Vec<(RowKind, String, String)> = rows
+            .iter()
+            .map(|row| (row.kind, row.text.clone(), row.row_id.clone()))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    RowKind::Thinking,
+                    "x".to_owned(),
+                    "scan-thought-assistant-text-1".to_owned()
+                ),
+                (
+                    RowKind::AssistantMessage,
+                    "answer more".to_owned(),
+                    "assistant-text-1".to_owned()
+                ),
+            ],
+            "the joined block groups from its first page: {rows:?}"
+        );
+        let rows = newer.snapshot().rows;
+        assert_eq!(
+            rows[1].provisional_id.as_deref(),
+            Some("assistant-text-2"),
+            "the fragment's id crosses as provisional"
+        );
+        assert_eq!(
+            rows[1].text_revision, 1,
+            "the join rewrote the answer, and a rewrite is signaled"
+        );
+    }
+
+    /// A page the prepend brings whole — no newer page holds a fragment of
+    /// its block — keeps the start state it replayed with. The middle page
+    /// of a three-page read sees its block open without showing where it
+    /// began, so the read's declaration of an incomplete prefix settles its
+    /// tag as the literal bytes it is, and the page that brings the start
+    /// joins the row under the first event's id.
+    #[test]
+    fn a_join_that_brings_a_row_keeps_the_start_state_the_page_replayed() {
+        let mut newer = Projection::default();
+        apply(&mut newer, &[text_step(5, "r2-t1", "r2", "later answer")]);
+        newer.missing_history("main");
+
+        let mut older = Projection::default();
+        apply(
+            &mut older,
+            &[
+                step_with_id(3, "text-2", "text", "<thinking>literal</thinking> tail"),
+                output_end(4),
+            ],
+        );
+        newer.prepend(older);
+        newer.missing_history("main");
+        let rows = newer.snapshot().rows;
+        let a: Vec<(RowKind, String)> = rows
+            .iter()
+            .filter(|row| row.text.contains("literal"))
+            .map(|row| (row.kind, row.text.clone()))
+            .collect();
+        assert_eq!(
+            a,
+            vec![(
+                RowKind::AssistantMessage,
+                "<thinking>literal</thinking> tail".to_owned()
+            )],
+            "the row the page brought alone keeps its unseen start literal: {rows:?}"
+        );
+
+        let mut oldest = Projection::default();
+        apply(&mut oldest, &[step_with_id(2, "text-1", "text", "示例：")]);
+        newer.prepend(oldest);
+        newer.whole_history("main");
+        let rows = newer.snapshot().rows;
+        let a: Vec<(RowKind, String, String)> = rows
+            .iter()
+            .filter(|row| row.text.contains("literal"))
+            .map(|row| (row.kind, row.row_id.clone(), row.text.clone()))
+            .collect();
+        assert_eq!(
+            a,
+            vec![(
+                RowKind::AssistantMessage,
+                "assistant-text-1".to_owned(),
+                "示例：<thinking>literal</thinking> tail".to_owned()
+            )],
+            "the page that brings the start joins the whole block: {rows:?}"
+        );
+    }
+
+    /// A block the prepend does not join keeps the id its first event gave
+    /// it, and the thought row under it keeps its own: a display state keyed
+    /// by either (a chosen expansion, a running stream) stays with that
+    /// block, whatever the earlier page does to the block before it.
+    #[test]
+    fn a_prepend_keeps_the_expanded_thought_of_a_later_block() {
+        let mut newer = Projection::default();
+        apply(
+            &mut newer,
+            &[
+                step_with_id(5, "text-a", "text", "first answer"),
+                tool_use(6, "c1"),
+                step_with_id(
+                    7,
+                    "text-b",
+                    "text",
+                    "<thinking>thought-b</thinking>answer-b",
+                ),
+                output_end(8),
+            ],
+        );
+        let before: Vec<(RowKind, String, String)> = newer
+            .snapshot()
+            .rows
+            .iter()
+            .map(|row| (row.kind, row.row_id.clone(), row.text.clone()))
+            .collect();
+        assert!(
+            before.iter().any(|(kind, id, text)| {
+                *kind == RowKind::Thinking
+                    && id == "scan-thought-assistant-text-b"
+                    && text == "thought-b"
+            }),
+            "{before:?}"
+        );
+
+        let mut older = Projection::default();
+        apply(
+            &mut older,
+            &[
+                turn_start(1),
+                model_start(2),
+                step_with_id(3, "text-earlier", "text", "earlier answer"),
+                tool_use(4, "c0"),
+                step_with_id(5, "text-start", "text", "prose "),
+            ],
+        );
+        newer.prepend(older);
+        let after: Vec<(RowKind, String, String)> = newer
+            .snapshot()
+            .rows
+            .iter()
+            .map(|row| (row.kind, row.row_id.clone(), row.text.clone()))
+            .collect();
+        assert!(
+            after.iter().any(|(kind, id, text)| {
+                *kind == RowKind::Thinking
+                    && id == "scan-thought-assistant-text-b"
+                    && text == "thought-b"
+            }),
+            "the expanded block keeps its rows: {after:?}"
+        );
+        assert!(
+            after.iter().any(|(kind, id, text)| {
+                *kind == RowKind::AssistantMessage && id == "assistant-text-b" && text == "answer-b"
+            }),
+            "the block keeps its answer: {after:?}"
+        );
+        assert!(
+            after
+                .iter()
+                .any(|(_, _, text)| text == "prose first answer"),
+            "the older fragment joins the block before it: {after:?}"
+        );
+    }
+
+    /// A block start is visible when the page shows the request's own start
+    /// or a durable event that interrupts its text — and not when the page
+    /// only shows facts that ride the stream without ending a block.
+    #[test]
+    fn only_a_boundary_of_the_block_establishes_its_start() {
+        let tag = "<thinking>x</thinking>answer";
+        let cases: Vec<(&str, serde_json::Value, bool)> = vec![
+            ("turn start", turn_start(1), true),
+            ("model start", model_start(1), true),
+            ("thought", thinking_step(1, "th-1", "r1", "a thought"), true),
+            ("queued input", queued_input(1, "steer"), false),
+            ("background exec", exec_started(1), false),
+            ("delegation", collaboration_request(1), false),
+        ];
+        for (what, boundary, established) in cases {
+            let mut projection = Projection::default();
+            apply(
+                &mut projection,
+                &[
+                    boundary,
+                    step_with_id(2, "text-1", "text", tag),
+                    output_end(3),
+                ],
+            );
+            projection.missing_history("main");
+            let rows = projection.snapshot().rows;
+            let text = rows
+                .iter()
+                .find(|row| {
+                    matches!(
+                        row.kind,
+                        RowKind::AssistantMessage | RowKind::StreamingAssistant
+                    )
+                })
+                .expect("the reply draws a text row");
+            let thought = rows.iter().find(|row| row.kind == RowKind::Thinking);
+            if established {
+                assert_eq!(text.text, "answer", "{what}: the tag groups: {rows:?}");
+                assert!(thought.is_some(), "{what}: the tag groups: {rows:?}");
+            } else {
+                assert_eq!(
+                    text.text, tag,
+                    "{what}: the block's start is not visible: {rows:?}"
+                );
+                assert!(thought.is_none(), "{what}: nothing groups: {rows:?}");
+            }
+        }
+    }
+
+    /// The first half of a tool call is a durable event of another kind: the
+    /// text block before it ends there, and the text after opens a block that
+    /// scans its own beginning.
+    #[test]
+    fn a_tool_use_start_ends_the_text_block_before_it() {
+        let mut projection = Projection::default();
+        apply(
+            &mut projection,
+            &[
+                model_start(1),
+                step_with_id(2, "text-1", "text", "answer1"),
+                tool_use_start(3, "c1"),
+                step_with_id(4, "text-2", "text", "<thinking>y</thinking>answer2"),
+                output_end(5),
+            ],
+        );
+        let rows = projection.snapshot().rows;
+        let rows: Vec<(RowKind, String)> = rows
+            .iter()
+            .map(|row| (row.kind, row.text.clone()))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                (RowKind::AssistantMessage, "answer1".to_owned()),
+                (RowKind::Thinking, "y".to_owned()),
+                (RowKind::AssistantMessage, "answer2".to_owned()),
+            ],
+            "{rows:?}"
+        );
+    }
+
+    /// The folded row shows a bounded excerpt of the tag's content, not a
+    /// bare label, and a long body stays inside the bound.
+    #[test]
+    fn a_scan_thought_carries_a_bounded_excerpt_for_the_folded_row() {
+        let mut projection = Projection::default();
+        apply(
+            &mut projection,
+            &[
+                model_start(1),
+                step_with_id(
+                    2,
+                    "text-1",
+                    "text",
+                    "<thinking>first line\nsecond line\n</thinking>answer",
+                ),
+            ],
+        );
+        let rows = projection.snapshot().rows;
+        let thought = rows
+            .iter()
+            .find(|row| row.kind == RowKind::Thinking)
+            .expect("the tag groups");
+        assert_eq!(thought.display.as_deref(), Some("second line"));
+
+        let long = "x".repeat(4000);
+        let mut projection = Projection::default();
+        apply(
+            &mut projection,
+            &[
+                model_start(1),
+                step_with_id(
+                    2,
+                    "text-1",
+                    "text",
+                    &format!("<thinking>{long}</thinking>answer"),
+                ),
+            ],
+        );
+        let rows = projection.snapshot().rows;
+        let thought = rows
+            .iter()
+            .find(|row| row.kind == RowKind::Thinking)
+            .expect("the tag groups");
+        let excerpt = thought
+            .display
+            .as_deref()
+            .expect("the folded row shows an excerpt");
+        assert!(
+            excerpt.ends_with('…'),
+            "a clipped body says so: {excerpt:?}"
+        );
+        assert!(
+            excerpt.len() <= 1024 + '…'.len_utf8(),
+            "{} bytes",
+            excerpt.len()
+        );
+    }
+
+    /// A turn opening the loaded page.
+    fn turn_start(sequence: u64) -> serde_json::Value {
+        serde_json::json!({
+            "sequence": sequence,
+            "create_at": sequence * 1000,
+            "type": "turn",
+            "name": "start",
+            "data": {"turn_id": "t1"},
+        })
+    }
+
+    /// The first half of a tool call, before its arguments are complete.
+    fn tool_use_start(sequence: u64, call: &str) -> serde_json::Value {
+        serde_json::json!({
+            "sequence": sequence,
+            "create_at": sequence * 1000,
+            "type": "step",
+            "name": "tool-use-start",
+            "data": {"turn_id": "t1", "request_id": "r1", "call_id": call, "name": "echo"},
+        })
+    }
+
+    /// A user message queued while the request streams.
+    fn queued_input(sequence: u64, text: &str) -> serde_json::Value {
+        serde_json::json!({
+            "sequence": sequence,
+            "create_at": sequence * 1000,
+            "type": "input",
+            "name": "message",
+            "data": {"user": {"content": [{"type": "text", "text": text}]}, "mode": "queue"},
+        })
+    }
+
+    /// A foreground command the request moved to the background.
+    fn exec_started(sequence: u64) -> serde_json::Value {
+        serde_json::json!({
+            "sequence": sequence,
+            "create_at": sequence * 1000,
+            "type": "exec",
+            "name": "started",
+            "data": {"turn_id": "t1", "request_id": "r1", "call_id": "c1",
+                "task_id": "task-1", "description": "sleep", "output_path": "out.log"},
+        })
+    }
+
+    /// A member delegation the request started.
+    fn collaboration_request(sequence: u64) -> serde_json::Value {
+        serde_json::json!({
+            "sequence": sequence,
+            "create_at": sequence * 1000,
+            "type": "collaboration",
+            "name": "request",
+            "data": {"turn_id": "t1", "request_id": "r1", "call_id": "c1",
+                "target": {"kind": "agent", "agent_id": "member"}, "prompt": "look"},
+        })
     }
 
     /// A raw-block input, as a line's notice or a message arrives.
@@ -3729,7 +5538,7 @@ mod tests {
         assert_eq!(live.snapshot().queued[0].text, "Compare\nwith");
         assert_eq!(live.snapshot().queued[0].display.as_deref(), Some(expected));
         assert_eq!(
-            serde_json::to_value(live.held_input("mixed-images").unwrap()).unwrap(),
+            serde_json::to_value(live.held_input("mixed-images").unwrap().1).unwrap(),
             mixed["data"]["user"],
             "display markers preserve the original queued image blocks"
         );
@@ -4546,6 +6355,95 @@ mod tests {
     }
 
     #[test]
+    fn dim_relay_plan_recovery_renders_full_targets_at_narrow_width() {
+        use crate::ui::render::markdown::MarkdownRenderer;
+        use crate::ui::theme::{Appearance, ColorMode, Theme};
+        use crate::ui::transcript::{block::project_row, blocks::render_block, tool_group::Detail};
+
+        let issuer = "https://accounts.enterprise.example.test";
+        let theme = Theme::system(ColorMode::TrueColor, Appearance::Dark, None);
+        let markdown = MarkdownRenderer::new(&theme);
+        let subscription = format!("{issuer}/console/subscription");
+        let pricing = format!("{issuer}/console/pricing");
+        for (reason, labels, urls, usage_hint) in [
+            (
+                "quota_exhausted",
+                &["Buy top-up pack", "Upgrade plan"][..],
+                vec![&subscription, &pricing],
+                false,
+            ),
+            (
+                "subscription_expired",
+                &["Renew current plan", "Choose another plan"][..],
+                vec![&subscription, &pricing],
+                false,
+            ),
+            (
+                "no_subscription",
+                &["Subscribe to a plan"][..],
+                vec![&pricing],
+                false,
+            ),
+            (
+                "feature_not_entitled",
+                &["Renew / upgrade"][..],
+                vec![&pricing],
+                true,
+            ),
+        ] {
+            let mut projection = Projection::default();
+            apply(
+                &mut projection,
+                &[model_end(
+                    1,
+                    failure_data(serde_json::json!({
+                        "failure": failure_fact(),
+                        "presentation": {"source": "dim_oauth_relay", "reason": reason, "action": "view_plan"},
+                    })),
+                )],
+            );
+            let rows = projection.snapshot().rows;
+            let index = rows
+                .iter()
+                .position(|row| row.kind == RowKind::Error)
+                .unwrap();
+            let block = project_row(&rows, index, Detail::Collapsed, Some(issuer));
+            for fullscreen in [false, true] {
+                let rendered = render_block(&block, 38, &theme.palette, &markdown, fullscreen);
+                let shown = rendered.join("\n");
+                assert_eq!(shown.contains("/usage"), usage_hint, "{shown}");
+                assert!(
+                    !shown.contains("view_plan") && !shown.contains("upstream 503"),
+                    "{shown}"
+                );
+                let mut offset = 0;
+                for (&label, url) in labels.iter().zip(&urls) {
+                    let after_label =
+                        shown[offset..].find(label).expect(label) + offset + label.len();
+                    let target = format!("\x1b]8;;{url}\x1b\\");
+                    let first = shown[after_label..].find(&target).expect(url) + after_label;
+                    assert!(
+                        shown[after_label..first].contains('\n'),
+                        "URL starts on the label row"
+                    );
+                    assert_eq!(
+                        shown.matches(&target).count(),
+                        2,
+                        "both wrapped rows must open the full URL"
+                    );
+                    offset = first + target.len();
+                }
+                let targets = shown.matches("\x1b]8;;https://").count();
+                assert_eq!(
+                    targets,
+                    urls.len() * 2,
+                    "unexpected recovery entry: {shown}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn an_old_event_shows_the_error_with_its_prefix() {
         let mut projection = Projection::default();
         apply(
@@ -5128,5 +7026,972 @@ mod tests {
             !rows.iter().any(|row| row.kind == RowKind::Thinking),
             "the replaced thought leaves no empty row: {rows:?}"
         );
+    }
+
+    /// Event builders that name their request: the shared helpers all speak
+    /// for `r1`, and the adjacent-requests sequence needs a second one.
+    fn text_step(sequence: u64, id: &str, request: &str, delta: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "sequence": sequence,
+            "create_at": sequence * 1000,
+            "type": "step",
+            "name": "text",
+            "data": { "turn_id": "t1", "request_id": request, "delta": delta },
+        })
+    }
+
+    fn thinking_step(sequence: u64, id: &str, request: &str, delta: &str) -> serde_json::Value {
+        let mut step = text_step(sequence, id, request, delta);
+        step["name"] = "thinking".into();
+        step
+    }
+
+    fn output_end_req(sequence: u64, request: &str) -> serde_json::Value {
+        serde_json::json!({
+            "sequence": sequence,
+            "create_at": sequence * 1000,
+            "type": "step",
+            "name": "model-output-end",
+            "data": { "turn_id": "t1", "request_id": request, "status": "completed", "finish_reason": "end_turn" },
+        })
+    }
+
+    /// Event builders that name their turn as well as their request: the
+    /// scrollback fixtures stage two turns, and the shared helpers all speak
+    /// for `t1`.
+    fn turn_start_in(sequence: u64, turn: &str) -> serde_json::Value {
+        serde_json::json!({
+            "sequence": sequence,
+            "create_at": sequence * 1000,
+            "type": "turn",
+            "name": "start",
+            "data": { "turn_id": turn },
+        })
+    }
+
+    fn turn_end_in(sequence: u64, turn: &str) -> serde_json::Value {
+        serde_json::json!({
+            "sequence": sequence,
+            "create_at": sequence * 1000,
+            "type": "turn",
+            "name": "end",
+            "data": { "turn_id": turn, "status": "completed", "reason": "end_turn" },
+        })
+    }
+
+    fn model_start_in(sequence: u64, turn: &str, request: &str) -> serde_json::Value {
+        serde_json::json!({
+            "sequence": sequence,
+            "create_at": sequence * 1000,
+            "type": "step",
+            "name": "model-start",
+            "data": { "turn_id": turn, "request_id": request },
+        })
+    }
+
+    fn text_in(
+        sequence: u64,
+        id: &str,
+        turn: &str,
+        request: &str,
+        delta: &str,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "sequence": sequence,
+            "create_at": sequence * 1000,
+            "type": "step",
+            "name": "text",
+            "data": { "turn_id": turn, "request_id": request, "delta": delta },
+        })
+    }
+
+    fn output_end_in(sequence: u64, turn: &str, request: &str) -> serde_json::Value {
+        serde_json::json!({
+            "sequence": sequence,
+            "create_at": sequence * 1000,
+            "type": "step",
+            "name": "model-output-end",
+            "data": { "turn_id": turn, "request_id": request, "status": "completed", "finish_reason": "end_turn" },
+        })
+    }
+
+    /// The rows the branch's whole history shows: every event in one pass,
+    /// through the declaration the host makes at the branch's start.
+    fn ground_rows(events: &[serde_json::Value]) -> Vec<(RowKind, String, String, bool)> {
+        let mut projection = Projection::default();
+        apply(&mut projection, events);
+        projection.whole_history("main");
+        shapes(&projection)
+    }
+
+    /// Every row a partial view drew as a thought must be the same thought in
+    /// the whole history. A row whose start the loaded pages never showed may
+    /// stay literal there; the thought rows alone are bound.
+    fn assert_thoughts_in_whole_history(
+        partial: &[(RowKind, String, String, bool)],
+        whole: &[(RowKind, String, String, bool)],
+        label: &str,
+    ) {
+        let thoughts: Vec<&str> = whole
+            .iter()
+            .filter(|(kind, ..)| *kind == RowKind::Thinking)
+            .map(|(_, text, ..)| text.as_str())
+            .collect();
+        for (kind, text, row_id, _) in partial {
+            if *kind != RowKind::Thinking {
+                continue;
+            }
+            assert!(
+                thoughts.contains(&text.as_str()),
+                "{label}: the partial view drew Thinking {text:?} (row {row_id}) the whole history does not: partial {partial:?}, whole {whole:?}"
+            );
+        }
+    }
+
+    /// The rows a projection shows, as a page join has to reproduce them:
+    /// kind, text, row id, and whether the row still streams.
+    fn shapes(projection: &Projection) -> Vec<(RowKind, String, String, bool)> {
+        projection
+            .snapshot()
+            .rows
+            .iter()
+            .map(|row| {
+                (
+                    row.kind,
+                    row.text.clone(),
+                    row.row_id.clone(),
+                    row.streaming,
+                )
+            })
+            .collect()
+    }
+
+    /// The events paged at `cuts`, every older page prepended onto the rest
+    /// in turn — the order the window loads history in.
+    fn project_split(events: &[serde_json::Value], cuts: &[usize]) -> Projection {
+        let mut pages: Vec<&[serde_json::Value]> = Vec::new();
+        let mut start = 0;
+        for cut in cuts {
+            pages.push(&events[start..*cut]);
+            start = *cut;
+        }
+        pages.push(&events[start..]);
+        let mut merged = Projection::default();
+        apply(&mut merged, pages[pages.len() - 1]);
+        for page in pages[..pages.len() - 1].iter().rev() {
+            let mut older = Projection::default();
+            apply(&mut older, page);
+            merged.prepend(older);
+        }
+        merged
+    }
+
+    /// The sequences the boundary sweep runs: a tagged block the boundary
+    /// cuts through, a request whose newer page starts several text blocks,
+    /// tool uses back to back, two requests side by side, a lone
+    /// step/thinking between the blocks, and a boundary ahead of a literal
+    /// tag mention.
+    fn differential_sequences() -> Vec<(&'static str, Vec<serde_json::Value>)> {
+        vec![
+            (
+                "a tagged block the boundary cuts",
+                vec![
+                    step_with_id(2, "text-1", "text", "<thinking>x</thin"),
+                    step_with_id(3, "text-1", "text", "king>answer1"),
+                    output_end(4),
+                ],
+            ),
+            (
+                "several tagged blocks across two tool uses",
+                vec![
+                    step_with_id(2, "text-1", "text", "<thinking>a</thinking>answer1"),
+                    tool_use(3, "c1"),
+                    step_with_id(4, "text-2", "text", "<thinking>b</thin"),
+                    step_with_id(5, "text-2", "text", "king>answer2"),
+                    tool_use(6, "c2"),
+                    step_with_id(7, "text-3", "text", "<thinking>c</thinking>answer3"),
+                    output_end(8),
+                ],
+            ),
+            (
+                "back to back tool uses without text between them",
+                vec![
+                    step_with_id(2, "text-1", "text", "<thinking>x</thinking>answer1"),
+                    tool_use(3, "c1"),
+                    tool_use(4, "c2"),
+                    step_with_id(5, "text-2", "text", "<thinking>y</thinking>answer2"),
+                    output_end(6),
+                ],
+            ),
+            (
+                "two requests side by side",
+                vec![
+                    text_step(2, "r1-t1", "r1", "<thinking>a</thinking>answer1"),
+                    output_end_req(3, "r1"),
+                    text_step(4, "r2-t1", "r2", "<thinking>b</thinking>answer2"),
+                    output_end_req(5, "r2"),
+                ],
+            ),
+            (
+                "thinking between the blocks",
+                vec![
+                    step_with_id(2, "text-1", "text", "<thinking>x</thinking>answer1"),
+                    tool_use(3, "c1"),
+                    thinking_step(4, "r1-th", "r1", "w0"),
+                    step_with_id(5, "text-2", "text", "<thinking>y</thinking>answer2"),
+                    output_end(6),
+                ],
+            ),
+            (
+                "a boundary ahead of a literal tag mention",
+                vec![
+                    step_with_id(2, "text-1", "text", "plain lead "),
+                    step_with_id(3, "text-1", "text", "<thinking>quoted</thinking> rest"),
+                    output_end(4),
+                ],
+            ),
+            (
+                "an open token the boundary splits",
+                vec![
+                    step_with_id(2, "text-1", "text", "<thin"),
+                    step_with_id(3, "text-1", "text", "king>inner</thinking>answer"),
+                    output_end(4),
+                ],
+            ),
+            (
+                "a boundary inside the close tag",
+                vec![
+                    step_with_id(2, "text-1", "text", "<thinking>x</th"),
+                    step_with_id(3, "text-1", "text", "inking>answer"),
+                    output_end(4),
+                ],
+            ),
+            (
+                "a close alone on the newer side",
+                vec![
+                    step_with_id(2, "text-1", "text", "<thinking>x</thin"),
+                    step_with_id(3, "text-1", "text", "king>"),
+                    step_with_id(4, "text-1", "text", "answer"),
+                    output_end(5),
+                ],
+            ),
+            (
+                "a tagged block after a native thought",
+                vec![
+                    step_with_id(2, "text-1", "text", "<thinking>x</thinking>answer1"),
+                    thinking_step(3, "th-1", "r1", "w0"),
+                    step_with_id(4, "text-2", "text", "<thinking>y</thin"),
+                    step_with_id(5, "text-2", "text", "king>answer"),
+                    step(6, "text", "2 continues"),
+                    output_end(7),
+                ],
+            ),
+            (
+                "a first block the boundary cuts ahead of two more",
+                vec![
+                    step_with_id(2, "text-1", "text", "<thinking>one</th"),
+                    step(3, "text", "inking>answer1"),
+                    tool_use(4, "c1"),
+                    step_with_id(5, "text-b", "text", "<thinking>b</thinking>answerB"),
+                    tool_use(6, "c2"),
+                    step_with_id(7, "text-c", "text", "plainC"),
+                    output_end(8),
+                ],
+            ),
+            (
+                "a turn start after a continuation row",
+                turn_continuation_scrollback(),
+            ),
+            (
+                "a block at the window edge without its start evidence",
+                control_scrollback(),
+            ),
+            (
+                "one turn with several requests",
+                vec![
+                    turn_start(1),
+                    model_start_req(2, "rA"),
+                    text_step(3, "a-1", "rA", "<thinking>a</thinking>answer-a"),
+                    output_end_req(4, "rA"),
+                    model_start_req(5, "rB"),
+                    text_step(6, "b-1", "rB", "<thinking>b</thinking>answer-b"),
+                    output_end_req(7, "rB"),
+                ],
+            ),
+            (
+                "one block split into text events with distinct durable ids",
+                vec![
+                    text_step(2, "a-1", "r1", "<thinking>literal</thin"),
+                    text_step(3, "a-2", "r1", "king> tail"),
+                    output_end(4),
+                ],
+            ),
+            (
+                "a tool use start before the first block",
+                vec![
+                    tool_use_start(1, "c0"),
+                    text_step(2, "a-1", "r1", "<thinking>literal</thinking> tail"),
+                    output_end(3),
+                ],
+            ),
+            (
+                "an unclosed tag the boundary cuts",
+                vec![
+                    text_step(1, "a-1", "r1", "<thinking>never closed"),
+                    output_end(2),
+                ],
+            ),
+            (
+                "a page that brings only the turn start",
+                vec![
+                    turn_start(1),
+                    text_step(2, "a-1", "r1", "<thinking>literal</thinking> tail"),
+                    output_end(3),
+                ],
+            ),
+        ]
+    }
+
+    /// The cuts of a three-way split: a few spread pairs, each leaving every
+    /// page non-empty.
+    fn three_way_cuts(len: usize) -> Vec<Vec<usize>> {
+        let mut out: Vec<Vec<usize>> = Vec::new();
+        for pair in [
+            (1, len - 1),
+            (len / 3 + 1, 2 * len / 3 + 1),
+            (len / 2, len / 2 + 1),
+        ] {
+            if pair.0 < pair.1 && pair.1 < len {
+                let cuts = vec![pair.0, pair.1];
+                if !out.contains(&cuts) {
+                    out.push(cuts);
+                }
+            }
+        }
+        out
+    }
+
+    /// However history pages the same events, the joined transcript is the
+    /// one the events project in a single pass: every two-page boundary of
+    /// each sequence, and a few three-way splits of each, row for row —
+    /// kind, text, row id, and whether the row still streams.
+    ///
+    /// The one exception is the sequences whose blocks a lone step/thinking
+    /// separates. The thinking machinery predates this work, and neither its
+    /// close nor its continuation crosses a page boundary: on the base
+    /// revision the same sequence already projects its thinking row ahead of
+    /// the older page's rows and leaves it streaming when the close lands on
+    /// the newer side. The sweep therefore compares those sequences' rows as
+    /// a multiset and reads every row's streaming bit except the
+    /// step/thinking row's; the scan rows this work owns still have to match
+    /// exactly, including the tagged text blocks the thought separates.
+    #[test]
+    fn page_boundaries_never_change_the_projected_rows() {
+        for (name, events) in differential_sequences() {
+            let mut live = Projection::default();
+            apply(&mut live, &events);
+            let expected = shapes(&live);
+            let whole = ground_rows(&events);
+            let two_page: Vec<Vec<usize>> = (1..events.len()).map(|cut| vec![cut]).collect();
+            let three_page = three_way_cuts(events.len());
+            for cuts in two_page.into_iter().chain(three_page) {
+                let merged = project_split(&events, &cuts);
+                let rows = shapes(&merged);
+                assert_thoughts_in_whole_history(
+                    &rows,
+                    &whole,
+                    &format!("{name} split at {cuts:?}"),
+                );
+                if matches!(
+                    name,
+                    "thinking between the blocks" | "a tagged block after a native thought"
+                ) {
+                    let shape = |rows: &[(RowKind, String, String, bool)]| {
+                        rows.iter()
+                            .map(|(kind, text, row_id, streaming)| {
+                                let streaming = *streaming && !row_id.starts_with("thinking-");
+                                (format!("{kind:?}"), text.clone(), row_id.clone(), streaming)
+                            })
+                            .collect::<Vec<_>>()
+                    };
+                    let mut joined = shape(&rows);
+                    let mut whole = shape(&expected);
+                    joined.sort();
+                    whole.sort();
+                    assert_eq!(joined, whole, "{name} split at {cuts:?} (order excepted)");
+                } else {
+                    assert_eq!(rows, expected, "{name} split at {cuts:?}");
+                }
+            }
+        }
+    }
+
+    /// The fixtures the host-order sweep runs: a request whose tagged block
+    /// starts on a page older than the one that shows the tag, and a later
+    /// request on the newest page. The block's two texts carry different
+    /// durable ids, one id on every delta, and a boundary inside the block
+    /// and inside its open tag.
+    fn host_paging_sequences() -> Vec<(&'static str, Vec<serde_json::Value>)> {
+        vec![
+            (
+                "a tag on the second text step whose start is older",
+                vec![
+                    step_with_id(2, "text-1", "text", "示例："),
+                    step_with_id(3, "text-2", "text", "<thinking>literal</thinking> tail"),
+                    output_end(4),
+                    text_step(5, "r2-t1", "r2", "later answer"),
+                ],
+            ),
+            (
+                "the same block spelled with one durable id",
+                vec![
+                    step_with_id(2, "text-1", "text", "示例："),
+                    step_with_id(3, "text-1", "text", "<thinking>literal</thinking> tail"),
+                    output_end(4),
+                    text_step(5, "r2-t1", "r2", "later answer"),
+                ],
+            ),
+            (
+                "a request whose block spans three pages",
+                vec![
+                    step_with_id(2, "text-1", "text", "示例："),
+                    step_with_id(3, "text-2", "text", "<thinking>literal<"),
+                    step_with_id(4, "text-3", "text", "/thinking> tail"),
+                    output_end(5),
+                    text_step(6, "r2-t1", "r2", "later answer"),
+                ],
+            ),
+            (
+                "a page boundary inside the open tag",
+                vec![
+                    step_with_id(2, "text-1", "text", "示例："),
+                    step_with_id(3, "text-2", "text", "<thin"),
+                    step_with_id(4, "text-3", "text", "king>literal</thinking> tail"),
+                    output_end(5),
+                    text_step(6, "r2-t1", "r2", "later answer"),
+                ],
+            ),
+            (
+                "a request whose model start the page brings before its text",
+                vec![
+                    turn_start(1),
+                    model_start_req(2, "rA"),
+                    text_step(3, "a-1", "rA", "示例："),
+                    text_step(4, "a-2", "rA", "<thinking>literal</thinking> tail"),
+                    output_end_req(5, "rA"),
+                    model_start_req(6, "rB"),
+                    text_step(7, "b-1", "rB", "later answer"),
+                    output_end_req(8, "rB"),
+                ],
+            ),
+            (
+                "a window that opens inside a request",
+                vec![
+                    text_step(2, "b-1", "rA", "lead "),
+                    text_step(3, "b-2", "rA", "<thinking>literal</thinking> tail"),
+                    text_step(4, "b-3", "rA", " more"),
+                    output_end_req(5, "rA"),
+                    text_step(6, "b-4", "rB", "later answer"),
+                ],
+            ),
+            (
+                "a tool use start outside the window",
+                vec![
+                    step_with_id(1, "text-0", "text", "示例："),
+                    tool_use_start(2, "c1"),
+                    step_with_id(3, "text-1", "text", "<thinking>literal</thinking> tail"),
+                    output_end(4),
+                    text_step(5, "r2-t1", "r2", "later answer"),
+                ],
+            ),
+            (
+                "a continuation whose block start stays outside the window",
+                vec![
+                    step_with_id(2, "text-1", "text", "示例："),
+                    step_with_id(3, "text-2", "text", "<thinking>literal</thinking> tail"),
+                    step_with_id(4, "text-2", "text", " more"),
+                    output_end(5),
+                    text_step(6, "r2-t1", "r2", "later answer"),
+                ],
+            ),
+            (
+                "a tool use start outside the window with one durable id",
+                vec![
+                    step_with_id(1, "text-0", "text", "示例："),
+                    tool_use_start(2, "c1"),
+                    step_with_id(3, "text-1", "text", "<thinking>literal</thin"),
+                    step_with_id(4, "text-1", "text", "king> tail"),
+                    output_end(5),
+                    text_step(6, "r2-t1", "r2", "later answer"),
+                ],
+            ),
+            (
+                "a page boundary inside the open tag with one durable id",
+                vec![
+                    step_with_id(2, "text-0", "text", "<thin"),
+                    step_with_id(3, "text-0", "text", "king>literal</thinking> tail"),
+                    output_end(4),
+                    text_step(5, "r2-t1", "r2", "later answer"),
+                ],
+            ),
+            (
+                "a block whose start and continuation share one durable id",
+                vec![
+                    turn_start_in(1, "t0"),
+                    model_start_req(2, "r0"),
+                    text_step(3, "z-1", "r0", "first answer"),
+                    output_end_req(4, "r0"),
+                    turn_end_in(5, "t0"),
+                    model_start_req(6, "rA"),
+                    text_step(7, "a-1", "rA", "<thinking>x</thin"),
+                    text_step(8, "a-1", "rA", "king>answer"),
+                    output_end_req(9, "rA"),
+                    text_step(10, "later-1", "rB", "later answer"),
+                ],
+            ),
+            (
+                "a turn start after a continuation row",
+                turn_continuation_scrollback(),
+            ),
+            (
+                "a block at the window edge without its start evidence",
+                control_scrollback(),
+            ),
+            (
+                "one turn with several requests",
+                vec![
+                    turn_start(1),
+                    model_start_req(2, "rA"),
+                    text_step(3, "a-1", "rA", "<thinking>a</thinking>answer-a"),
+                    output_end_req(4, "rA"),
+                    model_start_req(5, "rB"),
+                    text_step(6, "b-1", "rB", "<thinking>b</thinking>answer-b"),
+                    output_end_req(7, "rB"),
+                ],
+            ),
+            (
+                "one block split into text events with distinct durable ids",
+                vec![
+                    text_step(2, "a-1", "r1", "<thinking>literal</thin"),
+                    text_step(3, "a-2", "r1", "king> tail"),
+                    output_end(4),
+                ],
+            ),
+            (
+                "a tool use start before the first block",
+                vec![
+                    tool_use_start(1, "c0"),
+                    text_step(2, "a-1", "r1", "<thinking>literal</thinking> tail"),
+                    output_end(3),
+                ],
+            ),
+            (
+                "an unclosed tag the boundary cuts",
+                vec![
+                    text_step(1, "a-1", "r1", "<thinking>never closed"),
+                    output_end(2),
+                ],
+            ),
+            (
+                "a boundary ahead of a literal tag mention",
+                vec![
+                    text_step(1, "a-1", "r1", "plain lead "),
+                    text_step(2, "a-1", "r1", "<thinking>quoted</thinking> rest"),
+                    output_end(3),
+                ],
+            ),
+            (
+                "a page that brings only the turn start",
+                vec![
+                    turn_start(1),
+                    text_step(2, "a-1", "r1", "<thinking>literal</thinking> tail"),
+                    output_end(3),
+                ],
+            ),
+        ]
+    }
+
+    /// Every three-way split of `len` events, both cuts non-empty.
+    fn every_three_way_cuts(len: usize) -> Vec<Vec<usize>> {
+        let mut out = Vec::new();
+        for first in 1..len {
+            for second in first + 1..len {
+                out.push(vec![first, second]);
+            }
+        }
+        out
+    }
+
+    /// The rows the currently loaded suffix shows through the declaration
+    /// the host makes after the page lands: incomplete while older history
+    /// remains, whole once the oldest page arrived.
+    fn suffix_rows(
+        events: &[serde_json::Value],
+        start: usize,
+        at_start: bool,
+    ) -> Vec<(RowKind, String, String, bool)> {
+        let mut projection = Projection::default();
+        apply(&mut projection, &events[start..]);
+        if at_start {
+            projection.whole_history("main");
+        } else {
+            projection.missing_history("main");
+        }
+        shapes(&projection)
+    }
+
+    /// Loads the pages the host loads, in its order: the newest page first,
+    /// then every older page prepended and the loaded prefix declared
+    /// incomplete, or whole at the branch's start. After every step the rows
+    /// equal the loaded suffix projected in one pass through the same
+    /// declaration.
+    fn assert_host_paging(name: &str, events: &[serde_json::Value], cuts: &[usize]) {
+        let whole = ground_rows(events);
+        let mut pages: Vec<&[serde_json::Value]> = Vec::new();
+        let mut start = 0;
+        for cut in cuts {
+            pages.push(&events[start..*cut]);
+            start = *cut;
+        }
+        pages.push(&events[start..]);
+        let mut loaded = Projection::default();
+        apply(&mut loaded, pages[pages.len() - 1]);
+        let mut start = events.len() - pages[pages.len() - 1].len();
+        loaded.missing_history("main");
+        let rows = shapes(&loaded);
+        assert_eq!(
+            rows,
+            suffix_rows(events, start, false),
+            "{name} at {cuts:?}: the newest page's suffix is one pass"
+        );
+        assert_thoughts_in_whole_history(
+            &rows,
+            &whole,
+            &format!("{name} at {cuts:?}: the newest page's suffix"),
+        );
+        for page in pages[..pages.len() - 1].iter().rev() {
+            let mut older = Projection::default();
+            apply(&mut older, page);
+            loaded.prepend(older);
+            start -= page.len();
+            let at_start = start == 0;
+            if at_start {
+                loaded.whole_history("main");
+            } else {
+                loaded.missing_history("main");
+            }
+            let rows = shapes(&loaded);
+            assert_eq!(
+                rows,
+                suffix_rows(events, start, at_start),
+                "{name} at {cuts:?}, loaded from {start}: the loaded suffix is one pass"
+            );
+            assert_thoughts_in_whole_history(
+                &rows,
+                &whole,
+                &format!("{name} at {cuts:?}, loaded from {start}"),
+            );
+        }
+    }
+
+    /// The reviewer's continuation scrollback: the seed covers the newer
+    /// turn, the first prepend brings the previous turn's tail (a block-0 text
+    /// whose start is in the missing prefix), and the second brings only
+    /// neutral inputs. The newer page's turn start follows the row, so it
+    /// proves nothing; the branch start joins the missing first text.
+    fn turn_continuation_scrollback() -> Vec<serde_json::Value> {
+        vec![
+            turn_start_in(0, "t0"),
+            model_start_in(1, "t0", "r1"),
+            text_in(2, "e2", "t0", "r1", "x"),
+            queued_input(3, "steer note"),
+            queued_input(4, "more"),
+            text_in(5, "e5", "t0", "r1", "<thinking>bar</thinking>baz"),
+            output_end_in(6, "t0", "r1"),
+            turn_end_in(7, "t0"),
+            turn_start_in(8, "t1"),
+            model_start_in(9, "t1", "r2"),
+            text_in(10, "e10", "t1", "r2", "t1 answer"),
+            turn_end_in(11, "t1"),
+        ]
+    }
+
+    /// The reviewer's control: the merged window begins at a block's first
+    /// text, but the page that brings it holds neither the turn start nor the
+    /// model start that would prove it.
+    fn control_scrollback() -> Vec<serde_json::Value> {
+        vec![
+            turn_start_in(0, "t0"),
+            model_start_in(1, "t0", "r1"),
+            queued_input(2, "steer note"),
+            text_in(3, "e3", "t0", "r1", "<thinking>real</thinking>answer"),
+            output_end_in(4, "t0", "r1"),
+            turn_end_in(5, "t0"),
+            turn_start_in(6, "t1"),
+            model_start_in(7, "t1", "r2"),
+            text_in(8, "e8", "t1", "r2", "t1 answer"),
+            turn_end_in(9, "t1"),
+        ]
+    }
+
+    /// A turn start that follows a continuation row does not prove its block:
+    /// the row stays literal at every prepend, and the branch start joins it
+    /// with the first text the pages were missing.
+    #[test]
+    fn a_turn_start_after_a_row_does_not_prove_its_block() {
+        let events = turn_continuation_scrollback();
+        let mut loaded = Projection::default();
+        apply(&mut loaded, &events[8..]);
+        loaded.missing_history("main");
+        for page in [&events[5..8], &events[3..5]] {
+            let mut older = Projection::default();
+            apply(&mut older, page);
+            loaded.prepend(older);
+            loaded.missing_history("main");
+            let rows = shapes(&loaded);
+            assert!(
+                rows.iter().all(|(kind, ..)| *kind != RowKind::Thinking),
+                "the turn start comes after the row: {rows:?}"
+            );
+            assert!(
+                rows.iter()
+                    .any(|(kind, text, row_id, _)| *kind == RowKind::AssistantMessage
+                        && text == "<thinking>bar</thinking>baz"
+                        && row_id == "assistant-e5"),
+                "the row keeps its literal bytes and the first event's id: {rows:?}"
+            );
+        }
+        let mut oldest = Projection::default();
+        apply(&mut oldest, &events[0..3]);
+        loaded.prepend(oldest);
+        loaded.whole_history("main");
+        let rows = shapes(&loaded);
+        assert_eq!(
+            rows,
+            ground_rows(&events),
+            "the branch start is the whole history: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|(kind, text, row_id, _)| *kind == RowKind::AssistantMessage
+                    && text == "x<thinking>bar</thinking>baz"
+                    && row_id == "assistant-e2"),
+            "one literal row under the block's first event: {rows:?}"
+        );
+    }
+
+    /// A block that truly starts at the merged window's edge still has no
+    /// evidence until the page that brings its turn start and model start
+    /// arrives: the row is literal at the first prepend and groups at the
+    /// branch start exactly as one pass does.
+    #[test]
+    fn a_block_start_without_its_evidence_yet_stays_literal() {
+        let events = control_scrollback();
+        let mut loaded = Projection::default();
+        apply(&mut loaded, &events[6..]);
+        loaded.missing_history("main");
+        let mut older = Projection::default();
+        apply(&mut older, &events[3..6]);
+        loaded.prepend(older);
+        loaded.missing_history("main");
+        let rows = shapes(&loaded);
+        assert!(
+            rows.iter().all(|(kind, ..)| *kind != RowKind::Thinking),
+            "no start event is loaded yet: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|(kind, text, row_id, _)| *kind == RowKind::AssistantMessage
+                    && text == "<thinking>real</thinking>answer"
+                    && row_id == "assistant-e3"),
+            "the row shows its bytes literally: {rows:?}"
+        );
+        let mut oldest = Projection::default();
+        apply(&mut oldest, &events[0..3]);
+        loaded.prepend(oldest);
+        loaded.whole_history("main");
+        let rows = shapes(&loaded);
+        assert_eq!(
+            rows,
+            ground_rows(&events),
+            "the branch start groups the block: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|(kind, text, row_id, _)| *kind == RowKind::Thinking
+                    && text == "real"
+                    && row_id == "scan-thought-assistant-e3"),
+            "the thought keeps the scan id: {rows:?}"
+        );
+    }
+
+    /// A page that opens with a model output's end begins after it: the next
+    /// request's first text block is a start the page can see, even when the
+    /// transcript left out the new request's model start.
+    #[test]
+    fn a_model_end_ahead_of_a_page_proves_the_block_it_precedes() {
+        let events = [
+            text_step(1, "a-1", "rA", "first answer"),
+            output_end_req(2, "rA"),
+            text_step(3, "b-1", "rB", "<thinking>x</thinking>answer"),
+            output_end_req(4, "rB"),
+        ];
+        let mut loaded = Projection::default();
+        apply(&mut loaded, &events[1..]);
+        loaded.missing_history("main");
+        let rows = shapes(&loaded);
+        assert!(
+            rows.iter()
+                .any(|(kind, text, row_id, _)| *kind == RowKind::Thinking
+                    && text == "x"
+                    && row_id == "scan-thought-assistant-b-1"),
+            "the block after the model end groups: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|(kind, text, row_id, _)| *kind == RowKind::AssistantMessage
+                    && text == "answer"
+                    && row_id == "assistant-b-1"),
+            "the answer follows its thought: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .all(|(_, text, ..)| !text.contains("<thinking>")),
+            "no literal tag remains: {rows:?}"
+        );
+    }
+
+    /// A page that opens with a turn's end begins after it, even when the
+    /// next turn's start and model start were left out of the transcript.
+    #[test]
+    fn a_turn_end_ahead_of_a_page_proves_the_block_it_precedes() {
+        let events = [
+            turn_start_in(0, "t0"),
+            text_in(1, "e1", "t0", "rA", "first answer"),
+            output_end_in(2, "t0", "rA"),
+            turn_end_in(3, "t0"),
+            text_in(4, "e4", "t1", "rB", "<thinking>x</thinking>answer"),
+            output_end_in(5, "t1", "rB"),
+        ];
+        let mut loaded = Projection::default();
+        apply(&mut loaded, &events[3..]);
+        loaded.missing_history("main");
+        let rows = shapes(&loaded);
+        assert!(
+            rows.iter()
+                .any(|(kind, text, row_id, _)| *kind == RowKind::Thinking
+                    && text == "x"
+                    && row_id == "scan-thought-assistant-e4"),
+            "the block after the turn end groups: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|(kind, text, row_id, _)| *kind == RowKind::AssistantMessage
+                    && text == "answer"
+                    && row_id == "assistant-e4"),
+            "the answer follows its thought: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .all(|(_, text, ..)| !text.contains("<thinking>")),
+            "no literal tag remains: {rows:?}"
+        );
+    }
+
+    /// A window whose first text is genuinely mid-block still has no start:
+    /// its bytes stay literal. The block that follows the window's own model
+    /// and turn end begins after it, so that one groups.
+    #[test]
+    fn a_window_that_starts_inside_a_block_stays_literal_while_the_next_block_groups() {
+        let events = [
+            text_step(1, "a-1", "rA", "first answer"),
+            text_step(2, "a-2", "rA", "king>answer"),
+            output_end_req(3, "rA"),
+            turn_end_in(4, "t1"),
+            text_step(5, "b-1", "rB", "<thinking>x</thinking>answer"),
+            output_end_req(6, "rB"),
+        ];
+        let mut loaded = Projection::default();
+        apply(&mut loaded, &events[1..]);
+        loaded.missing_history("main");
+        let rows = shapes(&loaded);
+        assert!(
+            rows.iter()
+                .any(|(kind, text, row_id, _)| *kind == RowKind::AssistantMessage
+                    && text == "king>answer"
+                    && row_id == "assistant-a-2"),
+            "the window's first block keeps its bytes literally: {rows:?}"
+        );
+        assert!(
+            !rows
+                .iter()
+                .any(|(kind, _, row_id, _)| *kind == RowKind::Thinking
+                    && row_id == "scan-thought-assistant-a-2"),
+            "the mid-block text is not a thought: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|(kind, text, row_id, _)| *kind == RowKind::Thinking
+                    && text == "x"
+                    && row_id == "scan-thought-assistant-b-1"),
+            "the block after the window's end groups: {rows:?}"
+        );
+    }
+
+    /// However the host pages the same events, every forward read leaves the
+    /// rows the loaded suffix projects in one pass: each two-page cut and
+    /// every three-way split of the fixtures, after every prepend.
+    #[test]
+    fn a_host_read_that_prepends_each_page_matches_the_loaded_suffix() {
+        for (name, events) in host_paging_sequences() {
+            let cuts = (1..events.len())
+                .map(|cut| vec![cut])
+                .chain(every_three_way_cuts(events.len()));
+            for cuts in cuts {
+                assert_host_paging(name, &events, &cuts);
+            }
+        }
+    }
+
+    /// A tagged block the page boundary cuts, whose continuation opens with
+    /// plain text: the thought the first page already drew is the merged
+    /// scan's row, so the tag's content shows once, exactly as the events
+    /// project in one pass.
+    #[test]
+    fn a_mid_tag_join_keeps_the_thought_row_the_first_page_drew() {
+        let events = [
+            step_with_id(2, "text-1", "text", "<thinking>x</thin"),
+            step_with_id(3, "text-1", "text", "king>answer1"),
+            output_end(4),
+        ];
+        let mut live = Projection::default();
+        apply(&mut live, &events);
+        let expected = shapes(&live);
+        let merged = project_split(&events, &[1]);
+        assert_eq!(shapes(&merged), expected);
+    }
+
+    /// Renumbering the newer page's blocks settles as one map before
+    /// anything moves: the blocks a request carries across two tool uses
+    /// keep their own scans and their own text, in their own order, however
+    /// the hash map happens to iterate.
+    #[test]
+    fn a_page_join_renumbers_the_newer_blocks_as_one_map() {
+        let events = [
+            step_with_id(2, "text-1", "text", "<thinking>a</thinking>answer1"),
+            tool_use(3, "c1"),
+            step_with_id(4, "text-2", "text", "<thinking>b</thin"),
+            step_with_id(5, "text-2", "text", "king>answer2"),
+            tool_use(6, "c2"),
+            step_with_id(7, "text-3", "text", "<thinking>c</thinking>answer3"),
+            output_end(8),
+        ];
+        let mut live = Projection::default();
+        apply(&mut live, &events);
+        let expected = shapes(&live);
+        let merged = project_split(&events, &[2]);
+        assert_eq!(shapes(&merged), expected);
     }
 }

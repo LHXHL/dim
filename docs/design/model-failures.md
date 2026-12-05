@@ -313,6 +313,40 @@ provider asked for, and the cause chain, one frame per line. The TUI details joi
 the `/tools` cycle and the click-to-expand of an error row; the Web opens them
 from a "Details" disclosure under the row. Both are collapsed by default.
 
+For managed Dim account chat requests, the connection's display policy maps the
+relay's structured plan codes to `presentation` (`source: dim_oauth_relay`,
+`action: view_plan`). A code-less quota failure gets the insufficient-balance
+hint; unknown explicit codes do not get a plan action. This does not change the
+failure kind or retry policy. The native TUI renders the action as follows:
+
+| Relay reason | Transcript entries, in order |
+| --- | --- |
+| `quota_exhausted` | Buy top-up pack → subscription; Upgrade plan → pricing |
+| `subscription_expired` | Renew current plan → subscription; Choose another plan → pricing |
+| `no_subscription` | Subscribe to a plan → pricing |
+| `insufficient_balance`, `insufficient_subscription_credit`, `feature_not_entitled`, `feature_exhausted`, `feature_quota_exhausted` | Keep the `/usage` hint; Renew / upgrade → pricing |
+
+Both terminal layouts keep the entries outside the collapsed technical details:
+
+```text
+! This period's credits are used up.
+  Buy top-up pack
+  https://<issuer>/console/subscription
+  Upgrade plan
+  https://<issuer>/console/pricing
+```
+
+Each URL starts on its own row and keeps its full hyperlink target when wrapped.
+The TUI resolves each page from its HTTP(S) override (`DIMCODE_ACCOUNT_PLAN_URL`
+or `DIMCODE_ACCOUNT_PRICING_URL`), then the signed-in issuer from the existing
+[`account.status` face](../../crates/dim-oauth/docs/runtime-contract.md), then
+the entry's default account directory. Relay response URLs and account usage do not
+select the action or destination. The account read does not hold up Home,
+resuming a Session, or input. If the issuer arrives after the transcript was
+drawn, the TUI refreshes its plan links; a read error keeps the last known issuer.
+The member transcript uses the same destination rules. Web, CLI line mode and
+`exec` keep the kind-based failure line for this action.
+
 While a request waits to retry, the TUI's working line and the Web's working
 indicator read `Retrying 3/8 in 4 s · <meaning>: <reason> · <stop>`, counting
 down from `ModelProgress.retry.retryAtMs` on the client clock. Once that time

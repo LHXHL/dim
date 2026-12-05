@@ -210,7 +210,7 @@ impl ContextCounter for WindowFacts {
                         } => {
                             for block in blocks {
                                 match block {
-                                    ContentBlock::Image { .. } => contribution.images += 1,
+                                    ToolContentBlock::Image { .. } => contribution.images += 1,
                                     block => contribution.serialized_bytes += size(block),
                                 }
                             }

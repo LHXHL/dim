@@ -1,9 +1,12 @@
 //! Attachments ([design](../../../docs/design/plugins/Attachments.md)): the
 //! Session attachment methods import files through SessionStore and return
 //! durable references. Reads verify the calling Session owns the file.
+mod sources;
+
 use dim_agent_capabilities::{
     host::{SessionFileError, SessionFileErrorCode, SessionFiles},
     methods::{self, Interruption, MethodCall, MethodDecl, RpcError, SessionMethods},
+    timeline_tree::TimelineTree,
 };
 use dim_agent_runtime::{AgentBuilder, Names, SessionScope};
 use rutis::Ctx;
@@ -116,6 +119,7 @@ fn prepare_image(path: String) -> Result<(tempfile::NamedTempFile, &'static str)
 pub struct AttachmentsPlugin {
     identity: Key<SessionScope>,
     files: Key<SessionFiles>,
+    tree: Key<TimelineTree>,
     methods: Key<SessionMethods>,
 }
 impl AttachmentsPlugin {
@@ -123,6 +127,7 @@ impl AttachmentsPlugin {
         Ok(Self {
             identity: names.key()?,
             files: names.key()?,
+            tree: names.key()?,
             methods: names.key()?,
         })
     }
@@ -135,6 +140,7 @@ impl DynPlugin for AttachmentsPlugin {
         vec![
             self.identity.erase(),
             self.files.erase(),
+            self.tree.erase(),
             self.methods.erase(),
         ]
     }
@@ -144,6 +150,33 @@ impl DynPlugin for AttachmentsPlugin {
             let files = ctx.require_at(&self.files)?;
             let methods = ctx.require_at(&self.methods)?;
             let session_id = identity.session_id().clone();
+            let tree = ctx.require_at(&self.tree)?;
+            let source_files = files.clone();
+            let source_session = session_id.clone();
+            methods.register(
+                ctx,
+                "session.sources",
+                vec![MethodDecl::new(
+                    "session.sources",
+                    false,
+                    Interruption::Report,
+                )],
+                Arc::new(move |call, cancel, _| {
+                    let tree = tree.clone();
+                    let files = source_files.clone();
+                    let session = source_session.clone();
+                    Box::pin(async move {
+                        let request = methods::params(call.params)?;
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => Err(RpcError::interrupted()),
+                            page = sources::list(
+                                &tree, &files, &session, request, cancel.clone(),
+                            ) => methods::reply(page?),
+                        }
+                    })
+                }),
+            )?;
             methods.register(
                 ctx,
                 NAMESPACE,
