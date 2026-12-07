@@ -2264,7 +2264,11 @@ async fn a_restore_reads_a_line_end_in_one_page_and_no_range() {
         ),
         "the fixed head's extra event is the input's InputDeleted"
     );
-    assert_eq!(counting.event_queries_for("A"), 0, "the read is a selection");
+    assert_eq!(
+        counting.event_queries_for("A"),
+        0,
+        "the read is a selection"
+    );
     let results: Vec<BranchEndedData> = chain_events(&session, "main", ..)
         .await
         .unwrap()
