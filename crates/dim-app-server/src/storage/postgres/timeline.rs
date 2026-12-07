@@ -50,7 +50,7 @@ pub(super) fn encode_id(id: &str) -> (bool, Vec<u8>) {
     }
     (false, id.as_bytes().to_vec())
 }
-fn decode_id(uuid: bool, bytes: &[u8]) -> Result<String> {
+pub(super) fn decode_id(uuid: bool, bytes: &[u8]) -> Result<String> {
     if uuid {
         return uuid::Uuid::from_slice(bytes)
             .map(|id| id.to_string())

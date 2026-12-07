@@ -869,15 +869,21 @@ async fn correlated_and_partitioned_text_queries_match_stores_and_bound_reads() 
         )
     };
     let mut batches: Vec<Vec<StoredEvent>> = vec![
-        vec![make(
-            1,
-            input_open_id.clone(),
-            None,
-            EventKind::InputMessage(InputMessageData::text(
-                "alpha-queue",
-                Some(InputMode::Queue),
-            )),
-        )],
+        vec![StoredEvent {
+            event: Arc::new(AgentEvent {
+                id: input_open_id.clone(),
+                sequence: 1,
+                create_at: 1,
+                tags: Some(vec!["tag-1".into(), "日\0志".into()]),
+                parent_call_id: None,
+                kind: EventKind::InputMessage(InputMessageData::text(
+                    "alpha-queue",
+                    Some(InputMode::Queue),
+                )),
+            }),
+            batch_end: 1,
+            trace: None,
+        }],
         vec![make(
             2,
             input_consumed_id.clone(),
@@ -1095,6 +1101,25 @@ async fn correlated_and_partitioned_text_queries_match_stores_and_bound_reads() 
             },
         ],
     };
+    let has_parent = QueryFilter::Present {
+        value: QueryOperand::Field {
+            path: "parent_call_id".into(),
+        },
+    };
+    let core_seq_and_context_eq = QueryFilter::And {
+        conditions: vec![
+            eq("kind", json!("input/message")),
+            QueryFilter::Exists {
+                condition: Box::new(QueryFilter::And {
+                    conditions: vec![
+                        eq("kind", json!("input/message")),
+                        eq_outer("position.sequence", "position.sequence"),
+                        eq_outer("context.render", "context.render"),
+                    ],
+                }),
+            },
+        ],
+    };
     let full_scope = TimelineReadScope {
         key: key.clone(),
         through: total,
@@ -1106,6 +1131,26 @@ async fn correlated_and_partitioned_text_queries_match_stores_and_bound_reads() 
             tail: vec![],
         }],
     };
+    let split_scope = TimelineReadScope {
+        key: key.clone(),
+        through: total,
+        segments: vec![
+            TimelineReadSegment {
+                branch_id: "main".into(),
+                from: 1,
+                through: 10,
+                stored_through: 10,
+                tail: vec![],
+            },
+            TimelineReadSegment {
+                branch_id: "main".into(),
+                from: 11,
+                through: total,
+                stored_through: total,
+                tail: vec![],
+            },
+        ],
+    };
 
     let lock = observer.transaction().await.unwrap();
     lock.batch_execute("LOCK timeline_payloads, timeline_request_content IN ACCESS EXCLUSIVE MODE")
@@ -1116,6 +1161,8 @@ async fn correlated_and_partitioned_text_queries_match_stores_and_bound_reads() 
         &open_approval,
         &open_top_level_input,
         &consumed_with_origin,
+        &has_parent,
+        &core_seq_and_context_eq,
     ] {
         for select in [QuerySelect::Exists, QuerySelect::Count] {
             let spec = QuerySpec {
@@ -1140,7 +1187,261 @@ async fn correlated_and_partitioned_text_queries_match_stores_and_bound_reads() 
             );
         }
     }
+    let all_envelope_fields = QuerySelect::Fields {
+        fields: vec![
+            "id".into(),
+            "kind".into(),
+            "position".into(),
+            "position.branch_id".into(),
+            "position.sequence".into(),
+            "create_at".into(),
+            "parent_call_id".into(),
+            "tags".into(),
+        ],
+    };
+    let approval_header_fields = QuerySelect::Fields {
+        fields: vec![
+            "id".into(),
+            "data.approval_id".into(),
+            "data.source.operation_id".into(),
+            "data.request_id".into(),
+        ],
+    };
+    let consumed_header_fields = QuerySelect::Fields {
+        fields: vec!["id".into(), "data.input_id".into()],
+    };
+    for (scope_ref, spec, page_size) in [
+        (
+            &full_scope,
+            QuerySpec {
+                filter: None,
+                select: all_envelope_fields.clone(),
+                group_by: vec![],
+                pick: None,
+                order_by: vec![],
+            },
+            3,
+        ),
+        (
+            &split_scope,
+            QuerySpec {
+                filter: None,
+                select: all_envelope_fields.clone(),
+                group_by: vec![],
+                pick: None,
+                order_by: vec![QueryOrder {
+                    key: QueryOrderKey::Position,
+                    direction: TimelineQueryDirection::Ascending,
+                }],
+            },
+            4,
+        ),
+        (
+            &split_scope,
+            QuerySpec {
+                filter: None,
+                select: all_envelope_fields,
+                group_by: vec![],
+                pick: None,
+                order_by: vec![QueryOrder {
+                    key: QueryOrderKey::Position,
+                    direction: TimelineQueryDirection::Descending,
+                }],
+            },
+            4,
+        ),
+        (
+            &full_scope,
+            QuerySpec {
+                filter: Some(open_approval.clone()),
+                select: approval_header_fields,
+                group_by: vec![],
+                pick: None,
+                order_by: vec![],
+            },
+            1,
+        ),
+        (
+            &split_scope,
+            QuerySpec {
+                filter: Some(consumed_with_origin.clone()),
+                select: consumed_header_fields.clone(),
+                group_by: vec![],
+                pick: Some(QueryPick::First),
+                order_by: vec![],
+            },
+            1,
+        ),
+        (
+            &split_scope,
+            QuerySpec {
+                filter: Some(consumed_with_origin.clone()),
+                select: consumed_header_fields,
+                group_by: vec![],
+                pick: Some(QueryPick::Last),
+                order_by: vec![],
+            },
+            1,
+        ),
+        (
+            &split_scope,
+            QuerySpec {
+                filter: None,
+                select: QuerySelect::Fields {
+                    fields: vec!["id".into(), "position.sequence".into()],
+                },
+                group_by: vec![],
+                pick: Some(QueryPick::First),
+                order_by: vec![],
+            },
+            1,
+        ),
+        (
+            &split_scope,
+            QuerySpec {
+                filter: None,
+                select: QuerySelect::Fields {
+                    fields: vec!["id".into(), "position.sequence".into()],
+                },
+                group_by: vec![],
+                pick: Some(QueryPick::Last),
+                order_by: vec![],
+            },
+            1,
+        ),
+        (
+            &full_scope,
+            QuerySpec {
+                filter: Some(has_parent),
+                select: QuerySelect::Fields {
+                    fields: vec!["id".into(), "parent_call_id".into()],
+                },
+                group_by: vec![],
+                pick: None,
+                order_by: vec![],
+            },
+            2,
+        ),
+    ] {
+        let mut page = QueryPage {
+            limit: NonZeroU64::new(page_size).unwrap(),
+            after: None,
+        };
+        let mut collected = 0usize;
+        loop {
+            let expected = memory.query(scope_ref, &spec, Some(&page)).await.unwrap();
+            let actual = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                pg.query(scope_ref, &spec, Some(&page)),
+            )
+            .await
+            .expect("header-only Fields query read payloads or request content")
+            .unwrap();
+            assert_eq!(json!(actual), json!(expected));
+            assert_eq!(
+                json!(local.query(scope_ref, &spec, Some(&page)).await.unwrap()),
+                json!(expected)
+            );
+            if let QueryOutput::Rows { rows } = &actual.result {
+                collected += rows.len();
+            }
+            if expected.next.is_none() {
+                break;
+            }
+            page.after = expected.next;
+        }
+        assert!(collected >= 1, "expected header rows for {spec:?}");
+    }
+    let mut repeated_fields = vec!["id".into(); 832];
+    repeated_fields.push("kind".into());
+    let repeated_id_spec = QuerySpec {
+        filter: None,
+        select: QuerySelect::Fields {
+            fields: repeated_fields,
+        },
+        group_by: vec![],
+        pick: None,
+        order_by: vec![],
+    };
+    let repeated_id_page = QueryPage {
+        limit: NonZeroU64::new(1).unwrap(),
+        after: None,
+    };
+    let repeated_expected = memory
+        .query(&full_scope, &repeated_id_spec, Some(&repeated_id_page))
+        .await
+        .unwrap();
+    let repeated_actual = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        pg.query(&full_scope, &repeated_id_spec, Some(&repeated_id_page)),
+    )
+    .await
+    .expect("repeated header Fields query read payloads or request content")
+    .unwrap();
+    assert_eq!(json!(repeated_actual), json!(repeated_expected));
+    assert_eq!(
+        json!(
+            local
+                .query(&full_scope, &repeated_id_spec, Some(&repeated_id_page))
+                .await
+                .unwrap()
+        ),
+        json!(repeated_expected)
+    );
     lock.rollback().await.unwrap();
+
+    let ext_numeric_field_spec = QuerySpec {
+        filter: Some(eq("kind", json!("custom/start"))),
+        select: QuerySelect::Fields {
+            fields: vec!["id".into(), "data.task_id".into()],
+        },
+        group_by: vec![],
+        pick: None,
+        order_by: vec![],
+    };
+    let ext_field_page = QueryPage {
+        limit: NonZeroU64::new(5).unwrap(),
+        after: None,
+    };
+    let ext_field_expected = memory
+        .query(&full_scope, &ext_numeric_field_spec, Some(&ext_field_page))
+        .await
+        .unwrap();
+    let ext_field_actual = pg
+        .query(&full_scope, &ext_numeric_field_spec, Some(&ext_field_page))
+        .await
+        .unwrap();
+    assert_eq!(json!(ext_field_actual), json!(ext_field_expected));
+    assert_eq!(
+        json!(
+            local
+                .query(&full_scope, &ext_numeric_field_spec, Some(&ext_field_page))
+                .await
+                .unwrap()
+        ),
+        json!(ext_field_expected)
+    );
+    let bad_cursor_spec = QuerySpec {
+        filter: Some(open_approval.clone()),
+        select: QuerySelect::Fields {
+            fields: vec!["id".into()],
+        },
+        group_by: vec![],
+        pick: None,
+        order_by: vec![],
+    };
+    let bad_cursor_page = QueryPage {
+        limit: NonZeroU64::new(1).unwrap(),
+        after: Some(dim_agent_runtime::QueryCursor {
+            binding: full_scope.query_binding(&bad_cursor_spec).unwrap(),
+            keys: vec![dim_agent_runtime::QueryValue::Value { value: json!(0) }],
+        }),
+    };
+    assert!(matches!(
+        pg.query(&full_scope, &bad_cursor_spec, Some(&bad_cursor_page))
+            .await,
+        Err(AgentError::InvalidInput(_))
+    ));
 
     let mixed_queue_inputs = QueryFilter::And {
         conditions: vec![
@@ -1535,7 +1836,9 @@ async fn correlated_and_partitioned_text_queries_match_stores_and_bound_reads() 
             &full_scope,
             &QuerySpec {
                 filter: Some(open_approval),
-                select: id_fields.clone(),
+                select: QuerySelect::Fields {
+                    fields: vec!["id".into(), "data.reason".into()],
+                },
                 group_by: vec![],
                 pick: None,
                 order_by: vec![],
@@ -1549,7 +1852,12 @@ async fn correlated_and_partitioned_text_queries_match_stores_and_bound_reads() 
         .expect("correlated exact page 1 read excluded or page-3 payloads");
     assert!(matches!(
         approval_page1.result,
-        QueryOutput::Rows { ref rows } if rows.len() == 1
+        QueryOutput::Rows { ref rows }
+            if rows.len() == 1
+                && rows[0].values[1]
+                    == dim_agent_runtime::QueryValue::Value {
+                        value: json!("confirm"),
+                    }
     ));
     assert!(approval_page1.next.is_some());
 

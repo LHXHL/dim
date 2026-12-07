@@ -1,13 +1,15 @@
 use super::{
     PostgresStorage, db_error,
-    timeline::{RECORDS, encode_id, integer, numeric_literal, records},
+    timeline::{RECORDS, decode, decode_id, encode_id, integer, numeric_literal, records},
 };
 use crate::storage::query::request_content_field;
 use dim_agent_runtime::{
-    AgentError, QueryComparison, QueryFilter, QueryOperand, QueryOrderKey, QueryOutput, QueryPage,
-    QueryPick, QueryResult, QuerySelect, QuerySpec, QueryValue, Result, TimelineQueryDirection,
-    TimelineReadScope, evaluate_timeline_query_with_filter, text_candidate_terms,
+    AgentError, QueryComparison, QueryCursor, QueryFilter, QueryOperand, QueryOrderKey,
+    QueryOutput, QueryPage, QueryPick, QueryResult, QueryRow, QuerySelect, QuerySpec, QueryValue,
+    Result, TimelineQueryDirection, TimelineReadScope, evaluate_timeline_query_with_filter,
+    text_candidate_terms,
 };
+use dim_agent_types::TimelinePosition;
 use serde_json::Value;
 use tokio_postgres::types::ToSql;
 
@@ -204,12 +206,8 @@ impl<'a> Bindings<'a> {
 
     fn present(alias: &str, path: &str) -> Predicate {
         match path {
-            "id" | "kind" | "position" | "position.branch_id" | "position.sequence"
-            | "create_at" | "data" | "context.render" | "context.state" => {
-                Predicate::exact("TRUE".into())
-            }
+            "data" => Predicate::exact("TRUE".into()),
             "parent_call_id" => Predicate::exact(format!("{alias}.parent_call_id IS NOT NULL")),
-            "tags" => Predicate::exact(format!("{alias}.tags IS NOT NULL")),
             _ => Predicate::all(false),
         }
     }
@@ -257,18 +255,6 @@ impl<'a> Bindings<'a> {
                     "{alias}.{ic} COLLATE \"C\" {cmp} {outer}.{oc} COLLATE \"C\""
                 ))
             }
-            (inner, outer_p)
-                if eq_or_ne
-                    && (inner == "parent_call_id"
-                        || outer_p == "parent_call_id"
-                        || inner_core
-                        || outer_core) =>
-            {
-                let (Some(ic), Some(oc)) = (bytea_column(inner), bytea_column(outer_p)) else {
-                    return Predicate::all(false);
-                };
-                Predicate::exact(format!("{alias}.{ic} {cmp} {outer}.{oc}"))
-            }
             (
                 "position.sequence"
                 | "create_at"
@@ -301,6 +287,18 @@ impl<'a> Bindings<'a> {
                     "context_state"
                 } else {
                     "context_render"
+                };
+                Predicate::exact(format!("{alias}.{ic} {cmp} {outer}.{oc}"))
+            }
+            (inner, outer_p)
+                if eq_or_ne
+                    && (inner == "parent_call_id"
+                        || outer_p == "parent_call_id"
+                        || inner_core
+                        || outer_core) =>
+            {
+                let (Some(ic), Some(oc)) = (bytea_column(inner), bytea_column(outer_p)) else {
+                    return Predicate::all(false);
                 };
                 Predicate::exact(format!("{alias}.{ic} {cmp} {outer}.{oc}"))
             }
@@ -602,12 +600,147 @@ fn needs_request(query: &QuerySpec, residual_filter: Option<&QueryFilter>) -> bo
         || residual_filter.is_some_and(content_filter)
 }
 
+#[derive(Clone, Copy)]
+enum HeaderSlot {
+    Id(usize, usize),
+    Kind(usize),
+    Position,
+    PositionBranchId,
+    PositionSequence,
+    CreateAt(usize),
+    ParentCallId(usize),
+    Tags(usize),
+    Bytea(usize),
+}
+
+fn build_header_projection(
+    fields: &[String],
+    core_kind: bool,
+    scope_sql: &str,
+    filter_sql: &str,
+    descending: bool,
+) -> Option<(String, Vec<HeaderSlot>)> {
+    let mut cols: Vec<String> = vec!["e.sequence".into()];
+    let mut column_index = |expr: &str| -> usize {
+        if let Some(pos) = cols.iter().position(|existing| existing == expr) {
+            pos
+        } else {
+            cols.push(expr.to_owned());
+            cols.len() - 1
+        }
+    };
+    let mut slots = Vec::with_capacity(fields.len());
+    for path in fields {
+        let slot = match path.as_str() {
+            "id" => HeaderSlot::Id(column_index("e.uuid_id"), column_index("e.event_id")),
+            "kind" => HeaderSlot::Kind(column_index("e.kind")),
+            "position" => HeaderSlot::Position,
+            "position.branch_id" => HeaderSlot::PositionBranchId,
+            "position.sequence" => HeaderSlot::PositionSequence,
+            "create_at" => HeaderSlot::CreateAt(column_index("e.created_at")),
+            "parent_call_id" => HeaderSlot::ParentCallId(column_index("e.parent_call_id")),
+            "tags" => HeaderSlot::Tags(column_index("e.tags")),
+            _ if core_kind => {
+                let col = bytea_column(path)?;
+                HeaderSlot::Bytea(column_index(&format!("e.{col}")))
+            }
+            _ => return None,
+        };
+        slots.push(slot);
+    }
+    let direction = if descending { "DESC" } else { "ASC" };
+    let sql = format!(
+        "SELECT {} FROM timeline_events e WHERE {scope_sql} AND {filter_sql} ORDER BY e.sequence {direction}",
+        cols.join(",")
+    );
+    Some((sql, slots))
+}
+
+fn decode_header_row(
+    row: &tokio_postgres::Row,
+    branch_id: &str,
+    slots: &[HeaderSlot],
+) -> Result<(u64, QueryRow)> {
+    let sequence = row.get::<_, i64>(0) as u64;
+    let mut values = Vec::with_capacity(slots.len());
+    for slot in slots {
+        let value = match *slot {
+            HeaderSlot::Id(uuid_col, id_col) => QueryValue::Value {
+                value: Value::String(decode_id(row.get(uuid_col), row.get(id_col))?),
+            },
+            HeaderSlot::Kind(col) => QueryValue::Value {
+                value: Value::String(row.get(col)),
+            },
+            HeaderSlot::Position => QueryValue::Value {
+                value: serde_json::to_value(TimelinePosition {
+                    branch_id: branch_id.to_owned(),
+                    sequence,
+                })
+                .map_err(|e| AgentError::Storage(e.to_string()))?,
+            },
+            HeaderSlot::PositionBranchId => QueryValue::Value {
+                value: Value::String(branch_id.to_owned()),
+            },
+            HeaderSlot::PositionSequence => QueryValue::Value {
+                value: sequence.into(),
+            },
+            HeaderSlot::CreateAt(col) => QueryValue::Value {
+                value: (row.get::<_, i64>(col) as u64).into(),
+            },
+            HeaderSlot::ParentCallId(col) | HeaderSlot::Bytea(col) => {
+                let bytes: Option<&[u8]> = row.get(col);
+                match bytes {
+                    Some(bytes) => QueryValue::Value {
+                        value: Value::String(
+                            std::str::from_utf8(bytes)
+                                .map_err(|_| AgentError::Storage("invalid Timeline text".into()))?
+                                .to_owned(),
+                        ),
+                    },
+                    None => QueryValue::Missing,
+                }
+            }
+            HeaderSlot::Tags(col) => {
+                let bytes: Option<&[u8]> = row.get(col);
+                match bytes {
+                    Some(bytes) => {
+                        let tags: Vec<String> = decode(bytes)?;
+                        QueryValue::Value {
+                            value: serde_json::to_value(tags)
+                                .map_err(|e| AgentError::Storage(e.to_string()))?,
+                        }
+                    }
+                    None => QueryValue::Missing,
+                }
+            }
+        };
+        values.push(value);
+    }
+    Ok((
+        sequence,
+        QueryRow {
+            group: Vec::new(),
+            values,
+        },
+    ))
+}
+
 enum PlanMode {
     Exists {
         sql: String,
     },
     Count {
         sql: String,
+    },
+    HeaderFields {
+        sql: String,
+        slots: Vec<HeaderSlot>,
+        descending: bool,
+        seek: Option<(usize, u64)>,
+        limit: usize,
+        single_pick: bool,
+        binding: String,
+        explicit_position_order: bool,
     },
     Records {
         sql: String,
@@ -636,8 +769,8 @@ impl Plan {
         let mut inputs = Vec::new();
         let mut filter = Predicate::all(true);
         let mut residual_filter: Option<QueryFilter> = None;
+        let outer_core = query.filter.as_ref().is_some_and(filter_implies_core_kind);
         if let Some(condition) = &query.filter {
-            let outer_core = filter_implies_core_kind(condition);
             if all_tails_empty {
                 let mut conjuncts = Vec::new();
                 flatten_and(condition, &mut conjuncts);
@@ -714,6 +847,95 @@ impl Plan {
                     },
                     params: bindings.params,
                 });
+            }
+            if query.group_by.is_empty()
+                && let QuerySelect::Fields { fields } = &query.select
+                && let Some(page) = page
+            {
+                let position_order = match query.order_by.as_slice() {
+                    [] => Some(false),
+                    [o] if o.key == QueryOrderKey::Position => {
+                        Some(o.direction == TimelineQueryDirection::Descending)
+                    }
+                    _ => None,
+                };
+                if let Some(order_desc) = position_order {
+                    if let Some(pick) = query.pick {
+                        let descending = pick == QueryPick::Last;
+                        if page.after.is_none()
+                            && let Some((sql, slots)) = build_header_projection(
+                                fields,
+                                outer_core,
+                                scope_sql,
+                                &filter.sql,
+                                descending,
+                            )
+                        {
+                            return Ok(Self {
+                                mode: PlanMode::HeaderFields {
+                                    sql,
+                                    slots,
+                                    descending,
+                                    seek: None,
+                                    limit: 1,
+                                    single_pick: true,
+                                    binding: String::new(),
+                                    explicit_position_order: false,
+                                },
+                                params: bindings.params,
+                            });
+                        }
+                    } else {
+                        let binding = scope.query_binding(query)?;
+                        let explicit_position_order = !query.order_by.is_empty();
+                        let expected_keys = if explicit_position_order { 4 } else { 2 };
+                        let valid_seek = match &page.after {
+                            None => Some(None),
+                            Some(cursor)
+                                if cursor.binding == binding
+                                    && cursor.keys.len() == expected_keys =>
+                            {
+                                match cursor.keys.as_slice() {
+                                    [
+                                        QueryValue::Value { value: ord },
+                                        QueryValue::Value { value: seq },
+                                        rest @ ..,
+                                    ] if rest.is_empty() || rest == &cursor.keys[..2] => ord
+                                        .as_u64()
+                                        .and_then(|o| usize::try_from(o).ok())
+                                        .zip(seq.as_u64())
+                                        .map(Some),
+                                    _ => None,
+                                }
+                            }
+                            Some(_) => None,
+                        };
+                        if let Some(seek) = valid_seek
+                            && let Some((sql, slots)) = build_header_projection(
+                                fields,
+                                outer_core,
+                                scope_sql,
+                                &filter.sql,
+                                order_desc,
+                            )
+                        {
+                            let limit = usize::try_from(page.limit.get()).unwrap_or(usize::MAX);
+                            return Ok(Self {
+                                mode: PlanMode::HeaderFields {
+                                    sql,
+                                    slots,
+                                    descending: order_desc,
+                                    seek,
+                                    limit,
+                                    single_pick: false,
+                                    binding,
+                                    explicit_position_order,
+                                },
+                                params: bindings.params,
+                            });
+                        }
+                    }
+                }
             }
         }
 
@@ -910,6 +1132,94 @@ pub(super) async fn execute(
             Ok(QueryResult {
                 result: QueryOutput::Count { count },
                 next: None,
+            })
+        }
+        PlanMode::HeaderFields {
+            sql,
+            slots,
+            descending,
+            seek,
+            limit,
+            single_pick,
+            binding,
+            explicit_position_order,
+        } => {
+            let target = if single_pick {
+                1usize
+            } else {
+                limit.saturating_add(1)
+            };
+            let mut rows: Vec<(usize, u64, QueryRow)> = Vec::new();
+            let ordinals: Vec<usize> = if descending {
+                (0..scope.segments.len()).rev().collect()
+            } else {
+                (0..scope.segments.len()).collect()
+            };
+            for ordinal in ordinals {
+                if rows.len() >= target {
+                    break;
+                }
+                let segment = &scope.segments[ordinal];
+                let mut high = segment.stored_through.min(segment.through);
+                let mut low = segment.from;
+                if let Some((at, seq)) = seek {
+                    if ordinal == at {
+                        if descending {
+                            high = high.min(seq.saturating_sub(1));
+                        } else {
+                            low = low.max(seq.saturating_add(1));
+                        }
+                    } else if (ordinal < at) == !descending {
+                        high = 0;
+                    }
+                }
+                if high > 0 && high >= low {
+                    let low = integer(low)?;
+                    let high = integer(high)?;
+                    let remaining = ((target - rows.len()) as u64).min(i64::MAX as u64);
+                    let segment_sql = format!("{sql} LIMIT {remaining}");
+                    let mut params: Vec<&(dyn ToSql + Sync)> =
+                        vec![&scope.key.session_id, &segment.branch_id, &low, &high];
+                    params.extend(
+                        plan.params
+                            .iter()
+                            .map(|p| p.as_ref() as &(dyn ToSql + Sync)),
+                    );
+                    for row in tx.query(&segment_sql, &params).await.map_err(db_error)? {
+                        let (sequence, decoded) =
+                            decode_header_row(&row, &segment.branch_id, &slots)?;
+                        rows.push((ordinal, sequence, decoded));
+                    }
+                }
+            }
+            tx.commit().await.map_err(db_error)?;
+            let more = !single_pick && rows.len() > limit;
+            if more {
+                rows.truncate(limit);
+            }
+            let next = if more {
+                rows.last().map(|(ordinal, sequence, _)| {
+                    let ord = QueryValue::Value {
+                        value: (*ordinal as u64).into(),
+                    };
+                    let seq = QueryValue::Value {
+                        value: (*sequence).into(),
+                    };
+                    let keys = if explicit_position_order {
+                        vec![ord.clone(), seq.clone(), ord, seq]
+                    } else {
+                        vec![ord, seq]
+                    };
+                    QueryCursor { binding, keys }
+                })
+            } else {
+                None
+            };
+            Ok(QueryResult {
+                result: QueryOutput::Rows {
+                    rows: rows.into_iter().map(|(_, _, row)| row).collect(),
+                },
+                next,
             })
         }
         PlanMode::Records {
@@ -1265,9 +1575,9 @@ mod tests {
             ],
         };
         let positive_spec = QuerySpec {
-            filter: Some(positive_filter),
+            filter: Some(positive_filter.clone()),
             select: QuerySelect::Fields {
-                fields: vec!["id".into()],
+                fields: vec!["id".into(), "data.input_id".into()],
             },
             group_by: vec![],
             pick: None,
@@ -1289,23 +1599,147 @@ mod tests {
             }),
         )
         .unwrap();
+        let PlanMode::HeaderFields {
+            sql,
+            seek,
+            limit,
+            single_pick,
+            ..
+        } = positive_plan.mode
+        else {
+            panic!("expected HeaderFields plan for core header-only Fields");
+        };
+        assert!(!sql.contains("timeline_payloads"), "{sql}");
+        assert_eq!(seek, Some((0, 3)));
+        assert_eq!(limit, 5);
+        assert!(!single_pick);
+        assert!(
+            sql.contains("EXISTS (SELECT 1 FROM timeline_events i"),
+            "{sql}"
+        );
+        assert!(sql.ends_with("ORDER BY e.sequence ASC"), "{sql}");
+        assert_eq!(max_placeholder(&sql), positive_plan.params.len() + 4);
+
+        let positive_events_spec = QuerySpec {
+            filter: Some(positive_filter),
+            select: QuerySelect::Events,
+            group_by: vec![],
+            pick: None,
+            order_by: vec![],
+        };
+        let events_binding = scope.query_binding(&positive_events_spec).unwrap();
+        let positive_events_plan = Plan::build(
+            &scope,
+            &positive_events_spec,
+            Some(&QueryPage {
+                limit: NonZeroU64::new(5).unwrap(),
+                after: Some(dim_agent_runtime::QueryCursor {
+                    binding: events_binding,
+                    keys: vec![
+                        QueryValue::Value { value: json!(0) },
+                        QueryValue::Value { value: json!(3) },
+                    ],
+                }),
+            }),
+        )
+        .unwrap();
         let PlanMode::Records {
             sql,
             seek,
             residual_filter,
             ..
-        } = positive_plan.mode
+        } = positive_events_plan.mode
         else {
-            panic!("expected Records plan");
+            panic!("expected Records plan for QuerySelect::Events");
         };
         assert!(residual_filter.is_none(), "{residual_filter:?}");
         assert_eq!(seek, Some((0, 3)));
-        assert!(
-            sql.contains("EXISTS (SELECT 1 FROM timeline_events i"),
-            "{sql}"
-        );
         assert!(sql.ends_with("ORDER BY e.sequence ASC LIMIT 6"), "{sql}");
-        assert_eq!(max_placeholder(&sql), positive_plan.params.len() + 4);
+        assert_eq!(max_placeholder(&sql), positive_events_plan.params.len() + 4);
+
+        let repeated_id_plan = Plan::build(
+            &scope,
+            &QuerySpec {
+                filter: None,
+                select: QuerySelect::Fields {
+                    fields: vec!["id".into(); 832],
+                },
+                group_by: vec![],
+                pick: None,
+                order_by: vec![],
+            },
+            Some(&QueryPage {
+                limit: NonZeroU64::new(1).unwrap(),
+                after: None,
+            }),
+        )
+        .unwrap();
+        let PlanMode::HeaderFields { sql, slots, .. } = repeated_id_plan.mode else {
+            panic!("expected HeaderFields plan for repeated header fields");
+        };
+        assert_eq!(slots.len(), 832);
+        assert!(
+            sql.starts_with("SELECT e.sequence,e.uuid_id,e.event_id FROM timeline_events e"),
+            "repeated fields must deduplicate physical SQL columns: {sql}"
+        );
+        assert_eq!(max_placeholder(&sql), repeated_id_plan.params.len() + 4);
+
+        let non_core_data_plan = Plan::build(
+            &scope,
+            &QuerySpec {
+                filter: None,
+                select: QuerySelect::Fields {
+                    fields: vec!["id".into(), "data.task_id".into()],
+                },
+                group_by: vec![],
+                pick: None,
+                order_by: vec![],
+            },
+            Some(&QueryPage {
+                limit: NonZeroU64::new(5).unwrap(),
+                after: None,
+            }),
+        )
+        .unwrap();
+        assert!(
+            matches!(non_core_data_plan.mode, PlanMode::Records { .. }),
+            "unconstrained data.* field projection must stay on Records for Extension numeric parity"
+        );
+
+        let core_numeric_and_context_eq = Plan::build(
+            &scope,
+            &QuerySpec {
+                filter: Some(QueryFilter::And {
+                    conditions: vec![
+                        eq_val("kind", json!("input/message")),
+                        QueryFilter::Exists {
+                            condition: Box::new(QueryFilter::And {
+                                conditions: vec![
+                                    eq_val("kind", json!("input/message")),
+                                    eq_outer("position.sequence", "position.sequence"),
+                                    eq_outer("context.render", "context.render"),
+                                ],
+                            }),
+                        },
+                    ],
+                }),
+                select: QuerySelect::Count,
+                group_by: vec![],
+                pick: None,
+                order_by: vec![],
+            },
+            None,
+        )
+        .unwrap();
+        let PlanMode::Count { sql } = core_numeric_and_context_eq.mode else {
+            panic!("expected Count fast path for core sequence/context Eq correlation");
+        };
+        assert!(sql.contains("i.sequence = e.sequence"), "{sql}");
+        assert!(sql.contains("i.context_render = e.context_render"), "{sql}");
+        assert_eq!(
+            max_placeholder(&sql),
+            core_numeric_and_context_eq.params.len() + 4
+        );
 
         let ext_plan = Plan::build(
             &scope,

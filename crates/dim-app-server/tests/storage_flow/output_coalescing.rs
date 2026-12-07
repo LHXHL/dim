@@ -369,6 +369,10 @@ async fn a_coalesced_round_splits_output_rows_exactly_like_one_round_per_delta()
     );
     assert_eq!(coalesced_ids, per_frame_ids);
     assert_eq!(coalesced_text, per_frame_text);
+    assert!(
+        coalesced_streams >= 1 && per_frame_streams >= 1,
+        "the cross-delta word matches in both shapes, coalesced: {coalesced_streams}, per frame: {per_frame_streams}"
+    );
     assert_eq!(
         coalesced_streams, per_frame_streams,
         "the cross-delta word reaches the same streams"
