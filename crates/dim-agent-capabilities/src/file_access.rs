@@ -26,7 +26,8 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 /// A canonical Git common directory and worktree root. This records a
 /// repository relationship, not permission, creation or deletion authority.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WorktreeDirectory {
     pub repository: PathBuf,
     pub root: PathBuf,
@@ -55,7 +56,7 @@ impl WorktreeAssociation {
     }
 }
 
-/// What `worktreeAssociations.associate` fails with: `{code, message}`.
+/// What `store.associateWorktree` fails with: `{code, message}`.
 #[derive(Debug, serde::Serialize, thiserror::Error)]
 #[serde(tag = "code", rename_all = "snake_case")]
 pub enum WorktreeAssociationError {
@@ -72,7 +73,7 @@ pub type WorktreeAssociationWrite = Arc<
         + Sync,
 >;
 
-/// The `worktreeAssociations` face: the association store records a verified
+/// The `store.associateWorktree` operation: the association store records a verified
 /// directory and its Session subtree atomically. The owner binds its write; a
 /// Rust reader calls [`Self::associate`] directly and a part of another
 /// language calls the same operation by name.

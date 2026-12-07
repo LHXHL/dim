@@ -11,9 +11,7 @@ use rusqlite::{
 };
 use rutis::Ctx;
 use rutis::host::CtxHost;
-use rutis_bridge::session::{Error, HostDispatch, Reply, Value as RpcValue};
-use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use tokio_util::task::TaskTracker;
 
@@ -92,7 +90,10 @@ impl From<SessionMetadata> for TitleFields {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+/// Serialized in snake case, so other languages see the codes `conflict`,
+/// `not_found` and `storage`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum MetadataError {
     /// `expectedRevision` is not the current revision.
     #[error("the title revision changed")]
@@ -102,15 +103,6 @@ pub enum MetadataError {
     NotFound,
     #[error("{0}")]
     Storage(String),
-}
-impl MetadataError {
-    fn code(&self) -> &'static str {
-        match self {
-            Self::Conflict => "conflict",
-            Self::NotFound => "not_found",
-            Self::Storage(_) => "storage",
-        }
-    }
 }
 impl From<AgentError> for MetadataError {
     fn from(error: AgentError) -> Self {
@@ -201,6 +193,7 @@ impl TitleWriter {
     }
 }
 
+#[rutis::service(name = "store")]
 impl SessionStore {
     /// The Session's title and revision. Never loads the Session.
     pub async fn metadata(&self, session_id: &str) -> Result<SessionMetadata, MetadataError> {
@@ -303,110 +296,6 @@ fn write(
     )?;
     tx.commit()?;
     Ok(revision)
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ReadRequest {
-    session_id: String,
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct SetTitleRequest {
-    session_id: String,
-    expected_revision: u64,
-    /// Required: `null` clears, and an omitted title is refused rather than
-    /// read as a clear.
-    #[serde(deserialize_with = "present")]
-    title: Option<Title>,
-}
-fn present<'de, D: Deserializer<'de>>(value: D) -> Result<Option<Title>, D::Error> {
-    Option::deserialize(value)
-}
-/// One request object; anything else is the caller's programming error.
-fn request<T: DeserializeOwned>(args: RpcValue) -> Result<T, Error> {
-    let invalid = |detail: String| {
-        Error::value(format!(
-            "expected one sessionMetadata request object: {detail}"
-        ))
-    };
-    let Value::Array(args) = args.json()? else {
-        return Err(invalid("not an argument list".into()));
-    };
-    let [request] = <[Value; 1]>::try_from(args)
-        .map_err(|args| invalid(format!("{} arguments", args.len())))?;
-    serde_json::from_value(request).map_err(|error| invalid(error.to_string()))
-}
-/// `{ok: true, value}` or `{ok: false, error: {code, message}}`, as `settings`.
-fn envelope(result: Result<impl Serialize, MetadataError>) -> RpcValue {
-    match result {
-        Ok(value) => json!({"ok": true, "value": value}),
-        Err(error) => {
-            json!({"ok": false, "error": {"code": error.code(), "message": error.to_string()}})
-        }
-    }
-    .into()
-}
-
-pub use binding::SessionMetadata as SessionMetadataService;
-
-mod binding {
-    use super::*;
-    /// `sessionMetadata` by name for every language (S5b §4.1). It carries no
-    /// caller identity; SessionTitle is the title's one writer by design.
-    pub struct SessionMetadata(pub(in crate::storage) Arc<SessionStore>);
-    impl SessionMetadata {
-        /// Reads committed title metadata without loading the Session.
-        pub async fn read(
-            &self,
-            session_id: &str,
-        ) -> Result<super::SessionMetadata, MetadataError> {
-            self.0.metadata(session_id).await
-        }
-
-        /// Admits the write when called; dropping the returned wait never cancels the write.
-        pub fn set_title(
-            &self,
-            session_id: &str,
-            expected_revision: u64,
-            title: Option<Title>,
-        ) -> impl Future<Output = Result<u64, MetadataError>> + Send + 'static {
-            self.0.set_title(session_id, expected_revision, title)
-        }
-    }
-
-    impl HostDispatch for SessionMetadata {
-        fn methods(&self) -> Option<Value> {
-            Some(json!({"read": "async", "setTitle": "async"}))
-        }
-        fn invoke(&self, method: &str, args: RpcValue) -> Reply {
-            match method {
-                "read" => {
-                    let ReadRequest { session_id } = request(args)?;
-                    let store = Self(self.0.clone());
-                    Ok(RpcValue::future(async move {
-                        Ok(envelope(store.read(&session_id).await))
-                    }))
-                }
-                "setTitle" => {
-                    let SetTitleRequest {
-                        session_id,
-                        expected_revision,
-                        title,
-                    } = request(args)?;
-                    let reply = self.set_title(&session_id, expected_revision, title);
-                    Ok(RpcValue::future(async move {
-                        Ok(envelope(
-                            reply.await.map(|revision| json!({"revision": revision})),
-                        ))
-                    }))
-                }
-                _ => Err(Error::value(format!(
-                    "unknown sessionMetadata method {method}"
-                ))),
-            }
-        }
-    }
 }
 
 /// Holds a title write for race flow tests. Feature `testing` only;

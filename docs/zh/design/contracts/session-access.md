@@ -226,11 +226,12 @@ Queue 输入在 Loop 启动它所驱动的 turn 时被消费。Steer 输入在�
 
 ### A.1 sessions 服务
 
-`sessions` 是由 Agents 提供的进程服务，没有实例 key。结构为 camelCase 字段的 JSON；字段名后的 `?` 表示可选，`|` 分隔备选项。除 `launch`、`delete` 与 `exists` 外，每次调用都会 acquire 该 Session（必要时恢复），并在回复前保持其已装载；`exists` 读取该 Session 是否仍存在，从不 acquire 或恢复它。调用不携带调用方身份。各方法的步骤、策略上限与生命周期见 [sessions 服务](../appserver/sessions-service.md)设计。
+`sessions` 是由 Agents 提供的进程服务，没有实例 key。结构为 camelCase 字段的 JSON；字段名后的 `?` 表示可选，`|` 分隔备选项。除 `launch`、`validateLaunchModel`、`delete` 与 `exists` 外，每次调用都会 acquire 该 Session（必要时恢复），并在回复前保持其已装载；`exists` 读取该 Session 是否仍存在，从不 acquire 或恢复它。调用不携带调用方身份。各方法的步骤、策略上限与生命周期见 [sessions 服务](../appserver/sessions-service.md)设计。
 
 | 方法 | 模式 | 请求 | 回复 | 错误 |
 | --- | --- | --- | --- | --- |
 | `launch` | async | `LaunchRequest` | `{sessionId, policy, worktree?}` | `rejected`、`agent_unknown`、`session_closed`、`branch_missing`（启动方）、`branch_ended`（启动方）、`reloading`、`failed` |
+| `validateLaunchModel` | async | `{cwd, agent?, model?, reasoningEffort?}` | `null` | `rejected`、`agent_unknown`、`reloading`、`failed` |
 | `exists` | async | `{sessionId}` | `{exists}` | `rejected`、`reloading` |
 | `history` | async | `HistoryRequest` | `HistoryPage` | `rejected`、`future_sequence`、`session_closed`、`branch_missing`、`reloading` |
 | `delete` | async | `{sessionId}` | `{}` | `rejected`、`reloading`、`failed` |
@@ -244,6 +245,7 @@ Queue 输入在 Loop 启动它所驱动的 turn 时被消费。Steer 输入在�
 { "agent?": "string",                // Agent profile id；缺省：Agents 的默认 profile
   "cwd": "string",
   "model?": { "providerId": "string", "modelId": "string" },  // 优先于 profile 的模型
+  "reasoningEffort?": "string",      // 按选中的模型校验
   "policy?": { /* PermissionPolicy 数据 */ },  // 收窄后的请求；缺省：启动方策略或只读默认值
   "starter?": { "sessionId": "string", "branchId": "string" }, // 上限；缺省：以宿主配置为界
   "worktree?": { /* 托管 worktree §3 的请求 */ } }
@@ -469,6 +471,7 @@ pub struct LaunchRequest {
     pub agent: Option<String>,            // 缺省：Agents 的默认 profile
     pub cwd: String,
     pub model: Option<ModelId>,           // 优先于 profile 的模型
+    pub reasoning_effort: Option<String>,
     // 没有 source 字段：调用方按输入 id 撤回（§9.3）
     pub policy: Option<PermissionPolicy>,
     pub starter: Option<SessionRef>,

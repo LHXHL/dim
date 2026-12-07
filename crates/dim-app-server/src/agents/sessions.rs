@@ -3,14 +3,17 @@
 //! Sessions for process plugins in any language. The typed methods live on
 //! [`AgentIndex`]; Agents' directory part, which never reloads, serves them by
 //! name and looks up the index on each call.
-use super::{AgentIndex, Session};
+use super::{AgentHost, AgentIndex, Session};
 use crate::protocol::{Empty, PROTOCOL_VERSION, SessionId, SessionOrigin, session_cwd};
 use dim_agent_capabilities::{
-    host::ModelSelectionRequest, permission::PermissionState, timeline_tree::TimelineTree,
+    host::{ModelPortError, ModelSelectionRequest},
+    permission::PermissionState,
+    timeline_tree::TimelineTree,
 };
 use dim_agent_runtime::AgentError;
 use dim_agent_types::{AgentEvent, ModelId, ModelSelection, PermissionPolicy};
 use rutis::Ctx;
+use rutis::host::BoxFuture;
 use rutis_bridge::session::{HostDispatch, Reply, Value, caller_row};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
@@ -98,6 +101,12 @@ pub struct LaunchRequest {
     /// Replaces the Agent profile's model.
     #[serde(default)]
     pub model: Option<ModelId>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "dim_agent_types::optional_non_null"
+    )]
+    pub reasoning_effort: Option<String>,
     /// The effective policy: the request capped by the bound; absent: the
     /// starter's policy, or read-only without a starter. The bound without a
     /// starter is the host's Session defaults.
@@ -125,9 +134,30 @@ pub struct LaunchRequest {
     pub skills: Option<Vec<String>>,
     /// The workspace to create; requires the `sessions.launch.worktree` feature.
     /// See [managed worktrees §3](https://github.com/arcships/dim/blob/main/docs/design/worktree-management.md#3-创建).
-    #[serde(default, deserialize_with = "crate::protocol::optional_worktree")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::protocol::optional_worktree"
+    )]
     pub worktree: Option<crate::protocol::CreateWorktree>,
 }
+/// The selection inputs accepted by the read-only launch check.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LaunchModelRequest {
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ModelId>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "dim_agent_types::optional_non_null"
+    )]
+    pub reasoning_effort: Option<String>,
+}
+
 /// The creation origins a `sessions.launch` caller may declare: work a saved
 /// configuration runs with no person present. A closed enum, so a caller
 /// names a purpose the App Server owns rather than a free-form visibility.
@@ -164,6 +194,9 @@ fn launch_error(error: super::CreateSessionError) -> SessionsError {
         },
         super::CreateSessionError::Worktree(error) => SessionsError::Failed {
             message: format!("{}: {}", error.code(), error.message()),
+        },
+        super::CreateSessionError::Rpc(error) => SessionsError::Failed {
+            message: error.message,
         },
     }
 }
@@ -225,6 +258,8 @@ struct LaunchFingerprint<'a> {
     agent: &'a Option<String>,
     cwd: &'a str,
     model: &'a Option<ModelId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: &'a Option<String>,
     policy: &'a Option<PermissionPolicy>,
     starter: &'a Option<SessionRef>,
     origin: &'a Option<LaunchOrigin>,
@@ -243,6 +278,7 @@ fn launch_fingerprint(request: &LaunchRequest) -> Result<String, SessionsError> 
         agent: &request.agent,
         cwd: &request.cwd,
         model: &request.model,
+        reasoning_effort: &request.reasoning_effort,
         policy: &request.policy,
         starter: &request.starter,
         origin: &request.origin,
@@ -484,6 +520,89 @@ impl AgentIndex {
         }
     }
 
+    async fn launch_location(
+        &self,
+        agent: Option<&str>,
+        cwd: &str,
+    ) -> Result<(Arc<AgentHost>, String), SessionsError> {
+        let host = self.host(agent).ok_or_else(|| {
+            let id = agent.unwrap_or(self.default_agent_id());
+            match self.unavailable_agent(id) {
+                Some(reason) => SessionsError::Failed { message: reason },
+                None => SessionsError::AgentUnknown {
+                    message: format!("unknown agent: {id}"),
+                },
+            }
+        })?;
+        let cwd = session_cwd(cwd)
+            .await
+            .map_err(|error| SessionsError::rejected(error.message))?;
+        Ok((host, cwd))
+    }
+
+    async fn resolve_launch_model(
+        &self,
+        host: &AgentHost,
+        request: ModelSelectionRequest,
+        validating: bool,
+    ) -> Result<ModelSelection, SessionsError> {
+        let selection = self
+            .model_selection()
+            .ok_or_else(|| SessionsError::reloading("model selection"))?;
+        let typed_errors = validating || request.reasoning_effort.is_some();
+        let request = ModelSelectionRequest {
+            explicit: request.explicit.or_else(|| host.profile.model.clone()),
+            ..request
+        };
+        selection
+            .resolve(request, self.stopping.clone())
+            .await
+            .map_err(|error| match error {
+                ModelPortError::InvalidRequest { message }
+                | ModelPortError::ModelUnavailable { message }
+                    if typed_errors =>
+                {
+                    SessionsError::rejected(message)
+                }
+                ModelPortError::Cancelled { .. } | ModelPortError::OwnerClosed { .. }
+                    if typed_errors =>
+                {
+                    SessionsError::reloading("model selection")
+                }
+                error => SessionsError::Failed {
+                    message: format!("model resolution: {error}"),
+                },
+            })
+    }
+
+    async fn validate_launch_model(
+        &self,
+        request: LaunchModelRequest,
+    ) -> Result<(), SessionsError> {
+        self.until_unloaded(async {
+            if !self.selects_models {
+                return Err(SessionsError::rejected(
+                    "Launch model overrides require a model catalog",
+                ));
+            }
+            let (host, cwd) = self
+                .launch_location(request.agent.as_deref(), &request.cwd)
+                .await?;
+            self.resolve_launch_model(
+                &host,
+                ModelSelectionRequest {
+                    explicit: request.model,
+                    cwd: Some(cwd),
+                    reasoning_effort: request.reasoning_effort,
+                },
+                true,
+            )
+            .await?;
+            Ok(())
+        })
+        .await
+    }
+
     /// Creates a non-interactive Session whose policy is the request capped
     /// by the bound: the starter branch's current policy, or the host's
     /// Session defaults without a starter. A request that names neither a
@@ -576,18 +695,9 @@ impl AgentIndex {
                 }
                 distinct_names(&request.tools, "tool")?;
                 distinct_names(&request.skills, "Skill")?;
-                let host = self.host(request.agent.as_deref()).ok_or_else(|| {
-                    let id = request.agent.as_deref().unwrap_or(self.default_agent_id());
-                    match self.unavailable_agent(id) {
-                        Some(reason) => SessionsError::Failed { message: reason },
-                        None => SessionsError::AgentUnknown {
-                            message: format!("unknown agent: {id}"),
-                        },
-                    }
-                })?;
-                let cwd = session_cwd(&request.cwd)
-                    .await
-                    .map_err(|error| SessionsError::rejected(error.message))?;
+                let (host, cwd) = self
+                    .launch_location(request.agent.as_deref(), &request.cwd)
+                    .await?;
                 let bound = match &request.starter {
                     Some(starter) => {
                         let lease = self.acquire(&starter.session_id).await?;
@@ -625,26 +735,21 @@ impl AgentIndex {
                 }
                 config.skills = request.skills.clone();
                 if self.selects_models {
-                    let selection = self
-                        .model_selection()
-                        .ok_or_else(|| SessionsError::reloading("model selection"))?;
-                    config.model = selection
-                        .resolve(
-                            ModelSelectionRequest::at(
-                                request.model.or_else(|| host.profile.model.clone()),
-                                Some(std::path::Path::new(&config.cwd)),
-                            )
-                            .map_err(|error| {
-                                SessionsError::Failed {
-                                    message: format!("model resolution: {error}"),
-                                }
-                            })?,
-                            self.stopping.clone(),
+                    config.model = self
+                        .resolve_launch_model(
+                            &host,
+                            ModelSelectionRequest {
+                                explicit: request.model,
+                                cwd: Some(config.cwd.clone()),
+                                reasoning_effort: request.reasoning_effort,
+                            },
+                            false,
                         )
-                        .await
-                        .map_err(|error| SessionsError::Failed {
-                            message: format!("model resolution: {error}"),
-                        })?;
+                        .await?;
+                } else if request.reasoning_effort.is_some() {
+                    return Err(SessionsError::rejected(
+                        "Reasoning effort requires a model catalog",
+                    ));
                 } else if let Some(model) = request.model {
                     config.model = ModelSelection {
                         provider_id: model.provider_id,
@@ -693,21 +798,27 @@ impl AgentIndex {
         let created = tokio::spawn(async move {
             let _flight = flight;
             let _activity = activity;
-            let created = match index
+            let finish_index = index.clone();
+            let finish = move |session: Session| -> BoxFuture<
+                'static,
+                Result<(), super::CreateSessionError>,
+            > {
+                let index = finish_index.clone();
+                Box::pin(async move {
+                    index.admit_tools(&session, requested.as_deref()).await
+                })
+            };
+            let created = index
                 .create_with_worktree(
                     &host,
                     config,
                     PROTOCOL_VERSION,
                     origin.unwrap_or(SessionOrigin::Internal),
                     request.worktree,
-                    &index.stopping,
                     launch_key.clone(),
+                    finish,
                 )
-                .await
-            {
-                Ok(created) => index.admit_tools(created, requested).await,
-                Err(error) => Err(error),
-            };
+                .await;
             let created = match created {
                 Ok(created) => created,
                 Err(error) => {
@@ -752,7 +863,7 @@ impl AgentIndex {
         Ok(LaunchReply {
             session_id: session.id().to_owned(),
             policy,
-            worktree: worktree.as_ref().map(|created| created.reply()),
+            worktree,
         })
     }
 
@@ -760,23 +871,13 @@ impl AgentIndex {
     /// the Session declares: a name no tool source offers is a mistyped mount
     /// list, so the Session is discarded instead of running without it.
     async fn admit_tools(
-        self: &Arc<Self>,
-        (session, worktree): (Session, Option<crate::worktrees::CreatedWorktree>),
-        requested: Option<Vec<String>>,
-    ) -> Result<(Session, Option<crate::worktrees::CreatedWorktree>), super::CreateSessionError>
-    {
-        let missing = unknown_tools(&session, requested.as_deref()).unwrap_or_default();
+        &self,
+        session: &Session,
+        requested: Option<&[String]>,
+    ) -> Result<(), super::CreateSessionError> {
+        let missing = unknown_tools(session, requested).unwrap_or_default();
         if missing.is_empty() {
-            return Ok((session, worktree));
-        }
-        let _ = self.delete(session.id()).await;
-        if let (Some(created), Some(managed)) = (
-            &worktree,
-            self.ctx
-                .get()
-                .and_then(|ctx| ctx.get::<crate::worktrees::ManagedWorktrees>()),
-        ) {
-            managed.discard(created, &self.stopping).await;
+            return Ok(());
         }
         Err(super::CreateSessionError::Agent(AgentError::InvalidInput(
             format!("unknown tool: {}", missing.join(", ")),
@@ -975,7 +1076,7 @@ pub(crate) struct SessionsService(pub(crate) Ctx);
 impl HostDispatch for SessionsService {
     fn methods(&self) -> Option<serde_json::Value> {
         Some(json!({
-            "launch": "async", "exists": "async", "history": "async",
+            "launch": "async", "validateLaunchModel": "async", "exists": "async", "history": "async",
             "delete": "async", "defaultBranchId": "async", "call": "async",
         }))
     }
@@ -1130,6 +1231,7 @@ async fn call(
 ) -> Result<serde_json::Value, SessionsError> {
     match method {
         "launch" => reply(index.launch(request(args)?).await?),
+        "validateLaunchModel" => reply(index.validate_launch_model(request(args)?).await?),
         "exists" => reply(index.exists(request(args)?).await?),
         "defaultBranchId" => reply(index.default_branch_id(request(args)?).await?),
         "history" => reply(index.history(request(args)?).await?),

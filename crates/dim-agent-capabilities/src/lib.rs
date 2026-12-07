@@ -139,8 +139,7 @@ fn register_names_in(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     catalog.register_shared_instance("branchLine", BRANCH_GROUP);
     register::<host_platform::HostPlatform>(catalog, None);
     catalog.register_shared("hostPlatform");
-    register::<file_storage::FileStorage>(catalog, None);
-    register::<file_storage::FsHost>(catalog, None);
+    catalog.register::<file_storage::FileStorage>("fsHost");
     catalog.register_shared("fsHost");
     register::<host::ModelHost>(catalog, None);
     register::<host::ProviderConnectionResolver>(catalog, None);

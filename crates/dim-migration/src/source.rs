@@ -1,10 +1,12 @@
 use crate::{Error, Result};
 use dim_agent_capabilities::file_storage::{
-    DirectoryEntry, FileLease, FilePath, FileStorage, FileStorageError,
+    AddRoot, Bytes, Entry, FileError, FileStorage, PathRequest, Permissions, ReadRequest, RootRef,
+    StatKind, WriteRequest,
 };
 use dim_agent_types::{Message, MessageContent, MessagePart, ModelId, Role};
 use dim_app_server::protocol::SessionOrigin;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rutis::{Ctx, host::CtxHost};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -94,14 +96,13 @@ pub(crate) struct ScheduledJob {
 
 pub(crate) struct Source {
     pub home: PathBuf,
-    pub root: usize,
     pub snapshot: PathBuf,
     pub inventory: Inventory,
     files: Arc<FileStorage>,
-    directory: FilePath,
+    directory: PathBuf,
     db: Mutex<Option<Connection>>,
     terminal: Mutex<Option<Connection>>,
-    _lease: FileLease,
+    _run: crate::ledger::RunGuard,
 }
 
 #[derive(Deserialize)]
@@ -229,30 +230,46 @@ fn excluded_from_context(metadata: &Value) -> bool {
 impl Source {
     pub async fn open(
         files: Arc<FileStorage>,
+        roots: Arc<dim_agent_capabilities::file_storage::FileStorageRoots>,
         home: PathBuf,
         target_root: usize,
         cancel: &CancellationToken,
     ) -> Result<Self> {
-        let target = files.root_path(target_root)?;
+        let target = PathBuf::from(files.root_path(RootRef { root: target_root }).await?.path);
         let home = validate_source_home(&home, &target)?;
-        let lease = files
-            .lock(&files.path(target_root, "migration/snapshot-run")?, cancel)
-            .await?;
+        let run = crate::ledger::acquire_run(
+            target
+                .join("migration/snapshot-run")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .await?;
+        let snapshots = target.join("migration/snapshots");
         for entry in files
-            .list(&files.path(target_root, "migration/snapshots")?, cancel)
+            .list(PathRequest {
+                path: snapshots.to_string_lossy().into_owned(),
+            })
             .await?
+            .entries
         {
             files
                 .remove(
-                    &files.path(
-                        target_root,
-                        Path::new("migration/snapshots").join(entry.name),
-                    )?,
-                    cancel,
+                    &Ctx::root().unwrap(),
+                    dim_agent_capabilities::file_storage::RemoveTarget::Path {
+                        path: snapshots
+                            .join(entry.name.as_os())
+                            .to_string_lossy()
+                            .into_owned(),
+                    },
                 )
                 .await?;
         }
-        let root = files.register_root(home.clone(), cancel).await?;
+        let _root = roots
+            .add_root(AddRoot {
+                path: home.to_string_lossy().into_owned(),
+            })
+            .await?
+            .root;
         let names: Vec<_> = ["dimcode.sqlite", "dimglobal.sqlite"]
             .into_iter()
             .filter(|name| std::fs::symlink_metadata(home.join(name)).is_ok())
@@ -264,26 +281,34 @@ impl Source {
         }
         let name = names[0];
         let relative = PathBuf::from("migration/snapshots").join(uuid::Uuid::new_v4().to_string());
-        let directory = files.path(target_root, &relative)?;
-        files.create_directory(&directory, cancel).await?;
+        let directory = target.join(&relative);
+        files
+            .create_directory(PathRequest {
+                path: directory.to_string_lossy().into_owned(),
+            })
+            .await?;
+        let source_home = home.clone();
+        let source_at = |name: &str| source_home.join(name).to_string_lossy().into_owned();
+        let target_at = |relative: &Path| directory.join(relative).to_string_lossy().into_owned();
         let result = async {
-            let copied = files.path(target_root, relative.join("legacy.sqlite"))?;
-            copy_snapshot(&files, &files.path(root, name)?, &copied, cancel).await?;
-            let wal = files.path(root, format!("{name}-wal"))?;
-            match copy_snapshot(
+            if !copy_snapshot(
                 &files,
-                &wal,
-                &files.path(target_root, relative.join("legacy.sqlite-wal"))?,
+                source_at(name),
+                target_at(Path::new("legacy.sqlite")),
                 cancel,
             )
-            .await
+            .await?
             {
-                Ok(_) => {}
-                Err(FileStorageError::Io(error))
-                    if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
+                return Err(Error::Source("Legacy database disappeared".into()));
             }
-            let snapshot = target.join(&relative).join("legacy.sqlite");
+            let _ = copy_snapshot(
+                &files,
+                source_at(&format!("{name}-wal")),
+                target_at(Path::new("legacy.sqlite-wal")),
+                cancel,
+            )
+            .await?;
+            let snapshot = directory.join("legacy.sqlite");
             let path = snapshot.clone();
             let (db, mut tables) = tokio::task::spawn_blocking(move || -> Result<_> {
                 let (connection, tables) = read_database(path)?;
@@ -359,32 +384,21 @@ impl Source {
             let mut issues = Vec::new();
             let terminal = match copy_snapshot(
                 &files,
-                &files.path(root, "schedule-tui.sqlite")?,
-                &files.path(target_root, relative.join("terminal.sqlite"))?,
+                source_at("schedule-tui.sqlite"),
+                target_at(Path::new("terminal.sqlite")),
                 cancel,
             )
-            .await
+            .await?
             {
-                Err(FileStorageError::Io(error))
-                    if error.kind() == std::io::ErrorKind::NotFound =>
-                {
-                    None
-                }
-                Err(error) => return Err(error.into()),
-                Ok(_) => {
-                    match copy_snapshot(
+                false => None,
+                true => {
+                    let _ = copy_snapshot(
                         &files,
-                        &files.path(root, "schedule-tui.sqlite-wal")?,
-                        &files.path(target_root, relative.join("terminal.sqlite-wal"))?,
+                        source_at("schedule-tui.sqlite-wal"),
+                        target_at(Path::new("terminal.sqlite-wal")),
                         cancel,
                     )
-                    .await
-                    {
-                        Ok(_) => {}
-                        Err(FileStorageError::Io(error))
-                            if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => return Err(error.into()),
-                    }
+                    .await?;
                     match tokio::task::spawn_blocking(move || read_database(terminal_path))
                         .await
                         .map_err(|_| {
@@ -407,7 +421,6 @@ impl Source {
             };
             Ok(Self {
                 home,
-                root,
                 snapshot,
                 inventory: Inventory {
                     database: name.into(),
@@ -418,12 +431,19 @@ impl Source {
                 directory: directory.clone(),
                 db: Mutex::new(Some(db)),
                 terminal: Mutex::new(terminal),
-                _lease: lease,
+                _run: run,
             })
         }
         .await;
         if result.is_err() {
-            files.remove(&directory, &CancellationToken::new()).await?;
+            files
+                .remove(
+                    &Ctx::root().unwrap(),
+                    dim_agent_capabilities::file_storage::RemoveTarget::Path {
+                        path: directory.to_string_lossy().into_owned(),
+                    },
+                )
+                .await?;
         }
         result
     }
@@ -722,6 +742,7 @@ impl Source {
                 message: Message {
                     role,
                     content: MessageContent::Parts(parts),
+                    response_output: None,
                 },
                 in_context,
             });
@@ -1013,7 +1034,11 @@ impl Source {
         Ok(records)
     }
 
-    pub async fn artifact(&self, path: &Path, cancel: &CancellationToken) -> Result<Vec<u8>> {
+    fn source_at(&self, relative: impl AsRef<Path>) -> String {
+        self.home.join(relative).to_string_lossy().into_owned()
+    }
+
+    pub async fn artifact(&self, path: &Path, _cancel: &CancellationToken) -> Result<Vec<u8>> {
         let relative = if path.is_absolute() {
             path.strip_prefix(&self.home)
                 .map_err(|_| {
@@ -1025,44 +1050,21 @@ impl Source {
         } else {
             path.to_owned()
         };
-        let path = self
-            .files
-            .path(self.root, relative)
-            .map_err(|_| Error::Object("Historical artifact has an unsafe source path".into()))?;
-        match self
-            .files
-            .read_limited(&path, 16 * 1024 * 1024, cancel)
-            .await
-        {
-            Ok(bytes) => Ok(bytes),
-            Err(FileStorageError::Cancelled) => Err(Error::Cancelled),
-            Err(FileStorageError::Io(error))
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound
-                        | std::io::ErrorKind::PermissionDenied
-                        | std::io::ErrorKind::InvalidData
-                ) =>
-            {
-                Err(Error::Object(
-                    "Historical artifact is missing, unreadable or exceeds 16 MiB".into(),
-                ))
-            }
-            Err(FileStorageError::InvalidPath(_)) => Err(Error::Object(
-                "Historical artifact is not a regular authorized file".into(),
+        let path = self.source_at(relative);
+        match read_whole(&self.files, &path, 16 * 1024 * 1024).await {
+            Ok(Some(bytes)) => Ok(bytes),
+            Ok(None) => Err(Error::Object(
+                "Historical artifact is missing, unreadable or exceeds 16 MiB".into(),
             )),
-            Err(error) => Err(error.into()),
+            Err(error) => Err(error),
         }
     }
 
     pub async fn json(&self, name: &str, cancel: &CancellationToken) -> Result<Option<Value>> {
-        let path = self.files.path(self.root, name)?;
-        match self
-            .files
-            .read_limited(&path, 8 * 1024 * 1024, cancel)
-            .await
-        {
-            Ok(bytes) => {
+        let _ = cancel;
+        let path = self.source_at(name);
+        match read_whole(&self.files, &path, 8 * 1024 * 1024).await {
+            Ok(Some(bytes)) => {
                 let value: Value = serde_json::from_slice(&bytes)
                     .map_err(|_| Error::Object(format!("Legacy {name} is not valid JSON")))?;
                 if !value.is_object() {
@@ -1070,44 +1072,27 @@ impl Source {
                 }
                 Ok(Some(value))
             }
-            Err(FileStorageError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                Ok(None)
-            }
-            Err(FileStorageError::InvalidPath(_)) => Err(Error::Object(format!(
-                "Legacy {name} is not a regular authorized file"
-            ))),
-            Err(FileStorageError::Io(error))
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::InvalidData
-                ) =>
-            {
-                Err(Error::Object(format!(
-                    "Legacy {name} is unreadable or exceeds its input limit"
-                )))
-            }
-            Err(error) => Err(error.into()),
+            Ok(None) => Ok(None),
+            Err(Error::Object(message)) => Err(Error::Object(format!("Legacy {name}: {message}"))),
+            Err(error) => Err(error),
         }
     }
 
-    pub async fn entries(
-        &self,
-        path: &str,
-        cancel: &CancellationToken,
-    ) -> Result<Vec<DirectoryEntry>> {
+    pub async fn entries(&self, path: &str, cancel: &CancellationToken) -> Result<Vec<Entry>> {
+        let _ = cancel;
         match self
             .files
-            .list(&self.files.path(self.root, path)?, cancel)
+            .list(PathRequest {
+                path: self.source_at(path),
+            })
             .await
         {
-            Ok(entries) => Ok(entries),
-            Err(FileStorageError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(listing) => Ok(listing.entries),
+            Err(FileError::MissingParent { .. }) => Ok(Vec::new()),
+            Err(FileError::Io { message, .. }) if message.contains("No such file") => {
                 Ok(Vec::new())
             }
-            Err(FileStorageError::InvalidPath(_)) => Err(Error::Object(
-                "Legacy directory contains an unauthorized path".into(),
-            )),
-            Err(error) => Err(error.into()),
+            Err(error) => Err(map_source_error(error)),
         }
     }
 
@@ -1171,15 +1156,21 @@ impl Source {
                 } else {
                     Path::new("data").join(reference)
                 };
-                self.files
-                    .read_limited(
-                        &self.files.path(self.root, relative).map_err(|_| {
-                            Error::Object("Legacy attachment is outside its authorized root".into())
-                        })?,
-                        16 * 1024 * 1024,
-                        cancel,
-                    )
-                    .await.map_err(|error| match error {FileStorageError::Cancelled=>Error::Cancelled,FileStorageError::Closed=>Error::Source("Legacy attachment storage is closed".into()),_=>Error::Object("Legacy attachment is missing, unreadable, or outside its authorized root".into())})?
+                read_whole(&self.files, &self.source_at(relative), 16 * 1024 * 1024)
+                    .await
+                    .map_err(|error| match error {
+                        Error::Cancelled => Error::Cancelled,
+                        _ => Error::Object(
+                            "Legacy attachment is missing, unreadable, or outside its authorized root"
+                                .into(),
+                        ),
+                    })?
+                    .ok_or_else(|| {
+                        Error::Object(
+                            "Legacy attachment is missing, unreadable, or outside its authorized root"
+                                .into(),
+                        )
+                    })?
             }
         };
         if bytes.len() as u64 != blob.bytes {
@@ -1196,13 +1187,22 @@ impl Source {
                 "Legacy attachment checksum does not match its bytes".into(),
             ));
         }
+        let _ = cancel;
         Ok(bytes)
     }
 
     pub async fn close(self, cancel: &CancellationToken) -> Result<()> {
         drop(self.db.lock().unwrap().take());
         drop(self.terminal.lock().unwrap().take());
-        self.files.remove(&self.directory, cancel).await?;
+        let _ = cancel;
+        self.files
+            .remove(
+                &Ctx::root().unwrap(),
+                dim_agent_capabilities::file_storage::RemoveTarget::Path {
+                    path: self.directory.to_string_lossy().into_owned(),
+                },
+            )
+            .await?;
         Ok(())
     }
 }
@@ -1250,14 +1250,135 @@ fn read_database(path: PathBuf) -> Result<(Connection, BTreeMap<String, u64>)> {
     Ok((connection, tables))
 }
 
+fn map_source_error(error: FileError) -> Error {
+    match error {
+        FileError::Cancelled { .. } => Error::Cancelled,
+        FileError::Invalid { message } | FileError::MissingParent { message } => {
+            Error::Object(message)
+        }
+        FileError::TooLarge { .. } => Error::Object("Legacy file exceeds its read limit".into()),
+        other => Error::Source(other.to_string()),
+    }
+}
+
+/// The whole file, refusing one over `limit`. Files above FileStorage's 8 MiB
+/// whole-read limit are read page by page.
+async fn read_whole(files: &Arc<FileStorage>, path: &str, limit: usize) -> Result<Option<Vec<u8>>> {
+    let stat = files
+        .stat(PathRequest {
+            path: path.to_owned(),
+        })
+        .await?;
+    match stat.kind {
+        StatKind::Missing => return Ok(None),
+        StatKind::File => {}
+        _ => return Err(Error::Object("not a regular authorized file".into())),
+    }
+    if stat.size > limit as u64 {
+        return Err(Error::Object("file exceeds its read limit".into()));
+    }
+    if stat.size <= limit as u64 && stat.size <= dim_agent_capabilities::file_storage::WHOLE_LIMIT {
+        let reply = files
+            .read(ReadRequest {
+                path: path.to_owned(),
+                offset: None,
+                length: None,
+            })
+            .await?;
+        return match reply.data {
+            None => Ok(None),
+            Some(data) => Ok(Some(data.decode()?)),
+        };
+    }
+    let mut bytes = Vec::with_capacity(stat.size as usize);
+    while (bytes.len() as u64) < stat.size {
+        let at = bytes.len() as u64;
+        let reply = files
+            .read(ReadRequest {
+                path: path.to_owned(),
+                offset: Some(at),
+                length: Some(dim_agent_capabilities::file_storage::PAGE_LIMIT.min(stat.size - at)),
+            })
+            .await?;
+        let Some(data) = reply.data else {
+            return Ok(None);
+        };
+        let page = data.decode()?;
+        if page.is_empty() {
+            break;
+        }
+        bytes.extend_from_slice(&page);
+    }
+    Ok(Some(bytes))
+}
+
 async fn copy_snapshot(
     files: &Arc<FileStorage>,
-    source: &FilePath,
-    destination: &FilePath,
-    cancel: &CancellationToken,
-) -> std::result::Result<(), FileStorageError> {
-    let bytes = files.read(source, cancel).await?;
-    files.replace(destination, bytes, None, cancel).await
+    source: String,
+    destination: String,
+    _cancel: &CancellationToken,
+) -> Result<bool> {
+    let stat = files
+        .stat(PathRequest {
+            path: source.clone(),
+        })
+        .await?;
+    match stat.kind {
+        StatKind::Missing => return Ok(false),
+        StatKind::File => {}
+        _ => {
+            return Err(Error::Source(
+                "Legacy snapshot is not a regular file".into(),
+            ));
+        }
+    }
+    let size = stat.size;
+    let offset = Arc::new(Mutex::new(0u64));
+    let page_offset = offset.clone();
+    let storage = files.clone();
+    let storage_for_pull = storage.clone();
+    storage
+        .write(
+            &Ctx::root().unwrap(),
+            WriteRequest {
+                path: destination,
+                permissions: Permissions::Preserve,
+            },
+            move || {
+                let files = storage_for_pull.clone();
+                let offset = page_offset.clone();
+                let source = source.clone();
+                Box::pin(async move {
+                    let at = *offset.lock().unwrap();
+                    if at >= size {
+                        return Ok(None);
+                    }
+                    let reply = files
+                        .read(ReadRequest {
+                            path: source.clone(),
+                            offset: Some(at),
+                            length: Some(
+                                dim_agent_capabilities::file_storage::PAGE_LIMIT.min(size - at),
+                            ),
+                        })
+                        .await
+                        .map_err(|error| FileError::rejected("migration", error.to_string()))?;
+                    let Some(data) = reply.data else {
+                        return Ok(None);
+                    };
+                    let bytes = data
+                        .decode()
+                        .map_err(|error| FileError::rejected("migration", error.to_string()))?;
+                    if bytes.is_empty() {
+                        return Ok(None);
+                    }
+                    *offset.lock().unwrap() = at + bytes.len() as u64;
+                    Ok(Some(Bytes::new(bytes)))
+                })
+            },
+        )
+        .await?;
+    Ok(true)
 }
 
 fn validate_context(records: &[RecordedMessage]) -> Result<()> {

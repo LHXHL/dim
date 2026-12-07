@@ -280,6 +280,14 @@ pub enum Role {
 pub struct Message {
     pub role: Role,
     pub content: MessageContent,
+    /// The provider's complete output for this assistant message, replayed
+    /// unchanged on a later request to the same endpoint and model.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::optional_non_null"
+    )]
+    pub response_output: Option<crate::ProviderResponseOutput>,
 }
 
 impl Message {
@@ -287,6 +295,7 @@ impl Message {
         Self {
             role,
             content: MessageContent::Text(text.into()),
+            response_output: None,
         }
     }
 }

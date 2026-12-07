@@ -598,12 +598,12 @@ fn event_profiles(
     profiles: &[Profile],
 ) -> Result<()> {
     let sequence = i64::try_from(sequence).map_err(error)?;
-    let tree = Tree {
+    let tree = Tree::new(
         connection,
         session,
         #[cfg(feature = "testing")]
-        statistics: None,
-    };
+        None,
+    );
     for profile in profiles {
         if profile.origins.contains(&kind) {
             if profile.wake
@@ -1405,12 +1405,12 @@ fn candidates_for<'a>(
                 selected_groups.push(next);
             }
         }
-        let tree = Tree {
+        let tree = Tree::new(
             connection,
-            session: &scope.key.session_id,
+            &scope.key.session_id,
             #[cfg(feature = "testing")]
-            statistics: Some(statistics),
-        };
+            Some(statistics),
+        );
         let mut closed = BTreeSet::new();
         let mut opened = Vec::new();
         for event in segment.tail.iter().filter(|event| {

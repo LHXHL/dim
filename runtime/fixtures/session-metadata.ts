@@ -1,30 +1,45 @@
 import { definePlugin } from '@arcships/rutis'
 import { partRow } from './part-row.ts'
 import provides from './session-metadata.json' with { type: 'json' }
-import type { JsonValue, SessionMethods } from '../../npm/plugin.js'
+import type { JsonValue, SessionMethods, Store } from '../../npm/plugin.js'
 
 type Envelope = { ok: boolean; value?: JsonValue; error?: { code: string; message: string } }
-type SessionMetadata = { read(request: unknown): Promise<Envelope>; setTitle(request: unknown): Promise<Envelope> }
 type MethodCall = { method: string; params: { sessionId: string; [key: string]: unknown } }
 
-// Uses `sessionMetadata` as SessionTitle does (session-title-metadata §12):
-// each method passes its Session's request through and returns the envelope
-// unchanged.
+// Uses `store` as SessionTitle does (session-title-metadata §12): `metadata`
+// reads the title, `setTitle` writes it. The method answers an envelope so
+// the client sees the store's failure code (`conflict`, `not_found`).
 export const part = definePlugin({
-  name: 'SessionMetadataFixture',
+  name: 'SessionTitleFixture',
   provides,
-  inject: ['sessionMetadata', 'sessionMethods'],
+  inject: ['store', 'sessionMethods'],
   async apply(ctx) {
-    const metadata = ctx.use<SessionMetadata>('sessionMetadata')
+    const store = ctx.use<Store>('store')
+    const envelope = async (run: () => Promise<JsonValue>): Promise<Envelope> => {
+      try {
+        return { ok: true, value: await run() }
+      } catch (error) {
+        const failure = error as { code?: string; message?: string }
+        return { ok: false, error: { code: failure.code ?? 'storage', message: failure.message ?? String(error) } }
+      }
+    }
     await ctx.use<SessionMethods>('sessionMethods').register(
       'session.titles',
       ['read', 'set'].map(name => ({
         name: `session.titles.${name}`, mutating: false, interruption: 'report', progress: false,
       })),
       async (call: MethodCall) => {
+        const { sessionId, expectedRevision, title } = call.params as {
+          sessionId: string; expectedRevision?: number; title?: { text: string; source: 'auto' | 'manual' } | null
+        }
         const reply = call.method.endsWith('.read')
-          ? await metadata.read({ sessionId: call.params.sessionId })
-          : await metadata.setTitle(call.params)
+          ? await envelope(async () => {
+            const metadata = await store.metadata(sessionId)
+            return { revision: Number(metadata.revision), title: metadata.title ?? null }
+          })
+          : await envelope(async () => ({
+            revision: Number(await store.setTitle(sessionId, expectedRevision ?? 0, title ?? null)),
+          }))
         return { kind: 'value', value: reply }
       },
     )

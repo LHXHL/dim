@@ -278,12 +278,10 @@ impl DynPlugin for ObserveSelection {
         Box::pin(async move {
             let selection = ctx.require::<ModelSelectionHost>()?;
             let script = self.script.clone();
-            let observed = ModelSelectionHost::new(Arc::new(move |explicit, cwd, cancel| {
+            let observed = ModelSelectionHost::new(Arc::new(move |request, cancel| {
                 let selection = selection.clone();
                 let script = script.clone();
                 Box::pin(async move {
-                    let request = ModelSelectionRequest::at(explicit, cwd.as_deref())
-                        .expect("the owner's request has a UTF-8 directory");
                     let result = selection.resolve(request, cancel).await;
                     script.selections.fetch_add(1, Ordering::SeqCst);
                     result.map_err(|error| HostError::failed(error.to_string()))

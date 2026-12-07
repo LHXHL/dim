@@ -18,14 +18,15 @@ struct Params {
     include_block_presence: bool,
 }
 
-/// Resolves an explicit request to Steer the original operator input. A two-row
-/// read also covers an input in the middle of an atomic submission batch.
-pub(super) async fn original_user(
+/// Resolves an explicit request to Steer the original operator input, with the
+/// switch that input declared. A two-row read also covers an input in the middle
+/// of an atomic submission batch.
+pub(super) async fn original_input(
     tree: &TimelineTree,
     branch: &str,
     id: &str,
     sequence: u64,
-) -> std::result::Result<UserInput, RpcError> {
+) -> std::result::Result<InputMessageData, RpcError> {
     let invalid = || RpcError::invalid("steerSequence must identify the specified operator input");
     if sequence == 0 || sequence > tree.dispatched_head(branch)? {
         return Err(invalid());
@@ -73,7 +74,10 @@ pub(super) async fn original_user(
         data.restore_attachment_refs(refs.attachments)
             .map_err(|error| AgentError::Storage(error.into()))?;
     }
-    data.user.ok_or_else(invalid)
+    if data.user.is_none() {
+        return Err(invalid());
+    }
+    Ok(data)
 }
 
 pub(super) async fn read(

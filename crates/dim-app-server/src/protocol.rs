@@ -1,10 +1,9 @@
 use dim_agent_capabilities::methods::{RpcError, params};
 use dim_agent_runtime::{ModelId, PermissionPolicy};
-use dim_agent_types::{AgentEvent, InputMode, JS_MAX_SAFE_INTEGER, JsonObject, UserInput, v1};
 pub use dim_agent_types::{ClearPreference, ModelPreferenceUpdate, PreferenceUpdate};
+use dim_agent_types::{InputMode, JS_MAX_SAFE_INTEGER, JsonObject, UserInput, v1};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::sync::Arc;
 
 pub const PROTOCOL_VERSION: u32 = 4;
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -861,6 +860,10 @@ pub struct Submit {
     pub user: Option<UserInput>,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub mode: Option<InputMode>,
+    /// The turn's provider web-search switch; sent only when the daemon
+    /// advertises `session.submit.webSearch`.
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub web_search: Option<bool>,
 }
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1490,6 +1493,9 @@ pub struct BranchCursor {
 pub struct SessionRecord {
     pub info: SessionInfo,
     pub default_branch: BranchCursor,
+    /// The default line's active turn, on protocol v3 and later; absent while
+    /// no started turn is running or stopping.
+    pub turn_id: Option<String>,
 }
 /// The `session.attach` reply: the attached Session's directory record, as
 /// `session.summaries` gives it, plus the preferences its adopted
@@ -1504,6 +1510,10 @@ pub struct AttachResult {
     /// (design §14, §15).
     #[serde(rename = "defaultBranch")]
     pub default_branch: BranchCursor,
+    /// The active turn of the default line, read with its `running` above
+    /// (#2290); absent while the line is idle or reloading, and on v1/v2.
+    #[serde(rename = "turnId", skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
     #[serde(rename = "catalogProviderId", skip_serializing_if = "Option::is_none")]
     pub catalog_provider_id: Option<String>,
     #[serde(rename = "capabilitySnapshot", skip_serializing_if = "Option::is_none")]
@@ -1623,7 +1633,7 @@ pub struct AgentInfo {
 }
 #[derive(Debug, Serialize)]
 pub struct SubmitResult {
-    pub event: Arc<AgentEvent>,
+    pub event: crate::tree_protocol::ProductEvent,
     /// Work the submit checks did not do, for the caller to show: each warning
     /// names the check that raised it (Hooks A.6.2). Absent when empty, and
     /// never filled for protocol v1 or v2.
@@ -1633,7 +1643,9 @@ pub struct SubmitResult {
 #[derive(Debug, Serialize)]
 #[serde(tag = "status", rename_all = "lowercase")]
 pub enum InputLookupResult {
-    Accepted { event: Arc<AgentEvent> },
+    Accepted {
+        event: crate::tree_protocol::ProductEvent,
+    },
     Unknown,
 }
 #[derive(Debug, Serialize)]

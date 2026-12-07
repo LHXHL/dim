@@ -12,7 +12,7 @@ use dim_agent_types::{
     DEFAULT_BRANCH_ID, InputMode, PermissionPolicy, PermissionPreset, ROOT_BRANCH_ID,
     markup::escaped,
 };
-use dim_app_server::settings::SettingsError;
+use dim_app_server::{LaunchOrigin, LaunchRequest, settings::SettingsError};
 use jiff::{SignedDuration, Timestamp};
 use rutis_bridge::session::{HostDispatch, settle};
 use serde_json::{Value, json};
@@ -45,6 +45,7 @@ pub(crate) const UNLOADING: &str = "service_reloading";
 /// failure came from the owner.
 pub(crate) struct Refusal {
     pub code: String,
+    pub message: String,
     pub retryable: bool,
     pub owner_code: Option<String>,
 }
@@ -854,6 +855,7 @@ pub(crate) async fn sessions(
     let error = &envelope["error"];
     Ok(Err(Refusal {
         code: error["code"].as_str().unwrap_or("unknown").to_owned(),
+        message: error["message"].as_str().unwrap_or_default().to_owned(),
         retryable: error["retryable"] == json!(true),
         owner_code: error["owner_code"].as_str().map(str::to_owned),
     }))
@@ -1066,6 +1068,7 @@ async fn lookup_once(shared: &Arc<Shared>, run_id: &str) -> Result<(), Scheduler
             {
                 Ok(Err(Refusal {
                     code: "reloading".into(),
+                    message: "Session reloading".into(),
                     retryable: true,
                     owner_code: None,
                 }))
@@ -1215,6 +1218,8 @@ async fn launch_target(
     let Some(Target::Launch {
         cwd,
         agent_id,
+        model,
+        reasoning_effort,
         policy,
         ..
     }) = job.effective_target()
@@ -1225,11 +1230,21 @@ async fn launch_target(
     };
     // The launch declares what the Session is for and the label a picker
     // shows: the job's own name (#1421).
-    let mut args = json!({"cwd": cwd, "policy": requested_policy(policy), "origin": "automation", "title": job.name});
-    if let Some(agent) = agent_id.as_ref() {
-        args["agent"] = json!(agent);
-    }
-    let launched = match sessions(shared.sessions.as_ref(), "launch", args).await {
+    let request = LaunchRequest {
+        launch_id: None,
+        agent: agent_id,
+        cwd,
+        model,
+        reasoning_effort,
+        policy: Some(requested_policy(policy)),
+        starter: None,
+        origin: Some(LaunchOrigin::Automation),
+        title: Some(job.name.clone()),
+        tools: None,
+        skills: None,
+        worktree: None,
+    };
+    let launched = match sessions(shared.sessions.as_ref(), "launch", json!(request)).await {
         Err(_) => {
             return finish(
                 shared,

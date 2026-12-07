@@ -25,6 +25,9 @@ pub mod permission_rules;
 mod pipe_client;
 pub mod plugin_files;
 pub mod plugin_manager;
+#[cfg(test)]
+#[path = "../tests/fixtures/postgres_request.rs"]
+mod postgres_request_fixture;
 pub mod prompt_settings;
 pub mod prompt_suggestion_settings;
 pub mod protocol;
@@ -52,7 +55,10 @@ mod workspace_files;
 mod worktrees;
 
 use agents::{AgentIndex, AgentsPlugin};
-pub use agents::{SessionDeleted, SessionPermissions, SessionRef, SessionsError};
+pub use agents::{
+    LaunchModelRequest, LaunchOrigin, LaunchRequest, SessionDeleted, SessionPermissions,
+    SessionRef, SessionsError,
+};
 use collaboration::CollaborationPlugin;
 use connection::{ConnectionHub, ConnectionPlugin, RpcPlugin};
 #[cfg(feature = "testing")]
@@ -67,6 +73,7 @@ use rutis::Ctx;
 use rutis::host::{CtxHost, FiberView, Key};
 use rutis_loader::runtime::SessionRows;
 use serde_json::Value;
+use session_typescript::{RuntimeState, RuntimeStatus};
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
@@ -116,6 +123,9 @@ pub struct ServerConfig {
     /// row publishes (#2235 PR 1b). A process serving no compaction-reading
     /// model stack leaves the cell empty and its resolutions are unchanged.
     pub compaction_settings: dim_agent_capabilities::compaction_settings::CompactionSettingsCell,
+    /// The late binding between the Provider row's live route read and the
+    /// context model the host assembles. Empty on a process without the row.
+    pub provider_routes: provider::ProviderRouteCell,
     /// The override `DIM_USER_AGENT` names, read and validated once by the
     /// process that hosts models and passed to this Server's Aimux part.
     /// `None` leaves dim's built-in User-Agent, subject to the `provider`
@@ -177,6 +187,7 @@ impl Default for ServerConfig {
             tool_modes: vec![],
             model_catalog: None,
             compaction_settings: Default::default(),
+            provider_routes: Default::default(),
             user_agent: None,
             file_roots: vec![],
             session_defaults: SessionConfig::default(),
@@ -242,12 +253,15 @@ pub struct UnregisteredRemovalHold {
 /// picked: after it registered the directory it chose and before it builds
 /// there, after it found the directory free and before it registers it, or in a
 /// failed creation before its rollback removes the worktree. It notifies
-/// `reached` once held and returns once `release` is notified.
+/// `reached` once held and returns once `release` is notified. At the handoff,
+/// `abandon` set before `release` makes the creation's caller leave there, as
+/// a caller that drops its wait does, while the callback's peer stays reachable.
 #[cfg(feature = "testing")]
 #[derive(Default)]
 pub struct WorktreeCreationHold {
     pub reached: tokio::sync::Notify,
     pub release: tokio::sync::Notify,
+    pub abandon: std::sync::atomic::AtomicBool,
 }
 
 /// Feature `testing`: a hold on one subscription's `follow` task. It notifies
@@ -374,6 +388,13 @@ impl RunningServer {
     pub fn service<T: ?Sized + Send + Sync + 'static>(&self) -> Option<Arc<T>> {
         self.root.get::<T>()
     }
+    /// The managed worktree host face, for a test that must exercise the
+    /// public dispatcher rather than the typed owner. Feature `testing` only.
+    #[cfg(feature = "testing")]
+    pub fn managed_worktrees_face(&self) -> Option<Arc<dyn rutis_bridge::session::HostDispatch>> {
+        let key = rutis_bridge::session::host_key("managedWorktrees");
+        self.root.get_at(&key)
+    }
     /// Emits a Session notice from the process root, standing in for an
     /// owner of process-level state after its commit. Feature `testing` only.
     #[cfg(feature = "testing")]
@@ -392,6 +413,25 @@ impl RunningServer {
         self.root
             .get::<worktrees::ManagedWorktrees>()
             .map(|managed| managed.hold_next_unregistered_removal())
+    }
+    /// Holds the next recorded worktree removal after it reserved its path, so
+    /// a test can start a creation before the store checks it. Feature
+    /// `testing` only.
+    #[cfg(feature = "testing")]
+    pub fn hold_next_worktree_removal(&self) -> Option<Arc<WorktreeCreationHold>> {
+        self.root
+            .get::<worktrees::ManagedWorktrees>()
+            .map(|managed| managed.hold_next_recorded_removal())
+    }
+
+    /// Holds the next successful managed creation after its callback returns
+    /// and before the result is handed to the waiting caller. Feature
+    /// `testing` only.
+    #[cfg(feature = "testing")]
+    pub fn hold_next_worktree_handoff(&self) -> Option<Arc<WorktreeCreationHold>> {
+        self.root
+            .get::<worktrees::ManagedWorktrees>()
+            .map(|managed| managed.hold_next_handoff())
     }
     /// Names the task id the next managed worktree creation tries first, so a
     /// test can make it meet a path a removal registered. Answers whether the
@@ -516,14 +556,27 @@ impl Drop for RunningServer {
 /// Process plugins whose reload keeps Session state consistent: reloaded
 /// Session capabilities follow the capability reload protocol; `ServerControl`
 /// is owned by `RunningServer`.
-pub const RESTARTABLE: [&str; 5] = ["Rpc", "Connection", "Transport", "Agents", "Mcp"];
+pub const RESTARTABLE: [&str; 6] = [
+    "Rpc",
+    "Connection",
+    "Transport",
+    "Agents",
+    "Mcp",
+    "Modality",
+];
 
 /// The process loader and its rows.
 struct Processes {
     loader: rutis_loader::Loader,
     view: FiberView,
-    runtime_rows: Vec<Key<SessionRows>>,
+    runtime_rows: Vec<RuntimeRow>,
     required: Vec<String>,
+}
+
+/// A runtime's Session rows gate and the connection row that names it.
+struct RuntimeRow {
+    row: &'static str,
+    key: Key<SessionRows>,
 }
 impl Processes {
     /// The loader and required host rows; extension readiness stays local.
@@ -577,10 +630,24 @@ impl Processes {
                     _ => ready = false,
                 }
             }
-            ready &= self
-                .runtime_rows
-                .iter()
-                .all(|key| root.get_at(key).is_some());
+            let mut down = Vec::new();
+            for row in &self.runtime_rows {
+                if root.get_at(&row.key).is_some() {
+                    continue;
+                }
+                ready = false;
+                if let Some(status) = root.get_at(&RuntimeStatus::key(row.row))
+                    && let RuntimeState::Down(reason) = status.state()
+                {
+                    down.push(format!("{}: {reason}", row.row));
+                }
+            }
+            if !down.is_empty() {
+                return Err(AgentError::Build(format!(
+                    "runtime rows are down: {}",
+                    down.join("; ")
+                )));
+            }
             if ready {
                 return Ok(());
             }
@@ -589,12 +656,27 @@ impl Processes {
     }
 
     async fn timed_out(&self, root: &Ctx) -> AgentError {
-        if let Some(key) = self
+        let missing: Vec<_> = self
             .runtime_rows
             .iter()
-            .find(|key| root.get_at(key).is_none())
-        {
-            return AgentError::Build(format!("runtime rows were not released: {:?}", key.erase()));
+            .filter(|row| root.get_at(&row.key).is_none())
+            .map(|row| {
+                let state = match root
+                    .get_at(&RuntimeStatus::key(row.row))
+                    .map(|status| status.state())
+                {
+                    Some(RuntimeState::Down(reason)) => reason,
+                    Some(RuntimeState::Ready) => "ready".to_owned(),
+                    Some(RuntimeState::Starting) | None => "starting".to_owned(),
+                };
+                format!("{}: {state}", row.row)
+            })
+            .collect();
+        if !missing.is_empty() {
+            return AgentError::Build(format!(
+                "runtime rows were not released: {}",
+                missing.join("; ")
+            ));
         }
         wait_active(
             root,
@@ -980,10 +1062,10 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     }
     if let (Some(path), Some(files_root)) = (&config.database_path, session_files_root) {
         let postgres = match &config.session_postgres_url_file {
-            Some(file) => Some(storage::PostgresStorage::open_url_file(file).await?),
+            Some(file) => Some(storage::PostgresStorage::prepare_url_file(file).await?),
             None => None,
         };
-        let postgres_id = postgres.as_ref().map(|pg| pg.store_id().to_owned());
+        let session_postgres = postgres.clone();
         let path = path.clone();
         let assembly_progress = assembly_progress.clone();
         let output_root = config.output_root.clone();
@@ -996,8 +1078,8 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                         .with_output_root(output_root.clone()),
                     None => storage::SqliteStoragePlugin::new(path.clone()),
                 };
-                let plugin = match &postgres_id {
-                    Some(id) => plugin.with_session_postgres_store(id.clone()),
+                let plugin = match &session_postgres {
+                    Some(pg) => plugin.with_session_postgres_store(pg.clone()),
                     None => plugin,
                 };
                 Ok(Box::new(match &assembly_progress {
@@ -1106,11 +1188,17 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                 )?))
             },
         )?);
-        rows.push(register_part(&mut builtins, builder.catalog(), |names| {
-            Ok(Box::new(provider::ProviderPlugin::with_session_lifecycle(
-                names,
-            )?))
-        })?);
+        let routes = config.provider_routes.clone();
+        rows.push(register_part(
+            &mut builtins,
+            builder.catalog(),
+            move |names| {
+                Ok(Box::new(provider::ProviderPlugin::with_session_lifecycle(
+                    names,
+                    routes.clone(),
+                )?))
+            },
+        )?);
     }
     if let Some(home_root) = execution_root.or(product_root) {
         let build = rutis_loader::resolve::Build::default();
@@ -1155,6 +1243,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     }
     if let Some(home_root) = execution_root {
         let platform_home = config.platform_home.clone();
+        let product_home = config.product_home.clone();
         mcp::install(&mut builder);
         builder.require_part(dim_agent_capabilities::execution_settings::prompt::BRANCH_PART);
         if native_home.is_some() {
@@ -1226,7 +1315,8 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                             exec_shell_file: Some((home_root, "exec-shell.json".into())),
                             home: platform_home.clone(),
                         },
-                    )?,
+                    )?
+                    .with_product_home(product_home.clone()),
                 ))
             },
         )?);
@@ -1503,7 +1593,10 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         .iter()
         .filter(|_| acquire.is_none())
         .flat_map(|parts| parts.runtimes())
-        .map(|foreign| SessionRows::key(foreign.row))
+        .map(|foreign| RuntimeRow {
+            row: foreign.row,
+            key: SessionRows::key(foreign.row),
+        })
         .collect();
     let plugin_layer = match &plugins {
         Some(state) => {
@@ -1680,9 +1773,9 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
     register::<storage::SqliteStorage>(catalog, None);
     catalog.register_shared("sqliteStorage");
     register::<storage::SessionStore>(catalog, None);
-    register::<storage::Store>(catalog, None);
     catalog.register_shared("store");
     register::<worktrees::ManagedWorktrees>(catalog, None);
+    catalog.register_shared("managedWorktrees");
     register::<AgentIndex>(catalog, None);
     register::<rutis_loader::Loader>(catalog, None);
     catalog.register_shared(dim_agent_runtime::names::name_of::<
@@ -1695,7 +1788,6 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
     register::<ui_extensions::UiResources>(catalog, Some(SESSION_GROUP));
     register::<settings::SettingsService>(catalog, None);
     register::<settings::Settings>(catalog, None);
-    register::<storage::SessionMetadataService>(catalog, None);
     register::<managed_provider::ManagedSearch>(catalog, None);
     register::<dyn managed_provider::ManagedProvider>(catalog, None);
     register::<codex_oauth::OpenAICodexOAuthService>(catalog, None);
@@ -1713,12 +1805,12 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
     register::<runtime_manager::RuntimeService>(catalog, None);
     catalog.register_shared_instance("collaborationSession", SESSION_GROUP);
     register::<mcp::McpSession>(catalog, Some(SESSION_GROUP));
+    register::<plugin_files::PluginFiles>(catalog, None);
     for name in [
         "callChannel",
         "pluginFiles",
         "processActivity",
         "sessions",
-        "sessionMetadata",
         "sessionFiles",
         "managedSearch",
         "auxiliaryModel",
@@ -1742,13 +1834,11 @@ pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
         ("contextPreparationOwner", "owner-api"),
         ("contextUsage", "hot-path"),
         ("fileReads", "hot-path"),
-        ("fileStorage", "object"),
         ("grokOAuthService", "secret"),
         ("historyRenderer", "hot-path"),
         ("loader", "owner-api"),
         ("loopState", "hot-path"),
         // Session creation calls it directly; no leaf needs the service.
-        ("managedWorktrees", "hot-path"),
         ("mentionIndex", "host-resource"),
         ("modelHost", "owner-api"),
         ("openAICodexOAuthService", "secret"),

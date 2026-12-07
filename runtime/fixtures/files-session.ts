@@ -9,8 +9,9 @@ export const part = definePlugin({
   inject: ['pluginFiles', 'sessionMethods'],
   provides: {},
   async apply(ctx, config: { gate: { host: string; port: number } }) {
-    const scope = await ctx.use<PluginFiles>('pluginFiles').open()
-    ctx.effect(() => scope.close())
+    const files = ctx.use<PluginFiles>('pluginFiles')
+    let pending: Promise<unknown> | undefined
+    ctx.effect(() => pending as Promise<void> | undefined)
     await ctx.use<SessionMethods>('sessionMethods').register(
       'session.files',
       ['read', 'write', 'hold', 'too_large'].map(name => ({
@@ -21,13 +22,13 @@ export const part = definePlugin({
         if (call.method === 'session.files.hold') {
           let started!: () => void
           const connected = new Promise<void>(resolve => { started = resolve })
-          void scope.withLock('public-files/state.json', async file => {
+          pending = files.withLock({ name: 'public-files/state.json' }, async () => {
             const socket = createConnection(config.gate)
             try {
               await once(socket, 'connect')
               started()
               await once(socket, 'data')
-              return await file.replace('settled public Session text')
+              return { text: 'settled public Session text', value: null }
             } finally { socket.destroy() }
           })
           await connected
@@ -35,20 +36,25 @@ export const part = definePlugin({
         }
         if (call.method === 'session.files.too_large') {
           try {
-            await scope.withLock('public-files/state.json', async file =>
-              await file.replace('x'.repeat(16 * 1024 * 1024)))
+            await files.withLock({ name: 'public-files/state.json' }, async () => ({
+              text: 'x'.repeat(16 * 1024 * 1024 + 1),
+              value: { ok: true },
+            }))
             return { kind: 'value', value: { ok: true } }
           } catch (error) {
             const failure = error as { name?: string; code?: string; message?: string }
+            const code = ({ InvalidData: 'invalid_data', InvalidPath: 'invalid_path', Io: 'io', Closed: 'closed', Cancelled: 'cancelled' } as Record<string, string>)[failure.code ?? ''] ?? failure.code ?? ''
             return { kind: 'value', value: {
-              ok: false, name: failure.name ?? '', code: failure.code ?? '', message: String(failure.message ?? error),
+              ok: false, name: failure.name ?? '', code, message: String(failure.message ?? error),
             } }
           }
         }
-        const result = await scope.withLock('public-files/state.json', async file =>
-          call.method === 'session.files.write'
-            ? await file.replace('public Session text')
-            : await file.read())
+        const result = await files.withLock({ name: 'public-files/state.json' }, async current => {
+          if (call.method === 'session.files.write') {
+            return { text: 'public Session text', value: { ok: true, value: { ok: true, value: null } } }
+          }
+          return { text: null, value: { ok: true, value: { ok: true, value: current } } }
+        })
         return { kind: 'value', value: result }
       },
     )

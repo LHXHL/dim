@@ -2,7 +2,7 @@
 //! (methods contract A.1). The value lives in the Session's config record and
 //! in PromptSources' live cell; this part reads both and changes both, then
 //! has Prompt adopt the `dim/language` source.
-use crate::storage::Store;
+use crate::storage::SessionStore;
 use dim_agent_capabilities::{
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params},
     prompt_sources::{self, PromptSourcesBranch},
@@ -27,7 +27,7 @@ pub(crate) struct SessionLanguagePlugin {
     scope: Key<SessionScope>,
     methods: Key<SessionMethods>,
     /// Native storage, when the assembly has it: the record carries the value.
-    store: Option<Key<Store>>,
+    store: Option<Key<SessionStore>>,
 }
 impl SessionLanguagePlugin {
     pub(crate) fn new(names: &Names<'_>, stored: bool) -> Result<Self, Error> {
@@ -97,7 +97,7 @@ async fn read(scope: &SessionScope) -> Result<Value, RpcError> {
 async fn change(
     tree: &TimelineTree,
     scope: &SessionScope,
-    store: Option<&Store>,
+    store: Option<&SessionStore>,
     value: Value,
     cancel: CancellationToken,
 ) -> Result<Value, RpcError> {

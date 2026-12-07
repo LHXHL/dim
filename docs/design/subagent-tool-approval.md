@@ -369,6 +369,11 @@ Observable flow verification accompanying implementation must cover:
 6. Route inputs survive storage roundtrip using the existing event format; uncertain submissions
    deduplicate by submission identity, a decision before request consumption returns `not_pending` without waiting, and no replay
    executes an allow. Copied or forged source blocks create no live authority.
+7. Deleting a leader before the member's approval request is submitted and while that request is
+   pending removes the leader's and the member's stored rows through the delete in
+   [Session deletion](appserver/session-deletion-and-fork.md#3-deletion) and the Team cascade in
+   [Collaboration §6](plugins/Collaboration.md#6-delegation-ownership-and-lifetime); the
+   unapproved tool executes zero times, and the server exits normally.
 
 Ablation: reuse the original Approval waiter and the delegation hold; remove any second answer
 queue, resolved-event family, policy cache or per-member settings source. Existing idempotent source inputs record the descriptor, request receipt and original termination;

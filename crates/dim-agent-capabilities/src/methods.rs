@@ -225,6 +225,7 @@ impl RpcError {
                 return Self::session_read_failed();
             }
             AgentError::InvalidInput(_) => "InvalidInput",
+            AgentError::InUse(_) => "InvalidInput",
             AgentError::UnknownBranch(_) => "UnknownBranch",
             AgentError::Closed(_) => "Closed",
             AgentError::Build(_) => "Build",

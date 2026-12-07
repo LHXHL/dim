@@ -142,13 +142,16 @@ async fn launch_codemode_with_model(
     defaults::tool_host(&mut builder, Arc::new(MockTools));
     dim_app_server::collaboration::install(&mut builder);
     dim_codemode::install(&mut builder);
-    serve(
+    use std::os::unix::fs::PermissionsExt;
+    let socket_dir = tempfile::Builder::new()
+        .prefix("dim-server-test-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .expect("a socket directory under /tmp");
+    let server = serve(
         builder,
         ServerConfig {
-            unix_path: Some(std::path::PathBuf::from("/tmp").join(format!(
-                "dim-server-test-{}/server.sock",
-                uuid::Uuid::new_v4()
-            ))),
+            unix_path: Some(socket_dir.path().join("server.sock")),
             session_defaults: SessionConfig {
                 tools,
                 ..Default::default()
@@ -157,7 +160,12 @@ async fn launch_codemode_with_model(
         },
     )
     .await
-    .unwrap()
+    .unwrap();
+    tokio::spawn(async move {
+        let _socket_dir = socket_dir;
+        std::future::pending::<()>().await;
+    });
+    server
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

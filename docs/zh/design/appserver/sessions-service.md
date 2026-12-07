@@ -124,6 +124,7 @@ spike 改变了三处设计：服务由谁提供（第 5 条）、生命周期�
   "agent?": "string",                                  // Agent id；缺省：默认 Agent
   "cwd": "string",                                     // 绝对路径
   "model?": { "providerId": "string", "modelId": "string" },
+  "reasoningEffort?": "string",
   "policy?": { /* PermissionPolicy */ },
   "starter?": { "sessionId": "string", "branchId": "string" },
   "origin?": "automation",                             // 缺省：调用方自己的工作，`internal`
@@ -175,11 +176,15 @@ spike 改变了三处设计：服务由谁提供（第 5 条）、生命周期�
 | 协议版本 | `PROTOCOL_VERSION`（3）：写入记录，并在创建后用 `insert_version` 登记，与 `session.create` 和 Collaboration 相同。Rpc 只在版本已登记后才服务已装载的 Session，当前客户端也才能列出它。创建与登记在同一个任务中进行，即使调用方不再等待，两者也一起完成 |
 | 记录 | 预备创建（`AgentIndex::create_session`）：先项目授权，再写拥有者记录，与 `session.create` 相同 |
 
+`reasoningEffort` 应用于按正常顺序选中的模型，依次考虑请求中的显式模型、Agent profile 和工作区或全局模型目录规则。Provider 按该模型的能力校验并配置请求。模型不支持该强度时拒绝启动，且不会尝试其他模型。省略该字段时使用模型目录的默认强度，不采用保存的聊天偏好。显式指定推理强度要求宿主具备模型目录。没有模型目录的宿主仍可直接调用 `sessions.launch`，传入 `model` 并省略 `reasoningEffort`，使用给定的模型 id。
+
+`validateLaunchModel({cwd, agent?, model?, reasoningEffort?})` 以可取消的只读操作解析同一 Agent 和模型。该操作要求宿主具备模型目录，校验成功时返回 `{ok: true, value: null}`，不会创建 Session、改写偏好或保留启动 id。实际启动仍会根据当时的状态重新解析，并应用正常的权限上限。无效工作目录、不可选模型或不受支持的强度返回 `rejected`。未知 Agent 返回 `agent_unknown`，服务重载返回 `reloading`，其他运行故障返回 `failed`。省略显式强度的启动沿用既有模型选择错误行为。显式选择的模型在启动前变得不可用时，启动会在创建 Session 前失败。
+
 **托管 worktree。** 可选 `worktree` 请求与回复复用 `session.create` 的所有者类型及创建、关联、失败清除路径；语义见[托管 Worktree §3](../../../design/worktree-management.md#3-创建)。调用方只在 `hello.features` 宣告 `sessions.launch.worktree` 时发送（要求原生存储与产品 home）。不传时创建与回复不变。Git 创建在已接管的自持创建任务内开始，丢弃调用结果不能留下失去所有者的半成品。Session 创建失败后，由所有者以未取消且不强制的清理路径处理；无法安全移除的残留仍可由 `worktree.list` 查看。既有策略上限、origin 和非交互语义不变。
 
 错误：`rejected`（结构、`cwd`、`policy` 中的空工具名、`automation` 以外的 `origin`、不是字符串的 `title`）、`agent_unknown`、`session_closed` 或 `branch_missing`（启动方）、`reloading`（启动方的 Permission 重载期间也是）、`failed`（模型解析、项目授权、存储、已存储但不可用的 Agent、无法恢复的启动方、Session 构建或托管 worktree 创建）。托管 worktree 错误的信息保留所有者的 `worktree_*` 代号；清理不替换原始错误。
 
-**幂等。** 调用方提供 `launchId` 时，每个键只得到一个 Session。首次成功创建在 Session store 中持久化 `{launchId, fingerprint, sessionId, policy, worktree?}`；之后同键同指纹的调用直接回复该记录，不创建新 Session，跨进程重启仍有效。已发布且 Session 已删除的键回复 `session_closed`，且不会被复用；用户删除会在 Session 行消失前把映射标为 published，因此即使创建尚未完成发布，键也回答 `session_closed`；只有创建回滚才丢弃未发布映射。键被不同请求（`agent`、`cwd`、`model`、`policy`、`starter`、`origin`、`title` 或 `worktree`）复用时回复 `rejected`。创建从未提交的 reservation 由下一次同键调用回收后重试；仍在进行的 reservation 回复 `reloading`。不提供 `launchId` 时，launch 仍不幂等，回复丢失可能留下空 Session。
+**幂等。** 调用方提供 `launchId` 时，每个键只得到一个 Session。首次成功创建在 Session store 中持久化 `{launchId, fingerprint, sessionId, policy, worktree?}`；之后同键同指纹的调用直接回复该记录，不创建新 Session，跨进程重启仍有效。已发布且 Session 已删除的键回复 `session_closed`，且不会被复用；用户删除会在 Session 行消失前把映射标为 published，因此即使创建尚未完成发布，键也回答 `session_closed`；只有创建回滚才丢弃未发布映射。键被不同请求（`agent`、`cwd`、`model`、`reasoningEffort`、`policy`、`starter`、`origin`、`title` 或 `worktree`）复用时回复 `rejected`。省略 `reasoningEffort` 时保留既有指纹。创建从未提交的 reservation 由下一次同键调用回收后重试；仍在进行的 reservation 回复 `reloading`。不提供 `launchId` 时，launch 仍不幂等，回复丢失可能留下空 Session。
 
 ### 6.2 input
 
@@ -647,6 +652,7 @@ pub struct LaunchRequest {
     pub agent: Option<String>,
     pub cwd: String,
     pub model: Option<ModelId>,
+    pub reasoning_effort: Option<String>,
     pub policy: Option<PermissionPolicy>,
     pub starter: Option<SessionRef>,
 }

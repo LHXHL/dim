@@ -8,7 +8,7 @@ use std::{
 use aimux_core::{
     AbortSignal, AiMuxError, ApiCallErrorOrigin, ErrorCause,
     parse_tool_call::parse_json_input,
-    result::StreamResult,
+    result::{Source, StreamResult},
     shared::SharedProviderMetadata,
     stream_part::StreamPart,
     tool::RawToolCall,
@@ -20,7 +20,7 @@ use dim_agent_capabilities::host::{
 };
 use dim_agent_types::{
     FAILURE_CAUSE_CHARS, FAILURE_CAUSE_FRAMES, FAILURE_REASON_CHARS, MessagePart, ModelFailureKind,
-    ToolCall, Usage, one_line,
+    ProviderToolOutput, ToolCall, Usage, one_line,
 };
 use futures_util::{StreamExt, future::poll_immediate};
 use serde_json::Value;
@@ -47,6 +47,20 @@ use crate::request::ToolNames;
 /// idle bound would let a trickle of bytes extend it.
 pub(crate) const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// The most one stored provider response record may occupy, in compact UTF-8
+/// JSON bytes. A record over it fails the request; it is never truncated.
+const RESPONSE_OUTPUT_LIMIT_BYTES: usize = 4 * 1024 * 1024;
+
+/// The name and parsed action of a provider-executed call awaiting its result.
+type ProviderCall = (String, serde_json::Map<String, serde_json::Value>);
+
+/// The two cancellation handles one converted stream reads.
+pub(crate) struct StreamStops {
+    pub cancel: CancellationToken,
+    pub abort: AbortSignal,
+}
+
+#[cfg(test)]
 pub(crate) fn convert(
     result: StreamResult,
     tool_names: ToolNames,
@@ -56,11 +70,35 @@ pub(crate) fn convert(
     generation: CancellationToken,
     lease: tokio_util::task::task_tracker::TaskTrackerToken,
 ) -> ModelStream {
+    convert_on_route(
+        result,
+        tool_names,
+        protocol,
+        StreamStops { cancel, abort },
+        generation,
+        lease,
+        false,
+    )
+}
+
+/// [`convert`] with the route fact that admits provider-executed search output.
+pub(crate) fn convert_on_route(
+    result: StreamResult,
+    tool_names: ToolNames,
+    protocol: ModelProtocol,
+    stops: StreamStops,
+    generation: CancellationToken,
+    lease: tokio_util::task::task_tracker::TaskTrackerToken,
+    deepseek_web_search: bool,
+) -> ModelStream {
+    let StreamStops { cancel, abort } = stops;
     let StreamResult { mut stream, .. } = result;
     Box::pin(async_stream::stream! {
         let lease = lease;
         let message_id = uuid::Uuid::new_v4().to_string();
         let mut calls = HashMap::<String, String>::new();
+        let mut provider_calls = HashMap::<String, ProviderCall>::new();
+        let mut response_output = None;
         let preserve = !matches!(
             protocol,
             ModelProtocol::OpenaiChat | ModelProtocol::OpenaiCompatible
@@ -350,7 +388,38 @@ pub(crate) fn convert(
                         )));
                     }
                     if provider_executed == Some(true) {
-                        break Some(Err(HostError::failed("Provider-executed tools are not supported")));
+                        if !deepseek_web_search {
+                            break Some(Err(HostError::failed("Provider-executed tools are not supported")));
+                        }
+                        let raw = RawToolCall {
+                            tool_call_id: tool_call_id.clone(),
+                            tool_name: tool_name.clone(),
+                            input,
+                            provider_executed,
+                            dynamic,
+                            provider_metadata,
+                        };
+                        let input = match parse_json_input(&raw) {
+                            Ok(Value::Object(input)) => input,
+                            Ok(_) => {
+                                unfinished_call = Some(HostError::failed("Tool arguments must be a JSON object"));
+                                continue;
+                            }
+                            Err(failure) => {
+                                unfinished_call = Some(error(failure, &cancel));
+                                continue;
+                            }
+                        };
+                        if provider_calls
+                            .insert(tool_call_id, (tool_name, input))
+                            .is_some()
+                        {
+                            break Some(Err(error(
+                                AiMuxError::invalid_response_data("Duplicate provider tool call"),
+                                &cancel,
+                            )));
+                        }
+                        continue;
                     }
                     let raw = RawToolCall {
                         tool_call_id, tool_name, input, provider_executed, dynamic,
@@ -403,7 +472,7 @@ pub(crate) fn convert(
                     }
                     yield Ok(ModelChunk::ToolUse(ToolCall { id, name, input }));
                 }
-                StreamPart::Finish { finish_reason, usage, .. } => {
+                StreamPart::Finish { finish_reason, usage, provider_metadata } => {
                     let reason = match finish_reason.unified {
                         FinishReasonUnified::Stop => ModelStopReason::EndTurn,
                         FinishReasonUnified::ToolCalls => ModelStopReason::ToolUse,
@@ -427,7 +496,8 @@ pub(crate) fn convert(
                     if reason != ModelStopReason::MaxTokens
                         && (!block_active.is_empty()
                             || !calls.is_empty()
-                            || !ended_inputs.is_empty())
+                            || !ended_inputs.is_empty()
+                            || !provider_calls.is_empty())
                     {
                         break Some(Err(error(
                             AiMuxError::invalid_response_data(
@@ -442,17 +512,61 @@ pub(crate) fn convert(
                     {
                         break Some(Err(empty_reply()));
                     }
+                    if deepseek_web_search {
+                        match provider_response(provider_metadata.as_ref()) {
+                            Ok(output) => response_output = output,
+                            Err(failure) => break Some(Err(failure)),
+                        }
+                    }
                     break Some(Ok((usage_chunk(usage), reason)));
                 }
                 StreamPart::Error { error: failure } => break Some(Err(error(failure, &cancel))),
-                StreamPart::ToolResult(_) | StreamPart::ToolApprovalRequest(_) => {
+                StreamPart::ToolResult(result) => {
+                    if !deepseek_web_search {
+                        break Some(Err(HostError::failed("Provider-executed tool results are not supported")));
+                    }
+                    let Some((name, input)) = provider_calls.remove(&result.tool_call_id) else {
+                        break Some(Err(error(
+                            AiMuxError::invalid_response_data("Provider tool result has no call"),
+                            &cancel,
+                        )));
+                    };
+                    let Value::Object(output) = result.result else {
+                        break Some(Err(error(
+                            AiMuxError::invalid_response_data("Provider tool result is not an object"),
+                            &cancel,
+                        )));
+                    };
+                    if name != result.tool_name {
+                        break Some(Err(error(
+                            AiMuxError::invalid_response_data("Provider tool result changed its call"),
+                            &cancel,
+                        )));
+                    }
+                    answered = true;
+                    yield Ok(ModelChunk::ProviderTool(ProviderToolOutput {
+                        call_id: result.tool_call_id,
+                        name,
+                        input,
+                        output,
+                        is_error: result.is_error.unwrap_or(false),
+                    }));
+                }
+                StreamPart::ToolApprovalRequest(_) => {
                     break Some(Err(HostError::failed("Provider-executed tool results are not supported")));
                 }
                 StreamPart::File(_) | StreamPart::ReasoningFile(_) => {
                     break Some(Err(HostError::failed("Generated files are not supported")));
                 }
-                StreamPart::Source(_) => {
-                    break Some(Err(HostError::failed("Model source results are not supported")));
+                StreamPart::Source(source) => {
+                    if !deepseek_web_search {
+                        break Some(Err(HostError::failed("Model source results are not supported")));
+                    }
+                    let Some(source) = source_reference(source) else {
+                        break Some(Err(HostError::failed("Model source results are not supported")));
+                    };
+                    answered = true;
+                    yield Ok(ModelChunk::Source(source));
                 }
                 StreamPart::ResponseMetadata(_)
                 | StreamPart::Raw { .. }
@@ -472,6 +586,9 @@ pub(crate) fn convert(
 
         match terminal {
             Some(Ok((usage, reason))) => {
+                if let Some(output) = response_output.take() {
+                    yield Ok(ModelChunk::ProviderResponse(output));
+                }
                 if preserve && reason != ModelStopReason::MaxTokens {
                     yield Ok(ModelChunk::Content(parts));
                 }
@@ -484,6 +601,58 @@ pub(crate) fn convert(
             None => {}
         }
     })
+}
+
+/// The provider's complete assistant output from the terminal metadata. The
+/// value is opaque replay data owned by the provider; only its size is Dim's
+/// business. Over the cap the request fails with `RequestTooLarge` and the
+/// record is not truncated.
+fn provider_response(
+    metadata: Option<&SharedProviderMetadata>,
+) -> Result<Option<dim_agent_types::ProviderResponseOutput>, HostError> {
+    let Some(value) = metadata
+        .and_then(|metadata| metadata.get("deepseek"))
+        .and_then(|fields| fields.get("responseOutput"))
+    else {
+        return Ok(None);
+    };
+    let output: dim_agent_types::ProviderResponseOutput = serde_json::from_value(value.clone())
+        .map_err(|_| {
+            HostError::failed("deepseek.responseOutput is not a provider response record")
+        })?;
+    let bytes = serde_json::to_vec(&output)
+        .map_err(|_| HostError::failed("deepseek.responseOutput cannot be measured"))?;
+    if bytes.len() > RESPONSE_OUTPUT_LIMIT_BYTES {
+        return Err(HostError::classified(
+            HostErrorKind::RequestTooLarge,
+            format!("deepseek.responseOutput exceeds {RESPONSE_OUTPUT_LIMIT_BYTES} bytes"),
+        ));
+    }
+    Ok(Some(output))
+}
+
+/// One URL citation; other source kinds are not model-output citations this
+/// route publishes.
+fn source_reference(source: Source) -> Option<dim_agent_types::SourceReference> {
+    match source {
+        Source::Url {
+            id,
+            url,
+            title,
+            provider_metadata,
+        } => Some(dim_agent_types::SourceReference {
+            id,
+            url,
+            title,
+            provider_metadata: provider_metadata.map(|metadata| {
+                metadata
+                    .into_iter()
+                    .map(|(name, fields)| (name, Value::Object(fields)))
+                    .collect()
+            }),
+        }),
+        Source::Document { .. } => None,
+    }
 }
 
 /// The metadata of a reasoning block. A Bedrock reasoning block without a

@@ -791,6 +791,7 @@ impl From<AgentError> for Failure {
 fn agent_code(error: &AgentError) -> &'static str {
     match error {
         AgentError::InvalidInput(_) => "InvalidInput",
+        AgentError::InUse(_) => "InUse",
         AgentError::Closed(_) => "Closed",
         AgentError::UnknownBranch(_) => "UnknownBranch",
         AgentError::BranchEnded(_) => "BranchEnded",

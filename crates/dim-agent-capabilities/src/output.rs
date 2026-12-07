@@ -355,6 +355,8 @@ impl Output {
             EventKind::Text(d) | EventKind::Thinking(d) => (&d.turn_id, &d.request_id),
             EventKind::ToolUseStart(d) => (&d.turn_id, &d.request_id),
             EventKind::ToolUse(d) => (&d.turn_id, &d.request_id),
+            EventKind::ProviderTool(d) => (&d.turn_id, &d.request_id),
+            EventKind::Source(d) => (&d.turn_id, &d.request_id),
             _ => return Ok(event),
         };
         if *turn_id != self.scope.turn_id || *request_id != self.scope.request_id {
@@ -551,7 +553,42 @@ impl Output {
         self.hand_off(event.sequence, Handoff::Tool(call.id));
         Ok(())
     }
-    fn content(&mut self, content: Vec<MessagePart>) -> Result<(), HostError> {
+    fn provider_tool(&mut self, tool: ProviderToolOutput) -> Result<(), HostError> {
+        self.flush_text()?;
+        self.show_thinking()?;
+        self.text_part_id = None;
+        self.text_part_committed = false;
+        self.thinking_part_id = None;
+        self.thinking_part_committed = false;
+        self.thinking_started_at = None;
+        self.commit(
+            EventKind::ProviderTool(ProviderToolData {
+                turn_id: self.scope.turn_id.clone(),
+                request_id: self.scope.request_id.clone(),
+                call: tool,
+            }),
+            None,
+            None,
+        )?;
+        Ok(())
+    }
+    fn source(&mut self, source: SourceReference) -> Result<(), HostError> {
+        self.commit(
+            EventKind::Source(SourceData {
+                turn_id: self.scope.turn_id.clone(),
+                request_id: self.scope.request_id.clone(),
+                source,
+            }),
+            None,
+            None,
+        )?;
+        Ok(())
+    }
+    fn content(
+        &mut self,
+        content: Vec<MessagePart>,
+        response_output: Option<ProviderResponseOutput>,
+    ) -> Result<(), HostError> {
         self.flush_text()?;
         self.show_thinking()?;
         let text = content
@@ -605,6 +642,7 @@ impl Output {
             turn_id: self.scope.turn_id.clone(),
             request_id: self.scope.request_id.clone(),
             content,
+            response_output,
         };
         let event = self.commit(EventKind::ModelContent(data.clone()), None, None)?;
         if event.kind != EventKind::ModelContent(data) {
@@ -675,6 +713,7 @@ async fn parse_output(
     let mut partial = HashMap::<String, String>::new();
     let mut visible = false;
     let mut content_seen = false;
+    let mut response_output = None;
     let mut stop_seen = false;
     let mut published = output.timeline.watch();
     loop {
@@ -766,7 +805,12 @@ async fn parse_output(
         if message_id.is_none() {
             return Err(HostError::failed("Provider output preceded message_start"));
         }
-        if content_seen && !matches!(chunk, ModelChunk::MessageStop { .. }) {
+        if content_seen
+            && !matches!(
+                chunk,
+                ModelChunk::MessageStop { .. } | ModelChunk::ProviderResponse(_)
+            )
+        {
             return Err(HostError::failed(
                 "Provider emitted output after complete content",
             ));
@@ -832,9 +876,26 @@ async fn parse_output(
                 }
                 output.tool_use(call)?;
             }
+            ModelChunk::ProviderTool(tool) => {
+                output.receive()?;
+                visible = true;
+                output.provider_tool(tool)?;
+            }
+            ModelChunk::Source(source) => {
+                output.receive()?;
+                visible = true;
+                output.source(source)?;
+            }
+            ModelChunk::ProviderResponse(record) => {
+                if response_output.replace(record).is_some() {
+                    return Err(HostError::failed(
+                        "Provider emitted duplicate complete output",
+                    ));
+                }
+            }
             ModelChunk::Content(content) => {
                 output.receive()?;
-                output.content(content)?;
+                output.content(content, response_output.take())?;
                 content_seen = true;
             }
             ModelChunk::MessageStop {

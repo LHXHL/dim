@@ -1,18 +1,18 @@
 //! Managed worktrees under the product home (#1451).
 //!
-//! One Process part owns the root, the task id, the Git calls and the
-//! list/remove/prune selection. The records stay with SessionStore: creation
-//! writes them in the Session's own transaction, and a removal re-checks its
-//! path and registers it as being deleted under the store's ownership lock
-//! before it runs its deletion outside that lock, so a late association or
-//! creation meets the registration instead of slipping in. A creation compares
-//! its directory with that registration and moves to another task id, and it
-//! registers its own directory under the same lock until its Session row is
-//! written or its failed creation hands that registration to the removal, so a
-//! removal meets the creation too. Git is the fact; a record is a candidate.
+//! One Process part owns the root, the task id, the Git calls, the path table
+//! for its own creations and removals, and the list/remove/prune selection. The
+//! records stay with SessionStore: a creation's callback writes them in the
+//! Session's own transaction, and a removal re-checks its path and registers it
+//! as being deleted under the store's ownership lock before it runs its deletion
+//! outside that lock, so a late association or Session creation meets the
+//! registration instead of slipping in. ManagedWorktrees' path table keeps its
+//! own creations and removals apart; a failed callback rolls the directory and
+//! branch back through the same removal. Git is the fact; a record is a
+//! candidate.
 use crate::methods::ManagementMethods;
 use crate::storage::{
-    PreparedWorktree, Store, WorktreeCreation, WorktreeDirectory, WorktreeDirectoryRecord,
+    PreparedWorktree, RemovalError, SessionStore, WorktreeDirectory, WorktreeDirectoryRecord,
 };
 use dim_agent_capabilities::methods::{
     Interruption, MethodCall, MethodDecl, RpcError, params, reply,
@@ -20,6 +20,9 @@ use dim_agent_capabilities::methods::{
 use dim_agent_runtime::{AgentError, Names};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
+use rutis_bridge::session::{
+    Error as BridgeError, HostDispatch, Reference, Value as BridgeValue, host_key,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -35,13 +38,18 @@ const GIT_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bounded retries when a task id or its default branch is taken.
 const ALLOCATION_ATTEMPTS: usize = 3;
 
-/// The managed worktree root and the operations over it. It owns no Session
-/// or branch state; the records belong to SessionStore and Git to the host.
+/// The managed worktree root and the operations over it. It owns the path
+/// exclusion for its own creations and removals; SessionStore owns the Session
+/// and directory records and the exclusion of a removal against Session
+/// creation.
 pub struct ManagedWorktrees {
     root: PathBuf,
-    sessions: Arc<Store>,
+    sessions: Arc<SessionStore>,
+    paths: std::sync::Mutex<PathState>,
     #[cfg(feature = "testing")]
     removal_hold: std::sync::Mutex<Option<Arc<crate::UnregisteredRemovalHold>>>,
+    #[cfg(feature = "testing")]
+    recorded_removal_hold: std::sync::Mutex<Option<Arc<crate::WorktreeCreationHold>>>,
     #[cfg(feature = "testing")]
     creation_hold: std::sync::Mutex<Option<Arc<crate::WorktreeCreationHold>>>,
     #[cfg(feature = "testing")]
@@ -52,21 +60,217 @@ pub struct ManagedWorktrees {
     source_hold: std::sync::Mutex<Option<Arc<crate::WorktreeCreationHold>>>,
     #[cfg(feature = "testing")]
     task_id_hold: std::sync::Mutex<Option<String>>,
+    #[cfg(feature = "testing")]
+    handoff_hold: std::sync::Mutex<Option<Arc<crate::WorktreeCreationHold>>>,
 }
 
-/// A worktree this call created, with what it needs to be reported or
-/// discarded: the directory, the Session's subtree, the branch and the base.
-#[derive(Debug)]
+#[derive(Default)]
+struct PathState {
+    entries: HashMap<PathBuf, (u64, PathUse)>,
+    next: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PathUse {
+    Creating,
+    Removing,
+}
+
+impl PathUse {
+    fn verb(self) -> &'static str {
+        match self {
+            Self::Creating => "is being created",
+            Self::Removing => "is being removed",
+        }
+    }
+}
+
+/// One `Creating` or `Removing` registration, owned by the operation's task.
+struct PathReservation {
+    owner: Arc<ManagedWorktrees>,
+    path: PathBuf,
+    id: u64,
+}
+
+impl Drop for PathReservation {
+    fn drop(&mut self) {
+        let mut state = self
+            .owner
+            .paths
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state
+            .entries
+            .get(&self.path)
+            .is_some_and(|(id, _)| *id == self.id)
+        {
+            state.entries.remove(&self.path);
+        }
+    }
+}
+
+/// Settles one accepted creation when its caller leaves or its callback
+/// fails. The cleanup task owns the path registration until Git removal
+/// returns, so another creation cannot take the path in between.
+struct CreationGuard {
+    cleanup: Option<CreationCleanup>,
+}
+
+struct CreationCleanup {
+    owner: Arc<ManagedWorktrees>,
+    repository: PathBuf,
+    root: PathBuf,
+    branch: String,
+    registration: PathReservation,
+}
+
+impl CreationGuard {
+    fn armed(
+        owner: Arc<ManagedWorktrees>,
+        repository: PathBuf,
+        root: PathBuf,
+        branch: String,
+        registration: PathReservation,
+    ) -> Self {
+        Self {
+            cleanup: Some(CreationCleanup {
+                owner,
+                repository,
+                root,
+                branch,
+                registration,
+            }),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.cleanup = None;
+    }
+
+    fn rollback(mut self) -> Option<tokio::task::JoinHandle<()>> {
+        self.cleanup
+            .take()
+            .expect("an armed creation has cleanup state")
+            .spawn()
+    }
+}
+
+impl Drop for CreationGuard {
+    fn drop(&mut self) {
+        if let Some(cleanup) = self.cleanup.take() {
+            let _ = cleanup.spawn();
+        }
+    }
+}
+
+impl CreationCleanup {
+    fn spawn(self) -> Option<tokio::task::JoinHandle<()>> {
+        let handle = tokio::runtime::Handle::try_current().ok()?;
+        Some(handle.spawn(async move {
+            let _registration = self.registration;
+            if let Err(error) = self
+                .owner
+                .rollback_add(&self.repository, &self.root, &self.branch)
+                .await
+            {
+                tracing::warn!(
+                    root = %self.root.display(),
+                    error = error.message(),
+                    "an abandoned worktree creation could not be rolled back"
+                );
+            }
+        }))
+    }
+}
+
+/// A successfully created worktree and the callback's result before the caller
+/// adopts them. Dropping it lets the result discard what it owns and then runs
+/// the worktree rollback; `adopt` releases the path registration and returns
+/// both.
+pub struct Creation<T: CreationOutcome> {
+    worktree: Option<CreatedWorktree>,
+    value: Option<T>,
+    guard: Option<CreationGuard>,
+}
+
+impl<T: CreationOutcome> Creation<T> {
+    pub fn adopt(mut self) -> (CreatedWorktree, T) {
+        let worktree = self.worktree.take().expect("a creation has one worktree");
+        let value = self.value.take().expect("a creation has one result");
+        if let Some(mut guard) = self.guard.take() {
+            guard.disarm();
+        }
+        (worktree, value)
+    }
+}
+
+impl<T: CreationOutcome> Drop for Creation<T> {
+    fn drop(&mut self) {
+        let Some(value) = self.value.take() else {
+            return;
+        };
+        let Some(guard) = self.guard.take() else {
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        handle.spawn(async move {
+            value.discard().await;
+            if let Some(rollback) = guard.rollback()
+                && let Err(join) = rollback.await
+            {
+                tracing::warn!(%join, "the unadopted worktree rollback task failed");
+            }
+        });
+    }
+}
+
+/// Why a managed creation failed: the worktree step, or the callback that
+/// starts the Session and runs its post-checks.
+pub enum CreateError<E> {
+    Worktree(WorktreeError),
+    Start(E),
+}
+
+impl<E> From<WorktreeError> for CreateError<E> {
+    fn from(error: WorktreeError) -> Self {
+        Self::Worktree(error)
+    }
+}
+
+/// What a successful `start` returned. The owner calls `discard` when the
+/// original caller left before the creation was adopted, so a value that owns
+/// a Session can delete it before the worktree rollback runs.
+pub trait CreationOutcome: Send + 'static {
+    fn discard(self) -> BoxFuture<'static, ()>;
+}
+
+impl CreationOutcome for serde_json::Value {
+    fn discard(self) -> BoxFuture<'static, ()> {
+        Box::pin(async {})
+    }
+}
+
+/// Cancels the creation's caller token when the waiting future is dropped.
+struct CallerLifetime {
+    token: CancellationToken,
+}
+
+impl Drop for CallerLifetime {
+    fn drop(&mut self) {
+        self.token.cancel();
+    }
+}
+
+/// A worktree this call created: the directory, the Session's subtree, the
+/// branch and the base. Its path registration ends when `create` returns.
+#[derive(Debug, Clone)]
 pub struct CreatedWorktree {
     pub task_id: String,
     pub prepared: PreparedWorktree,
     pub branch: String,
     pub base: String,
-    /// The creation's registration of `prepared.directory.root`: a removal of
-    /// that path is refused until this value drops, which is after the Session
-    /// row is written or after the failed creation's rollback took the
-    /// registration over as the path's deletion registration.
-    creating: std::sync::Mutex<Option<WorktreeCreation>>,
 }
 
 /// One row of `worktree.list`: a recorded directory under the managed root,
@@ -163,7 +367,12 @@ impl WorktreeError {
 impl From<AgentError> for WorktreeError {
     fn from(error: AgentError) -> Self {
         match error {
-            AgentError::InvalidInput(message) => Self::InUse(message),
+            AgentError::InvalidInput(message) => Self::Invalid(message),
+            AgentError::InUse(message) => Self::InUse(message),
+            AgentError::Cancelled(message) => Self::Interrupted(message),
+            AgentError::Closed(_) | AgentError::Storage(_) | AgentError::StorageBusy(_) => {
+                Self::Store(error.to_string())
+            }
             other => Self::Store(other.to_string()),
         }
     }
@@ -202,12 +411,15 @@ async fn managed_root(
 }
 
 impl ManagedWorktrees {
-    pub fn new(root: PathBuf, sessions: Arc<Store>) -> Self {
+    pub fn new(root: PathBuf, sessions: Arc<SessionStore>) -> Self {
         Self {
             root,
             sessions,
+            paths: std::sync::Mutex::new(PathState::default()),
             #[cfg(feature = "testing")]
             removal_hold: std::sync::Mutex::new(None),
+            #[cfg(feature = "testing")]
+            recorded_removal_hold: std::sync::Mutex::new(None),
             #[cfg(feature = "testing")]
             creation_hold: std::sync::Mutex::new(None),
             #[cfg(feature = "testing")]
@@ -218,6 +430,8 @@ impl ManagedWorktrees {
             source_hold: std::sync::Mutex::new(None),
             #[cfg(feature = "testing")]
             task_id_hold: std::sync::Mutex::new(None),
+            #[cfg(feature = "testing")]
+            handoff_hold: std::sync::Mutex::new(None),
         }
     }
 
@@ -237,6 +451,59 @@ impl ManagedWorktrees {
             hold.reached.notify_one();
             hold.release.notified().await;
         }
+    }
+
+    /// Holds the next recorded removal after it reserved its path and before
+    /// the store checks it. Feature `testing` only.
+    #[cfg(feature = "testing")]
+    pub(crate) fn hold_next_recorded_removal(&self) -> Arc<crate::WorktreeCreationHold> {
+        hold_creation(&self.recorded_removal_hold)
+    }
+
+    #[cfg(feature = "testing")]
+    async fn wait_for_recorded_removal_hold(&self) {
+        let hold = self
+            .recorded_removal_hold
+            .lock()
+            .expect("recorded removal hold")
+            .take();
+        if let Some(hold) = hold {
+            hold.reached.notify_one();
+            hold.release.notified().await;
+        }
+    }
+
+    /// Registers `path` for this operation until the returned guard drops. A
+    /// path that is itself, above or below a registered path is refused, so a
+    /// creation and a removal of the same directory never overlap.
+    fn reserve_path(
+        self: &Arc<Self>,
+        path: PathBuf,
+        use_: PathUse,
+    ) -> Result<PathReservation, WorktreeError> {
+        let mut state = self
+            .paths
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((other, (_, held))) = state
+            .entries
+            .iter()
+            .find(|(other, _)| overlaps(other, &path))
+        {
+            return Err(WorktreeError::InUse(format!(
+                "{} {}",
+                other.display(),
+                held.verb()
+            )));
+        }
+        let id = state.next;
+        state.next = state.next.wrapping_add(1);
+        state.entries.insert(path.clone(), (id, use_));
+        Ok(PathReservation {
+            owner: self.clone(),
+            path,
+            id,
+        })
     }
 
     /// Names the task id the next allocation tries first, so a test can make a
@@ -288,51 +555,117 @@ impl ManagedWorktrees {
         self.task_id_hold.lock().expect("task id hold").take()
     }
 
-    /// Creates one worktree for `source` at `$HOME/worktrees/<task-id>/<repo>`
-    /// and returns the directory and the subtree the new Session starts in.
-    /// The caller records them in the Session creation transaction and calls
-    /// [`Self::discard`] when that creation fails afterwards.
-    pub async fn create(
-        &self,
-        source: &Path,
-        base: Option<&str>,
-        branch: Option<&str>,
-        cancel: &CancellationToken,
-    ) -> Result<CreatedWorktree, WorktreeError> {
-        let source = existing_directory(source).await?;
+    /// Holds the next successful creation after its callback returns and before
+    /// the result is handed to the waiting caller. Feature `testing` only.
+    #[cfg(feature = "testing")]
+    pub(crate) fn hold_next_handoff(&self) -> Arc<crate::WorktreeCreationHold> {
+        hold_creation(&self.handoff_hold)
+    }
+
+    /// Waits at the handoff hold; a hold the test marked `abandon` makes the
+    /// caller leave there.
+    #[cfg(feature = "testing")]
+    async fn wait_for_handoff_hold(&self, caller: &CancellationToken) {
+        let hold = self.handoff_hold.lock().expect("creation hold").take();
+        if let Some(hold) = hold {
+            hold.reached.notify_one();
+            hold.release.notified().await;
+            if hold.abandon.load(std::sync::atomic::Ordering::Acquire) {
+                caller.cancel();
+            }
+        }
+    }
+
+    /// Creates one worktree and calls `start` with it before releasing its
+    /// path registration. `start` creates the Session and runs its post-checks;
+    /// a failed `start` must delete that Session before returning, so the
+    /// rollback can remove the directory and branch. The operation belongs to
+    /// the waiting caller: dropping that future cancels its lifetime, and the
+    /// creation task discards the callback's result and runs the same rollback
+    /// before releasing the path registration. A failed start is rolled back
+    /// here without cancellation; the rollback's own failure is logged and the
+    /// start error is returned.
+    pub async fn create<T, E, F>(
+        self: &Arc<Self>,
+        source: PathBuf,
+        base: Option<String>,
+        branch: Option<String>,
+        start: F,
+    ) -> Result<Creation<T>, CreateError<E>>
+    where
+        T: CreationOutcome,
+        E: Send + 'static,
+        F: FnOnce(CreatedWorktree) -> BoxFuture<'static, Result<T, E>> + Send + 'static,
+    {
+        let caller = CancellationToken::new();
+        let lifetime = CallerLifetime {
+            token: caller.clone(),
+        };
+        let owner = self.clone();
+        let result = tokio::spawn(async move {
+            owner
+                .create_inner(source, base, branch, caller, start)
+                .await
+        })
+        .await
+        .map_err(|error| {
+            CreateError::Worktree(WorktreeError::Store(format!(
+                "the worktree creation task failed: {error}"
+            )))
+        })?;
+        drop(lifetime);
+        result
+    }
+
+    async fn create_inner<T, E, F>(
+        self: Arc<Self>,
+        source: PathBuf,
+        base: Option<String>,
+        branch: Option<String>,
+        caller: CancellationToken,
+        start: F,
+    ) -> Result<Creation<T>, CreateError<E>>
+    where
+        T: CreationOutcome,
+        E: Send + 'static,
+        F: FnOnce(CreatedWorktree) -> BoxFuture<'static, Result<T, E>> + Send + 'static,
+    {
+        let cancel = CancellationToken::new();
+        let mut start = Some(start);
+        let source = existing_directory(&source).await?;
         let bare = self
-            .git(&source, &["rev-parse", "--is-bare-repository"], cancel)
+            .git(&source, &["rev-parse", "--is-bare-repository"], &cancel)
             .await?;
         if bare.trim() == "true" {
-            return Err(WorktreeError::Unavailable(
+            return Err(CreateError::Worktree(WorktreeError::Unavailable(
                 "a bare repository has no worktree to start from".into(),
-            ));
+            )));
         }
         let top = PathBuf::from(
-            self.git(&source, &["rev-parse", "--show-toplevel"], cancel)
+            self.git(&source, &["rev-parse", "--show-toplevel"], &cancel)
                 .await?
                 .trim(),
         );
         let top = canonical(top).await?;
         let source = canonical(source).await?;
         if !source.starts_with(&top) {
-            return Err(WorktreeError::Unavailable(
+            return Err(CreateError::Worktree(WorktreeError::Unavailable(
                 "the workspace is outside its Git worktree".into(),
-            ));
+            )));
         }
         let repository = PathBuf::from(
             self.git(
                 &source,
                 &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-                cancel,
+                &cancel,
             )
             .await?
             .trim(),
         );
         let repository = canonical(repository).await?;
-        let base = base.unwrap_or("HEAD");
+        let base = base.as_deref().unwrap_or("HEAD");
         let base = self
-            .git(&top, &["rev-parse", "--verify", base], cancel)
+            .git(&top, &["rev-parse", "--verify", base], &cancel)
             .await?
             .trim()
             .to_owned();
@@ -352,6 +685,11 @@ impl ManagedWorktrees {
 
         let mut last = None;
         for _ in 0..ALLOCATION_ATTEMPTS {
+            if caller.is_cancelled() {
+                return Err(CreateError::Worktree(WorktreeError::Interrupted(
+                    "the caller left the worktree creation".into(),
+                )));
+            }
             #[cfg(feature = "testing")]
             let task_id = self.preferred_task_id().unwrap_or_else(task_id);
             #[cfg(not(feature = "testing"))]
@@ -373,28 +711,32 @@ impl ManagedWorktrees {
             // starts while it is built away from it.
             #[cfg(feature = "testing")]
             wait_creation_hold(&self.creation_check_hold).await;
-            let creating = match self.sessions.begin_worktree_creation(&directory).await {
+            let _creating = match self.reserve_path(directory.clone(), PathUse::Creating) {
                 Ok(creating) => creating,
                 Err(error) => {
-                    last = Some(error.into());
+                    last = Some(error);
                     continue;
                 }
             };
             #[cfg(feature = "testing")]
             wait_creation_hold(&self.creation_hold).await;
-            let branch_name = match branch {
-                Some(branch) => branch.to_owned(),
+            let branch_name = match &branch {
+                Some(branch) => branch.clone(),
                 None => format!("dim/{task_id}"),
             };
-            if self.branch_exists(&top, &branch_name, cancel).await? {
+            if self.branch_exists(&top, &branch_name, &cancel).await? {
                 if branch.is_some() {
-                    return Err(WorktreeError::BranchExists(branch_name));
+                    return Err(CreateError::Worktree(WorktreeError::BranchExists(
+                        branch_name,
+                    )));
                 }
                 last = Some(WorktreeError::BranchExists(branch_name));
                 continue;
             }
             let Some(parent) = directory.parent() else {
-                return Err(WorktreeError::Invalid("the worktree has no parent".into()));
+                return Err(CreateError::Worktree(WorktreeError::Invalid(
+                    "the worktree has no parent".into(),
+                )));
             };
             tokio::fs::create_dir_all(parent)
                 .await
@@ -413,7 +755,7 @@ impl ManagedWorktrees {
                     &directory_text,
                     &base,
                 ],
-                cancel,
+                &cancel,
                 GIT_WRITE_TIMEOUT,
             )
             .await;
@@ -428,23 +770,36 @@ impl ManagedWorktrees {
                 }
                 continue;
             }
+            let guard = CreationGuard::armed(
+                self.clone(),
+                repository.clone(),
+                directory.clone(),
+                branch_name.clone(),
+                _creating,
+            );
             let root_dir = match canonical(directory.clone()).await {
                 Ok(root_dir) => root_dir,
                 Err(error) => {
-                    self.rollback_add(&repository, &directory, &branch_name, Some(creating))
-                        .await;
-                    return Err(error);
+                    if let Some(rollback) = guard.rollback()
+                        && let Err(join) = rollback.await
+                    {
+                        tracing::warn!(%join, "the worktree rollback task failed");
+                    }
+                    return Err(CreateError::Worktree(error));
                 }
             };
             let subtree = match checked_subtree(&root_dir, &relative).await {
                 Ok(subtree) => subtree,
                 Err(error) => {
-                    self.rollback_add(&repository, &root_dir, &branch_name, Some(creating))
-                        .await;
-                    return Err(error);
+                    if let Some(rollback) = guard.rollback()
+                        && let Err(join) = rollback.await
+                    {
+                        tracing::warn!(%join, "the worktree rollback task failed");
+                    }
+                    return Err(CreateError::Worktree(error));
                 }
             };
-            return Ok(CreatedWorktree {
+            let created = CreatedWorktree {
                 task_id,
                 prepared: PreparedWorktree {
                     directory: WorktreeDirectory {
@@ -456,27 +811,72 @@ impl ManagedWorktrees {
                 },
                 branch: branch_name,
                 base,
-                creating: std::sync::Mutex::new(Some(creating)),
-            });
+            };
+            if caller.is_cancelled() {
+                if let Some(rollback) = guard.rollback()
+                    && let Err(join) = rollback.await
+                {
+                    tracing::warn!(%join, "the worktree rollback task failed");
+                }
+                return Err(CreateError::Worktree(WorktreeError::Interrupted(
+                    "the caller left the worktree creation".into(),
+                )));
+            }
+            let start = start.take().expect("a creation starts once");
+            return match start(created.clone()).await {
+                Ok(started) => {
+                    #[cfg(feature = "testing")]
+                    self.wait_for_handoff_hold(&caller).await;
+                    if !caller.is_cancelled() {
+                        return Ok(Creation {
+                            worktree: Some(created),
+                            value: Some(started),
+                            guard: Some(guard),
+                        });
+                    }
+                    started.discard().await;
+                    if let Some(rollback) = guard.rollback()
+                        && let Err(join) = rollback.await
+                    {
+                        tracing::warn!(
+                            task_id = %created.task_id,
+                            %join,
+                            "the abandoned worktree rollback task failed"
+                        );
+                    }
+                    Err(CreateError::Worktree(WorktreeError::Interrupted(
+                        "the caller left the worktree creation".into(),
+                    )))
+                }
+                Err(error) => {
+                    if let Some(rollback) = guard.rollback()
+                        && let Err(join) = rollback.await
+                    {
+                        tracing::warn!(
+                            task_id = %created.task_id,
+                            %join,
+                            "the failed worktree rollback task failed"
+                        );
+                    }
+                    Err(CreateError::Start(error))
+                }
+            };
         }
-        Err(last.unwrap_or_else(|| WorktreeError::Invalid("no task id was free".into())))
+        Err(CreateError::Worktree(last.unwrap_or_else(|| {
+            WorktreeError::Invalid("no task id was free".into())
+        })))
     }
 
     /// Removes a worktree this call just added under the store's ownership
     /// exclusion, without `--force` and with a token that cannot be cancelled.
     /// The branch goes only after Git accepted the removal. A Session or
-    /// content that appeared since the checkout keeps both. The creation's own
-    /// `registration`, if it has not ended yet, becomes the path's deletion
-    /// registration in the same lock hold that re-checks the removal, so no
-    /// creation registers the path in between and the rollback still deletes
-    /// what it built.
+    /// content that appeared since the checkout keeps both.
     async fn rollback_add(
         &self,
         repository: &Path,
         root: &Path,
         branch: &str,
-        registration: Option<WorktreeCreation>,
-    ) {
+    ) -> Result<(), WorktreeError> {
         #[cfg(feature = "testing")]
         wait_creation_hold(&self.rollback_hold).await;
         let directory = WorktreeDirectory {
@@ -485,10 +885,10 @@ impl ManagedWorktrees {
         };
         let repository = directory.repository.clone();
         let branch = branch.to_owned();
-        let remove = move |root: PathBuf| -> BoxFuture<'static, Result<(), AgentError>> {
+        let remove = move |root: PathBuf| -> BoxFuture<'static, Result<(), WorktreeError>> {
             Box::pin(async move {
                 let text = root.to_str().ok_or_else(|| {
-                    AgentError::InvalidInput("the worktree path is not UTF-8".into())
+                    WorktreeError::Invalid("the worktree path is not UTF-8".into())
                 })?;
                 let cancel = CancellationToken::new();
                 git(
@@ -497,43 +897,33 @@ impl ManagedWorktrees {
                     &cancel,
                     GIT_WRITE_TIMEOUT,
                 )
-                .await
-                .map_err(|error| AgentError::Storage(error.message().to_owned()))?;
+                .await?;
                 if let Some(parent) = root.parent() {
                     let _ = tokio::fs::remove_dir(parent).await;
                 }
-                let _ = git(
+                if let Err(error) = git(
                     &repository,
                     &["branch", "-D", &branch],
                     &cancel,
                     GIT_WRITE_TIMEOUT,
                 )
-                .await;
+                .await
+                {
+                    tracing::warn!(
+                        root = %root.display(),
+                        branch,
+                        error = error.message(),
+                        "a rolled-back worktree kept its branch"
+                    );
+                }
                 Ok(())
             })
         };
-        let _ = match registration {
-            Some(registration) => {
-                self.sessions
-                    .remove_created_worktree(directory, registration, remove)
-                    .await
-            }
-            None => self.sessions.remove_worktree(directory, remove).await,
-        };
-    }
-
-    /// Removes what a failed creation made: the worktree and the branch this
-    /// call created. A failure leaves both for the operator, reported by the
-    /// caller; a retry never reuses the task id. A Session using the root or
-    /// a subtree prevents removal under the store's ownership exclusion.
-    pub async fn discard(&self, created: &CreatedWorktree, _cancel: &CancellationToken) {
-        self.rollback_add(
-            &created.prepared.directory.repository,
-            &created.prepared.directory.root,
-            &created.branch,
-            created.take_creation(),
-        )
-        .await;
+        match self.sessions.remove_worktree_with(directory, remove).await {
+            Ok(_) => Ok(()),
+            Err(RemovalError::Store(error)) => Err(WorktreeError::from(error)),
+            Err(RemovalError::Step(error)) => Err(error),
+        }
     }
 
     /// Lists the recorded directories under the managed root, joined with Git
@@ -661,7 +1051,18 @@ impl ManagedWorktrees {
             .flat_map(|view| view.sessions.iter().cloned())
             .collect::<Vec<_>>();
         if !listed.is_empty() {
-            let origins = match self.sessions.worktree_origins(listed, cancel.clone()).await {
+            let stop = cancel.clone();
+            let origins = self.sessions.worktree_origins(
+                &listed,
+                Arc::new(move || {
+                    let stop = stop.clone();
+                    Box::pin(async move {
+                        stop.cancelled().await;
+                        Ok(())
+                    })
+                }),
+            );
+            let origins = match origins.await {
                 Ok(origins) => origins,
                 Err(AgentError::Cancelled(reason)) => {
                     return Err(WorktreeError::Interrupted(reason));
@@ -706,11 +1107,18 @@ impl ManagedWorktrees {
         let Some(root) = managed_root(lookup, cancel).await? else {
             return Ok(Vec::new());
         };
-        let origins = match self
-            .sessions
-            .worktree_origins(sessions.to_vec(), cancel.clone())
-            .await
-        {
+        let stop = cancel.clone();
+        let origins = self.sessions.worktree_origins(
+            sessions,
+            Arc::new(move || {
+                let stop = stop.clone();
+                Box::pin(async move {
+                    stop.cancelled().await;
+                    Ok(())
+                })
+            }),
+        );
+        let origins = match origins.await {
             Ok(origins) => origins,
             Err(AgentError::Cancelled(reason)) => return Err(WorktreeError::Interrupted(reason)),
             Err(error) => {
@@ -912,7 +1320,7 @@ impl ManagedWorktrees {
     /// Deletes one managed worktree by task id, or an unregistered directory
     /// that Git does not know. `force` overrides only the content check.
     pub async fn remove(
-        &self,
+        self: &Arc<Self>,
         task_id: &str,
         force: bool,
         cancel: &CancellationToken,
@@ -959,32 +1367,31 @@ impl ManagedWorktrees {
         };
         check_recorded_root(&record.directory.root, &root).await?;
         let directory = record.directory;
+        let _removal = self.reserve_path(directory.root.clone(), PathUse::Removing)?;
+        #[cfg(feature = "testing")]
+        self.wait_for_recorded_removal_hold().await;
         let repository = directory.repository.clone();
         let sessions = self.sessions.clone();
         let cancel = cancel.clone();
         let removed = sessions
-            .remove_worktree(directory, move |checked| {
+            .remove_worktree_with(directory, move |checked| {
                 Box::pin(async move {
-                    let exists = path_exists(&checked)
-                        .await
-                        .map_err(|error| AgentError::Storage(error.message().to_owned()))?;
+                    let exists = path_exists(&checked).await?;
                     if !exists {
-                        let _ = git(
+                        git(
                             &repository,
                             &["worktree", "prune"],
                             &cancel,
                             GIT_READ_TIMEOUT,
                         )
-                        .await;
+                        .await?;
                         return Ok(());
                     }
                     // The record's path may have been redirected since the
                     // caller's check; never follow it.
-                    let resolved = canonical(checked.clone())
-                        .await
-                        .map_err(|error| AgentError::Storage(error.message().to_owned()))?;
+                    let resolved = canonical(checked.clone()).await?;
                     if resolved != checked {
-                        return Err(AgentError::InvalidInput(format!(
+                        return Err(WorktreeError::Invalid(format!(
                             "{} is redirected; refusing to remove it",
                             checked.display()
                         )));
@@ -1000,26 +1407,18 @@ impl ManagedWorktrees {
                             .await;
                         }
                         Ok(false) => {}
-                        Err(error) => {
-                            return Err(AgentError::Storage(error.message().to_owned()));
-                        }
+                        Err(error) => return Err(error),
                     }
                     if !force {
-                        let status = match git(
+                        let status = git(
                             &checked,
                             &["status", "--porcelain", "--ignored"],
                             &cancel,
                             GIT_READ_TIMEOUT,
                         )
-                        .await
-                        {
-                            Ok(status) => status,
-                            Err(error) => {
-                                return Err(AgentError::InvalidInput(error.message().to_owned()));
-                            }
-                        };
+                        .await?;
                         if !status.trim().is_empty() {
-                            return Err(AgentError::InvalidInput(
+                            return Err(WorktreeError::InUse(
                                 "the worktree has uncommitted or untracked content".into(),
                             ));
                         }
@@ -1030,25 +1429,27 @@ impl ManagedWorktrees {
                         args.push("--force");
                     }
                     args.push(root_text.as_ref());
-                    git(&repository, &args, &cancel, GIT_WRITE_TIMEOUT)
-                        .await
-                        .map_err(|error| AgentError::Storage(error.message().to_owned()))?;
+                    git(&repository, &args, &cancel, GIT_WRITE_TIMEOUT).await?;
                     Ok(())
                 })
             })
-            .await
-            .map_err(WorktreeError::from)?;
-        Ok(removed)
+            .await;
+        match removed {
+            Ok(removed) => Ok(removed),
+            Err(RemovalError::Store(error)) => Err(WorktreeError::from(error)),
+            Err(RemovalError::Step(error)) => Err(error),
+        }
     }
 
     async fn remove_unregistered(
-        &self,
+        self: &Arc<Self>,
         task_id: &str,
         root: &Path,
         force: bool,
         _cancel: &CancellationToken,
     ) -> Result<bool, WorktreeError> {
         let entry = root.join(task_id);
+        let _removal = self.reserve_path(entry.clone(), PathUse::Removing)?;
         if !tokio::fs::try_exists(&entry)
             .await
             .map_err(|error| WorktreeError::Store(error.to_string()))?
@@ -1084,7 +1485,7 @@ impl ManagedWorktrees {
                         remove_checked_entry(&entry, &empty_children, force).await
                     };
                     checked.await.map_err(|error| match error {
-                        WorktreeError::InUse(message) => AgentError::InvalidInput(message),
+                        WorktreeError::InUse(message) => AgentError::InUse(message),
                         error => AgentError::Storage(error.message().to_owned()),
                     })
                 })
@@ -1569,46 +1970,50 @@ async fn cleanup_unregistered_root(
     root: &Path,
     force: bool,
     cancel: &CancellationToken,
-) -> Result<(), AgentError> {
+) -> Result<(), WorktreeError> {
     if cancel.is_cancelled() {
-        return Err(AgentError::Storage("the operation was interrupted".into()));
+        return Err(WorktreeError::Interrupted(
+            "the operation was interrupted".into(),
+        ));
     }
     let resolved = tokio::fs::canonicalize(root)
         .await
-        .map_err(|error| AgentError::Storage(error.to_string()))?;
+        .map_err(|error| WorktreeError::Store(error.to_string()))?;
     if resolved != root {
-        return Err(AgentError::InvalidInput(format!(
+        return Err(WorktreeError::Invalid(format!(
             "{} is redirected; refusing to remove it",
             root.display()
         )));
     }
     let mut entries = tokio::fs::read_dir(root)
         .await
-        .map_err(|error| AgentError::Storage(error.to_string()))?;
+        .map_err(|error| WorktreeError::Store(error.to_string()))?;
     let empty = entries
         .next_entry()
         .await
-        .map_err(|error| AgentError::Storage(error.to_string()))?
+        .map_err(|error| WorktreeError::Store(error.to_string()))?
         .is_none();
     if !empty && !force {
-        return Err(AgentError::InvalidInput(format!(
+        return Err(WorktreeError::InUse(format!(
             "{} is no longer a Git worktree and is not empty; --force removes it",
             root.display()
         )));
     }
     if cancel.is_cancelled() {
-        return Err(AgentError::Storage("the operation was interrupted".into()));
+        return Err(WorktreeError::Interrupted(
+            "the operation was interrupted".into(),
+        ));
     }
+    git(repository, &["worktree", "prune"], cancel, GIT_READ_TIMEOUT).await?;
     if !empty {
         tokio::fs::remove_dir_all(root)
             .await
-            .map_err(|error| AgentError::Storage(error.to_string()))?;
+            .map_err(|error| WorktreeError::Store(error.to_string()))?;
     } else {
         tokio::fs::remove_dir(root)
             .await
-            .map_err(|error| AgentError::Storage(error.to_string()))?;
+            .map_err(|error| WorktreeError::Store(error.to_string()))?;
     }
-    let _ = git(repository, &["worktree", "prune"], cancel, GIT_READ_TIMEOUT).await;
     Ok(())
 }
 
@@ -1636,6 +2041,10 @@ fn task_id() -> String {
     (0..6)
         .map(|index| ALPHABET[((bits >> (5 * (5 - index))) & 0x1f) as usize] as char)
         .collect()
+}
+
+fn overlaps(one: &Path, other: &Path) -> bool {
+    one.starts_with(other) || other.starts_with(one)
 }
 
 fn valid_task_id(task_id: &str) -> bool {
@@ -1678,21 +2087,259 @@ impl CreatedWorktree {
             branch: self.branch.clone(),
         }
     }
+}
 
-    /// Takes this creation's registration, if the creation still holds it, so
-    /// its rollback can hand it over to the deletion of the path.
-    fn take_creation(&self) -> Option<WorktreeCreation> {
-        self.creating
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
+/// The public create callback's result: the reply, the callback's own result,
+/// and an optional peer-hosted cleanup for the Session it created.
+struct FaceOutcome {
+    reply: CreatedWorktreeReply,
+    result: serde_json::Value,
+    discard: Option<Reference>,
+}
+
+impl CreationOutcome for FaceOutcome {
+    fn discard(self) -> BoxFuture<'static, ()> {
+        let Some(discard) = self.discard else {
+            return Box::pin(async {});
+        };
+        Box::pin(async move {
+            match discard.call_async(BridgeValue::List(Vec::new())).await {
+                Ok(BridgeValue::Reference(reference)) if reference.is_future() => {
+                    if let Err(error) = reference.wait_async().await {
+                        tracing::warn!(%error, "the create callback's discard failed");
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "the create callback's discard could not start");
+                }
+            }
+        })
+    }
+}
+
+/// Decodes the SDK's `{result, discard?}` reply. A Node object with a function
+/// member crosses as an object reference; a purely data object crosses as a
+/// record or data object. All three are accepted.
+async fn start_result(
+    value: BridgeValue,
+) -> Result<(serde_json::Value, Option<Reference>), BridgeError> {
+    async fn settle(value: BridgeValue) -> Result<serde_json::Value, BridgeError> {
+        let value = match value {
+            BridgeValue::Reference(reference) if reference.is_future() => {
+                reference.wait_async().await?
+            }
+            value => value,
+        };
+        value.json()
+    }
+    let value = match value {
+        BridgeValue::List(mut values) if values.len() == 1 => values.remove(0),
+        value => value,
+    };
+    match value {
+        BridgeValue::Record(mut fields) => {
+            let discard = fields
+                .remove("discard")
+                .map(BridgeValue::reference)
+                .transpose()?;
+            let result = fields
+                .remove("result")
+                .ok_or_else(|| BridgeError::value("the start callback must return {result}"))?;
+            Ok((settle(result).await?, discard))
+        }
+        BridgeValue::Data(serde_json::Value::Object(mut fields)) => {
+            let result = fields
+                .remove("result")
+                .ok_or_else(|| BridgeError::value("the start callback must return {result}"))?;
+            Ok((result, None))
+        }
+        BridgeValue::Reference(reference) if reference.is_object() => {
+            let result = settle(reference.get("result")?).await?;
+            let discard = match reference.get("discard") {
+                Ok(BridgeValue::Reference(discard)) if discard.is_function() => Some(discard),
+                Ok(_) | Err(_) => None,
+            };
+            Ok((result, discard))
+        }
+        _ => Err(BridgeError::value(
+            "the start callback must return {result}",
+        )),
+    }
+}
+
+/// The `managedWorktrees` data face over one generation's owner.
+struct WorktreeFace(Arc<ManagedWorktrees>);
+
+fn worktree_failure(error: WorktreeError) -> rutis_bridge::session::Error {
+    rutis_bridge::exports::failure(
+        "WorktreeError",
+        error.code(),
+        error.message().to_owned(),
+        None,
+    )
+}
+
+impl HostDispatch for WorktreeFace {
+    fn methods(&self) -> Option<serde_json::Value> {
+        Some(serde_json::json!({
+            "create":"async", "list":"async",
+            "pruneSelection":"async", "remove":"async"
+        }))
+    }
+    fn invoke(&self, method: &str, args: BridgeValue) -> rutis_bridge::session::Reply {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Create {
+            source: String,
+            base: Option<String>,
+            branch: Option<String>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Empty {}
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct PruneSelection {
+            older_than_ms: Option<u64>,
+            keep: Option<usize>,
+            force: bool,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Remove {
+            task_id: String,
+            force: bool,
+        }
+        if method == "create" {
+            let mut args = args.list()?.into_iter();
+            let request = args
+                .next()
+                .ok_or_else(|| BridgeError::value("missing create request"))?
+                .json()?;
+            if !request.is_object() {
+                return Err(BridgeError::value("Expected one request object"));
+            }
+            let request: Create = serde_json::from_value(request)
+                .map_err(|error| BridgeError::value(error.to_string()))?;
+            let start = args
+                .next()
+                .ok_or_else(|| BridgeError::value("missing start callback"))?
+                .reference()?;
+            if args.next().is_some() {
+                return Err(BridgeError::value("unexpected create argument"));
+            }
+            let owner = self.0.clone();
+            let call = async move {
+                let start = move |created: CreatedWorktree| -> BoxFuture<
+                    'static,
+                    Result<FaceOutcome, BridgeError>,
+                > {
+                    Box::pin(async move {
+                        let reply = created.reply();
+                        let argument: BridgeValue = serde_json::to_value(&reply)
+                            .map_err(|error| BridgeError::value(error.to_string()))?
+                            .into();
+                        let value = start.call_async(BridgeValue::List(vec![argument])).await?;
+                        let value = match value {
+                            BridgeValue::Reference(reference) if reference.is_future() => {
+                                reference.wait_async().await?
+                            }
+                            value => value,
+                        };
+                        let (result, discard) = start_result(value).await?;
+                        Ok(FaceOutcome {
+                            reply,
+                            result,
+                            discard,
+                        })
+                    })
+                };
+                match owner
+                    .create(
+                        PathBuf::from(request.source),
+                        request.base,
+                        request.branch,
+                        start,
+                    )
+                    .await
+                {
+                    Ok(creation) => {
+                        let (_created, outcome) = creation.adopt();
+                        Ok(BridgeValue::from(serde_json::json!({
+                            "worktree": outcome.reply,
+                            "result": outcome.result,
+                        })))
+                    }
+                    Err(CreateError::Worktree(error)) => Err(worktree_failure(error)),
+                    Err(CreateError::Start(error)) => Err(error),
+                }
+            };
+            return Ok(BridgeValue::cancellable_future(call));
+        }
+        let request = args.json()?;
+        let [object] = serde_json::from_value::<[serde_json::Value; 1]>(request)
+            .map_err(|error| BridgeError::value(error.to_string()))?;
+        if !object.is_object() {
+            return Err(BridgeError::value("Expected one request object"));
+        }
+        let owner = self.0.clone();
+        let cancellable = method == "list" || method == "pruneSelection";
+        let method = method.to_owned();
+        let call = async move {
+            let result: Result<serde_json::Value, WorktreeError> = async {
+                match method.as_str() {
+                    "list" => {
+                        let _: Empty = serde_json::from_value(object)
+                            .map_err(|error| WorktreeError::Invalid(error.to_string()))?;
+                        let worktrees = owner.list(&CancellationToken::new()).await?;
+                        Ok(serde_json::json!({"worktrees":worktrees}))
+                    }
+                    "pruneSelection" => {
+                        let p: PruneSelection = serde_json::from_value(object)
+                            .map_err(|error| WorktreeError::Invalid(error.to_string()))?;
+                        if p.older_than_ms.is_some() == p.keep.is_some() {
+                            return Err(WorktreeError::Invalid(
+                                "exactly one of olderThanMs or keep is required".into(),
+                            ));
+                        }
+                        let selection = owner
+                            .prune_selection(
+                                p.older_than_ms.map(Duration::from_millis),
+                                p.keep,
+                                p.force,
+                                &CancellationToken::new(),
+                            )
+                            .await?;
+                        Ok(serde_json::to_value(selection)
+                            .map_err(|error| WorktreeError::Store(error.to_string()))?)
+                    }
+                    "remove" => {
+                        let p: Remove = serde_json::from_value(object)
+                            .map_err(|error| WorktreeError::Invalid(error.to_string()))?;
+                        let removed = owner
+                            .remove(&p.task_id, p.force, &CancellationToken::new())
+                            .await?;
+                        Ok(serde_json::json!({"removed":removed}))
+                    }
+                    other => Err(WorktreeError::Invalid(format!("unknown method {other}"))),
+                }
+            }
+            .await;
+            result.map(BridgeValue::from).map_err(worktree_failure)
+        };
+        Ok(if cancellable {
+            BridgeValue::cancellable_future(call)
+        } else {
+            BridgeValue::future(call)
+        })
     }
 }
 
 /// The `worktree` management namespace: host commands that never take part in
 /// Permission approval and are never served to a paired device.
 pub struct ManagedWorktreesPlugin {
-    sessions: Key<Store>,
+    sessions: Key<SessionStore>,
     methods: Key<ManagementMethods>,
     root: PathBuf,
 }
@@ -1720,6 +2367,10 @@ impl DynPlugin for ManagedWorktreesPlugin {
             let methods = ctx.require_at(&self.methods)?;
             let managed = Arc::new(ManagedWorktrees::new(self.root.clone(), sessions));
             ctx.provide_as::<ManagedWorktrees>(managed.clone())?;
+            ctx.provide_at(
+                host_key("managedWorktrees"),
+                Arc::new(WorktreeFace(managed.clone())) as Arc<dyn HostDispatch>,
+            )?;
             methods.register(
                 ctx,
                 "worktree",

@@ -217,6 +217,7 @@ async fn launch(index: &Arc<AgentIndex>, agent: Option<String>, cwd: &Path) -> S
             agent,
             cwd: cwd.to_str().unwrap().into(),
             model: None,
+            reasoning_effort: None,
             policy: None,
             starter: None,
             origin: None,

@@ -2207,6 +2207,7 @@ impl CollaborationSession {
             config: adopted.config,
             metadata: adopted.metadata.map(|metadata| RequestMetadata {
                 turn_input: None,
+                web_search: None,
                 session_id: None,
                 run_id: None,
                 trace_id: None,
@@ -4026,7 +4027,7 @@ impl DynPlugin for CollaborationTimelinePlugin {
                     Arc::new(move |event| {
                         let consumer = consumer.clone();
                         let consumed = consumed.clone();
-                        Box::pin(async move { consumer.consume(&consumed, Arc::new(event)).await })
+                        Box::pin(async move { consumer.consume(&consumed, event).await })
                     }),
                 )
                 .await?;

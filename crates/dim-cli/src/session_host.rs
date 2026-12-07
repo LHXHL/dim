@@ -15,7 +15,7 @@ use std::sync::mpsc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dim_agent_types::{
-    ApprovalCallData, ApprovalDecision, DEFAULT_BRANCH_ID, ModelId, ModelPreferences,
+    ApprovalCallView, ApprovalDecision, DEFAULT_BRANCH_ID, ModelId, ModelPreferences,
     ROOT_BRANCH_ID,
 };
 use serde::Deserialize;
@@ -915,7 +915,7 @@ struct ApprovalNotice {
     session_id: String,
     branch_id: String,
     request_id: String,
-    call: ApprovalCallData,
+    call: ApprovalCallView,
     reason: String,
 }
 
@@ -7129,6 +7129,43 @@ async fn test_worker_compaction(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_approval_notice_with_mcp_identity_decodes() {
+        let notice: ApprovalNotice = serde_json::from_value(json!({
+            "sessionId": "s",
+            "branchId": "main",
+            "requestId": "r",
+            "call": {
+                "name": "mcp_docs_lookup",
+                "input": {"q": "x"},
+                "mcp": {"serverId": "docs", "toolName": "lookup/item"}
+            },
+            "reason": "needs approval"
+        }))
+        .expect("an approval with call.mcp decodes");
+        assert_eq!(notice.call.name, "mcp_docs_lookup");
+        assert_eq!(notice.call.input["q"], "x");
+        let call = serde_json::to_value(&notice.call).expect("the decoded call serializes");
+        assert_eq!(call["mcp"]["serverId"], "docs");
+        assert_eq!(call["mcp"]["toolName"], "lookup/item");
+    }
+
+    #[test]
+    fn an_approval_notice_without_mcp_identity_still_decodes() {
+        let notice: ApprovalNotice = serde_json::from_value(json!({
+            "sessionId": "s",
+            "branchId": "main",
+            "requestId": "r",
+            "call": {"name": "exec", "input": {"command": "printf hi"}},
+            "reason": "needs approval"
+        }))
+        .expect("an approval without call.mcp decodes");
+        assert_eq!(notice.call.name, "exec");
+        assert_eq!(notice.call.input["command"], "printf hi");
+        let call = serde_json::to_value(&notice.call).expect("the decoded call serializes");
+        assert!(call.get("mcp").is_none(), "no mcp was invented: {call}");
+    }
 
     /// The `prompt-suggestion` document is the capability's own type: a
     /// missing or malformed document, or a missing member, is an error rather

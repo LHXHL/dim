@@ -371,7 +371,11 @@ impl<'a> Compiler<'a> {
             candidate_field_order: None,
             candidate_index: if query.filter.as_ref().is_some_and(|filter| {
                 kind_values(filter).is_some_and(|kinds| kinds == [Value::String("input/message".into())])
-                    && equality_values(filter, "data.submission_id").is_some_and(|values| values.len() == 1 && values[0].is_string())
+                    && equality_values(filter, "data.submission_id").is_some_and(|values| {
+                        !values.is_empty()
+                            && values.len() <= PHYSICAL_MEMBERS
+                            && values.iter().all(Value::is_string)
+                    })
             }) { "timeline_input_submissions" }
             else if query.filter.as_ref().is_some_and(|filter| {
                 kind_values(filter).is_some_and(|kinds| kinds == [Value::String("context/scope".into())])
@@ -1222,6 +1226,25 @@ impl<'a> Compiler<'a> {
                         )
                     });
                 }
+                if path == "data.submission_id" {
+                    if values.len() > PHYSICAL_MEMBERS
+                        || values.iter().any(|value| !value.is_string())
+                    {
+                        return None;
+                    }
+                    let bound = values
+                        .iter()
+                        .filter_map(|value| value.as_str().map(|value| self.bind(value.to_owned())))
+                        .collect::<Vec<_>>();
+                    return Some(if bound.is_empty() {
+                        "0".into()
+                    } else {
+                        format!(
+                            "(json_type(e.body,'$.record.event.data.submission_id') IS 'text' AND json_extract(e.body,'$.record.event.data.submission_id') IN ({}))",
+                            bound.join(",")
+                        )
+                    });
+                }
                 if matches!(path.as_str(), "data.request_id" | "data.input_id")
                     && values.iter().any(|value| !value.is_string())
                 {
@@ -1648,10 +1671,14 @@ fn required_filter<'a>(filter: &'a QueryFilter, fields: &mut BTreeMap<&'a str, R
 }
 
 fn references(field: &str) -> bool {
-    matches!(field, "data" | "data.request")
+    request_content_field(field)
         || field
             .strip_prefix("data.changes")
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('.') || rest.starts_with('['))
+}
+
+pub(super) fn request_content_field(field: &str) -> bool {
+    matches!(field, "data" | "data.request")
         || ["messages", "tools", "system"].iter().any(|name| {
             field
                 .strip_prefix(&format!("data.request.{name}"))
@@ -2987,6 +3014,7 @@ pub(super) fn execute(
     #[cfg(feature = "testing")] statistics: &Statistics,
 ) -> Result<QueryResult> {
     cancelled(cancel)?;
+    scope.validate_tails()?;
     for segment in &scope.segments {
         let stored: i64 = connection
             .query_row(

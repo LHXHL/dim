@@ -55,6 +55,10 @@ pub struct ProjectionCheckpointState {
     pub inputs: Vec<(String, InputMessageData)>,
     pub configuration: Option<ContextConfiguredData>,
     pub output: Vec<MessagePart>,
+    /// The replay record the open model output carries, until its output end
+    /// settles the assistant message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_output: Option<crate::ProviderResponseOutput>,
     pub open_tools: Vec<String>,
     /// A model output started and has not ended.
     pub output_open: bool,

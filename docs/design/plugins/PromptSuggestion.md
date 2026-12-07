@@ -115,7 +115,7 @@ pub fn suggestion_request(
 | --- | --- |
 | Clone | The turn's last `ModelCall` `request`, with `provider_id`, `model_id`, `capability_snapshot`, `system`, `tools`, every earlier message and the whole `config` unchanged |
 | Append | `Message { role: Assistant, content: Parts(content.clone()) }`, exactly as history builds a completed output's message, then `Message::text(User, instruction)` |
-| Identity | `metadata.turnId` and `metadata.extensions.requestId` gain the `/suggestion` suffix, so a model recording names the suggestion apart from the turn's call; nothing else in `metadata` changes |
+| Identity | `metadata.turnId` and `metadata.extensions.requestId` gain the `/suggestion` suffix, so a model recording names the suggestion apart from the turn's call; the finished turn's one-turn provider web-search switch is cleared, because `turn/end` ended it and the suggestion is not a request of that turn; nothing else in `metadata` changes |
 | Unchanged | `max_tokens`, reasoning, tool choice, service tier and every other configuration member |
 
 The configuration is left as it is, including `max_tokens`: the output is bounded by the reader of §6, which stops once the reply can no longer be offered, and by the 30 s deadline, not by a per-request cap. Each configuration member participates in the cache key on at least one protocol or is constrained by another (Anthropic requires the output cap to exceed a thinking budget), so changing one would defeat the purpose of cloning the request.
@@ -134,7 +134,7 @@ You predict the next message the user will send in this conversation. Reply with
 
 The model sees the conversation as it last saw it, then its own assistant answer, then the instruction: exactly the shape of the next real turn, with the instruction in place of the user's actual next message. A mid-conversation system message is not portable across protocols and would break that shape.
 
-The stream is read to its end unless the reply can no longer be offered under §6's rule, then dropped, which cancels the request. A tool call, an error or a cancellation means no offer. The whole request runs under a 30 s deadline.
+The stream is read to its end unless the reply can no longer be offered under §6's rule, then dropped, which cancels the request. A tool call — including a provider-executed one — an error or a cancellation means no offer. The whole request runs under a 30 s deadline.
 
 The reply is validated in this order; any failure clears with `invalid`, and there are no retries:
 

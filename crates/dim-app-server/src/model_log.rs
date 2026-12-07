@@ -4,7 +4,7 @@
 use crate::settings::{
     Settings, SettingsChanged, SettingsScope, SourceDeclaration, settings_changes,
 };
-use dim_agent_capabilities::file_storage::FileStorage;
+use dim_agent_capabilities::file_storage::{FileStorage, RootRef};
 use dim_agent_runtime::Names;
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, Key, TypeKey};
@@ -113,7 +113,10 @@ async fn apply(
     order: &Mutex<()>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let _order = order.lock().await;
-    let root = files.root_path(home)?;
+    let root = files.root_path(RootRef { root: home }).await.map_err(
+        |error| -> Box<dyn std::error::Error + Send + Sync> { error.to_string().into() },
+    )?;
+    let root = std::path::PathBuf::from(root.path);
     let cancel = CancellationToken::new();
     let snapshot = settings.read(SOURCE, SettingsScope::User, &cancel).await?;
     let document: Document = serde_json::from_value(snapshot.document)?;

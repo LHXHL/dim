@@ -21,7 +21,7 @@ Resource and state operations use these public services:
 | --- | --- | --- | --- |
 | `execShellSettingsHost` | `read`, `update` | the process owner | #1295 |
 | `hostPlatform` | `info`, `execShell`, `persistentShell`, `sandboxBackend`, `execRoot`, `spawn`, `wait`, `kill`, `settle`, `output`, `retainOutput`, `tail`, `readOutput`, `stderrTail`, `closeStdin`, `shell`, `write`, `resize`, `spawnWithStdin`, `spawnConfined`, `removeOutputDirectory`, `childPath` | the process owner | #1295 |
-| `fsHost` | tool family: `resolve`, `read`, `write`, `edit`, `glob`, `grep`, `mentions`; storage family: `stat`, `readBytes`, `openRead`, `readAt`, `closeRead`, `lock`, `unlock`, `backup`, `createDirectory`, `replace`, `list`, `remove` | the file-operations owner | #1297 |
+| `fsHost` | `rootPath`, `stat`, `read`, `write`, `import`, `update`, `createDirectory`, `list`, `remove`; root registration is the host-only Rust `FileStorageRoots` binding | the file-storage owner | #1297 |
 | `store` | Session-row repository operations (§5.2) | the process state owner | #1298 |
 | `timelineStore` | Timeline operations and completion notifications (§5.1) | the Session state owner | #1298 |
 
@@ -65,14 +65,13 @@ whether a call may run, or consults who is calling.
 2. **One call per operation.** `read`, `write`, `edit`, `glob`, `grep` and `mentions` are one call
    each; a traversal is one call, not one call per file.
 3. **Paths are node paths.** A request carries a node-absolute resolved path; a reply returns
-   node-absolute resolved paths only. A relative path in a request is `invalid`, with one
-   exception: **`fsHost.resolve` is the resolution entry point**, so it accepts the path as the
-   model gave it — relative to the `cwd` the caller passes, starting with `~`, containing `..`,
-   following symlinks — because only the node can resolve it. `cwd`, `workspace` and the
-   confirmed roots it is given are node-absolute. Every other operation, the task and shell
-   operations included, takes a path a `resolve` reply or the caller's own record already returned.
-   Returned paths are stable for history: the same file always resolves to the same path.
-4. **Ids are values.** A task, read or lease id is a string the provider issues or the caller
+   node-absolute resolved paths only. A relative path in a request is `invalid`. File-tool
+   resolution (`resolve`) is a WorkspaceTools operation, not an `fsHost` operation; `fsHost`
+   takes node-absolute paths only. `cwd`, `workspace` and the confirmed roots the resolver is
+   given are node-absolute. Every other operation, the task and shell operations included, takes
+   a path the resolver or the caller's own record already returned. Returned paths are stable for
+   history: the same file always resolves to the same path.
+4. **Ids are values.** A task or read id is a string the provider issues or the caller
    assigns; ids carry no authority.
 5. **Pages are bounded.** Large output and long results cross as pages with a cursor, never as a
    stream. No reply carries unbounded bytes.
@@ -183,68 +182,38 @@ UTF-8 path that is a persistent-shell output directory strictly below the canoni
 
 ### 4.1 Methods
 
-Tool family — the file tools' operations, one call each:
+`fsHost` is the FileStorage data face of the file-storage owner. Tool-family resolution and
+editing operations are separate tool operations and are not part of this face. Root
+registration is the host-only Rust `FileStorageRoots::add_root` binding, not a catalog
+operation.
 
 | Method | Mode | Request | Reply |
 | --- | --- | --- | --- |
-| `resolve` | async | `{path, cwd, workspace, roots?, recognize?}` | resolution and node facts (§4.2) |
-| `read` | async | `{path, offset?, limit?, encoding?}` | `{result, binding?}` (§4.3) |
-| `write` | async | `{path, content, binding?}` | `{result, binding?}` |
-| `edit` | async | `{path, oldText, newText, replaceAll?, binding?}` | `{result, binding?}` |
-| `glob` | async | `{pattern, path, limit?}` | `{result: ToolResult}` |
-| `grep` | async | `{pattern, path, include?, outputMode?, lineNumbers?, limit?, multiline?, literal?, timeoutMs?}` | `{result: ToolResult}` |
-| `mentions` | async | `{path, query, limit?}` | `{candidates}` |
-
-Storage family — the raw operations the other file owners use. They take absolute paths and no
-tool semantics: no line numbers, no images, no effects.
-
-| Method | Mode | Request | Reply |
-| --- | --- | --- | --- |
+| `rootPath` | async | `{root}` | `{path}` |
 | `stat` | async | `{path}` | `{kind: "file" \| "directory" \| "missing" \| "other", size?}` |
-| `readBytes` | async | `{path, limit, leaseId?}` | `{bytes, size}` |
-| `openRead` | async | `{path}` | `{readId, size}` |
-| `readAt` | async | `{readId, offset, limit}` | `{bytes}` |
-| `closeRead` | async | `{readId}` | `{}` |
-| `lock` | async | `{path}` | `{leaseId}` |
-| `unlock` | async | `{leaseId}` | `{}` |
-| `backup` | async | `{leaseId, suffix, permissions?}` | `{}` |
+| `read` | async | `{path, offset?, length?}` | `{data, size, eof}`; whole read is capped at 16 MiB plus the text envelope, page at 64 KiB |
+| `write` | async | `{path, permissions?}` + source callback | `{size}` |
+| `import` | async | `{path, source, maxBytes, permissions?}` | `{size}` |
+| `update` | async | `{path}` + change callback | `{applied}` |
 | `createDirectory` | async | `{path}` | `{}` |
-| `replace` | async | `{path, bytes, permissions?, leaseId?}` | `{}` |
 | `list` | async | `{path}` | `{entries: [{name, kind}]}` |
 | `remove` | async | `{path}` / `{parent, name}` | `{}` |
 
-A listed name passes unchanged to `remove({parent, name})`: a Unicode string, `{Unix: number[]}` for native bytes, or `{Windows: number[]}` for native UTF-16 code units. The owner checks that the name is a single component.
+Every path is absolute and inside an authorized root. `read` answers one page when `offset` and
+`length` are both given; `offset == size` is an empty last page and `offset > size` is `invalid`.
+`write` streams chunks until the source answers null and preserves the old file on failure or
+cancellation. `update` and every write to `auth.json` use the file's key; the published
+`auth.json.lock` marker is taken and released inside that one operation. `permissions` is data (`preserve`, `private`,
+`privateReadOnly`), not an OS object.
 
-- `readBytes` is the bounded read: `limit` is required, a larger file is `too_large` without
-  partial bytes, and `bytes` is base64. `size` is the file's length, so a caller can tell "done"
-  from "cut".
-- `readBytes` and `replace` accept a `leaseId`: they then read or write through that lease, so a
-  read-modify-write keeps one lock from read to replace. `backup` writes the lease's current bytes
-  to a durable sibling named `<name>.<suffix>`. `unlock` releases the lease; ending the caller's
-  connection releases every lease it held. `permissions` is data — `"private"` (owner-only, 0600
-  on Unix) or `"preserve"` (the existing file's mode) — because the provider's own permission type
-  is an OS object and does not cross; absent means `"preserve"`, as today. `replace` also accepts
-  `"privateReadOnly"` for a newly written Session file (Unix mode `0400`, Windows read-only
-  attribute).
-- `openRead` pins a file for several bounded random reads (`readAt`) and is closed by `closeRead`
-  or the caller's connection. `readAt` retains the existing 64 KiB maximum per
-  call; a larger requested limit is clamped, zero or an offset at/past the pinned
-  length returns empty bytes. UI resource streaming uses these bounded reads. Plugin-file
-  uploads and work directories stay with the host-local
-  [PluginFiles service](../../crates/dim-app-server/README.md#trusted-plugin-storage).
-- `stat` is one path, never a traversal: existence and kind for configuration discovery (a
-  project rule file, a hooks file). It is not a `stat`/`open` primitive API; traversals stay
-  `glob`, `grep` and `mentions`.
-- `createDirectory` creates one directory with the existing rules (mode 0700, an existing one
-  counts as created, the parent must exist), `list` and `remove` serve the Session-file sweep, and
-  `replace` without a lease is the atomic whole-file write.
-
-Only `resolve` takes an unresolved `path`; every other operation takes the node-absolute `path`
-its caller holds (§2 rule 3). `resolve` is what the file facts owner and process preparation
-call, so every file operation and every explicit process cwd goes through the same resolution and
-recognition entry point.
+A listed name passes unchanged to `remove({parent, name})`: a Unicode string, `{Unix: number[]}`
+for native bytes, or `{Windows: number[]}` for native UTF-16 code units. The owner checks that the
+name is a single component.
 
 ### 4.2 `resolve`
+
+`resolve` and the tool operations in §4.3–§4.6 are WorkspaceTools file-tool operations, not
+`fsHost` operations. `fsHost` is the storage face in §4.1 and accepts only absolute paths.
 
 `resolve {path, cwd, workspace, roots?, recognize?}` resolves `path` the way the file tools do —
 `cwd`, `~`, `..` and symlinks settled, and the longest existing prefix resolved so a Session
@@ -295,7 +264,7 @@ moves the Git probe away from the Session that has to persist the result.
 
 | Concern | Owner |
 | --- | --- |
-| Git probe, repository identity, fixed-prefix mapping, root directory identity | `fsHost.resolve`, on the node holding the files |
+| Git probe, repository identity, fixed-prefix mapping, root directory identity | `WorkspaceTools.resolve`, on the node holding the files |
 | Session view: confirmed roots with their identities, in-flight recognitions, "already known" answers, branch-independent cache | the file facts Session part — ADR 014's `fileAccessFacts` service — on the control node (worktree access §3) |
 | Worktree directory record and Session usage association, deduplicated and written atomically | `store.associateWorktree`, provided by SessionStore (worktree access §4, R2) |
 | Publishing the expanded range, and its revalidation | the Session part, after the store acknowledges (§4.2.2) |
@@ -307,7 +276,7 @@ The order is fixed, and the Session part is the only participant that both waits
    `recognize` only when its own view does not already cover the path.
 2. The node answers the resolution, the node facts, and either a `worktree` candidate or a
    `discoveryError`.
-3. A candidate goes to `store.associateWorktree {sessionId, repository, root, subtree}`. That
+3. A candidate goes to `store.associateWorktree(sessionId, {repository, root}, subtree)`. That
    operation writes the directory record and the usage association together and answers `{}` only
    after both commit, deduplicated by repository and root and by Session and directory. A failed
    write is a `discoveryError` for the caller: the range is not published, and the user can still
@@ -390,7 +359,7 @@ or changed one:
 - The control side records the returned binding in `FileReads` for the branch; that record stays
   branch memory on the control node and is not reconstructed from the node.
 - `write` and `edit` are admitted before they run, so their `path` is the resolved path `resolve`
-  returned. `ToolHost.resolve_write` asks `fsHost.resolve` for a remote Session instead of
+  returned. `ToolHost.resolve_write` asks `WorkspaceTools.resolve` for a remote Session instead of
   resolving locally; the resolved call is what approval and execution receive, as today.
 
 ### 4.4 `glob`, `grep` and `mentions`
@@ -423,7 +392,7 @@ grant, and tool approval still follows the preset
 
 ### 4.6 Session files and exec output
 
-`sessionFiles.put` uses `createDirectory` and `replace` with `permissions: "privateReadOnly"` to
+`sessionFiles.put` uses `createDirectory` and `write` with `permissions: "privateReadOnly"` to
 store the file on the resource node. It returns a node path and owns the rows under the
 [Session-file contract](appserver/session-files.md#31-on-disk). Command output stays on the node
 and is read through the branch's `backgroundExec.output` / `backgroundExec.outputPage`.
@@ -432,12 +401,14 @@ and is read through the branch's `backgroundExec.output` / `backgroundExec.outpu
 
 | Code | When |
 | --- | --- |
-| `node_unavailable` | The provider is not connected. Only this call fails |
-| `invalid` | A relative path, an unbounded request, an id the provider does not hold |
-| `not_found` | A storage operation on a missing path where one is required |
-| `too_large` | A bounded read whose file exceeds `limit`; no partial bytes |
-| `locked` | A `lock` whose lease is held by another call; the retry policy is the caller's |
+| `invalid` | A relative path, a malformed request, or an unauthorized root |
+| `missing_parent` | A parent directory the operation needs is absent |
+| `too_large` | A bounded read or update exceeds its limit; no partial bytes |
+| `rejected` | A callback failed; `reason` carries its code |
+| `io` | The host filesystem refused the operation |
+| `unsynced` | The change is visible but its durability was not confirmed |
 | `cancelled` | The call was cancelled before it changed anything |
+| `closed` | The file storage generation is closing |
 
 Operation refusals are not in this table: they arrive as the tool result's own `isError` with the
 code the operation already uses, so one code vocabulary serves the local and the remote path.
@@ -561,28 +532,16 @@ Every method is asynchronous. Paths are the caller's already resolved absolute s
 The operations keep the owner transactions and existing existence checks; they do not
 resolve paths, decide permission or create a second Session lifecycle.
 
-| Operation | Request | Reply |
-| --- | --- | --- |
-| `addGrant` | `{sessionId,path,kind,mode}` | `{}` |
-| `removeGrant` | `{sessionId,path}` | `{}` |
-| `grants` | `{sessionId}` | `{grants:[{path,kind,mode}]}` |
-| `setSessionLanguage` | `{sessionId,language}` | `{}` |
-| `creationRecord` | `{sessionId}` | `{origin,leaderSessionId}` |
-| `owner` | `{sessionId}` | `{agentId}` |
-| `hasRecords` | `{sessionId}` | `{exists}` |
-| `createOwnedSession` | `{sessionId,config,agentId,protocolVersion,leaderSessionId,origin,worktree}` | `{}` |
-| `sessionConfig` | `{sessionId}` | `{config}` |
-| `sessionConfigText` | `{sessionId}` | `{configText}` |
-| `fork` | `{sourceSessionId,sessionId,at,configText}` | `{}` |
-| `delete` | `{sessionId}` | `{removed}` |
-| `worktreeDirectories` | `{}` | `{directories:[{repository,root,lastUsedAtMs}]}` |
-| `sessionsUnderWorkspace` | `{root}` | `{sessionIds}` |
-| `worktreeUsages` | `{repository,root}` | `{usages:[{sessionId,subtree}]}` |
-| `removeWorktreeDirectory` | `{repository,root}` | `{removed}` |
-| `removeWorktree` | `{repository,root}`, asynchronous removal callback | `{removed}` |
-| `removeUnregisteredDirectory` | `{root}`, asynchronous removal callback | `{removed}` |
-| `catalog` | `{request,agent?,version,hosts,closed}` | existing catalog page |
-| `query` | `{scope,query,page?}` | `{result,next}` |
+The face is generated by `#[rutis::service(name = "store")]` from `SessionStore`'s own
+Rust methods (#2564); `npm/branch-services.d.ts` `SessionStore` is the generated list. Wire
+names are the Rust method names in camelCase, arguments are the Rust parameters in order and
+the reply is the Rust return value. There is no separate wire table:
+
+`catalog`, `sessionConfig`, `query`, `metadata`, `setTitle`, `addGrant`, `removeGrant`,
+`grants`, `associateWorktree`, `setSessionLanguage`, `creationRecord`, `owner`,
+`hasRecords`, `createOwnedSession`, `sessionConfigText`, `forkSession`, `deleteSession`,
+`worktreeDirectories`, `sessionsUnderWorkspace`, `worktreeUsages`, `worktreeOrigins`,
+`removeWorktreeDirectory`, `removeWorktree`, `removeUnregisteredDirectory`.
 
 These are repository steps, not the client lifecycle workflows `sessions.delete` and
 `session.fork`. Trusted plugins may address any Session id; the process face does not apply
@@ -591,14 +550,14 @@ per-caller Session ownership or grant scoping. The lifecycle owner remains respo
 - `createOwnedSession`: reserve the creation/admission identity, select a supported protocol,
   validate the configuration and apply that protocol's live feature restrictions before
   persisting it, then initialize/publish the Session or roll the preparation back.
-- `delete`: close the Session and settle its producers before removing its rows and output.
+- `deleteSession`: close the Session and settle its producers before removing its rows and output.
   This operation neither closes a live Session nor removes its Agent admission slot.
-- `fork`: validate the source collaboration role, published main cut, atomic/context boundary
+- `forkSession`: validate the source collaboration role, published main cut, atomic/context boundary
   and rest point; supply the source's stored configuration text with `initialTitle` removed,
   then initialize the fork under the source Agent/protocol. The repository copies the supplied
   text without applying live protocol exclusions or rebuilding the configuration.
 
-`createOwnedSession` and `fork` targets admit only lowercase ASCII Session ids — one to
+`createOwnedSession` and `forkSession` targets admit only lowercase ASCII Session ids — one to
 sixty-four characters of `[a-z0-9_-]`, never a Windows reserved device name — rejecting any
 other shape with `invalid` before acquiring ownership or touching rows or output paths. They
 also reject with `invalid` an id that differs from a stored one only by case, and an id that
@@ -607,7 +566,7 @@ identity rules — Unicode folding pairs, default-ignorable code points, and the
 separators, trailing characters and 8.3 short names ([native storage
 format](appserver/native-storage-format.md), #2204); a byte-identical duplicate keeps its
 `storage` error. These creation checks are shared with the native Session admission boundary.
-`delete` applies only the single normal path component check, so ids stored before the
+`deleteSession` applies only the single normal path component check, so ids stored before the
 admission rule stay deletable.
 
 Grant kind is `file` or `dir`, mode is `read` or `write`; adding read never downgrades
@@ -624,24 +583,26 @@ resolved root as being removed, then releases it and awaits the callback, which 
 the checked root path; the exclusion is taken again only to delete the directory row after
 the callback returns. No SQL or Timeline commit lock is held while awaiting it. The
 registration ends in the removal's own task, so dropping the caller stops neither the
-deletion nor the registration. While it runs, `createOwnedSession`, `fork`,
+deletion nor the registration. While it runs, `createOwnedSession`, `forkSession`,
 `store.associateWorktree`, `removeWorktreeDirectory`, `removeWorktree` and
 `removeUnregisteredDirectory` are refused with `invalid` for a path at, under or above the
-registered one, and proceed for unrelated paths. The callback may refuse with `invalid`,
-`cancelled` or `storage`; unexpected callback or transport failures are `storage`. A
+registered one, and proceed for unrelated paths. A Rust callback may refuse with `invalid`,
+`cancelled` or `storage`; unexpected callback or transport failures are `storage`. A plugin
+callback's failure reaches the store as a bridge call error and is returned as `Framework`,
+whatever the plugin threw (#2564 accepts this: no production plugin calls `store`). A
 callback failure leaves the directory row in place and no registration. The registration
 is the only record of the removal: there is no separate check/remove lease, and a Session
 creation on a directory being removed is refused instead of waiting for it.
 `removeWorktreeDirectory` is the existing database-only candidate cleanup, with its
 existing association checks and the same refusal for a path being removed.
 
-`removeUnregisteredDirectory` takes `{root}` and the same asynchronous removal callback.
+`removeUnregisteredDirectory` takes the root path and the same asynchronous removal callback.
 It is the unregistered removal of
 [worktree management §5](worktree-management.md#5-列出删除与清理): the root is absolute
 without relative components, and the operation holds the owner exclusion for its
 directory-record and workspace checks and for registering the resolved root, then awaits
 the callback, which re-checks the unregistered filesystem facts before it deletes
-anything. A callback failure is `invalid`, `cancelled` or `storage` as above. The
+anything. A callback failure is classified as above. The
 registration keeps the root refused to the operations above until the same removal task
 clears it, and the deletion itself has no time limit: it covers a recursive `--force`
 deletion of any size. Dropping the caller stops neither the deletion nor the registration.
@@ -655,29 +616,39 @@ branchId},through,segments:[{branchId,from,through,storedThrough,tail}]}`. Its q
 page, result and immutable tail events retain the Timeline query contract. Neither
 operation adds a preliminary query or rereads the caller's snapshots.
 
-Refusals are `{code,message}`: `invalid`, `closed`, `cancelled` or `storage`, preserving
-the owner message. Existing absence behavior is retained: `addGrant` on an unknown Session
-fails `storage` (foreign-key refusal), `removeGrant` succeeds without a matching row, and
-`setSessionLanguage` fails `closed`. Unsupported protocol versions retain the native database
-`storage` refusal; the lifecycle owner validates versions before preparation. These methods expose storage operations to trusted plugins, not
-new external client entry points. Session files use `sessionFiles`. Metadata consumers call `store.readMetadata` and `store.setTitle`; FileAccess calls `store.associateWorktree`. Retire the catalog entries `sessionMetadata` and `worktreeAssociations` when migrating their callers.
+Failures are the Rust error: a plugin sees the error variant name (for example `InvalidInput`,
+`InUse`, `Storage`) with the owner message; `metadata` and `setTitle` throw `MetadataError`
+(`conflict`, `not_found`, `storage`). Existing absence behavior is retained: `addGrant` on an
+unknown Session fails with a storage error (foreign-key refusal), `removeGrant` succeeds without
+a matching row, and `setSessionLanguage` fails as closed. Unsupported protocol versions retain the
+native database storage refusal; the lifecycle owner validates versions before preparation.
+A plugin that stops waiting does not cancel a running call; no production plugin calls `store`
+(#2564). `catalog` and `worktreeOrigins` are the exception: they take the caller's cancellation as
+a function, as data methods do ([service faces §1](service-faces.md#1-规则)), see below. These methods expose storage operations to trusted plugins, not
+new external client entry points. Session files use `sessionFiles`. Metadata consumers call `store.metadata` and `store.setTitle`; FileAccess calls `store.associateWorktree`. The `sessionMetadata` and `worktreeAssociations` public entries are retired; the legacy `WorktreeAssociations` service remains only for the staged FileAccess migration.
 
-The Rust `Store` binding exposes only these repository operations and directly returns
-the same owner's operation futures. Its typed key and dispatcher share one binding;
-`SessionStore` remains the native bootstrap/implementation owner, not the public `store`
-type. Title reads use `store.readMetadata`. Native shared result types
+Rust callers use `SessionStore` directly and call the same methods. `catalog` and
+`worktreeOrigins` take a last `cancelled` argument (`CancelledFn`): it is called once when the
+read starts, and when what it returns settles or fails the read is cancelled. The SQL is
+interrupted and the call returns `Cancelled` only after it has settled, which keeps the
+PostgreSQL settlement of [session catalog §3.6](appserver/session-catalog.md#36-cancelling-a-read).
+A Rust caller passes a function that waits for its own token. A plugin passes a function whose
+promise settles when it wants the read stopped, or never settles. Dropping the call still stops a
+SQLite read; a dropped PostgreSQL read does not wait for its settlement. A plugin call is dropped
+when the plugin disconnects, because the bridge aborts the call's task; no production plugin calls
+`store`. Native shared result types
 and filesystem paths retain their existing lossless Rust representation; only the wire
 boundary serializes paths as data. The existing asynchronous removal callback keeps its
 original path argument and ownership exclusion.
 
 
-- `store.associateWorktree {sessionId, repository, root, subtree}` writes the worktree directory
-  record and the Session usage association as one commit and answers `{}` after it, so the reply is the
+- `store.associateWorktree(sessionId, {repository, root}, subtree)` writes the worktree directory
+  record and the Session usage association as one commit and returns after it, so the reply is the
   acknowledgement the file facts owner waits for before publishing a confirmed root (§4.2.1). Its
   deduplication, its place in Session deletion and its format decision belong to
   [worktree access §4](worktree-access.md#4-持久使用关联与清理边界) and the storage owner; the
   directory identity is Session memory and is not stored by this operation.
-- `fork` and `delete` keep their accepted storage contract: the visibility switch is one
+- `forkSession` and `deleteSession` keep their accepted storage contract: the visibility switch is one
   transaction, and the copy or removal around it is written in bounded chunks so one large
   Session cannot hold the writer for every other Session
   ([deletion and fork](appserver/session-deletion-and-fork.md),
@@ -698,7 +669,7 @@ original path argument and ownership exclusion.
 | Old name | Face | What the name is now |
 | --- | --- | --- |
 | `hostPlatform` | `hostPlatform` | The process service and its Rust binding; its public data methods serve `info`, the command task operations, the persistent shell, the configured/confined helpers, removal and child path (the list is in §3). `ProcessTree`, `PtyProcessTree`, temporary directories, shell preparation and the `_process` cores are internals (`#[service(skip)]`) |
-| `fileStorage` | `fsHost` | The provider and its binding: roots, leases, generations and one validated path component per open are its internals |
+| `fileStorage` | `fsHost` | The provider and its binding: roots, generations and one validated path component per open are its internals |
 | `sqliteStorage` | `sqliteStorage.storageReport({})` | SQLite file, WAL and reclaimable bytes ([native storage](appserver/native-storage-format.md)). Session repository operations belong to `store`. |
 | `timelineStore` | `timelineStore` | Session-scoped Timeline operations; the `TimelineStore` trait is its native binding |
 
@@ -712,13 +683,13 @@ The owners that read node files or start node processes, and the operations they
 
 | Owner | Operations |
 | --- | --- |
-| WorkspaceTools file tools | `resolve`, `read`, `write`, `edit`, `glob`, `grep`, `mentions` |
-| SessionStore Session files and command output | `createDirectory`, `replace`, `list`, `remove`; shell output removal stays the Rust `remove_output_directory` call |
-| Settings sources and their CAS writes | `readBytes`, `stat`, `lock`, `readBytes {leaseId}`, `replace {leaseId}`, `unlock` |
-| MCP auth store, managed OAuth and OAuth token stores | `readBytes`, `lock`, `readBytes {leaseId}`, `backup`, `replace {leaseId}`, `unlock` |
-| Hooks project file (`.dimcode/hooks.json`) | `stat`, `readBytes` |
-| PromptSources (environment, project and user rule files) | `hostPlatform.info` (`os`, `home`, `timezone`, `execShell`), `stat`, `readBytes` |
-| UI extension resources | `stat`, `openRead`, `readAt`, `closeRead` |
+| WorkspaceTools file tools | `resolve`, `read`, `write`, `edit`, `glob`, `grep`, `mentions` (WorkspaceTools face, not `fsHost`) |
+| SessionStore Session files and command output | `sessionFiles` for Session files; `fsHost` `createDirectory`, `write`, `update`, `list`, `remove`; shell output removal stays the Rust `remove_output_directory` call |
+| Settings sources and their CAS writes | `stat`, `read`, `update`, `createDirectory` |
+| MCP auth store, managed OAuth and OAuth token stores | `stat`, `read`, `write`, `update` |
+| Hooks project file (`.dimcode/hooks.json`) | `stat`, `read` |
+| PromptSources (environment, project and user rule files) | `hostPlatform.info` (`os`, `home`, `timezone`, `execShell`), `stat`, `read` |
+| UI extension resources | `uiResources.publishFile`, `uiResources.withdraw` |
 | Migration ledger and snapshots | `createDirectory`, `list`, `remove` |
 | Hooks configuration commands | Hooks' own process start (Rust); `hostPlatform.configured` only if a foreign caller needs it |
 | Worktree association | `store.associateWorktree` |

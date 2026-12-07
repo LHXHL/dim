@@ -445,6 +445,7 @@ impl ProviderService {
                 cancel,
             )
             .await?
+            .0
         };
         let snapshot = model
             .capability_snapshot
@@ -617,7 +618,7 @@ impl ProviderService {
         if let Err(error @ HostError::Cancelled(_)) = effective {
             return Err(error);
         }
-        if let Ok(effective) = effective {
+        if let Ok((effective, _)) = effective {
             let catalog = self
                 .catalog_target(
                     effective.provider_id.clone(),

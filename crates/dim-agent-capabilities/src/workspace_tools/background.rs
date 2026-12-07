@@ -1179,7 +1179,7 @@ impl DynPlugin for BackgroundExecPlugin {
                             Ok(through)
                         })
                     }),
-                    Arc::new(move |event| consumer.consume(Arc::new(event))),
+                    Arc::new(move |event| consumer.consume(event)),
                 )
                 .await?;
             // The same face in the instance this copy runs in: the exposer

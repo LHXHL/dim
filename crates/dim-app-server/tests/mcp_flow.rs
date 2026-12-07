@@ -151,6 +151,43 @@ impl Fixture {
     }
 }
 
+/// Holds one file's key until the returned task is aborted: a write takes the
+/// key before it pulls its source and never yields a chunk.
+fn hold_file(
+    files: &Arc<FileStorage>,
+    path: String,
+) -> (
+    tokio::task::JoinHandle<()>,
+    tokio::sync::oneshot::Receiver<()>,
+) {
+    let files = files.clone();
+    let (entered, entered_rx) = tokio::sync::oneshot::channel();
+    let entered = Arc::new(std::sync::Mutex::new(Some(entered)));
+    let task = tokio::spawn(async move {
+        let result = files
+            .write(
+                &Ctx::root().unwrap(),
+                dim_agent_capabilities::file_storage::WriteRequest {
+                    path,
+                    permissions: dim_agent_capabilities::file_storage::Permissions::Preserve,
+                },
+                move || {
+                    let entered = entered.clone();
+                    Box::pin(async move {
+                        if let Some(entered) = entered.lock().unwrap().take() {
+                            let _ = entered.send(());
+                        }
+                        std::future::pending::<()>().await;
+                        Ok(None)
+                    })
+                },
+            )
+            .await;
+        let _ = result;
+    });
+    (task, entered_rx)
+}
+
 #[tokio::test]
 async fn loader_publication_is_scoped_secret_free_and_restart_stable() {
     use dim_app_server::mcp::server::McpServerState;
@@ -971,7 +1008,17 @@ async fn framework_precancellation_closes_admission_before_dependent_cleanup_fin
 async fn admitted_writes_survive_dropped_waiters_and_stop_with_the_plugin() {
     let fixture = Fixture::new().await;
     let cancel = CancellationToken::new();
-    let path = fixture.files.path(0, "mcp.json").unwrap();
+    let path = PathBuf::from(
+        fixture
+            .files
+            .root_path(dim_agent_capabilities::file_storage::RootRef { root: 0 })
+            .await
+            .unwrap()
+            .path,
+    )
+    .join("mcp.json")
+    .to_string_lossy()
+    .into_owned();
     let snapshot = fixture.mcp.catalog(None, &cancel).await.unwrap();
     let changed = Arc::new(tokio::sync::Notify::new());
     let ping = changed.clone();
@@ -984,7 +1031,8 @@ async fn admitted_writes_survive_dropped_waiters_and_stop_with_the_plugin() {
             async { Ok(None) }
         })
         .unwrap();
-    let lease = fixture.files.lock(&path, &cancel).await.unwrap();
+    let (lease, entered) = hold_file(&fixture.files, path.clone());
+    entered.await.unwrap();
     assert!(
         tokio::time::timeout(
             Duration::from_millis(50),
@@ -999,7 +1047,7 @@ async fn admitted_writes_survive_dropped_waiters_and_stop_with_the_plugin() {
         .await
         .is_err()
     );
-    drop(lease);
+    lease.abort();
     tokio::time::timeout(Duration::from_secs(5), changed.notified())
         .await
         .unwrap();
@@ -1007,7 +1055,8 @@ async fn admitted_writes_survive_dropped_waiters_and_stop_with_the_plugin() {
     assert!(!snapshot.servers["shared"].enabled());
     let bytes = fs::read(fixture.home.join("mcp.json")).unwrap();
 
-    let lease = fixture.files.lock(&path, &cancel).await.unwrap();
+    let (lease, entered) = hold_file(&fixture.files, path.clone());
+    entered.await.unwrap();
     let cancelled = CancellationToken::new();
     let pending = fixture.mcp.update(
         SettingsScope::User,
@@ -1029,10 +1078,11 @@ async fn admitted_writes_survive_dropped_waiters_and_stop_with_the_plugin() {
             .unwrap(),
         Err(McpError::Settings(SettingsError::Cancelled))
     ));
-    drop(lease);
+    lease.abort();
     assert_eq!(fs::read(fixture.home.join("mcp.json")).unwrap(), bytes);
 
-    let lease = fixture.files.lock(&path, &cancel).await.unwrap();
+    let (lease, entered) = hold_file(&fixture.files, path.clone());
+    entered.await.unwrap();
     let pending = fixture.mcp.update(
         SettingsScope::User,
         snapshot.user_revision,
@@ -1071,7 +1121,7 @@ async fn admitted_writes_survive_dropped_waiters_and_stop_with_the_plugin() {
             .await,
         Err(McpError::Closed)
     ));
-    drop(lease);
+    lease.abort();
     assert!(matches!(
         fixture
             .settings
@@ -1561,8 +1611,19 @@ async fn a_conflicting_remove_keeps_the_project_entry_and_its_overlay() {
         "a remove that loses to a concurrent write keeps the overlay"
     );
 
-    let path = fixture.files.path(1, ".mcp.json").unwrap();
-    let lease = fixture.files.lock(&path, &cancel).await.unwrap();
+    let path = PathBuf::from(
+        fixture
+            .files
+            .root_path(dim_agent_capabilities::file_storage::RootRef { root: 1 })
+            .await
+            .unwrap()
+            .path,
+    )
+    .join(".mcp.json")
+    .to_string_lossy()
+    .into_owned();
+    let (lease, entered) = hold_file(&fixture.files, path.clone());
+    entered.await.unwrap();
     let pending = fixture.mcp.update(
         SettingsScope::Project(1),
         patched,
@@ -1590,7 +1651,7 @@ async fn a_conflicting_remove_keeps_the_project_entry_and_its_overlay() {
             .any(|servers| servers.contains_key("user-only")),
         "the overlay is deleted only after the entry removal commits"
     );
-    drop(lease);
+    lease.abort();
     pending.await.unwrap();
     let secrets = fixture
         .settings

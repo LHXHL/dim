@@ -1,0 +1,26 @@
+[
+  {
+    "id": "media-chat",
+    "chat": {
+      "history": {
+        "currentId": "answer",
+        "messages": {
+          "question": {"id": "question", "role": "user", "content": "Describe the sample.", "timestamp": 1700000010},
+          "answer": {
+            "id": "answer", "parentId": "question", "role": "assistant", "content": "Rendered HTML copy", "timestamp": 1700000011,
+            "output": [
+              {"type": "function_call", "call_id": "thumbnail", "name": "sample", "arguments": "{}", "status": "completed"},
+              {"type": "function_call_output", "call_id": "thumbnail", "status": "rejected", "output": [
+                {"type": "input_text", "text": "Sample at rejection time"},
+                {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNQcGgAAAFkAOHHE8n2AAAAAElFTkSuQmCC"},
+                {"type": "input_text", "text": "End of sample"}
+              ]},
+              {"type": "open_webui:code_interpreter", "status": "completed", "code": "print(2 + 2)", "output": {"stdout": "4"}},
+              {"type": "message", "content": [{"type": "output_text", "text": "The answer is four."}]}
+            ]
+          }
+        }
+      }
+    }
+  }
+]

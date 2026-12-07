@@ -9,6 +9,7 @@ use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::chain_events;
 use dim_agent_runtime::{AgentBuilder, AgentConfig, Feature};
 use dim_agent_types::{EventKind, ToolCall, ToolDefinition, ToolResult};
+use dim_app_server::session_typescript::{PythonConfig, SessionTypeScriptConfig};
 use dim_app_server::{RunningServer, ServerConfig, ShutdownReason, serve};
 use futures_util::{SinkExt, StreamExt};
 use rutis::Plugin;
@@ -86,6 +87,9 @@ mod branches;
 #[path = "transport_flow/branch_end.rs"]
 mod branch_end;
 
+#[path = "transport_flow/session_state.rs"]
+mod session_state;
+
 #[path = "transport_flow/model_get.rs"]
 mod model_get;
 
@@ -94,6 +98,9 @@ mod default_branch;
 
 #[path = "transport_flow/tree.rs"]
 mod tree;
+
+#[path = "transport_flow/web_search.rs"]
+mod web_search;
 
 #[path = "transport_flow/history_window.rs"]
 mod history_window;
@@ -779,6 +786,173 @@ async fn process_startup_timeout_counts_the_inactive_rows_past_the_list_limit() 
         .count();
     assert_eq!(listed, 8, "{error}");
     assert!(error.contains("and 1 more"), "{error}");
+}
+
+/// A runtime configuration whose launch commands fail at `node` and, when
+/// given, `python`; `directory` exists and holds the unused row module and
+/// anchor names.
+fn runtime_parts(
+    node: &std::path::Path,
+    python: Option<&std::path::Path>,
+    directory: &std::path::Path,
+) -> SessionTypeScriptConfig {
+    let mut rows = vec![json!({
+        "id": "node-plugin",
+        "name": directory.join("plugin.js"),
+        "provides": {},
+    })];
+    if python.is_some() {
+        rows.push(json!({
+            "id": "py-plugin",
+            "name": "py:plugin",
+            "provides": {},
+        }));
+    }
+    SessionTypeScriptConfig {
+        node: node.to_owned(),
+        js_runtime: directory.to_owned(),
+        anchor: directory.join("package.json"),
+        python: python.map(|interpreter| PythonConfig {
+            interpreter: interpreter.to_owned(),
+            project: directory.to_owned(),
+            packages: None,
+        }),
+        acquire: None,
+        rows,
+    }
+}
+
+/// A required runtime that is already down fails the CLI startup before the
+/// configured timeout; the CLI error and the daemon's ERROR line both name the
+/// row and its stored reason.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_required_runtime_down_fails_the_cli_startup_with_its_row_and_reason() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+    let directory =
+        std::path::PathBuf::from("/tmp").join(format!("dim-runtime-down-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = directory.join("server.sock");
+    let home = directory.join("home");
+    let js_runtime = directory.join("js");
+    let rows = directory.join("rows.json");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&js_runtime).unwrap();
+    std::fs::write(&rows, "[]").unwrap();
+    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
+        .args([
+            "--mock-model",
+            "--no-ws",
+            "--unix",
+            socket.to_str().unwrap(),
+            "--home",
+            home.to_str().unwrap(),
+            "--node",
+            "/nonexistent/node",
+            "--js-runtime",
+            js_runtime.to_str().unwrap(),
+            "--session-rows",
+            rows.to_str().unwrap(),
+        ])
+        .env("DIM_TEST_APP_SERVER_STARTUP_TIMEOUT_MS", "600000")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let output = settled(
+        "the down required runtime fails the CLI startup",
+        child.wait_with_output(),
+    )
+    .await
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.lines().any(|line| line.starts_with("Error: ")
+            && line.contains("session-node")
+            && line.contains("/nonexistent/node")),
+        "{stderr}"
+    );
+    assert!(
+        stderr.lines().any(|line| line.contains("ERROR")
+            && line.contains("App Server startup failed before cleanup")
+            && line.contains("session-node")
+            && line.contains("/nonexistent/node")),
+        "{stderr}"
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// Every required runtime that is down in one check is named with its own
+/// reason.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_required_runtime_that_is_down_lists_every_failed_row() {
+    let directory = tempfile::tempdir().unwrap();
+    let parts = runtime_parts(
+        std::path::Path::new("/nonexistent/node"),
+        Some(std::path::Path::new("/nonexistent/python")),
+        directory.path(),
+    );
+    let error = settled(
+        "both down required runtimes fail the startup",
+        try_launch_with(
+            Arc::new(MockTools),
+            ServerConfig {
+                startup_timeout: Duration::from_secs(600),
+                session_typescript: Some(parts),
+                ..Default::default()
+            },
+            |_| {},
+        ),
+    )
+    .await
+    .err()
+    .expect("a required runtime that is down fails the startup")
+    .to_string();
+    for expected in [
+        "session-node: ",
+        "py: ",
+        "/nonexistent/node",
+        "/nonexistent/python",
+    ] {
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
+/// A required runtime whose connection has not published a status is not
+/// mistaken for down; the timeout names it as still starting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_runtime_without_a_published_state_times_out_as_starting() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    let node = directory.path().join("node");
+    std::fs::write(&node, "#!/bin/sh\nexec tail -f /dev/null\n").unwrap();
+    std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let parts = SessionTypeScriptConfig {
+        node,
+        js_runtime: directory.path().to_owned(),
+        anchor: directory.path().join("package.json"),
+        python: None,
+        acquire: None,
+        rows: vec![],
+    };
+    let error = try_launch_with(
+        Arc::new(MockTools),
+        ServerConfig {
+            startup_timeout: Duration::from_secs(5),
+            session_typescript: Some(parts),
+            ..Default::default()
+        },
+        |_| {},
+    )
+    .await
+    .err()
+    .expect("a runtime that never greets times out")
+    .to_string();
+    assert!(error.contains("session-node: starting"), "{error}");
+    assert!(!error.contains("runtime rows are down"), "{error}");
 }
 
 /// A required row still `Loading` when the process startup bound expires keeps

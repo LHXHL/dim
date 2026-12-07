@@ -168,6 +168,7 @@ impl ImageRoute<'_> {
         Ok((!replacements.is_empty()).then(|| Message {
             role: message.role,
             content: MessageContent::Parts(replace_selected(parts, replacements)),
+            response_output: message.response_output.clone(),
         }))
     }
 
@@ -354,6 +355,7 @@ mod tests {
                         source: file_image("second"),
                     },
                 ]),
+                response_output: None,
             }],
         );
         request.capability_snapshot = Some(ModelCapabilitySnapshot {

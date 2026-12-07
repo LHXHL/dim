@@ -1,5 +1,13 @@
 # Rust 会话存储格式
 
+## #1835 v58：provider web search 的事件与字段
+
+v58 是格式决定 `(57, &[])`：不建表、不改列、不扫业务表、不迁移数据，启动时在既有的原生准入事务里只重写 `agent_store_format` 那一行。
+
+新增两个事件种类 `step/provider-tool`、`step/source`，以及 `input/message` 的 `web_search`、`step/model-content` 的 `response_output` 两个可选字段；`response_output` 也随折叠后的助手消息进入 `context/prepare`、`model/call` 的严格记录。v57 的 daemon 解不出这些形状，而启动不解码已存事件，所以它会接受带这些行的库，然后在恢复或实时回放第一次解码时失败；升一次标记让它在打开时干净拒绝并保留数据。降级是单向的：v57 及更早的程序拒读 v58。
+
+`timeline_events`、`timeline_content`、`timeline_snapshots` 与 `session_catalog` 的形状都不变；已有事件原样保留。导出信封仍为 v1，头部按读取时的格式写 `store_format: 58`。PostgreSQL 对应 `1→2`，同样只重写 `dim_store_format` 的版本列并在事务内保留 `store_id` 与全部行。
+
 ## #2417 v57：sessions.launch 幂等键
 
 v57 是格式决定 `(56, &["session_launch_keys"])`：新增 `session_launch_keys` 表，保存 `launchId`、请求指纹、Session id、生效 policy、worktree 回复、`published` 标记与 reservation 时间。创建 Session 的事务同时写入该行；用户删除 Session 会先把映射标为已发布再删除 Session 行，因此键回答 `session_closed`；回滚的创建删除未发布行。旧 v56 库原样升级，不扫描或重写业务行。

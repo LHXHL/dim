@@ -6,6 +6,10 @@ pub type Result<T> = std::result::Result<T, AgentError>;
 pub enum AgentError {
     #[error("invalid input: {0}")]
     InvalidInput(String),
+    /// The resource is still in use: an association, a workspace, or a path
+    /// another operation is changing now.
+    #[error("{0} is in use")]
+    InUse(String),
     #[error("{0} is closed")]
     Closed(String),
     #[error("unknown branch: {0}")]
@@ -86,7 +90,7 @@ pub enum SessionFault {
 impl From<AgentError> for SessionFault {
     fn from(error: AgentError) -> Self {
         match error {
-            AgentError::InvalidInput(value) => Self::InvalidInput(value),
+            AgentError::InvalidInput(value) | AgentError::InUse(value) => Self::InvalidInput(value),
             AgentError::Closed(value) => Self::Closed(value),
             AgentError::UnknownBranch(value) => Self::UnknownBranch(value),
             AgentError::BranchEnded(value) => Self::BranchEnded(value),

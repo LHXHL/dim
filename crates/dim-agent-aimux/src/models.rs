@@ -1,5 +1,5 @@
 use crate::config::{ModelConfigFile, ProviderKind};
-use dim_agent_capabilities::context_model::{output_allowance, window_facts};
+use dim_agent_capabilities::context_model::{output_allowance, window_facts_for_route};
 use dim_agent_capabilities::host::{
     ContextModel, HostError, HostFuture, ModelNetwork, ResolveContextModel,
 };
@@ -292,6 +292,16 @@ impl ResolveContextModel for AimuxModels {
     ) -> HostFuture<'_, Arc<dyn ContextModel>> {
         Box::pin(async move {
             let model = self.get(&request.provider_id, &request.model_id)?;
+            let official_route = dim_agent_types::deepseek_responses_base_url(
+                model.kind,
+                &model.base_url,
+                &request.model_id,
+                model
+                    .headers
+                    .keys()
+                    .any(|name| name.eq_ignore_ascii_case("host")),
+            )
+            .is_some();
             if let Some(host) = self.compaction_settings.host()
                 && let Some((tokens, raised_from)) =
                     dim_agent_capabilities::compaction_settings::overlay_window(
@@ -311,16 +321,18 @@ impl ResolveContextModel for AimuxModels {
                         "persisted compaction window below the shaping floor; raised for this preparation"
                     );
                 }
-                return Ok(window_facts(
+                return Ok(window_facts_for_route(
                     model.context_window,
                     model.output_allowance as f64,
                     &dim_agent_capabilities::compaction_settings::inject_window(&request, tokens),
+                    official_route,
                 ));
             }
-            Ok(window_facts(
+            Ok(window_facts_for_route(
                 model.context_window,
                 model.output_allowance as f64,
                 &request,
+                official_route,
             ))
         })
     }

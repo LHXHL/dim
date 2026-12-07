@@ -69,16 +69,30 @@ printf '{{"ok":true,"pageCount":%d}}\n' "$pages"
     path
 }
 
+/// Removes a test's temporary directory when its runtime drops the task that
+/// holds this guard.
+struct CleanupDir(std::path::PathBuf);
+impl Drop for CleanupDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 async fn launch(home: &std::path::Path) -> RunningServer {
     let mut config = ServerConfig {
         product_home: Some(home.to_path_buf()),
         target_home: Some(home.join("native")),
         ..Default::default()
     };
-    config.unix_path = Some(std::path::PathBuf::from("/tmp").join(format!(
-        "dim-modality-descriptors-{}/server.sock",
-        uuid::Uuid::new_v4()
-    )));
+    use std::os::unix::fs::DirBuilderExt;
+    let socket_dir = std::path::PathBuf::from("/tmp")
+        .join(format!("dim-modality-descriptors-{}", uuid::Uuid::new_v4()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&socket_dir)
+        .unwrap();
+    let socket_dir = CleanupDir(socket_dir);
+    config.unix_path = Some(socket_dir.0.join("server.sock"));
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(Arc::new(
         dim_agent_runtime::MemoryTimelineStore::default(),
@@ -94,7 +108,12 @@ async fn launch(home: &std::path::Path) -> RunningServer {
             ..Default::default()
         },
     );
-    serve(builder, config).await.unwrap()
+    let server = serve(builder, config).await.unwrap();
+    tokio::spawn(async move {
+        let _socket_dir = socket_dir;
+        std::future::pending::<()>().await;
+    });
+    server
 }
 
 struct Client {

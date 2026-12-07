@@ -3,11 +3,10 @@ use crate::{
     ProcessActivity, ProcessHold, ServerConfig,
     protocol::{AgentInfo, CreateWorktree, SessionAttention, SessionOrigin},
     settings::SettingsService,
-    storage::{
-        LaunchKeyInput, LaunchKeyRecord, PreparedWorktree, SessionMetadataService, SessionStore,
-        Store,
+    storage::{LaunchKeyInput, LaunchKeyRecord, PreparedWorktree, SessionStore},
+    worktrees::{
+        CreateError as WorktreeCreateError, CreatedWorktreeReply, ManagedWorktrees, WorktreeError,
     },
-    worktrees::{CreatedWorktree, ManagedWorktrees, WorktreeError},
 };
 use dim_agent_capabilities::{approval::Approval, host::ModelSelectionHost, methods::RpcError};
 use dim_agent_runtime::{
@@ -22,7 +21,7 @@ use dim_agent_types::{ROOT_BRANCH_ID, TimelinePosition};
 use rutis::host::{
     BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, FiberState, FiberView, Key, TypeKey,
 };
-use rutis::{Ctx, Error, Event, Plugin};
+use rutis::{Ctx, Event, Plugin};
 use rutis_bridge::session::{HostDispatch, host_key};
 use rutis_loader::Loader;
 use rutis_loader::edit::{Instance, InstanceResult};
@@ -30,7 +29,7 @@ use rutis_loader::resolve::Build;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     num::NonZeroU64,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -46,17 +45,97 @@ mod fork;
 pub(crate) const SESSION_NAMESPACE: &str = "session.agent";
 
 mod sessions;
-pub use sessions::{SessionPermissions, SessionRef, SessionsError};
+pub use sessions::{
+    LaunchModelRequest, LaunchOrigin, LaunchRequest, SessionPermissions, SessionRef, SessionsError,
+};
+
+/// Deletes a Session that a dropped creation just published. A creation
+/// future that is abandoned after publishing cannot await its own cleanup, so
+/// the drop starts the owner's delete.
+struct SessionCleanup {
+    index: Arc<AgentIndex>,
+    session_id: String,
+    armed: bool,
+}
+
+impl SessionCleanup {
+    fn armed(index: &Arc<AgentIndex>, session_id: &str) -> Self {
+        Self {
+            index: index.clone(),
+            session_id: session_id.to_owned(),
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for SessionCleanup {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let index = self.index.clone();
+        let session_id = self.session_id.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = index.delete(&session_id).await;
+            });
+        }
+    }
+}
+
+/// A Session that the creation callback has not adopted yet. Dropping it
+/// before `into_session` deletes the Session, so a caller that leaves after a
+/// successful `start` leaves no orphan.
+struct StartedSession {
+    session: Session,
+    cleanup: SessionCleanup,
+}
+
+impl StartedSession {
+    fn into_session(mut self) -> Session {
+        self.cleanup.disarm();
+        self.session
+    }
+}
+
+impl SessionCleanup {
+    fn discard(mut self) -> BoxFuture<'static, ()> {
+        self.armed = false;
+        let index = self.index.clone();
+        let session_id = self.session_id.clone();
+        Box::pin(async move {
+            if let Err(error) = index.delete(&session_id).await {
+                tracing::warn!(
+                    %session_id,
+                    %error,
+                    "an abandoned worktree creation could not delete its Session"
+                );
+            }
+        })
+    }
+}
+
+impl crate::worktrees::CreationOutcome for StartedSession {
+    fn discard(self) -> BoxFuture<'static, ()> {
+        self.cleanup.discard()
+    }
+}
 
 pub(crate) enum CreateSessionError {
     Agent(AgentError),
     Worktree(WorktreeError),
+    Rpc(RpcError),
 }
 impl From<CreateSessionError> for RpcError {
     fn from(error: CreateSessionError) -> Self {
         match error {
             CreateSessionError::Agent(error) => error.into(),
             CreateSessionError::Worktree(error) => error.rpc(),
+            CreateSessionError::Rpc(error) => error,
         }
     }
 }
@@ -585,10 +664,11 @@ pub struct AgentIndex {
     /// The process loader Agents are instances of, and the root they are
     /// created from.
     loader: OnceLock<(Loader, Ctx)>,
+    /// The managed worktree owner, read once when this generation is built.
+    pub(crate) managed: Option<Arc<ManagedWorktrees>>,
     startup_timeout: Duration,
     records: Option<Arc<SessionStore>>,
-    session_store: Option<Arc<Store>>,
-    session_metadata: Option<Arc<SessionMetadataService>>,
+    session_store: Option<Arc<SessionStore>>,
     settings: Option<Arc<SettingsService>>,
     stopping: CancellationToken,
     /// Notified once an `idle` call on this generation is admitted and
@@ -1488,8 +1568,22 @@ impl AgentIndex {
         } else {
             closed.iter().cloned().collect()
         };
+        let stop = cancel.clone();
         let mut page = store
-            .catalog(request, agent, version, hosts, excluded, cancel.clone())
+            .catalog(
+                request,
+                agent,
+                version,
+                hosts,
+                excluded,
+                Arc::new(move || {
+                    let stop = stop.clone();
+                    Box::pin(async move {
+                        stop.cancelled().await;
+                        Ok(())
+                    })
+                }),
+            )
             .await?;
         for summary in &mut page.sessions {
             summary.closed = closed.contains(&summary.session.session_id);
@@ -1514,10 +1608,7 @@ impl AgentIndex {
             }
         }
         if !page.sessions.is_empty()
-            && let Some(managed) = self
-                .ctx
-                .get()
-                .and_then(|ctx| ctx.get::<crate::worktrees::ManagedWorktrees>())
+            && let Some(managed) = &self.managed
         {
             let sessions: Vec<String> = page
                 .sessions
@@ -1597,9 +1688,9 @@ impl AgentIndex {
         session: &Session,
         version: u32,
     ) -> dim_agent_runtime::Result<crate::protocol::SessionRecord> {
-        let title = match (&self.session_metadata, version >= 3) {
+        let title = match (&self.session_store, version >= 3) {
             (_, false) => None,
-            (Some(store), true) => Some(match store.read(session.id()).await {
+            (Some(store), true) => Some(match store.metadata(session.id()).await {
                 Ok(metadata) => metadata.into(),
                 Err(_) => crate::storage::TitleFields::default(),
             }),
@@ -1612,11 +1703,12 @@ impl AgentIndex {
             },
             _ => (None, None),
         };
-        // The running state and the cursor report the line the Session's
-        // conversation is on, read once; the record's own sequence stays the
-        // root's (design §14, §15).
+        // The running state, the active turn and the cursor report the line
+        // the Session's conversation is on, read once; the record's own
+        // sequence stays the root's (design §14, §15).
         let default = default_line(session)?;
         let line = self.line(session.id(), &default)?;
+        let state = line.context().state().ok();
         Ok(crate::protocol::SessionRecord {
             info: crate::protocol::SessionInfo {
                 session_id: session.id().to_owned(),
@@ -1626,7 +1718,7 @@ impl AgentIndex {
                     model_id: session.config().model.model_id.clone(),
                 },
                 created_at: session.created_at(),
-                running: line.context().state().is_ok_and(|state| state.running),
+                running: state.as_ref().is_some_and(|state| state.running),
                 sequence: self.line(session.id(), ROOT_BRANCH_ID)?.sequence(),
                 attached_clients: 0,
                 agent_id: (version >= 3).then(|| host.agent_id.clone()),
@@ -1637,6 +1729,11 @@ impl AgentIndex {
             default_branch: crate::protocol::BranchCursor {
                 sequence: line.sequence(),
                 branch_id: default,
+            },
+            turn_id: if version >= 3 {
+                state.and_then(|state| state.turn_id)
+            } else {
+                None
             },
         })
     }
@@ -1869,10 +1966,7 @@ impl AgentIndex {
                 tail: vec![],
             }],
         };
-        Ok(store
-            .query(&scope, &query.query, query.page.as_ref())
-            .await?
-            .result)
+        Ok(store.query(&scope, &query.query, query.page).await?.result)
     }
 
     fn event_timestamp(row: &QueryRow) -> u64 {
@@ -1962,64 +2056,100 @@ impl AgentIndex {
         clippy::too_many_arguments,
         reason = "the owner signature mirrors the fields the Session is created with"
     )]
-    pub(crate) async fn create_with_worktree(
-        &self,
-        host: &AgentHost,
+    pub(crate) async fn create_with_worktree<F>(
+        self: &Arc<Self>,
+        host: &Arc<AgentHost>,
         mut config: SessionConfig,
         version: u32,
         origin: SessionOrigin,
         request: Option<CreateWorktree>,
-        cancel: &CancellationToken,
-        mut launch: Option<LaunchKeyInput>,
-    ) -> Result<(Session, Option<CreatedWorktree>), CreateSessionError> {
-        let managed = self.ctx.get().and_then(|ctx| ctx.get::<ManagedWorktrees>());
-        let worktree = match (request, &managed) {
-            (Some(request), Some(managed)) => Some(
-                managed
-                    .create(
-                        Path::new(&config.cwd),
-                        request.base.as_deref(),
-                        request.branch.as_deref(),
-                        cancel,
-                    )
-                    .await
-                    .map_err(CreateSessionError::Worktree)?,
-            ),
-            (Some(_), None) => {
-                return Err(CreateSessionError::Worktree(WorktreeError::Unavailable(
-                    "This daemon has no managed worktree root".into(),
-                )));
-            }
-            (None, _) => None,
+        launch: Option<LaunchKeyInput>,
+        finish: F,
+    ) -> Result<(Session, Option<CreatedWorktreeReply>), CreateSessionError>
+    where
+        F: FnOnce(Session) -> BoxFuture<'static, Result<(), CreateSessionError>> + Send + 'static,
+    {
+        let Some(request) = request else {
+            let started = self
+                .start_session(host, config, version, origin, None, launch, finish)
+                .await?;
+            return Ok((started.into_session(), None));
         };
-        if let Some(created) = &worktree {
-            config.cwd = created.prepared.subtree.to_string_lossy().into_owned();
-        }
-        if let Some(launch) = &mut launch {
-            launch.worktree = worktree
-                .as_ref()
-                .and_then(|created| serde_json::to_string(&created.reply()).ok());
-        }
-        match self
-            .create_session_with_launch(
-                host,
-                config,
-                version,
-                None,
-                origin,
-                worktree.as_ref().map(|created| created.prepared.clone()),
-                launch,
-            )
-            .await
-        {
-            Ok(session) => Ok((session, worktree)),
-            Err(error) => {
-                if let (Some(created), Some(managed)) = (&worktree, &managed) {
-                    managed.discard(created, cancel).await;
-                }
-                Err(CreateSessionError::Agent(error))
+        let Some(managed) = self.managed.clone() else {
+            return Err(CreateSessionError::Worktree(WorktreeError::Unavailable(
+                "This daemon has no managed worktree root".into(),
+            )));
+        };
+        let source = PathBuf::from(&config.cwd);
+        let index = self.clone();
+        let host = host.clone();
+        let created = managed
+            .create(source, request.base, request.branch, move |created| {
+                let reply = created.reply();
+                let prepared = created.prepared.clone();
+                let index = index.clone();
+                let host = host.clone();
+                Box::pin(async move {
+                    config.cwd = prepared.subtree.to_string_lossy().into_owned();
+                    let mut launch = launch;
+                    if let Some(input) = &mut launch {
+                        input.worktree = serde_json::to_string(&reply).ok();
+                    }
+                    index
+                        .start_session(
+                            &host,
+                            config,
+                            version,
+                            origin,
+                            Some(prepared),
+                            launch,
+                            finish,
+                        )
+                        .await
+                })
+            })
+            .await;
+        match created {
+            Ok(creation) => {
+                let (created, started) = creation.adopt();
+                Ok((started.into_session(), Some(created.reply())))
             }
+            Err(WorktreeCreateError::Worktree(error)) => Err(CreateSessionError::Worktree(error)),
+            Err(WorktreeCreateError::Start(error)) => Err(error),
         }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the owner signature mirrors the fields the Session is created with"
+    )]
+    async fn start_session<F>(
+        self: &Arc<Self>,
+        host: &Arc<AgentHost>,
+        config: SessionConfig,
+        version: u32,
+        origin: SessionOrigin,
+        worktree: Option<PreparedWorktree>,
+        launch: Option<LaunchKeyInput>,
+        finish: F,
+    ) -> Result<StartedSession, CreateSessionError>
+    where
+        F: FnOnce(Session) -> BoxFuture<'static, Result<(), CreateSessionError>> + Send + 'static,
+    {
+        let session = self
+            .create_session_with_launch(host, config, version, None, origin, worktree, launch)
+            .await
+            .map_err(CreateSessionError::Agent)?;
+        let mut cleanup = SessionCleanup::armed(self, session.id());
+        if let Err(error) = finish(session.clone()).await {
+            if let Err(delete) = self.delete(session.id()).await {
+                cleanup.disarm();
+                return Err(CreateSessionError::Agent(delete));
+            }
+            cleanup.disarm();
+            return Err(error);
+        }
+        Ok(StartedSession { session, cleanup })
     }
 
     pub(crate) async fn reclaim_launch_key(
@@ -2912,7 +3042,7 @@ impl AgentIndex {
     }
 }
 
-type StoredKeys = (Key<Store>, Key<SessionStore>, Key<SessionMetadataService>);
+type StoredKeys = Key<SessionStore>;
 
 /// Owns every Agent subtree: the process assembly entry.
 pub(crate) struct AgentsPlugin {
@@ -2940,7 +3070,7 @@ impl AgentsPlugin {
             stored: config
                 .database_path
                 .is_some()
-                .then(|| Ok::<_, Error>((names.key()?, names.key()?, names.key()?)))
+                .then(|| names.key())
                 .transpose()?,
             settings: config
                 .local_execution()
@@ -2962,10 +3092,8 @@ impl DynPlugin for AgentsPlugin {
     }
     fn injects(&self) -> Vec<TypeKey> {
         let mut injects = Vec::new();
-        if let Some((store, native, metadata)) = &self.stored {
+        if let Some(store) = &self.stored {
             injects.push(store.erase());
-            injects.push(native.erase());
-            injects.push(metadata.erase());
         }
         if let Some(settings) = &self.settings {
             injects.push(settings.erase());
@@ -2979,11 +3107,7 @@ impl DynPlugin for AgentsPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let stored = match &self.stored {
-                Some((store, native, metadata)) => Some((
-                    ctx.require_at(store)?,
-                    ctx.require_at(native)?,
-                    ctx.require_at(metadata)?,
-                )),
+                Some(store) => Some(ctx.require_at(store)?),
                 None => None,
             };
             let settings = match &self.settings {
@@ -3033,12 +3157,12 @@ impl DynPlugin for AgentsPlugin {
                 },
             )?;
             let mut builder = self.builder.clone();
-            let (records, session_store, session_metadata) = match stored {
-                Some((store, native, metadata)) => {
-                    builder.timeline_store(native.timeline_store());
-                    (Some(native), Some(store), Some(metadata))
+            let (records, session_store) = match stored {
+                Some(store) => {
+                    builder.timeline_store(store.timeline_store());
+                    (Some(store.clone()), Some(store))
                 }
-                None => (None, None, None),
+                None => (None, None),
             };
             let default_id = match &records {
                 Some(records) => records
@@ -3058,10 +3182,10 @@ impl DynPlugin for AgentsPlugin {
                 session_defaults: self.config.session_defaults.clone(),
                 ctx: OnceLock::from(ctx.clone()),
                 loader: OnceLock::from(((*loader).clone(), self.root.clone())),
+                managed: ctx.get::<ManagedWorktrees>(),
                 startup_timeout: self.config.startup_timeout,
                 records,
                 session_store,
-                session_metadata,
                 settings,
                 selects_models: self.config.protected_profile(),
                 stopping: CancellationToken::new(),

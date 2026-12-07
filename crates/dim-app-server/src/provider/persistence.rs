@@ -578,6 +578,36 @@ fn write_inner(
     Ok(())
 }
 
+fn zdr_row(body: &Value, entry: &ModelEntry) -> bool {
+    body["models"].as_array().is_some_and(|rows| {
+        rows.iter()
+            .any(|r| r.get("entry").unwrap_or(r)["modelId"] == entry.model_id && r["zdr"] == true)
+    })
+}
+
+fn write_name_rows(
+    connection: &rusqlite::Connection,
+    id: &str,
+    name: &naming::Name,
+    zdr: bool,
+) -> Result<()> {
+    connection
+        .execute(
+            "INSERT INTO provider_names VALUES (?1,?2,?3,?4,?5)",
+            params![id, name.model_id, name.display_name, name.label, zdr],
+        )
+        .map_err(storage)?;
+    for key in naming::keys(name) {
+        connection
+            .execute(
+                "INSERT INTO provider_name_keys VALUES (?1,?2,?3)",
+                params![id, key, name.model_id],
+            )
+            .map_err(storage)?;
+    }
+    Ok(())
+}
+
 fn write_names(
     connection: &rusqlite::Connection,
     id: &str,
@@ -610,33 +640,228 @@ fn write_names(
             continue;
         }
         let name = naming::Name::from(&entry);
-        connection
-            .execute(
-                "INSERT INTO provider_names VALUES (?1,?2,?3,?4,?5)",
-                params![
-                    id,
-                    name.model_id,
-                    name.display_name,
-                    name.label,
-                    body["models"]
-                        .as_array()
-                        .is_some_and(|rows| rows
-                            .iter()
-                            .any(|r| r.get("entry").unwrap_or(r)["modelId"] == name.model_id
-                                && r["zdr"] == true))
-                ],
+        write_name_rows(connection, id, &name, zdr_row(body, &entry))?;
+    }
+    Ok(())
+}
+
+/// Writes one model row, keeping its position when the row exists.
+pub(super) fn write_model_row(
+    connection: &rusqlite::Connection,
+    id: &str,
+    source: &str,
+    model_id: &str,
+    entry: &Value,
+) -> Result<()> {
+    let changed = connection
+        .execute(
+            "UPDATE provider_models SET entry=?4 WHERE provider_id=?1 AND model_id=?2 AND source=?3",
+            params![id, model_id, source, entry.to_string()],
+        )
+        .map_err(storage)?;
+    if changed == 0 {
+        let position: i64 = connection
+            .query_row(
+                "SELECT COALESCE(MAX(position)+1,0) FROM provider_models WHERE provider_id=?1 AND source=?2",
+                params![id, source],
+                |r| r.get(0),
             )
             .map_err(storage)?;
-        for key in naming::keys(&name) {
+        connection
+            .execute(
+                "INSERT INTO provider_models VALUES (?1,?2,?3,?4,?5)",
+                params![id, model_id, source, position, entry.to_string()],
+            )
+            .map_err(storage)?;
+    }
+    Ok(())
+}
+
+pub(super) fn delete_model_row(
+    connection: &rusqlite::Connection,
+    id: &str,
+    source: &str,
+    model_id: &str,
+) -> Result<()> {
+    connection
+        .execute(
+            "DELETE FROM provider_models WHERE provider_id=?1 AND model_id=?2 AND source=?3",
+            params![id, model_id, source],
+        )
+        .map_err(storage)?;
+    Ok(())
+}
+
+pub(super) fn write_state(
+    connection: &rusqlite::Connection,
+    id: &str,
+    model_id: &str,
+    field: &str,
+    value: &Value,
+) -> Result<()> {
+    let changed = connection
+        .execute(
+            "UPDATE provider_model_state SET value=?4 WHERE provider_id=?1 AND model_id=?2 AND field=?3",
+            params![id, model_id, field, value.to_string()],
+        )
+        .map_err(storage)?;
+    if changed == 0 {
+        let position: i64 = connection
+            .query_row(
+                "SELECT COALESCE(MAX(position)+1,0) FROM provider_model_state WHERE provider_id=?1 AND field=?2",
+                params![id, field],
+                |r| r.get(0),
+            )
+            .map_err(storage)?;
+        connection
+            .execute(
+                "INSERT INTO provider_model_state VALUES (?1,?2,?3,?4,?5)",
+                params![id, model_id, field, position, value.to_string()],
+            )
+            .map_err(storage)?;
+    }
+    Ok(())
+}
+
+pub(super) fn delete_state(
+    connection: &rusqlite::Connection,
+    id: &str,
+    model_id: &str,
+    field: &str,
+) -> Result<()> {
+    connection
+        .execute(
+            "DELETE FROM provider_model_state WHERE provider_id=?1 AND model_id=?2 AND field=?3",
+            params![id, model_id, field],
+        )
+        .map_err(storage)?;
+    Ok(())
+}
+
+/// Writes the header, admitting the source base on the first configuration
+/// exactly as `write_inner` does for a full record.
+pub(super) fn write_scoped_header(
+    connection: &rusqlite::Connection,
+    id: &str,
+    version: u32,
+    record: &PersistedProviderRecord,
+    bundled: &BundledCatalog,
+) -> Result<()> {
+    let body = serde_json::to_string(record).map_err(storage)?;
+    let first_configuration = write_header(connection, id, version, &body)?;
+    if let PersistedProviderRecord::Static(record) = record {
+        if record.remote_models {
             connection
-                .execute(
-                    "INSERT INTO provider_name_keys VALUES (?1,?2,?3)",
-                    params![id, key, name.model_id],
-                )
+                .execute("DELETE FROM provider_bases WHERE provider_id=?1", [id])
                 .map_err(storage)?;
+        } else if first_configuration {
+            admit_base(connection, id, record, bundled)?;
         }
     }
     Ok(())
+}
+
+/// Updates the bundle bookkeeping a full write performs after its model and
+/// name rows.
+pub(super) fn finish_scoped_write(
+    connection: &rusqlite::Connection,
+    id: &str,
+    record: &PersistedProviderRecord,
+    bundled: &BundledCatalog,
+) -> Result<()> {
+    connection
+        .execute(
+            "UPDATE provider_bundle SET naming_revision=?2 WHERE provider_id=?1",
+            params![id, bundled.revision()],
+        )
+        .map_err(storage)?;
+    if !matches!(record, PersistedProviderRecord::Static(r) if r.kind == StaticRecordKind::Builtin)
+    {
+        connection.execute("INSERT INTO provider_bundle VALUES (?1,?2,NULL,0,0,?2) ON CONFLICT(provider_id) DO UPDATE SET fingerprint=excluded.fingerprint,naming_revision=excluded.naming_revision",params![id,bundled.revision()]).map_err(storage)?;
+    }
+    Ok(())
+}
+
+/// Replaces one target's name rows, leaving every other node and edge of the
+/// naming graph untouched. Readers recompute the collision component from that
+/// graph, so this is the same result a full rebuild produces for the target.
+pub(super) fn write_target_name(
+    connection: &rusqlite::Connection,
+    id: &str,
+    record: &PersistedProviderRecord,
+    target: &str,
+    sourced: bool,
+    bundled: &BundledCatalog,
+) -> Result<()> {
+    let (entry, zdr, skip) = match record {
+        PersistedProviderRecord::Static(record) => {
+            let entry =
+                static_entries_with_overrides(bundled, id, record, &record.model_config_overrides)
+                    .into_iter()
+                    .find(|entry| entry.model_id == target);
+            let skip = sourced
+                && !record.model_aliases.contains_key(target)
+                && !record.user_models.iter().any(|e| e.model_id == target)
+                && !record
+                    .model_config_overrides
+                    .iter()
+                    .any(|e| e.model_id == target);
+            (entry, false, skip)
+        }
+        PersistedProviderRecord::Managed(record) => {
+            let effective = record
+                .effective_models(bundled)
+                .into_iter()
+                .find(|model| model.entry.model_id == target);
+            let zdr = effective.as_ref().is_some_and(|model| model.source.zdr);
+            (effective.map(|model| model.entry), zdr, false)
+        }
+    };
+    connection
+        .execute(
+            "DELETE FROM provider_name_keys WHERE provider_id=?1 AND model_id=?2",
+            params![id, target],
+        )
+        .map_err(storage)?;
+    connection
+        .execute(
+            "DELETE FROM provider_names WHERE provider_id=?1 AND model_id=?2",
+            params![id, target],
+        )
+        .map_err(storage)?;
+    if skip {
+        return Ok(());
+    }
+    let Some(entry) = entry else {
+        return Ok(());
+    };
+    let name = naming::Name::from(&entry);
+    write_name_rows(connection, id, &name, zdr)
+}
+
+/// Whether the target has a stored default or user row, or a base-image entry,
+/// without decoding a model payload.
+pub(super) fn model_indexed(
+    connection: &rusqlite::Connection,
+    id: &str,
+    target: &str,
+    bundled: &BundledCatalog,
+) -> Result<bool> {
+    let stored: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM provider_models WHERE provider_id=?1 AND model_id=?2 AND source IN ('default','user'))",
+            params![id, target],
+            |r| r.get(0),
+        )
+        .map_err(storage)?;
+    if stored {
+        return Ok(true);
+    }
+    let Some(revision) = base(connection, id, bundled)? else {
+        return Ok(false);
+    };
+    let image = Image::open(connection, &revision, bundled)?;
+    Ok(!image.matching(&format!("t\0{id}\0{target}"))?.is_empty())
 }
 
 pub(crate) fn migrate(connection: &rusqlite::Connection) -> Result<()> {

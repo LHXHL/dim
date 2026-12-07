@@ -15,6 +15,7 @@ use dim_agent_runtime::{AgentError, Session, SessionConfig};
 use dim_agent_types::{ApprovalCallData, InputMode, PermissionPolicy, PermissionPreset};
 use dim_app_server::protocol::SessionOrigin;
 use dim_app_server::storage::SessionStore;
+use rutis_bridge::session::Value as BridgeValue;
 use std::ffi::OsStr;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -71,6 +72,66 @@ impl Drop for Work {
         let _ = std::fs::remove_dir_all(&self.home);
     }
 }
+async fn record_session_under_worktree(
+    store: &SessionStore,
+    agent_id: &str,
+    session_id: &str,
+    worktree: &serde_json::Value,
+) -> Result<(), rutis_bridge::session::Error> {
+    let cwd = worktree["cwd"]
+        .as_str()
+        .ok_or_else(|| rutis_bridge::session::Error::value("the worktree reply has no cwd"))?
+        .to_owned();
+    let root = worktree["root"]
+        .as_str()
+        .ok_or_else(|| rutis_bridge::session::Error::value("the worktree reply has no root"))?;
+    let repository = worktree["repository"].as_str().ok_or_else(|| {
+        rutis_bridge::session::Error::value("the worktree reply has no repository")
+    })?;
+    store
+        .create_owned_session(
+            session_id,
+            &SessionConfig {
+                cwd: cwd.clone(),
+                ..Default::default()
+            },
+            agent_id,
+            4,
+            None,
+            SessionOrigin::Client,
+            None,
+        )
+        .await
+        .map_err(|error| rutis_bridge::session::Error::value(error.to_string()))?;
+    store
+        .associate_worktree(
+            session_id,
+            WorktreeDirectory {
+                repository: repository.into(),
+                root: root.into(),
+            },
+            cwd.into(),
+        )
+        .await
+        .map_err(|error| rutis_bridge::session::Error::value(error.to_string()))?;
+    Ok(())
+}
+
+fn branch_exists(cwd: &Path, branch: &str) -> bool {
+    std::process::Command::new("git")
+        .current_dir(cwd)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["show-ref", "--verify", "--quiet"])
+        .arg(format!("refs/heads/{branch}"))
+        .status()
+        .unwrap()
+        .success()
+}
+
 fn git(cwd: &Path, args: &[&str]) {
     let output = std::process::Command::new("git")
         .current_dir(cwd)
@@ -1506,7 +1567,7 @@ async fn session_creation_after_an_unregistered_removal_fails_its_workspace_chec
         .unwrap()
         .expect_err("the path being removed is refused");
     assert!(
-        matches!(&refused, AgentError::InvalidInput(message) if message.contains("is being removed")),
+        matches!(&refused, AgentError::InUse(message) if message.contains("is being removed")),
         "{refused:?}"
     );
     release.notify_one();
@@ -1573,10 +1634,10 @@ async fn unregistered_removal_refuses_a_path_that_is_not_absolute_and_normal() {
     server.join().await.unwrap();
 }
 
-/// A removal that passed its content check but enters the ownership lock
-/// after another removal deleted the directory reports not found.
+/// A second removal of a path another removal reserved is refused while that
+/// removal runs; it never reaches the store's own late not-found check.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unregistered_remove_reports_not_found_when_another_removal_won() {
+async fn unregistered_remove_refuses_a_path_another_removal_reserved() {
     let work = Work::new();
     let server = host(&work).await;
     let task = unregistered_task(&work, "aaaaaa");
@@ -1593,16 +1654,15 @@ async fn unregistered_remove_reports_not_found_when_another_removal_won() {
     tokio::time::timeout(Duration::from_secs(30), hold.reached.notified())
         .await
         .expect("the parked removal reaches the end of its content check");
-    let mut winner = Client::new_version(&server, false, 3).await;
-    assert_ok(
-        &winner
-            .rpc("worktree.remove", json!({"taskId":"aaaaaa","force":true}))
-            .await,
-    );
-    assert!(!task.exists());
+    let mut second = Client::new_version(&server, false, 3).await;
+    let refused = second
+        .rpc("worktree.remove", json!({"taskId":"aaaaaa","force":true}))
+        .await;
+    assert_eq!(refused["error"]["data"]["appError"], "worktree_in_use");
+    assert!(task.exists(), "the reserved removal still owns the path");
     hold.release.notify_one();
-    let late = parked_removal.await.unwrap();
-    assert_eq!(late["error"]["data"]["appError"], "worktree_not_found");
+    assert_ok(&parked_removal.await.unwrap());
+    assert!(!task.exists());
     server.shutdown();
     server.join().await.unwrap();
 }
@@ -1676,7 +1736,7 @@ async fn dropping_the_caller_keeps_the_removal_until_the_deletion_finishes() {
         .unwrap()
         .expect_err("the path being removed is refused");
     assert!(
-        matches!(&refused, AgentError::InvalidInput(message) if message.contains("is being removed")),
+        matches!(&refused, AgentError::InUse(message) if message.contains("is being removed")),
         "{refused:?}"
     );
     release.notify_one();
@@ -1972,7 +2032,7 @@ async fn an_unregistered_removal_refuses_its_path_without_holding_the_lock() {
     .expect("an association does not wait for the removal")
     .expect_err("the path being removed cannot be associated");
     assert!(
-        matches!(&associated, AgentError::InvalidInput(message) if message.contains("is being removed")),
+        matches!(&associated, AgentError::InUse(message) if message.contains("is being removed")),
         "{associated:?}"
     );
 
@@ -2202,7 +2262,6 @@ async fn a_fork_without_a_workspace_is_not_refused_by_an_unrelated_removal() {
 async fn a_creation_does_not_build_at_a_path_a_removal_is_deleting() {
     let work = Work::new();
     let server = host(&work).await;
-    let store = server.service::<SessionStore>().unwrap();
     let mut client = Client::new_version(&server, false, 3).await;
     let created = client
         .rpc("session.create", json!({"cwd": work.repo, "worktree": {}}))
@@ -2214,47 +2273,24 @@ async fn a_creation_does_not_build_at_a_path_a_removal_is_deleting() {
         .unwrap()
         .to_owned();
     let root = PathBuf::from(created["result"]["worktree"]["root"].as_str().unwrap());
-    let repository = PathBuf::from(
-        created["result"]["worktree"]["repository"]
-            .as_str()
-            .unwrap(),
-    );
     assert_ok(
         &client
             .rpc("session.delete", json!({"sessionId": session_id}))
             .await,
     );
-    let removed = Arc::new(tokio::sync::Notify::new());
-    let release = Arc::new(tokio::sync::Notify::new());
-    let removal = tokio::spawn({
-        let store = store.clone();
-        let root = root.clone();
-        let removed = removed.clone();
-        let release = release.clone();
-        let removal_repository = repository.clone();
-        async move {
-            store
-                .remove_worktree(WorktreeDirectory { repository, root }, move |path| {
-                    Box::pin(async move {
-                        tokio::task::spawn_blocking(move || {
-                            git(
-                                &removal_repository,
-                                &["worktree", "remove", path.to_str().unwrap()],
-                            );
-                        })
-                        .await
-                        .map_err(|error| AgentError::Storage(error.to_string()))?;
-                        removed.notify_one();
-                        release.notified().await;
-                        Ok(())
-                    })
-                })
-                .await
-        }
+    let hold = server
+        .hold_next_worktree_removal()
+        .expect("the ManagedWorktrees part exists");
+    let mut remover = Client::new_version(&server, false, 3).await;
+    let removing_task = task_id.clone();
+    let removal = tokio::spawn(async move {
+        remover
+            .rpc("worktree.remove", json!({"taskId": removing_task}))
+            .await
     });
-    tokio::time::timeout(Duration::from_secs(30), removed.notified())
+    tokio::time::timeout(Duration::from_secs(30), hold.reached.notified())
         .await
-        .expect("the removal deletes the directory");
+        .expect("the removal reserves its path");
     assert!(
         server.prefer_next_worktree_task_id(&task_id),
         "the ManagedWorktrees part exists"
@@ -2275,11 +2311,513 @@ async fn a_creation_does_not_build_at_a_path_a_removal_is_deleting() {
         replacement, root,
         "a creation must not build at the path a removal is deleting"
     );
-    assert!(!root.exists(), "the removed path keeps no directory");
 
-    release.notify_one();
-    assert!(removal.await.unwrap().unwrap());
+    hold.release.notify_one();
+    let removed = removal.await.unwrap();
+    assert_ok(&removed);
+    assert_eq!(removed["result"], json!({"removed": true}));
     assert!(!root.exists());
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// Dropping the caller of the host-face create cancels the accepted creation:
+/// the path stays registered until rollback removes the checkout and branch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_managed_create_caller_rolls_back_the_worktree() {
+    let work = Work::new();
+    let server = host(&work).await;
+    assert!(
+        server.prefer_next_worktree_task_id("aaaaaa"),
+        "the ManagedWorktrees part exists"
+    );
+    let face = server
+        .managed_worktrees_face()
+        .expect("the managedWorktrees face exists");
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let callback = BridgeValue::callback({
+        let reached = reached.clone();
+        let release = release.clone();
+        move |_| {
+            let reached = reached.clone();
+            let release = release.clone();
+            Ok(BridgeValue::future(async move {
+                reached.notify_one();
+                release.notified().await;
+                Ok(BridgeValue::Data(json!({"result": {}})))
+            }))
+        }
+    });
+    let create = face
+        .invoke(
+            "create",
+            BridgeValue::List(vec![json!({"source": work.repo}).into(), callback]),
+        )
+        .expect("the create call starts")
+        .reference()
+        .expect("the create call answers a future");
+    let waiter = tokio::spawn(async move { create.wait_async().await });
+    tokio::time::timeout(Duration::from_secs(30), reached.notified())
+        .await
+        .expect("the callback reaches Git-created state");
+    waiter.abort();
+    let _ = waiter.await;
+    release.notify_one();
+    let root = work.home.join("worktrees/aaaaaa/repo");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while root.exists() || branch_exists(&work.repo, "dim/aaaaaa") {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the dropped caller's worktree is removed");
+    assert!(!branch_exists(&work.repo, "dim/aaaaaa"));
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// A callback that stays reachable deletes its Session through `discard` when
+/// the caller leaves; the owner then removes the checkout and branch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_caller_after_success_runs_the_callback_discard() {
+    let work = Work::new();
+    let server = host(&work).await;
+    assert!(
+        server.prefer_next_worktree_task_id("aaaaaa"),
+        "the ManagedWorktrees part exists"
+    );
+    let store = server
+        .service::<SessionStore>()
+        .expect("the store service exists");
+    let mut client = Client::new_version(&server, false, 3).await;
+    let agents = client.rpc("agent.list", json!({})).await;
+    assert_ok(&agents);
+    let agent_id = agents["result"][0]["agentId"]
+        .as_str()
+        .expect("the default agent exists")
+        .to_owned();
+    let session_id = format!("handoff-{}", uuid::Uuid::new_v4().simple());
+    let unrelated_id = format!("unrelated-{}", uuid::Uuid::new_v4().simple());
+    let unrelated_dir = work.home.join("unrelated");
+    std::fs::create_dir_all(&unrelated_dir).unwrap();
+    store
+        .create_owned_session(
+            &unrelated_id,
+            &SessionConfig {
+                cwd: unrelated_dir.to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+            &agent_id,
+            4,
+            None,
+            SessionOrigin::Client,
+            None,
+        )
+        .await
+        .expect("the unrelated Session is recorded");
+    let hold = server
+        .hold_next_worktree_handoff()
+        .expect("the ManagedWorktrees part exists");
+    let face = server
+        .managed_worktrees_face()
+        .expect("the managedWorktrees face exists");
+    let callback = BridgeValue::callback({
+        let store = store.clone();
+        let session_id = session_id.clone();
+        let agent_id = agent_id.clone();
+        move |arguments| {
+            let BridgeValue::List(mut arguments) = arguments else {
+                return Err(rutis_bridge::session::Error::value(
+                    "the start callback expects one worktree",
+                ));
+            };
+            let worktree = arguments
+                .remove(0)
+                .json()
+                .map_err(|error| rutis_bridge::session::Error::value(error.to_string()))?;
+            let store = store.clone();
+            let session_id = session_id.clone();
+            let agent_id = agent_id.clone();
+            Ok(BridgeValue::future(async move {
+                record_session_under_worktree(&store, &agent_id, &session_id, &worktree).await?;
+                let discard_store = store.clone();
+                let discard_id = session_id.clone();
+                let discard = BridgeValue::callback(move |_| {
+                    let store = discard_store.clone();
+                    let id = discard_id.clone();
+                    Ok(BridgeValue::future(async move {
+                        store.delete_session(&id).await.map_err(|error| {
+                            rutis_bridge::session::Error::value(error.to_string())
+                        })?;
+                        Ok(BridgeValue::Data(json!({})))
+                    }))
+                });
+                let mut fields = std::collections::BTreeMap::new();
+                fields.insert(
+                    "result".into(),
+                    BridgeValue::Data(json!({"sessionId": session_id})),
+                );
+                fields.insert("discard".into(), discard);
+                Ok(BridgeValue::Record(fields))
+            }))
+        }
+    });
+    let create = face
+        .invoke(
+            "create",
+            BridgeValue::List(vec![json!({"source": work.repo}).into(), callback]),
+        )
+        .expect("the create call starts")
+        .reference()
+        .expect("the create call answers a future");
+    let waiter = tokio::spawn(async move { create.wait_async().await });
+    tokio::time::timeout(Duration::from_secs(30), hold.reached.notified())
+        .await
+        .expect("the successful callback reaches the handoff");
+    waiter.abort();
+    let _ = waiter.await;
+    hold.release.notify_one();
+    let root = work.home.join("worktrees/aaaaaa/repo");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while root.exists()
+            || branch_exists(&work.repo, "dim/aaaaaa")
+            || store.has_records(&session_id).await.unwrap_or(true)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the discarded Session and worktree are settled");
+    assert!(store.has_records(&unrelated_id).await.unwrap());
+    assert!(!root.exists());
+    assert!(!branch_exists(&work.repo, "dim/aaaaaa"));
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// A callback whose peer leaves before its reply keeps its Session: the owner
+/// cannot know the Session id, so the Session, checkout and branch stay. Once
+/// the Session is gone, the recorded worktree is removable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_start_reply_keeps_the_callback_session_and_worktree() {
+    let work = Work::new();
+    let server = host(&work).await;
+    assert!(
+        server.prefer_next_worktree_task_id("aaaaaa"),
+        "the ManagedWorktrees part exists"
+    );
+    let store = server
+        .service::<SessionStore>()
+        .expect("the store service exists");
+    let mut client = Client::new_version(&server, false, 3).await;
+    let agents = client.rpc("agent.list", json!({})).await;
+    assert_ok(&agents);
+    let agent_id = agents["result"][0]["agentId"]
+        .as_str()
+        .expect("the default agent exists")
+        .to_owned();
+    let session_id = format!("lost-reply-{}", uuid::Uuid::new_v4().simple());
+    let face = server
+        .managed_worktrees_face()
+        .expect("the managedWorktrees face exists");
+    let callback = BridgeValue::callback({
+        let store = store.clone();
+        let session_id = session_id.clone();
+        let agent_id = agent_id.clone();
+        move |arguments| {
+            let BridgeValue::List(mut arguments) = arguments else {
+                return Err(rutis_bridge::session::Error::value(
+                    "the start callback expects one worktree",
+                ));
+            };
+            let worktree = arguments
+                .remove(0)
+                .json()
+                .map_err(|error| rutis_bridge::session::Error::value(error.to_string()))?;
+            let store = store.clone();
+            let session_id = session_id.clone();
+            let agent_id = agent_id.clone();
+            Ok(BridgeValue::future(async move {
+                record_session_under_worktree(&store, &agent_id, &session_id, &worktree).await?;
+                Err(rutis_bridge::session::Error::value(
+                    "the start reply was lost",
+                ))
+            }))
+        }
+    });
+    let create = face
+        .invoke(
+            "create",
+            BridgeValue::List(vec![json!({"source": work.repo}).into(), callback]),
+        )
+        .expect("the create call starts")
+        .reference()
+        .expect("the create call answers a future");
+    let reply = create.wait_async().await;
+    assert!(reply.is_err(), "the lost reply reaches the caller");
+    let root = work.home.join("worktrees/aaaaaa/repo");
+    assert!(store.has_records(&session_id).await.unwrap());
+    assert!(root.is_dir());
+    assert!(branch_exists(&work.repo, "dim/aaaaaa"));
+    assert!(store.delete_session(&session_id).await.unwrap());
+    let removed = client
+        .rpc("worktree.remove", json!({"taskId": "aaaaaa"}))
+        .await;
+    assert_ok(&removed);
+    assert_eq!(removed["result"], json!({"removed": true}));
+    assert!(!root.exists());
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// A callback whose peer leaves after a successful reply but whose discard is
+/// unreachable keeps its Session and the checkout; the owner logs the failed
+/// discard and stops at the occupied worktree.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreachable_discard_keeps_the_callback_session_and_worktree() {
+    let work = Work::new();
+    let server = host(&work).await;
+    assert!(
+        server.prefer_next_worktree_task_id("aaaaaa"),
+        "the ManagedWorktrees part exists"
+    );
+    let store = server
+        .service::<SessionStore>()
+        .expect("the store service exists");
+    let mut client = Client::new_version(&server, false, 3).await;
+    let agents = client.rpc("agent.list", json!({})).await;
+    assert_ok(&agents);
+    let agent_id = agents["result"][0]["agentId"]
+        .as_str()
+        .expect("the default agent exists")
+        .to_owned();
+    let session_id = format!("unreachable-{}", uuid::Uuid::new_v4().simple());
+    let hold = server
+        .hold_next_worktree_handoff()
+        .expect("the ManagedWorktrees part exists");
+    let face = server
+        .managed_worktrees_face()
+        .expect("the managedWorktrees face exists");
+    let callback = BridgeValue::callback({
+        let store = store.clone();
+        let session_id = session_id.clone();
+        let agent_id = agent_id.clone();
+        move |arguments| {
+            let BridgeValue::List(mut arguments) = arguments else {
+                return Err(rutis_bridge::session::Error::value(
+                    "the start callback expects one worktree",
+                ));
+            };
+            let worktree = arguments
+                .remove(0)
+                .json()
+                .map_err(|error| rutis_bridge::session::Error::value(error.to_string()))?;
+            let store = store.clone();
+            let session_id = session_id.clone();
+            let agent_id = agent_id.clone();
+            Ok(BridgeValue::future(async move {
+                record_session_under_worktree(&store, &agent_id, &session_id, &worktree).await?;
+                let discard = BridgeValue::callback(|_| {
+                    Err(rutis_bridge::session::Error::value(
+                        "the discard peer is disconnected",
+                    ))
+                });
+                let mut fields = std::collections::BTreeMap::new();
+                fields.insert(
+                    "result".into(),
+                    BridgeValue::Data(json!({"sessionId": session_id})),
+                );
+                fields.insert("discard".into(), discard);
+                Ok(BridgeValue::Record(fields))
+            }))
+        }
+    });
+    let create = face
+        .invoke(
+            "create",
+            BridgeValue::List(vec![json!({"source": work.repo}).into(), callback]),
+        )
+        .expect("the create call starts")
+        .reference()
+        .expect("the create call answers a future");
+    let waiter = tokio::spawn(async move { create.wait_async().await });
+    tokio::time::timeout(Duration::from_secs(30), hold.reached.notified())
+        .await
+        .expect("the successful callback reaches the handoff");
+    waiter.abort();
+    let _ = waiter.await;
+    hold.release.notify_one();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let root = work.home.join("worktrees/aaaaaa/repo");
+    assert!(store.has_records(&session_id).await.unwrap());
+    assert!(root.is_dir());
+    assert!(branch_exists(&work.repo, "dim/aaaaaa"));
+    assert!(store.delete_session(&session_id).await.unwrap());
+    let removed = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let removed = client
+                .rpc("worktree.remove", json!({"taskId": "aaaaaa"}))
+                .await;
+            if removed["error"]["data"]["appError"] != "worktree_in_use" {
+                break removed;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the worktree is removable after the Session is gone");
+    assert_ok(&removed);
+    assert!(!root.exists());
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// A failing host-face start returns its error only after the owner has removed
+/// the checkout and the branch it created.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_managed_start_rolls_back_the_worktree() {
+    let work = Work::new();
+    let server = host(&work).await;
+    assert!(
+        server.prefer_next_worktree_task_id("aaaaaa"),
+        "the ManagedWorktrees part exists"
+    );
+    let face = server
+        .managed_worktrees_face()
+        .expect("the managedWorktrees face exists");
+    let callback = BridgeValue::callback(|_| {
+        Err(rutis_bridge::session::Error::value(
+            "injected start failure",
+        ))
+    });
+    let create = face
+        .invoke(
+            "create",
+            BridgeValue::List(vec![json!({"source": work.repo}).into(), callback]),
+        )
+        .expect("the create call starts")
+        .reference()
+        .expect("the create call answers a future");
+    let reply = create.wait_async().await;
+    assert!(reply.is_err(), "the start failure reaches the caller");
+    let root = work.home.join("worktrees/aaaaaa/repo");
+    assert!(!root.exists(), "the failed start leaves no checkout");
+    assert!(!branch_exists(&work.repo, "dim/aaaaaa"));
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// A Git refusal is reported as the removal step's failure, not as a store
+/// failure: a locked worktree passes the store's checks and `git worktree
+/// remove` refuses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_reports_git_failure_as_its_own_category() {
+    let work = Work::new();
+    let server = host(&work).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client
+        .rpc("session.create", json!({"cwd": work.repo, "worktree": {}}))
+        .await;
+    assert_ok(&created);
+    let session_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let task_id = created["result"]["worktree"]["taskId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let root = PathBuf::from(created["result"]["worktree"]["root"].as_str().unwrap());
+    assert_ok(
+        &client
+            .rpc("session.delete", json!({"sessionId": session_id}))
+            .await,
+    );
+    git(&work.repo, &["worktree", "lock", root.to_str().unwrap()]);
+    let refused = client
+        .rpc("worktree.remove", json!({"taskId": task_id}))
+        .await;
+    assert_eq!(
+        refused["error"]["data"]["appError"], "worktree_git_failed",
+        "{refused}"
+    );
+    assert!(root.is_dir(), "the failed removal keeps the checkout");
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// A `git worktree prune` failure after the root stopped being a Git worktree
+/// keeps the record and the Git failure category.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_prune_of_an_unregistered_root_keeps_the_record() {
+    let work = Work::new();
+    let server = host(&work).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client
+        .rpc("session.create", json!({"cwd": work.repo, "worktree": {}}))
+        .await;
+    assert_ok(&created);
+    let session_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let task_id = created["result"]["worktree"]["taskId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let root = PathBuf::from(created["result"]["worktree"]["root"].as_str().unwrap());
+    assert_ok(
+        &client
+            .rpc("session.delete", json!({"sessionId": session_id}))
+            .await,
+    );
+    std::fs::remove_file(root.join(".git")).unwrap();
+    std::fs::rename(&work.repo, work.home.join("moved-repo")).unwrap();
+    let refused = client
+        .rpc("worktree.remove", json!({"taskId": task_id, "force": true}))
+        .await;
+    assert_eq!(
+        refused["error"]["data"]["appError"], "worktree_git_failed",
+        "{refused}"
+    );
+    let listed = client.rpc("worktree.list", json!({})).await;
+    assert_ok(&listed);
+    let record = row(&listed["result"]["worktrees"], "taskId", &task_id);
+    assert_eq!(record["gitMissing"], true, "{record}");
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// A `git worktree prune` failure on a missing root keeps the record and keeps
+/// the Git failure category instead of reporting a successful removal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_prune_keeps_the_record_and_reports_git_failure() {
+    let work = Work::new();
+    let server = host(&work).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client
+        .rpc("session.create", json!({"cwd": work.repo, "worktree": {}}))
+        .await;
+    assert_ok(&created);
+    let session_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let task_id = created["result"]["worktree"]["taskId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let root = PathBuf::from(created["result"]["worktree"]["root"].as_str().unwrap());
+    assert_ok(
+        &client
+            .rpc("session.delete", json!({"sessionId": session_id}))
+            .await,
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+    std::fs::rename(&work.repo, work.home.join("moved-repo")).unwrap();
+    let refused = client
+        .rpc("worktree.remove", json!({"taskId": task_id}))
+        .await;
+    assert_eq!(
+        refused["error"]["data"]["appError"], "worktree_git_failed",
+        "{refused}"
+    );
+    let listed = client.rpc("worktree.list", json!({})).await;
+    assert_ok(&listed);
+    let record = row(&listed["result"]["worktrees"], "taskId", &task_id);
+    assert_eq!(record["missing"], true, "{record}");
     server.shutdown();
     server.join().await.unwrap();
 }
@@ -2463,7 +3001,7 @@ async fn dropping_the_caller_keeps_the_removal_and_its_path_refused() {
         .await
         .expect_err("the record of a path being removed cannot be deleted");
     assert!(
-        matches!(&record, AgentError::InvalidInput(message) if message.contains("is being removed")),
+        matches!(&record, AgentError::InUse(message) if message.contains("is being removed")),
         "{record:?}"
     );
     let mut client = Client::new_version(&server, false, 3).await;
@@ -2548,6 +3086,64 @@ async fn a_second_creation_moves_off_the_path_a_creation_registered() {
         root
     );
     assert!(root.is_dir());
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// A temporary lock that makes branch deletion fail keeps the branch and does
+/// not change the creation's own error; checkout removal still completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_branch_delete_keeps_the_creation_result() {
+    let work = Work::new();
+    let server = host(&work).await;
+    let repo = work.repo.clone();
+    git(&repo, &["rm", "--cached", "-r", "-q", "packages/b"]);
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            "drop the subtree",
+        ],
+    );
+    let hold = server
+        .hold_next_worktree_rollback()
+        .expect("the ManagedWorktrees part exists");
+    assert!(
+        server.prefer_next_worktree_task_id("aaaaaa"),
+        "the ManagedWorktrees part exists"
+    );
+    let mut client = Client::new_version(&server, false, 3).await;
+    let failing_repo = repo.clone();
+    let failed = tokio::spawn(async move {
+        client
+            .rpc(
+                "session.create",
+                json!({"cwd": failing_repo.join("packages/b"), "worktree": {"branch": "locked-branch"}}),
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(30), hold.reached.notified())
+        .await
+        .expect("the failed creation reaches its rollback");
+    let lock = repo.join(".git/refs/heads/locked-branch.lock");
+    std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    std::fs::write(&lock, "").unwrap();
+    hold.release.notify_one();
+    let failed = failed.await.unwrap();
+    assert!(
+        failed["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("packages/b")),
+        "{failed}"
+    );
+    assert!(branch_exists(&repo, "locked-branch"));
+    assert!(!work.home.join("worktrees/aaaaaa").exists());
+    std::fs::remove_file(&lock).unwrap();
     server.shutdown();
     server.join().await.unwrap();
 }

@@ -6,7 +6,7 @@ use std::{
 };
 
 use axum::body::Bytes;
-use dim_agent_types::{Message, ModelFailureKind, Role};
+use dim_agent_types::{Message, MessagePart, ModelFailureKind, Role};
 use futures_util::stream::BoxStream;
 use futures_util::{Stream, StreamExt};
 use serde_json::{Value, json};
@@ -1065,4 +1065,641 @@ async fn a_compatible_exchange_completing_at_the_allowance_starts() {
         .expect("the reply must deliver its text")
         .expect("the first event must deliver text");
     assert!(matches!(text, ModelChunk::Text(text) if text == "hello"));
+}
+
+/// A transport that records every request body and answers from a script.
+struct RecordedFetch {
+    replies: Mutex<std::collections::VecDeque<String>>,
+    requests: Arc<Mutex<Vec<Value>>>,
+}
+
+#[async_trait::async_trait]
+impl Fetch for RecordedFetch {
+    async fn fetch(&self, request: FetchRequest) -> Result<FetchResponse, FetchError> {
+        self.requests
+            .lock()
+            .unwrap()
+            .push(serde_json::from_slice(&request.body).expect("a JSON request body"));
+        let body = self
+            .replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("one scripted reply per exchange");
+        Ok(FetchResponse::from_bytes(
+            http::StatusCode::OK,
+            headers("text/event-stream"),
+            request.url,
+            Bytes::from(body),
+        ))
+    }
+}
+
+fn recorded_fetch(
+    replies: impl IntoIterator<Item = String>,
+) -> (Arc<RecordedFetch>, Arc<Mutex<Vec<Value>>>) {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    (
+        Arc::new(RecordedFetch {
+            replies: Mutex::new(replies.into_iter().collect()),
+            requests: requests.clone(),
+        }),
+        requests,
+    )
+}
+
+fn official_deepseek_connection() -> ModelConnection {
+    ModelConnection::Http(HttpModelConnection {
+        protocol: ModelProtocol::OpenaiResponses,
+        base_url: "https://api.deepseek.com".into(),
+        network: Default::default(),
+        headers: Default::default(),
+        bearer: None,
+        api_key: None,
+        preset: None,
+    })
+}
+
+fn search_request(web_search: Option<bool>, messages: Vec<Message>) -> ModelRequest {
+    let mut request = ModelRequest::new("deepseek", "deepseek-flash", messages);
+    request.metadata = Some(dim_agent_types::RequestMetadata {
+        web_search,
+        ..Default::default()
+    });
+    request
+}
+
+fn sse(events: &[Value]) -> String {
+    events
+        .iter()
+        .map(|event| format!("data: {event}\n\n"))
+        .collect()
+}
+
+async fn chunks(mut stream: ModelStream) -> Vec<Result<ModelChunk, HostError>> {
+    let mut chunks = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        chunks.push(chunk);
+    }
+    chunks
+}
+
+/// The scripted search reply: reasoning with a signature, text with a
+/// non-ASCII citation, a completed web search, and the terminal output array.
+fn search_reply() -> String {
+    let citation = json!({
+        "type": "url_citation",
+        "url": "https://例子.测试/路径",
+        "title": "标题",
+        "start_index": 0,
+        "end_index": 2
+    });
+    let reasoning = json!({
+        "type": "reasoning",
+        "id": "r1",
+        "summary": [],
+        "content": [{"type": "reasoning_text", "text": "分析"}],
+        "signature": "sig-中文"
+    });
+    let message = json!({
+        "type": "message",
+        "id": "m1",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": "答案", "annotations": [citation]}]
+    });
+    let search = json!({
+        "type": "web_search_call",
+        "id": "s1",
+        "status": "completed",
+        "action": {"type": "search", "query": "查询"}
+    });
+    sse(&[
+        json!({"type":"response.output_item.added","output_index":0,"item":reasoning}),
+        json!({"type":"response.output_item.added","output_index":1,"item":message}),
+        json!({"type":"response.output_text.delta","item_id":"m1","output_index":1,"delta":"答案"}),
+        json!({"type":"response.output_text.annotation.added","output_index":1,"content_index":0,"item_id":"m1","annotation_index":0,"annotation":citation}),
+        json!({"type":"response.output_item.done","output_index":0,"item":reasoning}),
+        json!({"type":"response.output_item.done","output_index":1,"item":message}),
+        json!({"type":"response.output_item.added","output_index":2,"item":search}),
+        json!({"type":"response.output_item.done","output_index":2,"item":search}),
+        json!({"type":"response.completed","response":{"id":"resp-1","status":"completed","output":[reasoning,message,search],"usage":{"input_tokens":3,"output_tokens":6,"total_tokens":9}}}),
+    ])
+}
+
+#[tokio::test]
+async fn official_deepseek_search_projects_provider_output_and_replays_it_in_order() {
+    use dim_agent_types::{MessageContent, MessagePart};
+    let (fetch, requests) = recorded_fetch([
+        search_reply(),
+        sse(&[
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"m2","role":"assistant","content":[]}}),
+            json!({"type":"response.output_text.delta","item_id":"m2","output_index":0,"delta":"第二"}),
+            json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"m2","role":"assistant","content":[{"type":"output_text","text":"第二"}]}}),
+            json!({"type":"response.completed","response":{"id":"resp-2","status":"completed","output":[{"type":"message","id":"m2","role":"assistant","content":[{"type":"output_text","text":"第二"}]}],"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}}),
+        ]),
+    ]);
+    let driver = driver_with(fetch);
+
+    let first = driver
+        .invoke(
+            Arc::new(search_request(
+                Some(true),
+                vec![Message::text(Role::User, "查一下")],
+            )),
+            official_deepseek_connection(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("the official route starts");
+    let first = chunks(first).await;
+
+    let tool = first
+        .iter()
+        .find_map(|chunk| match chunk {
+            Ok(ModelChunk::ProviderTool(tool)) => Some(tool),
+            _ => None,
+        })
+        .expect("the search call is model output");
+    assert_eq!(tool.call_id, "s1");
+    assert_eq!(tool.name, "deepseek_web_search");
+    assert_eq!(tool.input["query"], "查询");
+    assert_eq!(tool.output["status"], "completed");
+    assert!(!tool.is_error);
+
+    let source = first
+        .iter()
+        .find_map(|chunk| match chunk {
+            Ok(ModelChunk::Source(source)) => Some(source),
+            _ => None,
+        })
+        .expect("the citation is model output");
+    assert_eq!(source.url, "https://例子.测试/路径");
+    assert_eq!(source.title.as_deref(), Some("标题"));
+    let metadata = source
+        .provider_metadata
+        .as_ref()
+        .expect("placement metadata");
+    assert_eq!(metadata["deepseek"]["startIndex"], 0);
+    assert_eq!(metadata["deepseek"]["endIndex"], 2);
+    assert_eq!(metadata["deepseek"]["offsetUnit"], "unicode-code-point");
+
+    let record = first
+        .iter()
+        .find_map(|chunk| match chunk {
+            Ok(ModelChunk::ProviderResponse(record)) => Some(record.clone()),
+            _ => None,
+        })
+        .expect("the terminal output is stored");
+    assert_eq!(record.model_id, "deepseek-flash");
+    assert_eq!(record.endpoint, "https://api.deepseek.com/responses");
+    assert_eq!(
+        record
+            .items
+            .iter()
+            .map(|item| item["type"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["reasoning", "message", "web_search_call"]
+    );
+    assert_eq!(record.items[0]["signature"], "sig-中文");
+
+    let content = first
+        .iter()
+        .find_map(|chunk| match chunk {
+            Ok(ModelChunk::Content(parts)) => Some(parts.clone()),
+            _ => None,
+        })
+        .expect("the assistant content is preserved");
+    assert!(
+        content
+            .iter()
+            .all(|part| !matches!(part, MessagePart::ToolUse { .. })),
+        "a provider-executed call is not a local tool call"
+    );
+    assert!(
+        content
+            .iter()
+            .any(|part| matches!(part, MessagePart::Text { text, .. } if text == "答案"))
+    );
+    assert!(matches!(
+        first.last().unwrap(),
+        Ok(ModelChunk::MessageStop {
+            reason: ModelStopReason::EndTurn,
+            ..
+        })
+    ));
+
+    let request = requests.lock().unwrap()[0].clone();
+    assert!(
+        request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool == &json!({"type":"deepseek_web_search"})),
+        "{request}"
+    );
+    assert_eq!(request["model"], "deepseek-flash");
+    assert!(request["input"][0]["content"][0]["text"] == "查一下");
+
+    let assistant = Message {
+        role: Role::Assistant,
+        content: MessageContent::Parts(content),
+        response_output: Some(record.clone()),
+    };
+    let second = driver
+        .invoke(
+            Arc::new(search_request(
+                Some(false),
+                vec![Message::text(Role::User, "查一下"), assistant],
+            )),
+            official_deepseek_connection(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("the replay route starts");
+    let second = chunks(second).await;
+    assert!(second.iter().all(Result::is_ok));
+
+    let request = requests.lock().unwrap()[1].clone();
+    assert!(
+        request["tools"].as_array().is_none_or(|tools| tools
+            .iter()
+            .all(|tool| tool != &json!({"type":"deepseek_web_search"}))),
+        "a search-off turn declares no search tool: {request}"
+    );
+    let input = request["input"].as_array().expect("the replayed input");
+    let replayed: Vec<Value> = record
+        .items
+        .iter()
+        .map(|item| Value::Object(item.clone()))
+        .collect();
+    assert_eq!(
+        &input[1..],
+        replayed.as_slice(),
+        "items replay in their original order"
+    );
+}
+
+/// A reply that carries only a URL citation still completes: the source is
+/// model output, and the empty-reply check belongs to a stream with no output
+/// at all.
+#[tokio::test]
+async fn official_deepseek_source_only_reply_completes_with_its_citation() {
+    let citation = json!({
+        "type": "url_citation",
+        "url": "https://例子.测试/路径",
+        "title": "标题",
+        "start_index": 0,
+        "end_index": 2
+    });
+    let message = json!({
+        "type": "message",
+        "id": "m1",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": "", "annotations": [citation]}]
+    });
+    let (fetch, requests) = recorded_fetch([
+        sse(&[
+            json!({"type":"response.output_item.added","output_index":0,"item":message}),
+            json!({"type":"response.output_text.annotation.added","output_index":0,"content_index":0,"item_id":"m1","annotation_index":0,"annotation":citation}),
+            json!({"type":"response.output_item.done","output_index":0,"item":message}),
+            json!({"type":"response.completed","response":{"id":"resp","status":"completed","output":[message],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}),
+        ]),
+        completed_reply(),
+    ]);
+    let driver = driver_with(fetch);
+
+    let stream = driver
+        .invoke(
+            Arc::new(search_request(
+                Some(true),
+                vec![Message::text(Role::User, "查一下")],
+            )),
+            official_deepseek_connection(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("the official route starts");
+    let reply = chunks(stream).await;
+    let source = reply
+        .iter()
+        .find_map(|chunk| match chunk {
+            Ok(ModelChunk::Source(source)) => Some(source),
+            _ => None,
+        })
+        .expect("the citation is model output");
+    assert_eq!(source.url, "https://例子.测试/路径");
+    assert!(
+        reply.iter().all(|chunk| chunk.is_ok()),
+        "a citation-only reply completes: {reply:?}"
+    );
+    assert!(matches!(
+        reply.last(),
+        Some(Ok(ModelChunk::MessageStop {
+            reason: ModelStopReason::EndTurn,
+            ..
+        }))
+    ));
+    assert_eq!(
+        requests.lock().unwrap().len(),
+        1,
+        "no retry of a completed reply"
+    );
+
+    let stream = driver
+        .invoke(
+            Arc::new(search_request(
+                Some(true),
+                vec![Message::text(Role::User, "查一下")],
+            )),
+            official_deepseek_connection(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("the official route starts");
+    let empty = chunks(stream).await;
+    let error = empty
+        .into_iter()
+        .find_map(Result::err)
+        .expect("a reply with no output at all still fails");
+    let HostError::Failed {
+        model: Some(model), ..
+    } = &error
+    else {
+        panic!("{error:?}");
+    };
+    assert_eq!(model.kind, ModelFailureKind::MalformedResponse);
+    assert_eq!(
+        model.reason.as_deref(),
+        Some("the response had no text and no tool call")
+    );
+}
+
+#[tokio::test]
+async fn the_switch_fails_before_the_request_off_the_official_route() {
+    let (fetch, requests) = recorded_fetch([]);
+    let driver = driver_with(fetch);
+    let error = driver
+        .invoke(
+            Arc::new(search_request(
+                Some(true),
+                vec![Message::text(Role::User, "q")],
+            )),
+            connection(ModelProtocol::OpenaiResponses),
+            CancellationToken::new(),
+        )
+        .await
+        .err()
+        .expect("an incompatible route refuses the switch");
+    assert!(
+        matches!(
+            &error,
+            HostError::Failed {
+                kind: HostErrorKind::InvalidRequest,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert!(requests.lock().unwrap().is_empty(), "no exchange was sent");
+}
+
+#[tokio::test]
+async fn an_oversized_response_record_fails_and_is_not_truncated() {
+    let big = "x".repeat(4 * 1024 * 1024);
+    let search = json!({
+        "type": "web_search_call",
+        "id": "s1",
+        "status": "completed",
+        "action": {"type": "search", "query": big}
+    });
+    let body = sse(&[
+        json!({"type":"response.output_item.added","output_index":0,"item":search}),
+        json!({"type":"response.output_item.done","output_index":0,"item":search}),
+        json!({"type":"response.completed","response":{"id":"resp","status":"completed","output":[search],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}),
+    ]);
+    let (fetch, requests) = recorded_fetch([body]);
+    let driver = driver_with(fetch);
+    let stream = driver
+        .invoke(
+            Arc::new(search_request(
+                Some(true),
+                vec![Message::text(Role::User, "q")],
+            )),
+            official_deepseek_connection(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("the exchange starts");
+    let chunks = chunks(stream).await;
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    assert!(
+        chunks.iter().any(|chunk| matches!(chunk, Err(HostError::Failed { kind: HostErrorKind::RequestTooLarge, message, .. }) if message.contains("4"))),
+        "the record is refused as too large"
+    );
+}
+
+/// The locked aimux release rejects the legacy provider tool combined with the
+/// switch before any exchange; Dim never sends provider tools, so this pins
+/// the dependency contract this route relies on.
+#[tokio::test]
+async fn the_locked_provider_rejects_the_legacy_web_search_tool_with_the_switch() {
+    use aimux_core::{
+        LanguageModel as _,
+        options::CallOptions,
+        shared::provider_namespace,
+        tool::{ProviderTool, Tool},
+        types::NamespacedKind,
+    };
+    use aimux_providers::open_responses::{OpenResponsesProviderSettings, create_open_responses};
+    let provider = create_open_responses(OpenResponsesProviderSettings::new(
+        "deepseek",
+        "https://api.deepseek.com",
+    ))
+    .unwrap();
+    let model = provider.responses("deepseek-flash");
+    let mut options = CallOptions::new(vec![
+        aimux_core::language_model_message::LanguageModelMessage::user_text("q"),
+    ]);
+    options.provider_options =
+        Some(provider_namespace("deepseek", json!({"deepseekWebSearch": true})).unwrap());
+    options.tools = Some(Arc::from(vec![Tool::Provider(ProviderTool {
+        id: NamespacedKind::new("deepseek.web_search").unwrap(),
+        name: "web_search".into(),
+        args: Default::default(),
+        supports_deferred_results: None,
+    })]));
+    let error = model
+        .do_stream(&options)
+        .await
+        .expect_err("the legacy tool and the switch cannot be combined");
+    assert!(error.to_string().contains("cannot be combined"), "{error}");
+}
+
+/// One completed reply with no output, enough to drive one exchange.
+fn completed_reply() -> String {
+    sse(&[json!({
+        "type": "response.completed",
+        "response": {"id": "r", "status": "completed", "output": [],
+                     "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}
+    })])
+}
+
+fn function_tool() -> dim_agent_types::ToolDefinition {
+    serde_json::from_value(json!({
+        "name": "echo",
+        "description": "",
+        "inputSchema": {"type": "object"},
+        "source": "builtin"
+    }))
+    .unwrap()
+}
+
+async fn recorded_body(request: ModelRequest, connection: ModelConnection) -> Value {
+    let (fetch, requests) = recorded_fetch([completed_reply()]);
+    let driver = driver_with(fetch);
+    let stream = driver
+        .invoke(Arc::new(request), connection, CancellationToken::new())
+        .await
+        .expect("the route starts");
+    let _ = chunks(stream).await;
+    requests.lock().unwrap()[0].clone()
+}
+
+/// On the official route with the switch on and no function tools, the whole
+/// request body declares `deepseek_web_search` and omits `tool_choice`, which
+/// the official API treats as the automatic selection; a `none` would disable
+/// every tool, search included.
+#[tokio::test]
+async fn official_route_search_without_function_tools_omits_tool_choice() {
+    let body = recorded_body(
+        search_request(Some(true), vec![Message::text(Role::User, "查一下")]),
+        official_deepseek_connection(),
+    )
+    .await;
+    assert_eq!(
+        body,
+        json!({
+            "model": "deepseek-flash",
+            "input": [{"type": "message", "role": "user",
+                       "content": [{"type": "input_text", "text": "查一下"}]}],
+            "tools": [{"type": "deepseek_web_search"}],
+            "stream": true
+        })
+    );
+}
+
+/// A turn that offers function tools keeps its previous `auto` choice and
+/// declares both its function and the provider search tool.
+#[tokio::test]
+async fn official_route_search_with_function_tools_keeps_auto_choice() {
+    let mut request = search_request(Some(true), vec![Message::text(Role::User, "查一下")]);
+    request.tools = Some(Arc::new(vec![function_tool()]));
+    let body = recorded_body(request, official_deepseek_connection()).await;
+    assert_eq!(body["tool_choice"], "auto");
+    assert!(
+        body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool == &json!({"type": "deepseek_web_search"})),
+        "{body}"
+    );
+    assert_eq!(body["tools"][0]["type"], "function");
+}
+
+/// A search-off turn keeps its exact pre-change body: no search tool is
+/// declared, and `tool_choice` stays `none` without function tools and `auto`
+/// with them.
+#[tokio::test]
+async fn official_route_without_search_keeps_the_exact_request() {
+    let without_tools = recorded_body(
+        search_request(Some(false), vec![Message::text(Role::User, "查一下")]),
+        official_deepseek_connection(),
+    )
+    .await;
+    assert_eq!(
+        without_tools,
+        json!({
+            "model": "deepseek-flash",
+            "input": [{"type": "message", "role": "user",
+                       "content": [{"type": "input_text", "text": "查一下"}]}],
+            "tool_choice": "none",
+            "stream": true
+        })
+    );
+    let mut with_tools = search_request(Some(false), vec![Message::text(Role::User, "查一下")]);
+    with_tools.tools = Some(Arc::new(vec![function_tool()]));
+    let with_tools = recorded_body(with_tools, official_deepseek_connection()).await;
+    assert_eq!(with_tools["tool_choice"], "auto");
+    assert!(
+        with_tools["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|tool| tool != &json!({"type": "deepseek_web_search"})),
+        "{with_tools}"
+    );
+}
+
+/// A non-official Responses endpoint keeps its previous bodies: `none` without
+/// function tools, `auto` with them, and never a provider search tool.
+#[tokio::test]
+async fn non_official_routes_keep_their_exact_requests() {
+    let without_tools = recorded_body(
+        search_request(None, vec![Message::text(Role::User, "hi")]),
+        connection(ModelProtocol::OpenaiResponses),
+    )
+    .await;
+    assert!(
+        without_tools.get("tool_choice").is_none(),
+        "{without_tools}"
+    );
+    assert!(without_tools.get("tools").is_none(), "{without_tools}");
+    let mut with_tools = search_request(None, vec![Message::text(Role::User, "hi")]);
+    with_tools.tools = Some(Arc::new(vec![function_tool()]));
+    let with_tools = recorded_body(with_tools, connection(ModelProtocol::OpenaiResponses)).await;
+    assert_eq!(with_tools["tool_choice"], "auto");
+    assert!(
+        with_tools["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|tool| tool != &json!({"type": "deepseek_web_search"})),
+        "{with_tools}"
+    );
+}
+
+/// The suggestion after a search turn clears the one-turn switch the finished
+/// turn left in the cloned metadata: its full body declares no search tool and
+/// keeps the search-off shape.
+#[tokio::test]
+async fn a_suggestion_request_after_a_search_turn_declares_no_search_tool() {
+    let turn = search_request(Some(true), vec![Message::text(Role::User, "查一下")]);
+    let suggestion = dim_agent_capabilities::prompt_suggestion::suggestion_request(
+        &Arc::new(turn),
+        &[MessagePart::Text {
+            provider_metadata: None,
+            text: "答案".into(),
+            start_time: None,
+            end_time: None,
+        }],
+        "下一句",
+    );
+    let body = recorded_body((*suggestion).clone(), official_deepseek_connection()).await;
+    assert_eq!(
+        body,
+        json!({
+            "model": "deepseek-flash",
+            "input": [
+                {"type": "message", "role": "user",
+                 "content": [{"type": "input_text", "text": "查一下"}]},
+                {"type": "message", "role": "assistant",
+                 "content": [{"type": "output_text", "text": "答案"}]},
+                {"type": "message", "role": "user",
+                 "content": [{"type": "input_text", "text": "下一句"}]}
+            ],
+            "tool_choice": "none",
+            "stream": true
+        })
+    );
 }

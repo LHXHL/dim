@@ -1,5 +1,5 @@
 //! SessionStore title metadata through its public flows (S5b,
-//! design/appserver/session-title-metadata.md §16): the `sessionMetadata`
+//! design/appserver/session-title-metadata.md §16): the `store`
 //! service as a Session part injects it, the way SessionTitle's row does,
 //! title notices on attached v3 clients and the v3 list fields, on
 //! disposable native stores.
@@ -14,7 +14,7 @@ use rutis::host::CtxHost;
 use rutis_bridge::session::{HostDispatch, Reply};
 use std::sync::OnceLock;
 
-/// `sessionMetadata` as a Session part injects it by name. `serve` takes no
+/// `store` as a Session part injects it by name. `serve` takes no
 /// extra process rows, so the part is the test's consumer.
 #[derive(Clone, Default)]
 struct Metadata(Arc<OnceLock<Arc<dyn HostDispatch>>>);
@@ -26,7 +26,7 @@ impl MetadataConsumer {
     fn new(names: &dim_agent_runtime::Names<'_>, metadata: Metadata) -> rutis::Result<Self> {
         Ok(Self {
             metadata,
-            service: names.named("sessionMetadata")?,
+            service: names.named("store")?,
         })
     }
 }
@@ -49,25 +49,52 @@ impl rutis::host::DynPlugin for MetadataConsumer {
     }
 }
 impl Metadata {
-    /// Starts a call with one request object: the reply future, or the
-    /// bridge error of a malformed call.
+    /// Starts a call: the reply future, or the bridge error of a malformed
+    /// call. The tests name the read `title` and pass request objects; the
+    /// generated `store` methods take positional arguments (#2564), so a
+    /// request object is spread into them here.
     fn start(&self, method: &str, request: Value) -> Reply {
+        let (method, args) = match method {
+            "title" => ("metadata", json!([request["sessionId"]])),
+            "setTitle" => {
+                let mut args = vec![
+                    request["sessionId"].clone(),
+                    request["expectedRevision"].clone(),
+                ];
+                if let Some(title) = request.get("title") {
+                    args.push(title.clone());
+                }
+                ("setTitle", Value::Array(args))
+            }
+            method => (method, json!([request])),
+        };
         self.0
             .get()
-            .expect("a Session injected sessionMetadata")
-            .invoke(method, json!([request]).into())
+            .expect("a Session injected store")
+            .invoke(method, args.into())
     }
-    /// The reply envelope.
+    /// The reply envelope. A call the bridge refuses before it starts (the
+    /// generated service once its caller context is closing) is a failed
+    /// envelope with the bridge's code.
     async fn call(&self, method: &str, request: Value) -> Value {
-        envelope(self.start(method, request).unwrap()).await
+        match self.start(method, request) {
+            Ok(reply) => envelope(reply).await,
+            Err(error) => failure(&error),
+        }
     }
     /// Starts a call and awaits its envelope in a task of its own, as a
     /// client awaits a reply.
     fn spawn(&self, method: &str, request: Value) -> tokio::task::JoinHandle<Value> {
-        tokio::spawn(envelope(self.start(method, request).unwrap()))
+        let start = self.start(method, request);
+        tokio::spawn(async move {
+            match start {
+                Ok(reply) => envelope(reply).await,
+                Err(error) => failure(&error),
+            }
+        })
     }
     async fn read(&self, session: &str) -> Value {
-        self.call("read", json!({"sessionId": session})).await
+        self.call("title", json!({"sessionId": session})).await
     }
     async fn set(&self, session: &str, expected: u64, title: Value) -> Value {
         self.call("setTitle", set_request(session, expected, title))
@@ -75,13 +102,29 @@ impl Metadata {
     }
 }
 /// Awaits a started call's reply future: the envelope.
+/// The reply as the tests read it: `{ok:true,value}` with `setTitle`'s new
+/// revision as `{revision}`, or `{ok:false,error:{code,message}}` with the
+/// thrown `MetadataError`'s code.
 async fn envelope(reply: rutis_bridge::session::Value) -> Value {
     match reply {
         rutis_bridge::session::Value::Reference(reply) if reply.is_future() => {
-            reply.wait_async().await.unwrap().json().unwrap()
+            match reply.wait_async().await {
+                Ok(value) => match value.json().unwrap() {
+                    Value::Number(revision) => ok(json!({"revision": revision})),
+                    value => ok(value),
+                },
+                Err(error) => failure(&error),
+            }
         }
-        reply => panic!("sessionMetadata replies asynchronously: {:?}", reply.json()),
+        reply => panic!("store replies asynchronously: {:?}", reply.json()),
     }
+}
+/// A failed envelope: the error's code and its message without the thrown
+/// error's type name.
+fn failure(error: &rutis_bridge::session::Error) -> Value {
+    let message = error.to_string();
+    let message = message.strip_prefix("MetadataError: ").unwrap_or(&message);
+    json!({"ok": false, "error": {"code": error.code(), "message": message}})
 }
 fn set_request(session: &str, expected: u64, title: Value) -> Value {
     json!({"sessionId": session, "expectedRevision": expected, "title": title})
@@ -223,7 +266,6 @@ async fn set_title_commits_revisions_and_announces_each_commit_once() {
             "not_found"
         );
         for (method, request) in [
-            ("setTitle", json!({"sessionId": sid, "expectedRevision": 4})),
             (
                 "setTitle",
                 json!({"sessionId": sid, "expectedRevision": 4, "title": {"text": "x"}}),
@@ -351,7 +393,7 @@ async fn failed_writes_announce_nothing_and_dropped_calls_still_settle() {
         let failed = metadata.set(&sid, 1, title("Lost", "manual")).await;
         assert_eq!(code(&failed), "storage");
         let native = server
-            .service::<dim_app_server::storage::SessionMetadataService>()
+            .service::<dim_app_server::storage::SessionStore>()
             .unwrap();
         let native_error = native
             .set_title(
@@ -435,7 +477,7 @@ async fn failed_writes_announce_nothing_and_dropped_calls_still_settle() {
         drop(native_write);
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                if native.read(&sid).await.unwrap().revision == 3 {
+                if native.metadata(&sid).await.unwrap().revision == 3 {
                     break;
                 }
                 tokio::task::yield_now().await;
@@ -445,7 +487,7 @@ async fn failed_writes_announce_nothing_and_dropped_calls_still_settle() {
         .expect("an unpolled native wait cannot defer or cancel its admitted write");
         assert_eq!(
             metadata.read(&sid).await,
-            ok(serde_json::to_value(native.read(&sid).await.unwrap()).unwrap())
+            ok(serde_json::to_value(native.metadata(&sid).await.unwrap()).unwrap())
         );
         drop(client);
         server.shutdown();
@@ -489,7 +531,7 @@ async fn closing_settles_admitted_title_writes_and_refuses_later_ones() {
         )
         .await
         .expect("a call after closing starts fails at once");
-        assert_eq!(code(&late), "storage");
+        assert_eq!(code(&late), "unavailable");
         assert!(!running.is_finished() && !waiting.is_finished());
         assert!(!stopped.is_finished(), "shutdown waits for admitted writes");
 
@@ -503,7 +545,7 @@ async fn closing_settles_admitted_title_writes_and_refuses_later_ones() {
         let admitted = codes.iter().take_while(|code| *code == "not_found").count();
         assert!(admitted < codes.len(), "{codes:?}");
         assert!(
-            codes[admitted..].iter().all(|code| code == "storage"),
+            codes[admitted..].iter().all(|code| code == "unavailable"),
             "{codes:?}"
         );
         stopped.await.unwrap().unwrap();
@@ -596,11 +638,11 @@ async fn titles_survive_restart_skip_forks_and_go_with_their_session() {
 }
 
 /// §16 item 10: a TypeScript Session row running in Node injects
-/// `sessionMetadata` by name, reads and sets its Session's title, and the
+/// `store` by name, reads and sets its Session's title, and the
 /// attached client receives the notice.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
-async fn node_typescript_row_reads_and_sets_the_title_through_session_metadata() {
+async fn node_typescript_row_reads_and_sets_the_title_through_store() {
     let store = Store::new();
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
@@ -631,7 +673,7 @@ async fn node_typescript_row_reads_and_sets_the_title_through_session_metadata()
             ..store.config()
         },
         |builder| {
-            builder.require_part("SessionMetadataFixture");
+            builder.require_part("SessionTitleFixture");
         },
     )
     .await;
@@ -653,11 +695,11 @@ async fn node_typescript_row_reads_and_sets_the_title_through_session_metadata()
         ok(json!({"revision": 0, "title": null}))
     );
     let native = server
-        .service::<dim_app_server::storage::SessionMetadataService>()
+        .service::<dim_app_server::storage::SessionStore>()
         .unwrap();
     assert_eq!(
         call(&mut client, "read", json!({})).await,
-        ok(serde_json::to_value(native.read(&sid).await.unwrap()).unwrap())
+        ok(serde_json::to_value(native.metadata(&sid).await.unwrap()).unwrap())
     );
     let typed = title("From TypeScript", "manual");
     assert_eq!(
@@ -708,7 +750,7 @@ async fn node_typescript_row_reads_and_sets_the_title_through_session_metadata()
     );
     assert_eq!(
         call(&mut client, "read", json!({})).await,
-        ok(serde_json::to_value(native.read(&sid).await.unwrap()).unwrap())
+        ok(serde_json::to_value(native.metadata(&sid).await.unwrap()).unwrap())
     );
     assert_eq!(
         title_notices(&mut client, &sid).await,

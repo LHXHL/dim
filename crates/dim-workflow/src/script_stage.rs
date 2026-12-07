@@ -557,6 +557,7 @@ impl SessionStages {
                     text: request.input.prompt.clone(),
                 }],
             }),
+            web_search: None,
             handover: None,
         };
         match deliver(

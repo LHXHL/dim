@@ -15,6 +15,7 @@ const zhCN: Messages = {
   "brand.product": "Dim",
   "brand.webHost": "Web 工作区",
   "chat.composer": "消息输入框",
+  "chat.copied": "已复制",
   "chat.copyFailed": "无法访问剪贴板。",
   "chat.emptyTimeline": "发送消息以开始会话。",
   "chat.pathCopied": "已复制路径",

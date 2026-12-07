@@ -31,6 +31,7 @@
 mod adapter;
 mod engine;
 mod realtime;
+mod session;
 mod targets;
 pub mod task;
 pub use adapter::{
@@ -55,9 +56,9 @@ use dim_app_server::{
 };
 pub use engine::{
     ArtifactHook, Clock, DEFAULT_LIST_LIMIT, MAX_INLINE_BYTES, MAX_LIST_LIMIT, MAX_RESULT_BYTES,
-    MAX_RUNNING_PER_CATEGORY, MAX_SUBMISSION_BYTES, MAX_WAIT_MS, ModalityTasks, NoArtifactHook,
-    PROGRESS_INTERVAL, SystemClock, TaskCancel, TaskInput, TaskList, TaskListReply, TaskReply,
-    TaskResultQuery, TaskResultReply, TaskStatus, TaskSubmit, TaskWait,
+    MAX_RUNNING_PER_CATEGORY, MAX_SUBMISSION_BYTES, MAX_WAIT_MS, ModalityTasks, ModalityTasksError,
+    NoArtifactHook, PROGRESS_INTERVAL, SystemClock, TaskCancel, TaskInput, TaskList, TaskListReply,
+    TaskReply, TaskResultQuery, TaskResultReply, TaskStatus, TaskSubmit, TaskWait,
 };
 use engine::{not_found, unavailable};
 use realtime::Realtime;
@@ -1307,7 +1308,6 @@ pub struct ModalityPlugin {
     selection: Key<ModelSelectionHost>,
     selectable: Key<SelectableModelsHost>,
     files: Key<dim_app_server::plugin_files::PluginFiles>,
-    fs: Key<dim_agent_capabilities::file_storage::FsHost>,
     options: InstallOptions,
 }
 impl ModalityPlugin {
@@ -1318,7 +1318,6 @@ impl ModalityPlugin {
             selection: names.key()?,
             selectable: names.key()?,
             files: names.key()?,
-            fs: names.key()?,
             options,
         })
     }
@@ -1334,7 +1333,6 @@ impl DynPlugin for ModalityPlugin {
             self.selection.erase(),
             self.selectable.erase(),
             self.files.erase(),
-            self.fs.erase(),
         ]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
@@ -1343,13 +1341,12 @@ impl DynPlugin for ModalityPlugin {
             let methods = ctx.require_at(&self.methods)?;
             let selection = ctx.require_at(&self.selection)?;
             let selectable = ctx.require_at(&self.selectable)?;
-            let files = ctx.require_at(&self.files)?.open(ctx)?;
+            let files = ctx.require_at(&self.files)?;
             settings.register::<ModalitySettings>(ctx)?;
             // The task layer: one state for the methods, the scheduler and
             // `modalityTasks` (A.3, A.6).
             let shared = Arc::new(engine::Shared::new(
                 files,
-                ctx.require_at(&self.fs)?,
                 settings.clone(),
                 selection.clone(),
                 selectable.clone(),
@@ -1360,7 +1357,7 @@ impl DynPlugin for ModalityPlugin {
             ));
             let tasks = Arc::new(ModalityTasks::new(shared.clone()));
             let task_handle = tasks.clone();
-            ctx.provide_at(Key::<ModalityTasks>::named("modalityTasks"), tasks)?;
+            ctx.provide_at(Key::<ModalityTasks>::of(), tasks)?;
             // The realtime layer: sessions live in this generation and end
             // with it (§3.3).
             let realtime = Arc::new(Realtime::new(shared.clone(), self.options.realtime));
@@ -1509,30 +1506,53 @@ impl DynPlugin for ModalityPlugin {
                             }
                             "modality.task.submit" => {
                                 let request: TaskSubmit = params(value)?;
-                                reply(tasks.submit(request, &stopping).await?)
+                                reply(
+                                    tasks
+                                        .submit(&context, request, cancelled_when(stopping))
+                                        .await?,
+                                )
                             }
                             "modality.task.status" => {
                                 let request: TaskStatus = params(value)?;
-                                reply(tasks.status(request).await?)
+                                reply(tasks.status(&context, request).await?)
                             }
                             "modality.task.list" => {
                                 let request: TaskList = params(value)?;
-                                reply(tasks.list(request).await?)
+                                reply(tasks.list(&context, Some(request)).await?)
                             }
                             "modality.task.wait" => {
                                 let request: TaskWait = params(value)?;
-                                reply(tasks.wait(request, &stopping, Some(&progress)).await?)
+                                reply(
+                                    engine::wait_with_progress(
+                                        &tasks,
+                                        &engine::Caller::Process,
+                                        request,
+                                        &stopping,
+                                        Some(&progress),
+                                    )
+                                    .await?,
+                                )
                             }
                             "modality.task.cancel" => {
                                 let request: TaskCancel = params(value)?;
-                                reply(tasks.cancel(request, &stopping).await?)
+                                reply(
+                                    tasks
+                                        .cancel(&context, request, cancelled_when(stopping))
+                                        .await?,
+                                )
                             }
-                            "modality.task.export" => {
-                                reply(tasks.export(params::<engine::TaskExport>(value)?).await?)
-                            }
+                            "modality.task.export" => reply(
+                                tasks
+                                    .export(&context, params::<engine::TaskExport>(value)?)
+                                    .await?,
+                            ),
                             "modality.task.result" => {
                                 let request: TaskResultQuery = params(value)?;
-                                reply(tasks.result(request, &stopping).await?)
+                                reply(
+                                    tasks
+                                        .result(&context, request, cancelled_when(stopping))
+                                        .await?,
+                                )
                             }
                             "modality.realtime.open" => {
                                 let request: realtime::RealtimeOpen = params(value)?;
@@ -1623,10 +1643,25 @@ impl std::fmt::Debug for InstallOptions {
 /// host executable to observe the OCR path.
 pub fn install_with(builder: &mut AgentBuilder, options: InstallOptions) {
     dim_agent_runtime::names::register::<ModalityAdapterService>(builder.catalog_mut(), None);
+    dim_agent_runtime::names::register::<ModalityTasks>(builder.catalog_mut(), None);
     builder.catalog_mut().register_shared("modalityTargets");
+    builder.catalog_mut().register_shared("modalityTasks");
     builder.optional_plugin(move |names| {
         Ok(Box::new(ModalityPlugin::new(names, options.clone())?) as Box<dyn DynPlugin>)
     });
+    builder.require_feature(session::feature());
+}
+
+/// The management method's cancellation token as the function a data face
+/// method takes: the callback completes when the token is cancelled.
+fn cancelled_when(token: CancellationToken) -> dim_agent_capabilities::host::CancelledFn {
+    Arc::new(move || {
+        let token = token.clone();
+        Box::pin(async move {
+            token.cancelled().await;
+            Ok(())
+        })
+    })
 }
 
 #[cfg(test)]

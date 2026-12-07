@@ -766,55 +766,48 @@ async fn open_page(
     limit: usize,
     through: u64,
 ) -> Result<Vec<Arc<AgentEvent>>> {
-    if after >= through {
+    if after >= through || limit == 0 {
         return Ok(vec![]);
     }
-    let mut events = Vec::new();
-    let mut from = after + 1;
-    let mut wanted = limit;
-    loop {
-        let reply = timeline
-            .query(TimelineQuery {
-                scope: TimelineQueryScope::Branch,
-                from: Some(TimelinePosition {
-                    branch_id: timeline.branch_id(),
-                    sequence: from,
-                }),
-                through: Some(through),
-                include_publishing: false,
-                query: QuerySpec {
-                    filter: None,
-                    select: QuerySelect::Events,
-                    group_by: vec![],
-                    pick: None,
-                    order_by: vec![],
-                },
-                page: Some(QueryPage {
-                    limit: NonZeroU64::new(wanted as u64).expect("a page keeps one fact"),
-                    after: None,
-                }),
-            })
-            .await?;
-        let QueryOutput::Events { events: rows } = reply.result else {
-            unreachable!("event selection returns events")
-        };
-        if rows.is_empty() {
-            break;
-        }
-        events.extend(rows.into_iter().map(|row| row.event));
-        let last = events.last().unwrap().sequence;
-        if last >= through {
-            break;
-        }
-        match timeline.batch_end(last).await {
-            Ok(()) => break,
-            Err(AgentError::InvalidInput(_)) => {}
-            Err(error) => return Err(error),
-        }
-        from = last + 1;
-        wanted = 1;
+    let target = after
+        .saturating_add(u64::try_from(limit).unwrap_or(u64::MAX))
+        .min(through);
+    let end = timeline.batch_end_at(target).await?;
+    if end < target || end > through {
+        return Err(AgentError::Storage(
+            "invalid Timeline batch boundary".into(),
+        ));
     }
-    Ok(events)
+    let count = end
+        .checked_sub(after)
+        .and_then(NonZeroU64::new)
+        .expect("a page keeps one fact");
+    let reply = timeline
+        .query(TimelineQuery {
+            scope: TimelineQueryScope::Branch,
+            from: Some(TimelinePosition {
+                branch_id: timeline.branch_id(),
+                sequence: after + 1,
+            }),
+            through: Some(end),
+            include_publishing: false,
+            query: QuerySpec {
+                filter: None,
+                select: QuerySelect::Events,
+                group_by: vec![],
+                pick: None,
+                order_by: vec![],
+            },
+            page: Some(QueryPage {
+                limit: count,
+                after: None,
+            }),
+        })
+        .await?;
+    let QueryOutput::Events { events } = reply.result else {
+        unreachable!("event selection returns events")
+    };
+    Ok(events.into_iter().map(|row| row.event).collect())
 }
 
 impl TimelineTree {
@@ -1590,6 +1583,9 @@ impl TimelineTree {
             return Ok(Vec::new());
         }
         if let Some(context) = self.owned_context(id) {
+            if after > 0 {
+                context.timeline().batch_end(after).await?;
+            }
             context.timeline().batch_end(through).await?;
             return open_page(context.timeline(), after, limit, through).await;
         }

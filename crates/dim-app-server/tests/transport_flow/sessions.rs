@@ -507,16 +507,19 @@ pub(super) async fn serve_sessions(database: Option<std::path::PathBuf>) -> Serv
 async fn serve_with(setup: Setup) -> Served {
     let sessions = Sessions::default();
     let calls = Arc::new(AtomicUsize::new(0));
+    use std::os::unix::fs::PermissionsExt;
+    let socket_dir = tempfile::Builder::new()
+        .prefix("dim-sessions-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .expect("a socket directory under /tmp");
     let mut config = ServerConfig {
         database_path: setup.database,
         model_catalog: setup.models,
         product_home: setup.home,
         target_home: setup.target_home,
         session_typescript: setup.typescript,
-        unix_path: Some(
-            std::path::PathBuf::from("/tmp")
-                .join(format!("dim-sessions-{}/server.sock", uuid::Uuid::new_v4())),
-        ),
+        unix_path: Some(socket_dir.path().join("server.sock")),
         ..Default::default()
     };
     if let Some(grace) = setup.grace {
@@ -612,6 +615,10 @@ async fn serve_with(setup: Setup) -> Served {
         loads.install(&mut builder);
     }
     let server = serve(builder, config).await.unwrap();
+    tokio::spawn(async move {
+        let _socket_dir = socket_dir;
+        std::future::pending::<()>().await;
+    });
     let agent = server.agent().unwrap();
     let client = Client::new_version(&server, false, 4).await;
     Served {
@@ -975,6 +982,7 @@ async fn input_replies_after_publication_and_lookup_waits_for_committed_inputs()
                 },
             ],
             mode: Some(dim_agent_types::InputMode::Queue),
+            web_search: None,
             handover: None,
         }
     );
@@ -3236,6 +3244,11 @@ async fn model_get_names_the_catalog_provider_of_a_routed_adoption() {
             .await,
     );
 
+    // The move writes its status note on the line after it answers
+    // (default-branch design §5, §20.21); routing admits only a line with no
+    // write in flight, so wait until the note is published and applied.
+    super::default_branch::wait_notes(&mut client, &id, &line, 1).await;
+    session.idle(&line).await.unwrap();
     let mut routed = Client::new_version(&server, false, 4).await;
     assert_ok(
         &routed
@@ -3583,6 +3596,51 @@ async fn a_launch_does_not_inherit_a_saved_preference() {
         attached["result"]["modelPreferences"],
         json!({"reasoningEffort":"high"}),
         "a launched Session keeps the model's declared default, not the saved low: {attached}"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// `timelineContext.state` answers the active turn's identity under the wire
+/// spelling the generated TypeScript declares, and drops it once the line is
+/// idle (#2290).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn line_state_answers_the_active_turns_identity() {
+    let Served {
+        server,
+        agent,
+        sessions,
+        mut client,
+        ..
+    } = serve_sessions(None).await;
+    client_session(&mut client, &agent, host_policy()).await;
+    let session = awaiting_approval(&sessions, &agent).await;
+    let turn = branch_events(&session, "main", ..)
+        .await
+        .unwrap()
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::TurnStart(data) => Some(data.turn_id.clone()),
+            _ => None,
+        })
+        .expect("the turn started");
+    let at = json!({"sessionId":session.id(),"branchId":"main"});
+    let state = sessions.line(&at, "state", json!([])).await;
+    assert_eq!(state["ok"], json!(true), "{state}");
+    assert_eq!(state["value"]["running"], json!(true));
+    assert_eq!(state["value"]["stopping"], json!(false));
+    assert_eq!(state["value"]["turnId"], json!(turn));
+    assert!(
+        state["value"].get("turn_id").is_none(),
+        "the data face spells the field in camelCase: {state}"
+    );
+
+    sessions.stop(&at).await;
+    let idle = sessions.line(&at, "state", json!([])).await;
+    assert_eq!(idle["ok"], json!(true), "{idle}");
+    assert!(
+        idle["value"].get("turnId").is_none(),
+        "an idle line omits the key: {idle}"
     );
     server.shutdown();
     server.join().await.unwrap();

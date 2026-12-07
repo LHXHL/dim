@@ -67,7 +67,7 @@ async fn run(
         return Err(unavailable());
     }
     let selection = owner
-        .configuration_at_defaults(Some(model.clone()), None, &cancel)
+        .configuration_at_defaults(Some(model.clone()), None, None, &cancel)
         .await?;
     let snapshot = selection
         .capability_snapshot

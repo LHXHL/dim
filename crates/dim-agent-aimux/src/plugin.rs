@@ -82,8 +82,8 @@ impl Plugin for ConfiguredModelsPlugin {
         let selection = resolver.clone();
         dim_agent_capabilities::host::provide_model_selection(
             ctx,
-            &ModelSelectionHost::new(Arc::new(move |explicit, cwd, cancel| {
-                selection.resolve(explicit, cwd, cancel)
+            &ModelSelectionHost::new(Arc::new(move |request, cancel| {
+                selection.resolve(request, cancel)
             })),
         )?;
         ctx.provide(ModalityConnectionHost(resolver.clone()))?;
@@ -151,8 +151,7 @@ struct ConfiguredConnection {
 impl ConfiguredConnection {
     fn resolve(
         &self,
-        explicit: Option<dim_agent_types::ModelId>,
-        _: Option<std::path::PathBuf>,
+        request: ModelSelectionRequest,
         cancel: CancellationToken,
     ) -> HostFuture<'static, dim_agent_types::ModelSelection> {
         let models = self.models.clone();
@@ -167,8 +166,18 @@ impl ConfiguredConnection {
             if cancel.is_cancelled() {
                 return Err(HostError::Cancelled("Model selection cancelled".into()));
             }
-            let id = explicit.unwrap_or_else(|| models.default_model().clone());
-            let model = models.get(&id.provider_id, &id.model_id)?;
+            let id = request
+                .explicit
+                .unwrap_or_else(|| models.default_model().clone());
+            let model = models.get(&id.provider_id, &id.model_id).map_err(|error| {
+                HostError::classified(HostErrorKind::NoAvailableModel, error.to_string())
+            })?;
+            if request.reasoning_effort.is_some() {
+                return Err(HostError::classified(
+                    HostErrorKind::InvalidRequest,
+                    "Reasoning effort requires a catalog with capability declarations",
+                ));
+            }
             // Record the protocol beside the adopted configuration, in the
             // same metadata member Provider records it, so the existing reads
             // derive the preferences the configuration sends.

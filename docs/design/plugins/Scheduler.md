@@ -190,9 +190,13 @@ A job's `target` is one of two shapes, and the shape decides what a window does.
 | Target | Fields | A due window |
 | --- | --- | --- |
 | `session` | `session_id`, `branch_id` (`"main"` when a stored row omits it), `input_mode?` (`queue` \| `steer` \| `append`; default `queue`) | Writes one input to that branch. No Session is created, configured or deleted. |
-| `launch` | `cwd`, `agent_id?` (the Agent profile the new Session runs as; absent, the default profile), `policy?` (optional preset), `max_run_minutes?` (default 60) | Launches a non-interactive Session, writes one input to its `main` branch, and stops it at the stop time (§3.2). |
+| `launch` | `cwd`, `agent_id?` (the Agent profile the new Session runs as; absent, the default profile), `policy?` (optional preset), `max_run_minutes?` (default 60), `model?` (`{providerId, modelId}`), `reasoning_effort?` (string) | Launches a non-interactive Session, writes one input to its `main` branch, and stops it at the stop time (§3.2). |
 
 The `session` target is what `loop start` with `persist: true` saves, and it is the only shape the tool can save: the calling Session and branch are its target. A management save that omits `branch_id` records the Session's current default branch at save time (timeline branches §20.22); an existing stored row that omits it was written before that rule and keeps meaning `main` (§2.3). The `launch` target exists for work that must run with no live Session; only `schedule.save` sets it (A.2, A.3), and a management create names its target because it has no Session to default to. A job stores exactly one target, and a save replaces it whole.
+
+An operator may pin either model field independently. A save with a pinned target asks Agents to validate the resulting target through [the `sessions` face](../appserver/sessions-service.md#61-launch) before the Settings CAS. An unsupported selection returns `schedule_invalid` and preserves the document and job revision. Temporary service errors keep their ordinary codes. A patch omitting `target` preserves its overrides. A replacement carries only the overrides present in that target. Both `save` and `list` report those explicit choices. At the due window Scheduler forwards them to `sessions.launch`, whose live catalog decision precedes Session creation. A refusal records a `failed` delivery with the Sessions error code.
+
+Clients detect override support from `schedule.list.launch_model_overrides`, including when `jobs` is empty. With an older daemon that omits the flag, clients keep override editing disabled. On a supporting daemon, an older client can rename a job by omitting `target`. An older client that rebuilds the target to edit a project or policy drops any override it cannot represent. Such edits are unsupported for jobs with overrides until the client can round-trip both fields or refuse the edit. The server receives the same replacement for this case as for an intentional clear. [Desktop tracking](https://github.com/arcships/dim-electron/issues/795)
 
 A delivery never changes the target's name, branch or identity. The target of a job is fixed until a save replaces it; a save never rewrites a delivery already recorded.
 
@@ -213,6 +217,8 @@ A delivery is never updated after it reaches a terminal state, and Scheduler nev
 ### 2.3 Jobs and deliveries saved before this change
 
 The stored shapes change additively: a job saved before this change has no `target`, and its old fields are read, mapped to a target, and preserved by writes. `Job` keeps `mode`, `session_id`, `cwd`, `model`, `agent_id`, `policy`, `policy_cap` and `max_run_minutes` as legacy fields (A.1); they are never reported, and no save writes one. `policy_cap` is therefore read and preserved, and no save captures the live host bound: a launch applies the bound in force at the launch (§3.3).
+
+The legacy job-level `model` never supplies a launch override. A jobs document containing any launch override carries the top-level `format_version: 2`. Older Settings readers reject unknown document members, so they can neither execute jobs from this document nor rewrite it. The version is omitted when the last override is cleared or deleted. A reader rejects unknown versions and a mismatch between the version and the presence of overrides.
 
 The mapping is fixed and depends on the saving origin, not on the target's convenience:
 
@@ -255,7 +261,7 @@ sequenceDiagram
   participant ST as Process storage
   participant AG as Agents
   T->>ST: persist delivering with deadline_at
-  T->>AG: sessions.launch(cwd, agent?, policy?, origin: "automation", title: job.name)
+  T->>AG: sessions.launch(cwd, agent?, model?, reasoningEffort?, policy?, origin: "automation", title: job.name)
   AG-->>T: {sessionId, policy}
   T->>ST: persist sessionId, branch, policy
   T->>AG: timelineContext.input(sessionId, main, queue, marker, prompt)
@@ -420,7 +426,7 @@ The Scheduler process row registers one source in its `apply`
 | `source` | `schedule` |
 | `userFile` | `schedule.json`; the native profile uses Settings' existing `user/schedule` row instead |
 | `projectFile` | Absent: user scope only, no project scope or merge |
-| Document root | Object with `jobs` (array, default `[]`); job fields and constraints are A.1/A.4 |
+| Document root | Object with `jobs` (array, default `[]`) and `format_version: 2` exactly when any launch target has an override (§2.3). Job fields and constraints are A.1/A.4 |
 | Legacy fields | A stored job may also carry `mode`, `session_id`, `cwd`, `model`, `agent_id`, `policy`, `policy_cap` and `max_run_minutes`; they are read and mapped by §2.3 and preserved by writes, and no save writes one (§2.3). `max_concurrent_runs` (integer, minimum 1, default 4) remains readable and is preserved by job writes solely for stored-document compatibility; it does not affect delivery. No user-configurable concurrency field or `userOnly` declaration is required. |
 
 Settings applies these defaults and validates external documents once at its boundary. An invalid
@@ -452,6 +458,8 @@ Rules: [principles §1 and §4](../../architecture/rust-agent/principles.md), [A
 ## 9. Requirements raised to mechanism owners
 
 The runtime assembly entries the binding uses (`AgentBuilder::optional_plugin`, `PluginRows` and `PartRegistry::register`) are the ones §1.2 records, and they already exist. Existing C3/C4, S2, Settings and pluginFiles mechanisms remain the baseline. The two sentences elsewhere that named Scheduler's old ownership are corrected in the same change because they follow from this one: [sessions service §8.7](../appserver/sessions-service.md#87-deleting-run-sessions) and [EventHub §10](EventHub.md#10-not-in-this-design).
+
+**Launch model validation ([#2590](https://github.com/arcships/dim/issues/2590)).** A save needs to refuse an invalid launch override before writing the job. Scheduler cannot validate an Agent profile or Provider catalog and a trial launch would create a Session. Agents owns the read-only `sessions.validateLaunchModel` operation and the corresponding launch-time decision. This read precedes the existing Settings CAS and creates no Timeline fact.
 
 ### R1. Initial process publication
 
@@ -599,7 +607,7 @@ The current Permission binding classifies explicit rules by the declared tool na
 | --- | --- |
 | Job | `id`, `name`, `schedule` (A.4), `prompt` (text ≤ 32 KiB), `target` (`session` \| `launch`, A.2/§2.1), `enabled`, `enabled_at?` (required exactly when enabled), `revision`, `created_by` (`user` \| `tool{session_id,branch_id}`; the creating origin), `disabled_reason?` (`{code, at}`; `code` is `session_closed`, `branch_missing` or `branch_ended`) |
 | Job target, `session` | `session_id`, `branch_id` (`"main"` when a stored row omits it; a new save that omits it records the Session's default branch), `input_mode?` (`queue` \| `steer` \| `append`; default `queue`) |
-| Job target, `launch` | `cwd`, `agent_id?` (an Agent profile; absent, the default profile), `policy?` (an optional preset), `max_run_minutes?` (default 60, A7) |
+| Job target, `launch` | `cwd`, `agent_id?` (an Agent profile; absent, the default profile), `policy?` (an optional preset), `max_run_minutes?` (default 60, A7), `model?`, `reasoning_effort?` (§2.1) |
 | Delivery | `run_id`, `job_id`, `window` (instant or `manual`), `state` (§2.2), `session_id?`, `branch_id?`, `input_event_id?`, `submission_id`, `deadline_at?`, `created_at`, `ended_at?`, `detail`, `attempts?`, `released?`, `job_revision?`. Timestamps use UTC `YYYY-MM-DDTHH:mm:ss.sssZ`, always three fractional digits, so chronological and lexical order agree. |
 
 Every job the owner reports — the `schedule.list`, `schedule.save` and `schedule.set_enabled` replies, and the `scheduleJobs` structured records — also carries `schedule_text`: one line the owner derives from the structured schedule. It is neither stored nor accepted by a save, so a client that cannot form a cron or `at` schedule renders this text and never writes a substitute. The structured `schedule` remains the only write shape (A.3, A.4). `schedule.history` returns delivery records and carries no job record, so it carries no `schedule_text`.
@@ -658,7 +666,7 @@ Namespace `schedule`, registered with `managementMethods`: its declarations list
 
 | Method | Parameters | Result |
 | --- | --- | --- |
-| `schedule.list` | `{}` | Jobs with `next_window` and last delivery, in the normalised record shape |
+| `schedule.list` | `{}` | `{jobs, launch_model_overrides: true}`. Jobs include `next_window` and the last delivery. The flag advertises the target fields even with an empty list. Older replies omit it. Saving either override requires a catalog-backed host and returns `schedule_invalid` without one (§2.1) |
 | `schedule.save` | `{job, revision?}` | The saved job in the normalised record shape; a new job needs `name`, `schedule`, `prompt` and `target`, an update keeps the stored target when `target` is omitted; optional `revision` checks `Job.revision`, while the internal write also uses the Settings document CAS; either conflict → `schedule_conflict`. A save clears `disabled_reason`. |
 | `schedule.delete` | `{job_id}` | Removes the job from Settings; retires its terminal deliveries and its launch-owned Sessions under A.7. A launch Session already running keeps running to its stop time (A14); a legacy `reuse` job's launched Session goes with the job, and a Session the job only reused is never deleted. |
 | `schedule.set_enabled` | `{job_id, enabled}` | Pause/resume. Enabling clears `disabled_reason`. |

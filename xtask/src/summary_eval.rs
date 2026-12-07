@@ -765,6 +765,7 @@ impl PreparedStep {
             .enumerate()
             .map(|(index, message)| HistoryEntry {
                 operator: message.role == Role::User,
+                web_search: None,
                 id: format!("m{index}"),
                 message: Arc::new(message.clone()),
                 tool_context: message.role == Role::ToolResult,

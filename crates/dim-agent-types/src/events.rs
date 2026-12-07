@@ -175,6 +175,14 @@ pub struct InputMessageData {
         deserialize_with = "crate::optional_non_null"
     )]
     pub mode: Option<InputMode>,
+    /// The per-turn provider web-search switch this input asks for; absent
+    /// leaves the turn's current value.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::optional_non_null"
+    )]
+    pub web_search: NonNullBool,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -702,6 +710,25 @@ pub struct ToolUseData {
     pub turn_id: String,
     pub request_id: String,
     pub call: ToolCall,
+}
+
+/// A provider-executed tool call and its provider-reported result, as model
+/// output. It is not a local tool call: no executor or approval reads it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderToolData {
+    pub turn_id: String,
+    pub request_id: String,
+    pub call: crate::ProviderToolOutput,
+}
+
+/// One source cited by a model reply.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceData {
+    pub turn_id: String,
+    pub request_id: String,
+    pub source: crate::SourceReference,
 }
 
 /// What a failed model request calls for, decided where the provider error is
@@ -1470,6 +1497,14 @@ pub struct ModelContentData {
     pub turn_id: String,
     pub request_id: String,
     pub content: Vec<MessagePart>,
+    /// The provider's complete assistant output for this reply, when the route
+    /// reports one; replayed unchanged on the same endpoint and model.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::optional_non_null"
+    )]
+    pub response_output: Option<crate::ProviderResponseOutput>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1507,6 +1542,8 @@ pub enum EventKind {
     ToolUse(ToolUseData),
     ModelContent(ModelContentData),
     ModelOutputEnd(ModelOutputEndData),
+    ProviderTool(ProviderToolData),
+    Source(SourceData),
     ToolCall(ToolCallData),
     ToolStart(ToolStartData),
     ToolCompleted(ToolCompletedData),
@@ -1773,6 +1810,8 @@ impl EventKind {
             Self::ToolUse(_) => "step/tool-use",
             Self::ModelContent(_) => "step/model-content",
             Self::ModelOutputEnd(_) => "step/model-output-end",
+            Self::ProviderTool(_) => "step/provider-tool",
+            Self::Source(_) => "step/source",
             Self::ToolCall(_) => "step/tool-call",
             Self::ToolStart(_) => "step/tool-start",
             Self::ToolCompleted(_) => "step/tool-completed",
@@ -1971,6 +2010,10 @@ pub enum StepEvent {
     ModelContent(ModelContentData),
     #[serde(rename = "model-output-end")]
     ModelOutputEnd(ModelOutputEndData),
+    #[serde(rename = "provider-tool")]
+    ProviderTool(ProviderToolData),
+    #[serde(rename = "source")]
+    Source(SourceData),
     #[serde(rename = "tool-call")]
     ToolCall(ToolCallData),
     #[serde(rename = "tool-start")]
@@ -2155,6 +2198,8 @@ impl From<TaggedEvent> for EventKind {
             TaggedEvent::Step(StepEvent::Text(data)) => Self::Text(data),
             TaggedEvent::Step(StepEvent::ToolUseStart(data)) => Self::ToolUseStart(data),
             TaggedEvent::Step(StepEvent::ToolUse(data)) => Self::ToolUse(data),
+            TaggedEvent::Step(StepEvent::ProviderTool(data)) => Self::ProviderTool(data),
+            TaggedEvent::Step(StepEvent::Source(data)) => Self::Source(data),
             TaggedEvent::Step(StepEvent::ModelContent(data)) => Self::ModelContent(data),
             TaggedEvent::Step(StepEvent::ModelOutputEnd(data)) => Self::ModelOutputEnd(data),
             TaggedEvent::Step(StepEvent::ToolCall(data)) => Self::ToolCall(data),
@@ -2354,6 +2399,16 @@ impl Serialize for EventKind {
             Self::ModelContent(data) => {
                 state.serialize_field("type", "step")?;
                 state.serialize_field("name", "model-content")?;
+                state.serialize_field("data", data)?;
+            }
+            Self::ProviderTool(data) => {
+                state.serialize_field("type", "step")?;
+                state.serialize_field("name", "provider-tool")?;
+                state.serialize_field("data", data)?;
+            }
+            Self::Source(data) => {
+                state.serialize_field("type", "step")?;
+                state.serialize_field("name", "source")?;
                 state.serialize_field("data", data)?;
             }
             Self::ModelOutputEnd(data) => {

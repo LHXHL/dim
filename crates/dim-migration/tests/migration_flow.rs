@@ -817,7 +817,7 @@ async fn migration_keeps_large_images_as_files_without_rejecting_session_history
     use dim_agent_types::{ContextCompactionResult, MessageContent, MessagePart};
 
     for (small_size, large_size) in [
-        (1024 * 1024, 7 * 1024 * 1024),
+        (8 * 1024 * 1024 + 1, 16 * 1024 * 1024),
         (3 * 1024 * 1024, 3 * 1024 * 1024),
     ] {
         let directory = tempfile::tempdir().unwrap();
@@ -3069,4 +3069,129 @@ fn provider_record(connection: &Connection, id: &str) -> String {
             .unwrap(),
     )
     .unwrap()
+}
+
+/// The import's output as a reviewer reads it: kinds, source times, batches and tags. A write
+/// changes one of them and this test fails; the writer mints the ids, so only their relation is
+/// pinned.
+#[tokio::test]
+async fn the_imported_legacy_session_keeps_its_facts_times_batches_and_tags() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(
+        directory.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    let source = directory.path().join("source");
+    let target = directory.path().join("target");
+    std::fs::create_dir_all(&target).unwrap();
+    fixture(&source);
+
+    let root = rutis::Ctx::root().unwrap();
+    let plugin = root.plugin(MigrationPlugin::new(
+        target.clone(),
+        "rust".into(),
+        vec!["system".into()],
+    ));
+    (&plugin).await.unwrap();
+    let migration = root.get::<Migration>().unwrap();
+    let report = migration.run(source.clone(), true, None).await.unwrap();
+    let imported = report
+        .objects
+        .iter()
+        .find(|item| item.kind == "session" && item.id == "old")
+        .expect("the legacy session is imported")
+        .target_id
+        .clone()
+        .expect("the import names its Session");
+
+    let stored = Connection::open(target.join("rust/dimcode.sqlite")).unwrap();
+    let mut statement = stored
+        .prepare(
+            "SELECT kind,
+                    COALESCE(json_extract(body,'$.record.batch_end'),json_extract(body,'$.records[0].batch_end')),
+                    COALESCE(json_extract(body,'$.record.event.create_at'),json_extract(body,'$.records[0].event.create_at')),
+                    COALESCE(json_extract(body,'$.record.event.tags'),json_extract(body,'$.records[0].event.tags'),'[]')
+               FROM timeline_events WHERE session_id=?1 ORDER BY sequence",
+        )
+        .unwrap();
+    let rows: Vec<(String, i64, i64, String)> = statement
+        .query_map([&imported], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .unwrap()
+        .map(|row| row.unwrap())
+        .collect();
+
+    let kinds: Vec<&str> = rows.iter().map(|row| row.0.as_str()).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            "migration/imported",
+            "input/message",
+            "input/applied",
+            "input/consumed",
+            "input/message",
+            "input/applied",
+            "input/consumed",
+            "step/text",
+            "step/model-content",
+            "step/model-output-end",
+            "input/message",
+            "input/applied",
+            "input/consumed",
+            "context/compact",
+            "context/compaction-start",
+            "context/compaction",
+        ]
+    );
+
+    let batch_ends: Vec<i64> = rows.iter().map(|row| row.1).collect();
+    assert_eq!(
+        batch_ends,
+        vec![1, 4, 4, 4, 7, 7, 7, 10, 10, 10, 13, 13, 13, 14, 15, 16]
+    );
+
+    // The legacy messages carry the source time; the adapter's own summary and metadata records
+    // are written at import time.
+    let source_time = 1_767_225_600_000;
+    for row in &rows[4..10] {
+        assert_eq!(row.2, source_time, "{} keeps the source time", row.0);
+    }
+    for row in rows[..4].iter().chain(&rows[10..]) {
+        assert_eq!(row.2, rows[0].2, "{} uses the shared import time", row.0);
+    }
+
+    assert!(
+        rows[0].3.contains("migration:legacy-import"),
+        "{}",
+        rows[0].3
+    );
+    assert!(rows[4].3.contains("legacy-message:first"), "{}", rows[4].3);
+    assert!(
+        rows[4].3.contains("migration:context-excluded"),
+        "{}",
+        rows[4].3
+    );
+    assert!(rows[7].3.contains("legacy-message:tail"), "{}", rows[7].3);
+
+    // The compaction names its own id as the cut it keeps, so a reader can find it.
+    let body: String = stored
+        .query_row(
+            "SELECT body FROM timeline_events WHERE session_id=?1 AND kind='context/compaction'",
+            [&imported],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let document: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let event = &document["record"]["event"];
+    let cut = event["id"].as_str().unwrap();
+    assert_eq!(uuid::Uuid::parse_str(cut).unwrap().get_version_num(), 7);
+    assert_eq!(event["data"]["retain_from"], cut);
+    let diagnostics = &event["data"]["diagnostics"];
+    assert_eq!(diagnostics["retainFrom"], cut);
+    assert_eq!(
+        diagnostics["strategy"]["source"],
+        "legacy-effective-context"
+    );
 }

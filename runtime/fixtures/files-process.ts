@@ -1,115 +1,128 @@
 import { createConnection } from 'node:net'
 import { once } from 'node:events'
 import { definePlugin } from '@arcships/rutis'
-import type { FsHost, ManagementMethods, PluginFiles } from '../../npm/plugin.js'
+import type { ManagementMethods, PluginFiles } from '../../npm/plugin.js'
+
+const base64 = (bytes: Uint8Array): string => Buffer.from(bytes).toString('base64')
+
+function errorCode(error: unknown): string {
+  const failure = error as { code?: string; data?: { appError?: string } }
+  const code = failure.data?.appError ?? failure.code ?? 'io'
+  return ({ Io: 'io', InvalidPath: 'invalid_path', InvalidData: 'invalid_data', Closed: 'closed', Cancelled: 'cancelled', Unsynced: 'unsynced', Rejected: 'rejected' } as Record<string, string>)[code] ?? code.toLowerCase()
+}
+
+async function outcome<T>(run: () => Promise<T>, value: (result: T) => unknown = result => result) {
+  try {
+    return { ok: true, value: value(await run()) }
+  } catch (error) {
+    return { ok: false, error: errorCode(error) }
+  }
+}
 
 export default definePlugin({
   name: 'PublicFilesProcessFixture',
-  inject: ['pluginFiles', 'fsHost', 'managementMethods'],
+  inject: ['pluginFiles', 'managementMethods'],
   provides: {},
   async apply(ctx, config: { gate?: { host: string; port: number } }) {
-    const pluginFiles = ctx.use<PluginFiles>('pluginFiles')
-    const scope = await pluginFiles.open()
-    const fs = ctx.use<FsHost>('fsHost')
-    ctx.effect(() => scope.close())
+    const files = ctx.use<PluginFiles>('pluginFiles')
     await ctx.use<ManagementMethods>('managementMethods').register(
       'files',
-      ['read', 'write', 'hold', 'close', 'missing', 'invalid', 'bytes', 'envelope', 'list', 'remove', 'invalid_names', 'directory', 'pinned', 'absent', 'stream', 'failed_stream', 'cancel_stream'].map(name => ({
+      ['read', 'write', 'hold', 'missing', 'invalid', 'bytes', 'envelope', 'large_text', 'list', 'remove', 'invalid_names', 'directory', 'pinned', 'absent', 'stream', 'failed_stream', 'cancel_stream'].map(name => ({
         name: `files.${name}`,
-        mutating: ['write', 'hold', 'close', 'bytes', 'remove', 'directory', 'stream', 'failed_stream', 'cancel_stream'].includes(name),
-        interruption: 'drain', progress: name === 'hold',
+        mutating: ['write', 'hold', 'bytes', 'large_text', 'remove', 'directory', 'stream', 'failed_stream', 'cancel_stream'].includes(name),
+        interruption: 'drain', progress: ['hold', 'cancel_stream'].includes(name),
       })),
-      async (call, _cancelled, progress) => {
+      async (call, cancelled, progress) => {
         if (call.method === 'files.cancel_stream') {
-          const upload = await pluginFiles.open()
-          const entered = Promise.withResolvers<void>()
-          const source = Promise.withResolvers<null>()
-          const written = upload.writeStream('media/work/input.bin', () => {
-            entered.resolve()
-            return source.promise
-          })
-          try {
-            await entered.promise
-            await upload.close()
-            return { kind: 'value', value: await written }
-          } finally { source.resolve(null) }
+          progress({ phase: 'started' })
+          const stop = Promise.withResolvers<Uint8Array | null>()
+          const abort = () => stop.reject(new Error('cancelled'))
+          void cancelled.then(abort, abort)
+          return { kind: 'value', value: await files.write({ name: 'media/work/input.bin' }, async () => stop.promise) }
         }
         if (call.method === 'files.stream' || call.method === 'files.failed_stream') {
           let chunk = 0
-          const result = await scope.writeStream('media/work/input.bin', async () => {
+          return { kind: 'value', value: await outcome(() => files.write({ name: 'media/work/input.bin' }, async () => {
             if (call.method === 'files.failed_stream' && chunk === 1) throw new Error('source unavailable')
             if (chunk === 17) return null
-            return new Uint8Array(1024 * 1024).fill(++chunk)
-          })
-          return { kind: 'value', value: result }
+            return base64(new Uint8Array(1024 * 1024).fill(++chunk))
+          })) }
         }
-        if (call.method === 'files.directory') return { kind: 'value', value: await scope.directory('media/work') }
-        if (call.method === 'files.absent') return { kind: 'value', value: await scope.openRead('public-files/missing.bin') }
+        if (call.method === 'files.directory') {
+          return { kind: 'value', value: await outcome(() => files.createDirectory({ name: 'media/work' })) }
+        }
+        if (call.method === 'files.absent') {
+          const reply = await files.read({ name: 'public-files/missing.bin', offset: 0, length: 1 })
+          return { kind: 'value', value: { ok: true, value: reply.data } }
+        }
         if (call.method === 'files.pinned') {
-          const opened = await scope.openRead('public-files/blob.bin')
-          if (!opened.ok || !opened.value) throw new Error('expected a pinned file')
-          const { readId, size } = opened.value
-          try {
-            const { bytes } = await fs.readAt({ readId, offset: 1, limit: 3 })
-            return { kind: 'value', value: { bytes, size } }
-          } finally { await fs.closeRead({ readId }) }
-        }
-        if (call.method === 'files.close') {
-          await scope.close()
-          return { kind: 'value', value: null }
+          const reply = await files.read({ name: 'public-files/blob.bin', offset: 1, length: 3 })
+          return { kind: 'value', value: { bytes: reply.data, size: reply.size } }
         }
         if (call.method === 'files.bytes') {
-          const result = await scope.withLock('public-files/blob.bin', async file => {
-            const replaced = await file.replaceBytes(new Uint8Array([0, 1, 2, 250, 255, 128]))
-            if (!replaced.ok) return replaced
-            const read = await file.readBytes()
-            if (!read.ok) return read
-            return { ok: true, value: read.value === null ? null : Array.from(read.value) }
-          })
-          return { kind: 'value', value: result }
+          return { kind: 'value', value: await outcome(async () => {
+            await files.replaceBytes({ name: 'public-files/blob.bin', bytes: base64(new Uint8Array([0, 1, 2, 250, 255, 128])) })
+            const bytes = await files.readBytes({ name: 'public-files/blob.bin' })
+            return { ok: true, value: bytes === null ? null : Array.from(Buffer.from(bytes, 'base64')) }
+          }) }
         }
         if (call.method === 'files.envelope') {
-          const result = await scope.withLock('public-files/state.json', async file => {
-            const read = await file.readBytes()
-            if (!read.ok) return read
-            return { ok: true, value: read.value === null ? null : new TextDecoder().decode(read.value) }
-          })
-          return { kind: 'value', value: result }
+          return { kind: 'value', value: await outcome(async () => {
+            const bytes = await files.readBytes({ name: 'public-files/state.json' })
+            return { ok: true, value: bytes === null ? null : new TextDecoder().decode(Buffer.from(bytes, 'base64')) }
+          }) }
+        }
+        if (call.method === 'files.large_text') {
+          const text = 'x'.repeat(16 * 1024 * 1024)
+          return { kind: 'value', value: await outcome(() => files.withLock({ name: 'public-files/large.json' }, async () => ({ text, value: { length: text.length } }))) }
         }
         if (call.method === 'files.list') {
-          return { kind: 'value', value: await scope.list('public-files') }
+          return { kind: 'value', value: await outcome(() => files.list({ prefix: 'public-files' })) }
         }
         if (call.method === 'files.remove') {
-          return { kind: 'value', value: await scope.remove('public-files/blob.bin') }
+          return { kind: 'value', value: await outcome(() => files.remove({ name: 'public-files/blob.bin' })) }
         }
         if (call.method === 'files.invalid_names') {
           return {
             kind: 'value',
             value: [
-              await scope.list('../escape'),
-              await scope.remove('/absolute'),
-              await scope.list(''),
+              await outcome(() => files.list({ prefix: '../escape' })),
+              await outcome(() => files.remove({ name: '/absolute' })),
+              await outcome(() => files.list({ prefix: '' })),
             ],
           }
         }
-        const result = call.method === 'files.missing'
-          ? await scope.withLock('unprovisioned/runs.json', () => { throw new Error('missing parent entered callback') })
-          : await scope.withLock(call.method === 'files.invalid' ? 'public-files/invalid.json' : 'public-files/state.json', async file => {
-            if (call.method === 'files.hold') {
-              if (!config.gate) throw new Error('fixture requires a gate')
-              const socket = createConnection(config.gate)
-              ctx.effect(() => { socket.destroy() })
-              try {
-                await once(socket, 'connect')
-                progress({ phase: 'started' })
-                await once(socket, 'data')
-                return await file.replace('settled public process text')
-              } finally { socket.destroy() }
-            }
-            return call.method === 'files.write'
-              ? await file.replace('public process text')
-              : await file.read()
-          })
+        if (call.method === 'files.missing') {
+          return { kind: 'value', value: await outcome(() => files.withLock({ name: 'unprovisioned/runs.json' }, async () => {
+            throw new Error('missing parent entered callback')
+          })) }
+        }
+        if (call.method === 'files.invalid') {
+          try {
+            const value = await files.withLock({ name: 'public-files/invalid.json' }, async current => ({ text: null, value: current }))
+            return { kind: 'value', value: { ok: true, value } }
+          } catch (error) {
+            return { kind: 'value', value: { ok: true, value: { ok: false, error: errorCode(error) } } }
+          }
+        }
+        if (call.method === 'files.hold') {
+          if (!config.gate) throw new Error('fixture requires a gate')
+          const gate = config.gate
+          const result = await outcome(() => files.withLock({ name: 'public-files/state.json' }, async () => {
+            const socket = createConnection(gate)
+            try {
+              await once(socket, 'connect')
+              progress({ phase: 'started' })
+              await once(socket, 'data')
+              return { text: 'settled public process text', value: { ok: true, value: null } }
+            } finally { socket.destroy() }
+          }))
+          return { kind: 'value', value: result }
+        }
+        const result = await files.withLock({ name: 'public-files/state.json' }, async current =>
+          call.method === 'files.write'
+            ? { text: 'public process text', value: { ok: true, value: { ok: true, value: null } } }
+            : { text: null, value: { ok: true, value: { ok: true, value: current } } })
         return { kind: 'value', value: result }
       },
     )

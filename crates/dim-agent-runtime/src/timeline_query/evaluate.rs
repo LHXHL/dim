@@ -126,7 +126,10 @@ fn text_terms(terms: &[String]) -> Vec<String> {
         .iter()
         .map(|term| term.to_lowercase())
         .filter(|term| {
-            (3..=200).contains(&term.len()) && term.bytes().all(|byte| byte.is_ascii_alphabetic())
+            (3..=200).contains(&term.len())
+                && term.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':' | b'=')
+                })
         })
         .collect()
 }
@@ -188,14 +191,10 @@ impl<'a> Evaluation<'a> {
                     for (hit, term) in hits.iter_mut().zip(&terms) {
                         *hit |= folded.contains(term);
                     }
-                    *tail = text
-                        .chars()
-                        .rev()
-                        .take(199)
-                        .collect::<Vec<_>>()
-                        .into_iter()
-                        .rev()
-                        .collect();
+                    *tail = match text.char_indices().rev().nth(198) {
+                        Some((start, _)) => text[start..].to_owned(),
+                        None => text,
+                    };
                 }
                 self.text_groups.push((
                     filter,
@@ -351,6 +350,9 @@ impl<'a> Evaluation<'a> {
             } => {
                 if field == "data" && partition_by.is_empty() {
                     let terms = text_terms(terms);
+                    if terms.is_empty() {
+                        return Ok(true);
+                    }
                     let text = match record.field(field)? {
                         QueryValue::Value {
                             value: Value::String(text),
@@ -640,6 +642,7 @@ pub fn evaluate_timeline_query<'a>(
             "incomplete Timeline query scope".into(),
         ));
     }
+    scope.validate_tails()?;
     let binding = scope.query_binding(query)?;
     if page
         .and_then(|p| p.after.as_ref())

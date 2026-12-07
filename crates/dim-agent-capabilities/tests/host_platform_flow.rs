@@ -123,14 +123,11 @@ fn open_fifo(path: &std::path::Path, flags: libc::c_int) -> Result<std::fs::File
     Ok(unsafe { std::fs::File::from_raw_fd(fd) })
 }
 
-/// Whether the descriptor is readable before `deadline`.
-fn readable(file: &std::fs::File, deadline: std::time::Instant) -> bool {
-    loop {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
-            return false;
-        }
-        let fd = file.as_raw_fd();
+/// Whether `fd` is readable within `remaining`; poll has no `FD_SETSIZE`
+/// limit, while macOS keeps the `select` the confined helper tests rely on.
+fn ready_before(fd: std::os::fd::RawFd, remaining: std::time::Duration) -> libc::c_int {
+    #[cfg(target_os = "macos")]
+    {
         let mut set = unsafe { std::mem::zeroed::<libc::fd_set>() };
         // SAFETY: FD_SET writes into the set and the descriptor is open.
         unsafe { libc::FD_SET(fd, &mut set) };
@@ -139,7 +136,7 @@ fn readable(file: &std::fs::File, deadline: std::time::Instant) -> bool {
             tv_usec: remaining.subsec_micros() as libc::suseconds_t,
         };
         // SAFETY: select only reads the descriptor set and the timeout.
-        let ready = unsafe {
+        unsafe {
             libc::select(
                 fd + 1,
                 &mut set,
@@ -147,7 +144,30 @@ fn readable(file: &std::fs::File, deadline: std::time::Instant) -> bool {
                 std::ptr::null_mut(),
                 &mut timeout,
             )
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut polled = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
         };
+        let millis = remaining.as_millis().min(i32::MAX as u128) as libc::c_int;
+        // SAFETY: poll reads one descriptor entry and does not retain it.
+        unsafe { libc::poll(&mut polled, 1, millis) }
+    }
+}
+
+/// Whether the descriptor is readable before `deadline`.
+fn readable(file: &std::fs::File, deadline: std::time::Instant) -> bool {
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        let fd = file.as_raw_fd();
+        let ready = ready_before(fd, remaining);
         if ready > 0 {
             return true;
         }
@@ -156,7 +176,7 @@ fn readable(file: &std::fs::File, deadline: std::time::Instant) -> bool {
             assert_eq!(
                 error.kind(),
                 std::io::ErrorKind::Interrupted,
-                "select the health channel: {error}"
+                "wait for the health channel: {error}"
             );
         }
     }
@@ -4089,4 +4109,88 @@ async fn a_removed_path_skips_the_shell_prelude() {
         platform.settle(TaskRequest { task_id }).await.unwrap();
     }
     std::fs::remove_dir_all(base).unwrap();
+}
+
+/// A started process reads the product home the daemon serves as
+/// `DIMCODE_HOME`, so `dimcode` from an `exec` command reaches this daemon
+/// rather than another home ([#2242]).
+///
+/// [#2242]: https://github.com/arcships/dim/issues/2242
+#[tokio::test]
+async fn a_started_process_reads_the_product_home_as_dimcode_home() {
+    let home = std::env::temp_dir().join(unique("dim-product-home"));
+    std::fs::create_dir_all(&home).unwrap();
+    let home = home.canonicalize().unwrap();
+    let root = rutis::Ctx::root_with(tokio::runtime::Handle::current());
+    let storage = root
+        .plugin(dim_agent_capabilities::file_storage::FileStoragePlugin::new(vec![home.clone()]));
+    (&storage).await.unwrap();
+    let catalog = dim_agent_capabilities::catalog();
+    let build = Default::default();
+    let names = dim_agent_runtime::Names::copy(&catalog, &build);
+    let _execution = root
+        .provide(ExecutionSettingsHost::fixed(Default::default()))
+        .unwrap();
+    let _toolchain = root.provide(ToolchainSourceHost::fixed(vec![])).unwrap();
+    let platform = root.plugin(
+        HostPlatformPlugin::new(
+            &names,
+            HostPlatformConfig {
+                execution: names.key().unwrap(),
+                toolchain: names.key().unwrap(),
+                exec_shell_file: Some((0, "exec-shell.json".into())),
+                home: None,
+            },
+        )
+        .unwrap()
+        .with_product_home(Some(home.clone())),
+    );
+    (&platform).await.unwrap();
+    let platform = root.get::<HostPlatform>().unwrap();
+    platform
+        .spawn(
+            SpawnRequest {
+                task_id: "product-home".into(),
+                command: "printf '%s' \"$DIMCODE_HOME\"".into(),
+                cwd: path_string(&home),
+                workspace: path_string(&home),
+                roots: Vec::new(),
+                output_dir: path_string(&home),
+                timeout_ms: Some(10_000),
+                confine: SpawnConfine::Settings,
+                program: None,
+                args: Vec::new(),
+                stdin: SpawnStdin::Null,
+                stdout: StdoutSink::Capture,
+                stderr: StderrSink::Merge,
+                env: Default::default(),
+                remove_env_prefixes: Vec::new(),
+            },
+            never_cancelled(),
+        )
+        .await
+        .unwrap();
+    let reply = platform
+        .wait(
+            WaitRequest {
+                task_id: "product-home".into(),
+                timeout_ms: None,
+            },
+            never_cancelled(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        reply.text.as_deref().unwrap_or_default(),
+        home.to_string_lossy(),
+        "the child reads the product home"
+    );
+    platform
+        .settle(TaskRequest {
+            task_id: "product-home".into(),
+        })
+        .await
+        .unwrap();
+    root.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&home).unwrap();
 }

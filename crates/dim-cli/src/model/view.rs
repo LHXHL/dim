@@ -73,6 +73,10 @@ pub struct ViewRow {
     /// streaming renderers incrementally can tell a retraction from growth.
     pub text_revision: u64,
     pub streaming: bool,
+    /// A thought row a scan drew while its tag is open: the text may still
+    /// revert to the literal answer when the tag never closes, so a
+    /// streaming consumer keeps it in the live region until it settles.
+    pub replaceable: bool,
     /// A settled thought: how long it ran, in milliseconds.
     pub elapsed_ms: Option<u64>,
     pub tone: Option<RowTone>,

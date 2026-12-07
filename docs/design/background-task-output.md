@@ -301,8 +301,11 @@ it does not prove that no tasks exist. This adds no task table and does not chan
 
 The same part registers nonmutating `session.exec.finished` for the
 [task list's settled rows](background-task-list.md#2-discover-and-fold-tasks).
-Parameters are `sessionId`, `branchId` and optional published `through`. Reply: `branchId`,
-fixed `through` and `tasks`: the 50 newest `exec/ended` facts at that cutoff, newest first,
-each `{start, endedAt, end}`, where `start` is the task item above, `endedAt` the end
-fact's `create_at` and `end` its data. An end whose `exec/started` is not on the branch
-is omitted. The reply is not paged; it reads no captured output.
+Parameters are `sessionId`, `branchId`, optional published `through` and optional property-query
+`after` cursor. Reply: `branchId`, fixed `through`, `tasks` and `next`; `tasks` is up to 50
+`exec/ended` facts at that cutoff, newest first, each `{start, endedAt, end}`, where `start` is
+the task item above, `endedAt` the end fact's `create_at` and `end` its data. `next` is an
+opaque cursor for older terminal facts at the same cutoff, or `null` on the last page. An end
+whose `exec/started` is not on the branch is omitted from `tasks`, but still advances `next`.
+A request with `after` must carry the same branch's original `through`; a continuation without
+it is invalid. The read does not page captured output.

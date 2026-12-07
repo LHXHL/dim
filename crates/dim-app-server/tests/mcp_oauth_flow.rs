@@ -1820,3 +1820,52 @@ async fn a_shadowing_entry_does_not_show_the_shadowed_sign_in_status() {
     daemon.close().await;
     servers.stop.cancel();
 }
+
+#[tokio::test]
+async fn a_failed_record_write_keeps_the_sign_in_state_and_revokes_the_unwritten_tokens() {
+    let logs = logs();
+    let servers = Servers::start().await;
+    let (resource, authority) = (servers.resource.clone(), servers.authority.clone());
+    let daemon = Daemon::start(&[("docs", json!({"type":"http","url":resource.url()}))]).await;
+    let mut client = daemon.client().await;
+    let session = daemon.session(&mut client).await;
+    client.mcp_state(&session, "docs", "auth_required").await;
+
+    let started = client.ok("mcp.auth.start", user("docs")).await;
+    let callback = consent(&authority, &started, "code-write-fails");
+    let mut writing = dim_app_server::mcp::testing::hold_credential_write(&daemon.home);
+    let mut completing = daemon.connect().await;
+    let complete = tokio::spawn(async move {
+        completing
+            .error(
+                "mcp.auth.complete",
+                json!({"attemptId":started["attemptId"],"callbackUrl":callback}),
+            )
+            .await
+    });
+    writing.arrived().await;
+    std::fs::create_dir(daemon.home.join("mcp-oauth.json")).unwrap();
+    drop(writing);
+    assert_eq!(complete.await.unwrap(), "mcp_auth_unavailable");
+
+    let issued = authority.issued.load(Ordering::SeqCst);
+    let (access_token, refresh_token) = (
+        format!("access-{issued}-secret"),
+        format!("refresh-{issued}-secret"),
+    );
+    assert_eq!(
+        authority.revocations.lock().unwrap().as_slice(),
+        [
+            (refresh_token, "refresh_token".to_owned()),
+            (access_token, "access_token".to_owned())
+        ]
+    );
+    std::fs::remove_dir(daemon.home.join("mcp-oauth.json")).unwrap();
+    assert_eq!(
+        client.catalog_auth(json!({}), "docs").await,
+        json!({"status":"required"})
+    );
+    client.mcp_state(&session, "docs", "auth_required").await;
+    let _ = logs;
+    daemon.close().await;
+}

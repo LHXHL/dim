@@ -975,6 +975,65 @@ async fn a_checkpoint_resumes_at_the_event_its_id_names() {
         (resume.id.as_str(), resume.sequence),
         "the resume event the id names is resolved, not the stored position"
     );
+    store.queries.lock().unwrap().clear();
+    let historical = reader
+        .checkpoint(anchor.sequence, "test/anchor", checkpoint_resume_by_id)
+        .await
+        .unwrap()
+        .expect("historical checkpoint");
+    assert_eq!(historical.resume.sequence, resume.sequence);
+    assert!(
+        store
+            .queries
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, _, query_through)| *query_through <= anchor.sequence),
+        "historical checkpoint resume lookup must stay bounded by through"
+    );
+}
+
+#[tokio::test]
+async fn checkpoint_at_unpublished_through_bounds_resume_lookup_to_published_head() {
+    let store = Arc::new(ControlledFailureStore::default());
+    store
+        .create_session("checkpoint-tail", &SessionConfig::default())
+        .await
+        .unwrap();
+    let key = TimelineKey {
+        session_id: "checkpoint-tail".into(),
+        branch_id: "main".into(),
+    };
+    let timeline = Timeline::new(Ctx::root().unwrap(), key, vec![], store.clone());
+    let resume = timeline.append(input("resume")).unwrap();
+    let anchor = timeline.append(input("anchor")).unwrap();
+    timeline
+        .save_snapshot(RecoverySnapshot {
+            sequence: anchor.sequence,
+            event_id: anchor.id.clone(),
+            interpreter: "test/anchor".into(),
+            state: format!("{}:1", resume.id),
+        })
+        .await
+        .unwrap();
+    *store.mode.lock().unwrap() = AppendBehavior::Hold(None);
+    let pending = timeline.append(input("unpublished")).unwrap();
+    assert_eq!(timeline.sequence(), anchor.sequence);
+    assert_eq!(timeline.committed(), pending.sequence);
+
+    let checkpoint = timeline
+        .checkpoint(pending.sequence, "test/anchor", checkpoint_resume_by_id)
+        .await
+        .unwrap()
+        .expect("checkpoint remains usable while newer events are publishing");
+    assert_eq!(checkpoint.resume.event_id, resume.id);
+    assert_eq!(checkpoint.resume.sequence, resume.sequence);
+
+    let callback = match &mut *store.mode.lock().unwrap() {
+        AppendBehavior::Hold(slot) => slot.take().expect("held publish callback"),
+        _ => unreachable!(),
+    };
+    callback(Ok(()));
 }
 
 /// A resume id no stored event carries leaves the recorded position in use.
@@ -1245,6 +1304,240 @@ async fn a_failed_append_cannot_shift_the_stored_sequence_of_the_next_batch() {
         timeline.failure().is_some(),
         "the failed batch faults the timeline"
     );
+    assert_eq!(timeline.sequence(), 0);
+    assert_eq!(timeline.committed(), 0);
+}
+
+#[derive(Default)]
+struct ControlledFailureStore {
+    memory: MemoryTimelineStore,
+    mode: Mutex<AppendBehavior>,
+}
+
+#[derive(Default)]
+enum AppendBehavior {
+    #[default]
+    Pass,
+    Hold(Option<PublishCallback>),
+    Reject(&'static str),
+}
+
+impl TimelineStore for ControlledFailureStore {
+    fn query<'a>(
+        &'a self,
+        scope: &'a dim_agent_runtime::TimelineReadScope,
+        query: &'a dim_agent_runtime::QuerySpec,
+        page: Option<&'a dim_agent_runtime::QueryPage>,
+    ) -> BoxFuture<'a, Result<dim_agent_runtime::QueryResult>> {
+        self.memory.query(scope, query, page)
+    }
+    fn create_session<'a>(
+        &'a self,
+        id: &'a str,
+        config: &'a SessionConfig,
+    ) -> BoxFuture<'a, Result<()>> {
+        self.memory.create_session(id, config)
+    }
+    fn rollback_session<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<()>> {
+        self.memory.rollback_session(id)
+    }
+    fn release_session<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<()>> {
+        self.memory.release_session(id)
+    }
+    fn session_config<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<SessionConfig>>> {
+        self.memory.session_config(id)
+    }
+    fn branches<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Vec<StoredBranch>>> {
+        self.memory.branches(id)
+    }
+    fn head<'a>(&'a self, key: &'a TimelineKey) -> BoxFuture<'a, Result<u64>> {
+        self.memory.head(key)
+    }
+    fn batch_end<'a>(&'a self, key: &'a TimelineKey, sequence: u64) -> BoxFuture<'a, Result<()>> {
+        self.memory.batch_end(key, sequence)
+    }
+    fn append(
+        &self,
+        key: TimelineKey,
+        events: Vec<StoredEvent>,
+        publish: PublishCallback,
+    ) -> Result<()> {
+        let mut mode = self.mode.lock().unwrap();
+        match &mut *mode {
+            AppendBehavior::Pass => {
+                drop(mode);
+                self.memory.append(key, events, publish)
+            }
+            AppendBehavior::Hold(slot) => {
+                *slot = Some(publish);
+                Ok(())
+            }
+            AppendBehavior::Reject(message) => Err(AgentError::Storage((*message).into())),
+        }
+    }
+    fn read_segments<'a>(
+        &'a self,
+        id: &'a str,
+        segments: Vec<(String, RangeInclusive<u64>)>,
+    ) -> BoxFuture<'a, Result<Vec<Vec<StoredEvent>>>> {
+        self.memory.read_segments(id, segments)
+    }
+    fn trace<'a>(
+        &'a self,
+        key: &'a TimelineKey,
+        sequence: u64,
+    ) -> BoxFuture<'a, Result<Option<TimelineTrace>>> {
+        self.memory.trace(key, sequence)
+    }
+    fn save_snapshot<'a>(
+        &'a self,
+        key: &'a TimelineKey,
+        snapshot: RecoverySnapshot,
+    ) -> BoxFuture<'a, Result<()>> {
+        self.memory.save_snapshot(key, snapshot)
+    }
+    fn latest_snapshot<'a>(
+        &'a self,
+        key: &'a TimelineKey,
+        through: u64,
+        interpreter: &'a str,
+    ) -> BoxFuture<'a, Result<Option<RecoverySnapshot>>> {
+        self.memory.latest_snapshot(key, through, interpreter)
+    }
+}
+
+#[tokio::test]
+async fn failed_publish_rolls_back_tail_and_fails_publishing_queries_while_published_reads_succeed()
+{
+    let all_events =
+        |include_publishing: bool, through: Option<u64>| dim_agent_runtime::TimelineQuery {
+            scope: TimelineQueryScope::Branch,
+            from: None,
+            through,
+            include_publishing,
+            query: dim_agent_runtime::QuerySpec {
+                filter: None,
+                select: dim_agent_runtime::QuerySelect::Events,
+                group_by: vec![],
+                pick: None,
+                order_by: vec![],
+            },
+            page: Some(dim_agent_runtime::QueryPage {
+                limit: std::num::NonZeroU64::new(10).unwrap(),
+                after: None,
+            }),
+        };
+
+    let store = Arc::new(ControlledFailureStore::default());
+    store
+        .create_session("async-fail", &SessionConfig::default())
+        .await
+        .unwrap();
+    let key = TimelineKey {
+        session_id: "async-fail".into(),
+        branch_id: "main".into(),
+    };
+    let timeline = Timeline::new(Ctx::root().unwrap(), key.clone(), vec![], store.clone());
+    timeline.append(input("durable")).unwrap();
+    assert_eq!(timeline.sequence(), 1);
+    *store.mode.lock().unwrap() = AppendBehavior::Hold(None);
+    let pending = timeline.append(input("pending")).unwrap();
+    assert_eq!(pending.sequence, 2);
+    assert_eq!(timeline.committed(), 2);
+    assert_eq!(timeline.sequence(), 1);
+
+    let callback = match &mut *store.mode.lock().unwrap() {
+        AppendBehavior::Hold(slot) => slot.take().expect("held publish callback"),
+        _ => unreachable!(),
+    };
+    callback(Err(AgentError::Storage("disk full".into())));
+
+    assert_eq!(timeline.sequence(), 1);
+    assert_eq!(timeline.committed(), 1);
+    assert!(matches!(
+        timeline.bound(2),
+        Err(AgentError::Storage(message)) if message == "disk full"
+    ));
+    assert!(matches!(
+        timeline.query(all_events(true, None)).await,
+        Err(AgentError::Storage(message)) if message == "disk full"
+    ));
+    assert!(matches!(
+        timeline.query(all_events(false, Some(2))).await,
+        Err(AgentError::Storage(message)) if message == "disk full"
+    ));
+    let published = timeline.query(all_events(false, None)).await.unwrap();
+    assert_eq!(published.through, 1);
+    let dim_agent_runtime::QueryOutput::Events { events } = published.result else {
+        panic!("expected events");
+    };
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event.sequence, 1);
+
+    let sync_store = Arc::new(ControlledFailureStore::default());
+    sync_store
+        .create_session("sync-fail", &SessionConfig::default())
+        .await
+        .unwrap();
+    let sync_key = TimelineKey {
+        session_id: "sync-fail".into(),
+        branch_id: "main".into(),
+    };
+    let sync_timeline = Timeline::new(
+        Ctx::root().unwrap(),
+        sync_key.clone(),
+        vec![],
+        sync_store.clone(),
+    );
+    sync_timeline.append(input("durable")).unwrap();
+    *sync_store.mode.lock().unwrap() = AppendBehavior::Reject("sync reject");
+    assert!(matches!(
+        sync_timeline.append(input("rejected")),
+        Err(AgentError::Storage(message)) if message == "sync reject"
+    ));
+    assert_eq!(sync_timeline.sequence(), 1);
+    assert_eq!(sync_timeline.committed(), 1);
+    assert!(matches!(
+        sync_timeline.query(all_events(true, None)).await,
+        Err(AgentError::Storage(message)) if message == "sync reject"
+    ));
+    let published = sync_timeline
+        .query(all_events(false, Some(1)))
+        .await
+        .unwrap();
+    assert_eq!(published.through, 1);
+
+    let incomplete_scope = dim_agent_runtime::TimelineReadScope {
+        key: sync_key.clone(),
+        through: 2,
+        segments: vec![dim_agent_runtime::TimelineReadSegment {
+            branch_id: "main".into(),
+            from: 1,
+            through: 2,
+            stored_through: 1,
+            tail: vec![],
+        }],
+    };
+    let spec = dim_agent_runtime::QuerySpec {
+        filter: None,
+        select: dim_agent_runtime::QuerySelect::Events,
+        group_by: vec![],
+        pick: None,
+        order_by: vec![],
+    };
+    assert!(matches!(
+        sync_store
+            .query(
+                &incomplete_scope,
+                &spec,
+                Some(&dim_agent_runtime::QueryPage {
+                    limit: std::num::NonZeroU64::new(10).unwrap(),
+                    after: None,
+                }),
+            )
+            .await,
+        Err(AgentError::Storage(message)) if message == "incomplete Timeline query tail"
+    ));
 }
 
 #[path = "timeline/position_queries.rs"]

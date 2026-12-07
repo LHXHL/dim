@@ -252,6 +252,8 @@ fn runs<'a>(
 pub struct HistoryEntry {
     /// This entry carries the operator content of an adopted input.
     pub operator: bool,
+    /// The per-turn provider web-search switch its input stated, if any.
+    pub web_search: Option<bool>,
     pub id: String,
     pub message: Arc<Message>,
     pub tool_context: bool,
@@ -643,6 +645,75 @@ impl HistoryRenderer {
         through: u64,
         batch: u64,
     ) -> dim_agent_runtime::Result<StreamedContext> {
+        self.rendered_stream_fold(timeline, through, batch)
+            .await
+            .map(StreamedFold::into_context)
+    }
+
+    /// Extends a previous streamed projection from the same timeline to
+    /// `through` by reading only `(previous.through + 1)..=through`. Falls
+    /// back to a full streamed fold when branch identity, ancestry, sequence
+    /// monotonicity, compaction, or page replay invalidates continuation.
+    pub async fn rendered_stream_incremental(
+        &self,
+        timeline: &Timeline,
+        through: u64,
+        batch: u64,
+        previous: Option<StreamedFold>,
+    ) -> dim_agent_runtime::Result<StreamedFold> {
+        if batch == 0 {
+            return Err(AgentError::InvalidInput(
+                "a stream needs a positive batch size".into(),
+            ));
+        }
+        let segments = timeline.segments(through)?;
+        let Some(mut fold) = previous.filter(|fold| {
+            fold.branch == timeline.branch_id()
+                && fold.through <= through
+                && fold.ancestors == timeline.ancestors()
+        }) else {
+            return self.rendered_stream_fold(timeline, through, batch).await;
+        };
+        if fold.through == through {
+            return Ok(fold);
+        }
+        let branches: Vec<String> = segments.into_iter().map(|(branch, _)| branch).collect();
+        let mut read = FoldRead::from_sequence(timeline, fold.through + 1, through);
+        loop {
+            let Some(page) = read.next(batch).await? else {
+                break;
+            };
+            if page
+                .events
+                .iter()
+                .any(|event| matches!(&event.kind, EventKind::ContextCompaction(_)))
+            {
+                return self.rendered_stream_fold(timeline, through, batch).await;
+            }
+            let Ok((entries, next_state)) =
+                project_page(&page.events, &page.positions, Some(&fold.state))
+            else {
+                return self.rendered_stream_fold(timeline, through, batch).await;
+            };
+            fold.context.history.extend(entries);
+            fold.state = next_state;
+            if (page.events.len() as u64) < batch {
+                break;
+            }
+        }
+        fold.through = through;
+        fold.context.configuration = fold.state.configuration.clone();
+        fold.context.prompt = fold.state.prompts.revision.clone();
+        fold.context.branches = branches;
+        Ok(fold)
+    }
+
+    async fn rendered_stream_fold(
+        &self,
+        timeline: &Timeline,
+        through: u64,
+        batch: u64,
+    ) -> dim_agent_runtime::Result<StreamedFold> {
         if batch == 0 {
             return Err(AgentError::InvalidInput(
                 "a stream needs a positive batch size".into(),
@@ -747,24 +818,49 @@ impl HistoryRenderer {
             }
         }
         let state = state.unwrap_or_default();
-        Ok(StreamedContext {
-            history,
-            configuration: state.configuration,
-            prompt: PromptSnapshot::from_checkpoint(&state.prompts).revision,
-            ancestry: timeline
-                .ancestors()
-                .into_iter()
-                .map(|(branch, _)| branch)
-                .collect(),
-            compaction,
-            branches: segments.iter().map(|(branch, _)| branch.clone()).collect(),
-            compaction_cut,
+        let ancestors = timeline.ancestors();
+        let ancestry = ancestors.iter().map(|(branch, _)| branch.clone()).collect();
+        Ok(StreamedFold {
+            branch: timeline.branch_id(),
+            ancestors,
+            through,
+            context: StreamedContext {
+                history,
+                configuration: state.configuration.clone(),
+                prompt: state.prompts.revision.clone(),
+                ancestry,
+                compaction,
+                branches: segments.iter().map(|(branch, _)| branch.clone()).collect(),
+                compaction_cut,
+            },
+            state,
         })
     }
 }
 
-/// The projection of a streamed branch. The events are not retained.
+/// A streamed branch projection together with the fold state needed to extend
+/// it incrementally to a later sequence on the same branch.
 #[derive(Debug, Clone)]
+pub struct StreamedFold {
+    branch: String,
+    ancestors: Vec<(String, u64)>,
+    through: u64,
+    state: ProjectionCheckpointState,
+    context: StreamedContext,
+}
+
+impl StreamedFold {
+    pub fn context(&self) -> &StreamedContext {
+        &self.context
+    }
+
+    pub fn into_context(self) -> StreamedContext {
+        self.context
+    }
+}
+
+/// The projection of a streamed branch. The events are not retained.
+#[derive(Debug, Clone, PartialEq)]
 pub struct StreamedContext {
     pub history: Vec<HistoryEntry>,
     pub configuration: Option<ContextConfiguredData>,
@@ -849,6 +945,9 @@ pub(crate) struct ProjectionEntry {
     operator: bool,
     pub(crate) id: String,
     pub(crate) message: Arc<Message>,
+    /// The per-turn provider web-search switch this input states, when it
+    /// carries the operator's words.
+    web_search: Option<bool>,
     state: Option<(String, Option<ContextBaselineEntry>)>,
 }
 
@@ -867,6 +966,7 @@ pub(crate) fn render_input<'a>(
             ProjectionEntry {
                 operator: false,
                 id: format!("{consumed_id}:block:{index}"),
+                web_search: None,
                 state: key.as_ref().map(|key| {
                     (
                         key.clone(),
@@ -884,6 +984,7 @@ pub(crate) fn render_input<'a>(
             operator: true,
             id: consumed_id.to_owned(),
             message: Arc::new(user_message(user)),
+            web_search: input.web_search,
             state: None,
         }))
 }
@@ -929,6 +1030,7 @@ pub(crate) fn user_message(user: &UserInput) -> Message {
                 })
                 .collect(),
         ),
+        response_output: None,
     }
 }
 
@@ -1040,6 +1142,7 @@ fn replay(
     let mut delivered_state: Vec<ContextBaselineEntry> = restored.delivered;
     let mut open_tools = restored.open_tools;
     let mut output_open = restored.output_open;
+    let mut response_output = restored.response_output;
     let mut configuration = restored.configuration;
     for (event_index, event) in events.iter().enumerate() {
         let previous_length = history.len();
@@ -1062,6 +1165,7 @@ fn replay(
             }
             EventKind::BranchStart(_) => {
                 output.clear();
+                response_output = None;
                 open_tools.clear();
                 output_open = false;
             }
@@ -1092,6 +1196,9 @@ fn replay(
             | EventKind::Text(_)
             | EventKind::ToolUse(_)
             | EventKind::ModelContent(_) => {
+                if let EventKind::ModelContent(data) = &event.kind {
+                    response_output.clone_from(&data.response_output);
+                }
                 fold_output_parts(&mut output, &event.kind)?;
             }
             EventKind::ToolUseStart(data) => {
@@ -1103,6 +1210,7 @@ fn replay(
                 history.extend(
                     settled_output_message(
                         output,
+                        response_output.take(),
                         matches!(data.outcome, ModelOutputOutcome::Completed { .. }),
                     )
                     .map(|message| {
@@ -1114,7 +1222,12 @@ fn replay(
             EventKind::ToolResult(data) => {
                 if data.call_event_id.is_none() && output_open {
                     history.extend(
-                        settled_output_message(std::mem::take(&mut output), false).map(|message| {
+                        settled_output_message(
+                            std::mem::take(&mut output),
+                            response_output.take(),
+                            false,
+                        )
+                        .map(|message| {
                             entry(event.id.clone(), Arc::new(message), false, baseline.clone())
                         }),
                     );
@@ -1182,6 +1295,7 @@ fn replay(
             },
             configuration,
             output,
+            response_output,
             open_tools,
             output_open,
         },
@@ -1729,8 +1843,13 @@ pub async fn validate_context_boundary_at(
 }
 
 /// Completed output keeps all parts, including an empty assistant message.
-/// Interrupted output discards thinking and omits an empty message.
-pub(crate) fn settled_output_message(output: Vec<MessagePart>, completed: bool) -> Option<Message> {
+/// Interrupted output discards thinking and omits an empty message. The
+/// provider's replay record is kept only on a completed assistant message.
+pub(crate) fn settled_output_message(
+    output: Vec<MessagePart>,
+    response_output: Option<ProviderResponseOutput>,
+    completed: bool,
+) -> Option<Message> {
     let parts = if completed {
         output
     } else {
@@ -1742,6 +1861,7 @@ pub(crate) fn settled_output_message(output: Vec<MessagePart>, completed: bool) 
     (completed || !parts.is_empty()).then_some(Message {
         role: Role::Assistant,
         content: MessageContent::Parts(parts),
+        response_output: response_output.filter(|_| completed),
     })
 }
 
@@ -1758,6 +1878,7 @@ pub(crate) fn tool_result_message(
             structured_content: None,
             is_error,
         }]),
+        response_output: None,
     }
 }
 
@@ -1769,6 +1890,7 @@ fn entry(
 ) -> HistoryEntry {
     HistoryEntry {
         operator: false,
+        web_search: None,
         id,
         message,
         tool_context,
@@ -1803,6 +1925,7 @@ fn apply(
         baseline(delivered_state),
     );
     entry.operator = projection.operator;
+    entry.web_search = projection.web_search;
     history.push(entry);
 }
 

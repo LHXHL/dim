@@ -1,6 +1,7 @@
 {
   "plugins": {
-    "plugin-authoring": "plugins/plugin-authoring"
+    "plugin-authoring": "plugins/plugin-authoring",
+    "modality": "plugins/modality"
   },
   "optional": {
     "light-ocr": "plugins/light-ocr"

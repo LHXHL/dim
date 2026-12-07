@@ -20,7 +20,7 @@ use crate::{
     client::{self, Client},
 };
 use dim_agent_types::{
-    ApprovalCallData, COMMAND_SEPARATORS, CommandMatch, CommandRule, CommandRuleDecision,
+    ApprovalCallView, COMMAND_SEPARATORS, CommandMatch, CommandRule, CommandRuleDecision,
     PermissionChangedData, PermissionPolicy, PermissionPreset,
 };
 use serde::{Deserialize, de::DeserializeOwned};
@@ -466,7 +466,7 @@ pub async fn remove_rule(client: &mut Client, seen: &Rules, index: usize) -> Res
 /// The command an "always" answer may turn into an allow rule: a simple
 /// command of `exec` or `execute`, the tools F2 names. The request carries no
 /// risk category; a rule for another tool would never match.
-pub fn always_command(call: &ApprovalCallData) -> Option<&str> {
+pub fn always_command(call: &ApprovalCallView) -> Option<&str> {
     if !matches!(call.name.as_str(), "exec" | "execute") {
         return None;
     }

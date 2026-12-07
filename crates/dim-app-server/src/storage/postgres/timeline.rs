@@ -1,4 +1,4 @@
-use super::{PostgresStorage, catalog, db_error, session, writer};
+use super::{PostgresStorage, catalog, db_error, request, session, writer};
 use crate::protocol::SessionOrigin;
 use dim_agent_runtime::{
     AgentError, BoxFuture, BranchRecord, PublishCallback, QueryPage, QueryResult, QuerySpec,
@@ -6,9 +6,9 @@ use dim_agent_runtime::{
     TimelineStore, TimelineTrace,
 };
 use dim_agent_types::{
-    AgentEvent, BranchCreateAt, EventKind, ROOT_BRANCH_ID, RecoverySnapshot, SessionForkedData,
+    AgentEvent, BranchCreateAt, BranchSource, EventKind, ROOT_BRANCH_ID, RecoverySnapshot,
+    SessionForkedData,
 };
-use futures_util::future::try_join_all;
 use serde::{Serialize, de::DeserializeOwned};
 use std::{ops::RangeInclusive, sync::Arc};
 use tokio_postgres::{GenericClient, Row, Transaction};
@@ -35,10 +35,10 @@ pub(super) fn integer(value: u64) -> Result<i64> {
     i64::try_from(value)
         .map_err(|_| AgentError::Storage("Timeline sequence exceeds PostgreSQL range".into()))
 }
-fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
+pub(super) fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
     serde_json::to_vec(value).map_err(|e| AgentError::Storage(e.to_string()))
 }
-fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+pub(super) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     serde_json::from_slice(bytes)
         .map_err(|e| AgentError::Storage(format!("invalid stored Timeline JSON: {e}")))
 }
@@ -61,13 +61,71 @@ fn decode_id(uuid: bool, bytes: &[u8]) -> Result<String> {
         .map_err(|_| AgentError::Storage("invalid stored historical event id".into()))
 }
 // This projection is shared by ranges, ambiguous-commit reconciliation and logical queries.
-pub(super) const RECORDS: &str = "SELECT e.uuid_id,e.event_id,e.sequence,e.batch_end,e.created_at,e.tags,e.parent_call_id,e.trace,p.body FROM timeline_events e JOIN timeline_payloads p USING(session_id,branch_id,sequence)";
-pub(super) fn record(row: &Row) -> Result<StoredEvent> {
+pub(super) const RECORDS: &str = "SELECT e.uuid_id,e.event_id,e.sequence,e.batch_end,e.created_at,e.tags,e.parent_call_id,e.trace,p.body,e.request_refs::text FROM timeline_events e JOIN timeline_payloads p USING(session_id,branch_id,sequence)";
+fn refs(row: &Row, index: usize) -> Result<request::Refs> {
+    Ok(row
+        .get::<_, Option<&str>>(index)
+        .map(|text| decode(text.as_bytes()))
+        .transpose()?
+        .unwrap_or_default())
+}
+
+pub(super) async fn records(
+    client: &impl GenericClient,
+    session: &str,
+    segments: &[Vec<Row>],
+    bodies: bool,
+    traces: bool,
+) -> Result<Vec<Vec<StoredEvent>>> {
+    let lists = segments
+        .iter()
+        .map(|rows| {
+            rows.iter()
+                .map(|row| refs(row, 9))
+                .collect::<Result<Vec<_>>>()
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let roots = lists
+        .iter()
+        .flatten()
+        .flat_map(|refs| refs.iter().enumerate())
+        .filter(|(i, _)| if *i == 0 { bodies } else { traces })
+        .filter_map(|(_, r)| r.as_ref())
+        .flat_map(request::roots)
+        .collect();
+    let contents = request::Contents::load(client, session, roots).await?;
+    segments
+        .iter()
+        .zip(lists)
+        .map(|(rows, lists)| {
+            rows.iter()
+                .zip(lists)
+                .map(|(row, refs)| record(row, &refs, &contents, bodies, traces))
+                .collect()
+        })
+        .collect()
+}
+fn record(
+    row: &Row,
+    refs: &request::Refs,
+    contents: &request::Contents,
+    bodies: bool,
+    traces: bool,
+) -> Result<StoredEvent> {
     let text = |bytes: &[u8]| {
         std::str::from_utf8(bytes)
             .map(str::to_owned)
             .map_err(|_| AgentError::Storage("invalid Timeline text".into()))
     };
+    let mut kind = decode(row.get(8))?;
+    if bodies {
+        contents.restore(&mut kind, refs.first().and_then(Option::as_ref))?;
+    }
+    let mut trace = None;
+    if traces {
+        trace = row.get::<_, Option<&[u8]>>(7).map(decode).transpose()?;
+        contents.trace(trace.as_mut(), refs)?;
+    }
     Ok(StoredEvent {
         event: Arc::new(AgentEvent {
             id: decode_id(row.get(0), row.get(1))?,
@@ -75,9 +133,9 @@ pub(super) fn record(row: &Row) -> Result<StoredEvent> {
             create_at: row.get::<_, i64>(4) as u64,
             tags: row.get::<_, Option<&[u8]>>(5).map(decode).transpose()?,
             parent_call_id: row.get::<_, Option<&[u8]>>(6).map(text).transpose()?,
-            kind: decode(row.get(8))?,
+            kind,
         }),
-        trace: row.get::<_, Option<&[u8]>>(7).map(decode).transpose()?,
+        trace,
         batch_end: row.get::<_, i64>(3) as u64,
     })
 }
@@ -86,17 +144,14 @@ async fn range(
     key: &TimelineKey,
     from: i64,
     through: i64,
-) -> Result<Vec<StoredEvent>> {
+) -> Result<Vec<Row>> {
     let sql = format!(
         "{RECORDS} WHERE e.session_id=$1 AND e.branch_id=$2 AND e.sequence BETWEEN $3 AND $4 ORDER BY e.sequence"
     );
     client
         .query(&sql, &[&key.session_id, &key.branch_id, &from, &through])
         .await
-        .map_err(db_error)?
-        .iter()
-        .map(record)
-        .collect()
+        .map_err(db_error)
 }
 pub(crate) async fn insert_root(tx: &Transaction<'_>, id: &str) -> Result<()> {
     tx.execute(
@@ -112,14 +167,40 @@ const EVENT_COLUMNS: &str = "branch_id, sequence, batch_end, event_id, uuid_id, 
     tags, parent_call_id, trace, context_render, context_state, request_id, turn_id, call_id,
     nested_call_id, input_id, submission_id, task_id, op_event_id, call_event_id, approval_id,
     request_event_id, source_call_id, source_operation_id, source_request_id,
-    epoch, source_branch, source_sequence, is_activity, preview, default_branch";
-static INSERT_EVENT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    epoch, source_branch, source_sequence, is_activity, preview, default_branch, request_refs";
+static INSERT_EVENTS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     format!(
-        "WITH header AS (INSERT INTO timeline_events(session_id,{EVENT_COLUMNS})
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,
-             $21,$22,$23,$24,$25,$26,$27,$28,$29::text::numeric,$30::text::numeric,$31,$32,$33)
-     RETURNING session_id,branch_id,sequence)
-     INSERT INTO timeline_payloads SELECT session_id,branch_id,sequence,$34,$35 FROM header"
+        "WITH rows AS (
+         SELECT * FROM UNNEST(
+             $3::bigint[],$4::bigint[],$5::bytea[],$6::boolean[],$7::text[],$8::bigint[],
+             $9::bytea[],$10::bytea[],$11::bytea[],$12::boolean[],$13::boolean[],
+             $14::bytea[],$15::bytea[],$16::bytea[],$17::bytea[],$18::bytea[],
+             $19::bytea[],$20::bytea[],$21::bytea[],$22::bytea[],$23::bytea[],
+             $24::bytea[],$25::bytea[],$26::bytea[],$27::bytea[],$28::bytea[],
+             $29::text[],$30::text[],$31::boolean[],$32::bytea[],$33::text[],
+             $34::smallint[],$35::bytea[],$36::text[]
+         ) AS r(
+             sequence,batch_end,event_id,uuid_id,kind,created_at,
+             tags,parent_call_id,trace,context_render,context_state,
+             request_id,turn_id,call_id,nested_call_id,input_id,
+             submission_id,task_id,op_event_id,call_event_id,approval_id,
+             request_event_id,source_call_id,source_operation_id,source_request_id,
+             epoch,source_branch,source_sequence,is_activity,preview,default_branch,
+             source,body,request_refs
+         )), header AS (
+         INSERT INTO timeline_events(session_id,{EVENT_COLUMNS})
+         SELECT $1,$2,r.sequence,r.batch_end,r.event_id,r.uuid_id,r.kind,r.created_at,
+                r.tags,r.parent_call_id,r.trace,r.context_render,r.context_state,
+                r.request_id,r.turn_id,r.call_id,r.nested_call_id,r.input_id,
+                r.submission_id,r.task_id,r.op_event_id,r.call_event_id,r.approval_id,
+                r.request_event_id,r.source_call_id,r.source_operation_id,r.source_request_id,
+                r.epoch,r.source_branch::numeric,r.source_sequence::numeric,r.is_activity,
+                r.preview,r.default_branch,r.request_refs::jsonb
+         FROM rows r
+         RETURNING sequence)
+         INSERT INTO timeline_payloads(session_id,branch_id,sequence,source,body)
+         SELECT $1,$2,h.sequence,r.source,r.body
+         FROM header h JOIN rows r ON r.sequence=h.sequence"
     )
 });
 
@@ -137,95 +218,382 @@ pub(super) fn numeric_literal(number: &serde_json::Number) -> String {
     }
 }
 
-async fn insert_event(tx: &Transaction<'_>, key: &TimelineKey, r: &StoredEvent) -> Result<()> {
-    let event = &r.event;
-    let (uuid, id) = encode_id(&event.id);
-    let payload = encode(&event.kind)?;
-    let source: i16 = match event.kind {
-        EventKind::InputMessage(_) => 1,
-        EventKind::Thinking(_)
-        | EventKind::Text(_)
-        | EventKind::ModelContent(_)
-        | EventKind::ToolUseStart(_)
-        | EventKind::ToolUse(_) => 2,
-        EventKind::ToolResult(_) | EventKind::ToolCompleted(_) => 3,
-        _ => 0,
-    };
-    let core_id = |field| -> Result<Option<Vec<u8>>> {
-        Ok(
-            match dim_agent_runtime::event_property(event, &key.branch_id, field)? {
-                dim_agent_runtime::QueryValue::Value {
-                    value: serde_json::Value::String(s),
-                } => Some(s.into_bytes()),
-                _ => None,
-            },
-        )
-    };
-    let number_column = |field| -> Result<Option<String>> {
-        Ok(
-            match dim_agent_runtime::event_property(event, &key.branch_id, field)? {
-                dim_agent_runtime::QueryValue::Value {
-                    value: serde_json::Value::Number(n),
-                } => Some(numeric_literal(&n)),
-                _ => None,
-            },
-        )
-    };
-    let default = match &event.kind {
-        EventKind::BranchDefault(d) => Some(d.branch.as_str()),
-        EventKind::SessionForked(_) => Some(ROOT_BRANCH_ID),
-        _ => None,
-    };
-    let sequence = integer(event.sequence)?;
-    let (render, state) = event.context_flags();
+#[derive(Default, Debug, PartialEq, Eq)]
+struct EventHeaders {
+    request_id: Option<Vec<u8>>,
+    turn_id: Option<Vec<u8>>,
+    call_id: Option<Vec<u8>>,
+    nested_call_id: Option<Vec<u8>>,
+    input_id: Option<Vec<u8>>,
+    submission_id: Option<Vec<u8>>,
+    task_id: Option<Vec<u8>>,
+    op_event_id: Option<Vec<u8>>,
+    call_event_id: Option<Vec<u8>>,
+    approval_id: Option<Vec<u8>>,
+    request_event_id: Option<Vec<u8>>,
+    source_call_id: Option<Vec<u8>>,
+    source_operation_id: Option<Vec<u8>>,
+    source_request_id: Option<Vec<u8>>,
+    epoch: Option<Vec<u8>>,
+    source_branch: Option<String>,
+    source_sequence: Option<String>,
+}
+
+impl EventHeaders {
+    fn extract(kind: &EventKind) -> Self {
+        let bytes = |value: &str| Some(value.as_bytes().to_vec());
+        let fill_source = |h: &mut Self, source: &BranchSource| match source {
+            BranchSource::Tool {
+                request_id,
+                call_id,
+                ..
+            } => {
+                h.source_request_id = bytes(request_id);
+                h.source_call_id = bytes(call_id);
+            }
+            BranchSource::Host { operation_id } | BranchSource::User { operation_id } => {
+                h.source_operation_id = bytes(operation_id);
+            }
+        };
+        let mut h = Self::default();
+        match kind {
+            EventKind::InputMessage(d) => {
+                h.submission_id = d.submission_id.as_deref().and_then(bytes);
+            }
+            EventKind::InputApplied(d) => h.input_id = bytes(&d.input_id),
+            EventKind::InputConsumed(d) => h.input_id = bytes(&d.input_id),
+            EventKind::InputWithdraw(d) => h.input_id = bytes(&d.input_id),
+            EventKind::InputDeleted(d) => h.input_id = bytes(&d.input_id),
+            EventKind::ApprovalRequest(d) => {
+                h.approval_id = bytes(&d.approval_id);
+                fill_source(&mut h, &d.source);
+            }
+            EventKind::ApprovalRespond(d) => h.approval_id = bytes(&d.approval_id),
+            EventKind::ApprovalCancelled(d) => h.approval_id = bytes(&d.approval_id),
+            EventKind::ExecStarted(d) => {
+                h.turn_id = bytes(&d.turn_id);
+                h.request_id = bytes(&d.request_id);
+                h.call_id = bytes(&d.call_id);
+                h.task_id = bytes(&d.task_id);
+            }
+            EventKind::ExecEnded(d) => h.task_id = bytes(&d.task_id),
+            EventKind::TurnStart(d) => h.turn_id = bytes(&d.turn_id),
+            EventKind::TurnEnd(d) => h.turn_id = bytes(&d.turn_id),
+            EventKind::ContextPrepare(d) => {
+                h.turn_id = bytes(&d.turn_id);
+                h.request_id = bytes(&d.request_id);
+            }
+            EventKind::ContextCompactionStart(d) => {
+                h.turn_id = d.turn_id.as_deref().and_then(bytes);
+                h.request_id = d.request_id.as_deref().and_then(bytes);
+            }
+            EventKind::ContextCompaction(d) => {
+                h.turn_id = d.turn_id.as_deref().and_then(bytes);
+                h.request_id = d.request_id.as_deref().and_then(bytes);
+            }
+            EventKind::ContextBudget(d) => {
+                h.turn_id = bytes(&d.turn_id);
+                h.request_id = bytes(&d.request_id);
+            }
+            EventKind::ModelCall(d) => {
+                h.turn_id = bytes(&d.turn_id);
+                h.request_id = bytes(&d.request_id);
+            }
+            EventKind::ModelUsage(d) => {
+                h.turn_id = bytes(&d.turn_id);
+                h.request_id = bytes(&d.request_id);
+            }
+            EventKind::ModelStart(d) => {
+                h.turn_id = bytes(&d.turn_id);
+                h.request_id = bytes(&d.request_id);
+            }
+            EventKind::Thinking(d) | EventKind::Text(d) => {
+                h.turn_id = bytes(&d.turn_id);
+                h.request_id = bytes(&d.request_id);
+            }
+            EventKind::ToolUseStart(d) => {
+                h.turn_id = bytes(&d.turn_id);
+                h.request_id = bytes(&d.request_id);
+                h.call_id = bytes(&d.call_id);
+            }
+            EventKind::ToolUse(d) => {
+                h.turn_id = bytes(&d.turn_id);
+                h.request_id = bytes(&d.request_id);
+                h.nested_call_id = bytes(&d.call.id);
+            }
+            EventKind::ProviderTool(d) => {
+                h.turn_id = bytes(&d.turn_id);
+                h.request_id = bytes(&d.request_id);
+            }
+            EventKind::Source(d) => {
+                h.turn_id = bytes(&d.turn_id);
+                h.request_id = bytes(&d.request_id);
+            }
+            EventKind::ModelContent(d) => {
+                h.turn_id = bytes(&d.turn_id);
+                h.request_id = bytes(&d.request_id);
+            }
+            EventKind::ModelOutputEnd(d) => {
+                h.turn_id = bytes(&d.turn_id);
+                h.request_id = bytes(&d.request_id);
+            }
+            EventKind::ToolCall(d) => {
+                h.turn_id = bytes(&d.turn_id);
+                h.request_id = bytes(&d.request_id);
+            }
+            EventKind::ToolStart(d) => {
+                h.turn_id = bytes(&d.turn_id);
+                h.request_id = bytes(&d.request_id);
+                h.call_event_id = bytes(&d.call_event_id);
+                h.call_id = bytes(&d.call_id);
+            }
+            EventKind::ToolCompleted(d) => {
+                h.turn_id = bytes(&d.turn_id);
+                h.request_id = bytes(&d.request_id);
+                h.call_id = bytes(&d.call_id);
+                h.call_event_id = bytes(&d.call_event_id);
+            }
+            EventKind::ToolResult(d) => {
+                h.turn_id = bytes(&d.turn_id);
+                h.request_id = bytes(&d.request_id);
+                h.call_event_id = d.call_event_id.as_deref().and_then(bytes);
+            }
+            EventKind::BranchCreate(d) => fill_source(&mut h, &d.source),
+            EventKind::BranchEnd(d) => fill_source(&mut h, &d.source),
+            EventKind::BranchEnded(d) => fill_source(&mut h, &d.source),
+            EventKind::BranchDefault(d) => fill_source(&mut h, &d.source),
+            EventKind::CollaborationRequest(d) => {
+                h.turn_id = bytes(&d.turn_id);
+                h.request_id = bytes(&d.request_id);
+                h.call_id = bytes(&d.call_id);
+            }
+            EventKind::CollaborationCancel(d) | EventKind::CollaborationClose(d) => {
+                h.turn_id = bytes(&d.turn_id);
+                h.request_id = bytes(&d.request_id);
+                h.call_id = bytes(&d.call_id);
+            }
+            EventKind::CollaborationMessage(d) => {
+                h.turn_id = bytes(&d.turn_id);
+                h.request_id = bytes(&d.request_id);
+                h.call_id = bytes(&d.call_id);
+            }
+            EventKind::CollaborationDelivered(d) => h.op_event_id = bytes(&d.op_event_id),
+            EventKind::CollaborationResult(d) => h.request_event_id = bytes(&d.request_event_id),
+            EventKind::StopInterrupt(_)
+            | EventKind::PermissionChanged(_)
+            | EventKind::PromptChanged(_)
+            | EventKind::PromptConfigureRequest(_)
+            | EventKind::PromptConfigureResult(_)
+            | EventKind::ContextConfigured(_)
+            | EventKind::ContextScope(_)
+            | EventKind::ContextCompact(_)
+            | EventKind::BranchStart(_)
+            | EventKind::BranchResume(_)
+            | EventKind::BranchCreateFailed(_)
+            | EventKind::SessionForked(_) => {}
+            EventKind::Extension(ext) => {
+                let data = ext.data();
+                let str_field = |value: &serde_json::Value, key: &str| {
+                    value
+                        .get(key)
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(bytes)
+                };
+                h.request_id = str_field(data, "request_id");
+                h.turn_id = str_field(data, "turn_id");
+                h.call_id = str_field(data, "call_id");
+                h.nested_call_id = data.get("call").and_then(|c| str_field(c, "id"));
+                h.input_id = str_field(data, "input_id");
+                h.submission_id = str_field(data, "submission_id");
+                h.task_id = str_field(data, "task_id");
+                h.op_event_id = str_field(data, "op_event_id");
+                h.call_event_id = str_field(data, "call_event_id");
+                h.approval_id = str_field(data, "approval_id");
+                h.request_event_id = str_field(data, "request_event_id");
+                if let Some(source) = data.get("source") {
+                    h.source_call_id = str_field(source, "call_id");
+                    h.source_operation_id = str_field(source, "operation_id");
+                    h.source_request_id = str_field(source, "request_id");
+                }
+                h.epoch = str_field(data, "epoch");
+                if let Some(at) = data.get("current").and_then(|c| c.get("at")) {
+                    h.source_branch = at
+                        .get("branch")
+                        .and_then(serde_json::Value::as_number)
+                        .map(numeric_literal);
+                    h.source_sequence = at
+                        .get("sequence")
+                        .and_then(serde_json::Value::as_number)
+                        .map(numeric_literal);
+                }
+            }
+        }
+        h
+    }
+}
+
+async fn insert_events(
+    tx: &Transaction<'_>,
+    key: &TimelineKey,
+    events: &[StoredEvent],
+    packed: Vec<request::Payload>,
+) -> Result<()> {
+    let n = events.len();
+    let mut sequences = Vec::with_capacity(n);
+    let mut batch_ends = Vec::with_capacity(n);
+    let mut event_ids = Vec::with_capacity(n);
+    let mut uuid_ids = Vec::with_capacity(n);
+    let mut kinds: Vec<String> = Vec::with_capacity(n);
+    let mut created_ats = Vec::with_capacity(n);
+    let mut tags = Vec::with_capacity(n);
+    let mut parent_call_ids = Vec::with_capacity(n);
+    let mut traces = Vec::with_capacity(n);
+    let mut context_renders = Vec::with_capacity(n);
+    let mut context_states = Vec::with_capacity(n);
+    let mut request_ids = Vec::with_capacity(n);
+    let mut turn_ids = Vec::with_capacity(n);
+    let mut call_ids = Vec::with_capacity(n);
+    let mut nested_call_ids = Vec::with_capacity(n);
+    let mut input_ids = Vec::with_capacity(n);
+    let mut submission_ids = Vec::with_capacity(n);
+    let mut task_ids = Vec::with_capacity(n);
+    let mut op_event_ids = Vec::with_capacity(n);
+    let mut call_event_ids = Vec::with_capacity(n);
+    let mut approval_ids = Vec::with_capacity(n);
+    let mut request_event_ids = Vec::with_capacity(n);
+    let mut source_call_ids = Vec::with_capacity(n);
+    let mut source_operation_ids = Vec::with_capacity(n);
+    let mut source_request_ids = Vec::with_capacity(n);
+    let mut epochs = Vec::with_capacity(n);
+    let mut source_branches = Vec::with_capacity(n);
+    let mut source_sequences = Vec::with_capacity(n);
+    let mut is_activities = Vec::with_capacity(n);
+    let mut previews = Vec::with_capacity(n);
+    let mut default_branches: Vec<Option<String>> = Vec::with_capacity(n);
+    let mut sources = Vec::with_capacity(n);
+    let mut payloads = Vec::with_capacity(n);
+    let mut request_refs = Vec::with_capacity(n);
+    let mut created_branches = Vec::new();
+
+    for (r, packed) in events.iter().zip(packed) {
+        let event = &r.event;
+        let (uuid, id) = encode_id(&event.id);
+        let source: i16 = match event.kind {
+            EventKind::InputMessage(_) => 1,
+            EventKind::Thinking(_)
+            | EventKind::Text(_)
+            | EventKind::ModelContent(_)
+            | EventKind::ToolUseStart(_)
+            | EventKind::ToolUse(_) => 2,
+            EventKind::ToolResult(_) | EventKind::ToolCompleted(_) => 3,
+            _ => 0,
+        };
+        let headers = EventHeaders::extract(&event.kind);
+        let default = match &event.kind {
+            EventKind::BranchDefault(d) => Some(d.branch.clone()),
+            EventKind::SessionForked(_) => Some(ROOT_BRANCH_ID.to_owned()),
+            _ => None,
+        };
+        let sequence = integer(event.sequence)?;
+        let (render, state) = event.context_flags();
+        if let EventKind::BranchCreate(data) = &event.kind {
+            let point = match data.at {
+                BranchCreateAt::Create {} => sequence,
+                BranchCreateAt::Sequence { sequence } => integer(sequence)?,
+            };
+            created_branches.push((data.branch.as_str(), point, sequence));
+        }
+        sequences.push(sequence);
+        batch_ends.push(integer(r.batch_end)?);
+        event_ids.push(id);
+        uuid_ids.push(uuid);
+        kinds.push(event.kind.key().to_owned());
+        created_ats.push(integer(event.create_at)?);
+        tags.push(event.tags.as_ref().map(encode).transpose()?);
+        parent_call_ids.push(
+            event
+                .parent_call_id
+                .as_deref()
+                .map(|s| s.as_bytes().to_vec()),
+        );
+        traces.push(packed.trace);
+        context_renders.push(render);
+        context_states.push(state);
+        request_ids.push(headers.request_id);
+        turn_ids.push(headers.turn_id);
+        call_ids.push(headers.call_id);
+        nested_call_ids.push(headers.nested_call_id);
+        input_ids.push(headers.input_id);
+        submission_ids.push(headers.submission_id);
+        task_ids.push(headers.task_id);
+        op_event_ids.push(headers.op_event_id);
+        call_event_ids.push(headers.call_event_id);
+        approval_ids.push(headers.approval_id);
+        request_event_ids.push(headers.request_event_id);
+        source_call_ids.push(headers.source_call_id);
+        source_operation_ids.push(headers.source_operation_id);
+        source_request_ids.push(headers.source_request_id);
+        epochs.push(headers.epoch);
+        source_branches.push(headers.source_branch);
+        source_sequences.push(headers.source_sequence);
+        is_activities.push(super::super::catalog::activity(&event.kind));
+        previews.push(catalog::event_preview(event));
+        default_branches.push(default);
+        sources.push(source);
+        payloads.push(packed.body);
+        request_refs.push(packed.refs);
+    }
+
     tx.execute(
-        INSERT_EVENT.as_str(),
+        INSERT_EVENTS.as_str(),
         &[
             &key.session_id,
             &key.branch_id,
-            &sequence,
-            &integer(r.batch_end)?,
-            &id,
-            &uuid,
-            &event.kind.key(),
-            &integer(event.create_at)?,
-            &event.tags.as_ref().map(encode).transpose()?,
-            &event.parent_call_id.as_deref().map(str::as_bytes),
-            &r.trace.as_ref().map(encode).transpose()?,
-            &render,
-            &state,
-            &core_id("data.request_id")?,
-            &core_id("data.turn_id")?,
-            &core_id("data.call_id")?,
-            &core_id("data.call.id")?,
-            &core_id("data.input_id")?,
-            &core_id("data.submission_id")?,
-            &core_id("data.task_id")?,
-            &core_id("data.op_event_id")?,
-            &core_id("data.call_event_id")?,
-            &core_id("data.approval_id")?,
-            &core_id("data.request_event_id")?,
-            &core_id("data.source.call_id")?,
-            &core_id("data.source.operation_id")?,
-            &core_id("data.source.request_id")?,
-            &core_id("data.epoch")?,
-            &number_column("data.current.at.branch")?,
-            &number_column("data.current.at.sequence")?,
-            &super::super::catalog::activity(&event.kind),
-            &catalog::event_preview(event),
-            &default,
-            &source,
-            &payload,
+            &sequences,
+            &batch_ends,
+            &event_ids,
+            &uuid_ids,
+            &kinds,
+            &created_ats,
+            &tags,
+            &parent_call_ids,
+            &traces,
+            &context_renders,
+            &context_states,
+            &request_ids,
+            &turn_ids,
+            &call_ids,
+            &nested_call_ids,
+            &input_ids,
+            &submission_ids,
+            &task_ids,
+            &op_event_ids,
+            &call_event_ids,
+            &approval_ids,
+            &request_event_ids,
+            &source_call_ids,
+            &source_operation_ids,
+            &source_request_ids,
+            &epochs,
+            &source_branches,
+            &source_sequences,
+            &is_activities,
+            &previews,
+            &default_branches,
+            &sources,
+            &payloads,
+            &request_refs,
         ],
     )
     .await
     .map_err(db_error)?;
-    if let EventKind::BranchCreate(data) = &event.kind {
-        let point = match data.at {
-            BranchCreateAt::Create {} => sequence,
-            BranchCreateAt::Sequence { sequence } => integer(sequence)?,
-        };
-        tx.execute("INSERT INTO timeline_branches(session_id,branch_id,parent,branch_point,create_anchor) VALUES($1,$2,$3,$4,$5)",&[&key.session_id,&data.branch,&key.branch_id,&point,&sequence]).await.map_err(db_error)?;
+    for (branch, point, sequence) in created_branches {
+        tx.execute(
+            "INSERT INTO timeline_branches(session_id,branch_id,parent,branch_point,create_anchor) VALUES($1,$2,$3,$4,$5)",
+            &[&key.session_id, &branch, &key.branch_id, &point, &sequence],
+        )
+        .await
+        .map_err(db_error)?;
     }
     Ok(())
 }
@@ -257,8 +625,9 @@ pub(crate) async fn append_batch(
         end = r.batch_end;
     }
     if first <= head {
-        let committed = range(tx, key, integer(first)?, integer(last)?).await?;
-        if committed.len() != events.len() || encode(&committed)? != encode(&events)? {
+        let rows = range(tx, key, integer(first)?, integer(last)?).await?;
+        let committed = records(tx, &key.session_id, &[rows], true, true).await?;
+        if encode(&committed[0])? != encode(&events)? {
             return Err(AgentError::Storage(
                 "conflicting replay of a committed Timeline batch".into(),
             ));
@@ -270,7 +639,13 @@ pub(crate) async fn append_batch(
             "Timeline sequence is not contiguous".into(),
         ));
     }
-    try_join_all(events.iter().map(|event| insert_event(tx, key, event))).await?;
+    let mut content = request::Batch::default();
+    let payloads = events
+        .iter()
+        .map(|r| content.pack(&r.event.kind, r.trace.as_ref()))
+        .collect::<Result<Vec<_>>>()?;
+    content.write(tx, &key.session_id).await?;
+    insert_events(tx, key, events, payloads).await?;
     tx.execute(
         "UPDATE timeline_branches SET sequence=$3 WHERE session_id=$1 AND branch_id=$2",
         &[&key.session_id, &key.branch_id, &integer(last)?],
@@ -337,6 +712,7 @@ pub(crate) async fn fork_timeline(
         ));
     }
     check_end(tx, &key, through).await?;
+    request::copy(tx, source, dest, cut).await?;
     for (table, cols) in [
         ("timeline_events", EVENT_COLUMNS),
         ("timeline_payloads", "branch_id,sequence,source,body"),
@@ -527,8 +903,9 @@ impl TimelineStore for PostgresTimelineStore {
                     .await?,
                 );
             }
+            let events = records(&*tx, session, &result, true, true).await?;
             tx.commit().await.map_err(db_error)?;
-            Ok(result)
+            Ok(events)
         })
     }
     fn trace<'a>(
@@ -537,11 +914,31 @@ impl TimelineStore for PostgresTimelineStore {
         sequence: u64,
     ) -> BoxFuture<'a, Result<Option<TimelineTrace>>> {
         Box::pin(async move {
-            let row=self.db.client().await?.query_opt("SELECT trace FROM timeline_events WHERE session_id=$1 AND branch_id=$2 AND sequence=$3",&[&key.session_id,&key.branch_id,&integer(sequence)?]).await.map_err(db_error)?;
-            row.as_ref()
-                .and_then(|row| row.get::<_, Option<&[u8]>>(0))
-                .map(decode)
-                .transpose()
+            let mut client = self.db.client().await?;
+            let tx = client
+                .build_transaction()
+                .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+                .read_only(true)
+                .start()
+                .await
+                .map_err(db_error)?;
+            let row=tx.query_opt("SELECT trace,request_refs::text FROM timeline_events WHERE session_id=$1 AND branch_id=$2 AND sequence=$3 AND trace IS NOT NULL",&[&key.session_id,&key.branch_id,&integer(sequence)?]).await.map_err(db_error)?;
+            let Some(row) = row else { return Ok(None) };
+            let refs = refs(&row, 1)?;
+            let contents = request::Contents::load(
+                &*tx,
+                &key.session_id,
+                refs.iter()
+                    .skip(1)
+                    .flatten()
+                    .flat_map(request::roots)
+                    .collect(),
+            )
+            .await?;
+            let mut trace = decode(row.get(0))?;
+            contents.trace(Some(&mut trace), &refs)?;
+            tx.commit().await.map_err(db_error)?;
+            Ok(Some(trace))
         })
     }
     fn save_snapshot<'a>(
@@ -565,5 +962,148 @@ impl TimelineStore for PostgresTimelineStore {
         Box::pin(async move {
             self.db.client().await?.query_opt("SELECT s.sequence,e.uuid_id,e.event_id,s.state FROM timeline_snapshots s JOIN timeline_events e USING(session_id,branch_id,sequence) WHERE s.session_id=$1 AND s.branch_id=$2 AND s.sequence<=$3 AND s.interpreter=$4 ORDER BY s.sequence DESC LIMIT 1",&[&key.session_id,&key.branch_id,&integer(through.min(i64::MAX as u64))?,&interpreter]).await.map_err(db_error)?.map(|r|Ok(RecoverySnapshot {sequence:r.get::<_,i64>(0) as u64,event_id:decode_id(r.get(1),r.get(2))?,interpreter:interpreter.into(),state:String::from_utf8(r.get(3)).map_err(|_|AgentError::Storage("invalid snapshot state".into()))?})).transpose()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dim_agent_types::{
+        BranchCreateData, DeltaData, ExtensionEvent, InputMessageData, ProviderToolData,
+        ProviderToolOutput, SourceData, SourceReference, ToolCall, ToolUseData,
+    };
+    use serde_json::json;
+
+    fn expected_headers(event: &AgentEvent) -> EventHeaders {
+        let string =
+            |path: &str| match dim_agent_runtime::event_property(event, "main", path).unwrap() {
+                dim_agent_runtime::QueryValue::Value {
+                    value: serde_json::Value::String(s),
+                } => Some(s.into_bytes()),
+                _ => None,
+            };
+        let number =
+            |path: &str| match dim_agent_runtime::event_property(event, "main", path).unwrap() {
+                dim_agent_runtime::QueryValue::Value {
+                    value: serde_json::Value::Number(n),
+                } => Some(numeric_literal(&n)),
+                _ => None,
+            };
+        EventHeaders {
+            request_id: string("data.request_id"),
+            turn_id: string("data.turn_id"),
+            call_id: string("data.call_id"),
+            nested_call_id: string("data.call.id"),
+            input_id: string("data.input_id"),
+            submission_id: string("data.submission_id"),
+            task_id: string("data.task_id"),
+            op_event_id: string("data.op_event_id"),
+            call_event_id: string("data.call_event_id"),
+            approval_id: string("data.approval_id"),
+            request_event_id: string("data.request_event_id"),
+            source_call_id: string("data.source.call_id"),
+            source_operation_id: string("data.source.operation_id"),
+            source_request_id: string("data.source.request_id"),
+            epoch: string("data.epoch"),
+            source_branch: number("data.current.at.branch"),
+            source_sequence: number("data.current.at.sequence"),
+        }
+    }
+
+    #[test]
+    fn single_pass_header_extraction_matches_event_property_across_typed_and_extension_events() {
+        let mut input = InputMessageData::text("hello", None);
+        input.submission_id = Some("sub-1".into());
+        let kinds = vec![
+            EventKind::InputMessage(input),
+            EventKind::Text(DeltaData {
+                turn_id: "turn-1".into(),
+                request_id: "req-1".into(),
+                delta: "delta".into(),
+            }),
+            EventKind::ToolUse(ToolUseData {
+                turn_id: "turn-1".into(),
+                request_id: "req-1".into(),
+                call: ToolCall {
+                    id: "call-nested".into(),
+                    name: "read".into(),
+                    input: serde_json::Map::from_iter([("path".into(), json!("a.txt"))]),
+                },
+            }),
+            EventKind::ProviderTool(ProviderToolData {
+                turn_id: "turn-1".into(),
+                request_id: "req-1".into(),
+                call: ProviderToolOutput {
+                    call_id: "pt-call-1".into(),
+                    name: "web_search".into(),
+                    input: serde_json::Map::new(),
+                    output: serde_json::Map::new(),
+                    is_error: false,
+                },
+            }),
+            EventKind::Source(SourceData {
+                turn_id: "turn-1".into(),
+                request_id: "req-1".into(),
+                source: SourceReference {
+                    id: "src-1".into(),
+                    url: "https://example.com".into(),
+                    title: None,
+                    provider_metadata: None,
+                },
+            }),
+            EventKind::BranchCreate(BranchCreateData {
+                at: BranchCreateAt::Create {},
+                source: BranchSource::Tool {
+                    turn_id: "t1".into(),
+                    request_id: "r1".into(),
+                    call_id: "c1".into(),
+                },
+                branch: "child".into(),
+                prompt: "go".into(),
+            }),
+            EventKind::Extension(
+                ExtensionEvent::new(
+                    "context-usage",
+                    "recovered",
+                    json!({
+                        "request_id": "req-ext",
+                        "turn_id": 42,
+                        "input_id": "inp-1",
+                        "task_id": "task-1",
+                        "op_event_id": "op-1",
+                        "call_event_id": "ce-1",
+                        "approval_id": "app-1",
+                        "request_event_id": "re-1",
+                        "epoch": "ep-1",
+                        "source": {
+                            "call_id": "sc-1",
+                            "operation_id": "so-1",
+                            "request_id": "sr-1"
+                        },
+                        "current": {
+                            "at": {
+                                "branch": 2,
+                                "sequence": 1e20
+                            }
+                        }
+                    }),
+                )
+                .unwrap(),
+            ),
+        ];
+
+        for (index, kind) in kinds.into_iter().enumerate() {
+            let event = AgentEvent {
+                id: format!("ev-{index}"),
+                sequence: (index + 1) as u64,
+                create_at: 100,
+                tags: None,
+                parent_call_id: None,
+                kind,
+            };
+            let extracted = EventHeaders::extract(&event.kind);
+            let expected = expected_headers(&event);
+            assert_eq!(extracted, expected, "mismatch on event {index}");
+        }
     }
 }

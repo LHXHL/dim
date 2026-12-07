@@ -9,6 +9,39 @@ use dim_app_server::{
 };
 use std::path::{Path, PathBuf};
 
+/// A runtime the manager has not supplied is an optional row under
+/// acquisition: a plugin row waiting for it does not hold startup, and a
+/// client still connects.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unavailable_runtime_is_optional_under_acquisition() {
+    let home = std::env::temp_dir().join(format!("drm-optional-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(home.join("runtimes")).unwrap();
+    let defaults = write_defaults(
+        &home,
+        r#"{"node": {"source": "download", "auto": false},
+            "python": {"source": "download", "auto": false}}"#,
+    );
+    let runtimes = load_runtimes(&home, &defaults, None);
+    let rows = vec![json!({
+        "id": "typescript",
+        "name": "/nonexistent/plugin.js",
+        "provides": {},
+    })];
+    let server = launch(
+        Arc::new(MockTools),
+        ServerConfig {
+            target_home: Some(home.clone()),
+            session_typescript: Some(SessionTypeScriptConfig::acquired(&home, runtimes, rows)),
+            ..Default::default()
+        },
+    )
+    .await;
+    let _client = Client::new_version(&server, false, 3).await;
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 /// The `runtime.list` entry of `runtime` once its status is `status`.
 async fn status(client: &mut Client, runtime: usize, status: &str) -> Value {
     tokio::time::timeout(Duration::from_secs(60), async {

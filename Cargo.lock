@@ -1490,6 +1490,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "dim-import"
+version = "0.1.0-alpha.32"
+dependencies = [
+ "dim-agent-types",
+ "rutis",
+ "rutis-bridge",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "dim-import-openwebui"
+version = "0.1.0-alpha.32"
+dependencies = [
+ "base64 0.23.1",
+ "dim-agent-types",
+ "dim-import",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "dim-migration"
 version = "0.1.0-alpha.32"
 dependencies = [
@@ -1501,6 +1526,7 @@ dependencies = [
  "dim-agent-types",
  "dim-app-server",
  "dim-client",
+ "dim-import",
  "dim-oauth",
  "jiff",
  "reqwest 0.12.28",

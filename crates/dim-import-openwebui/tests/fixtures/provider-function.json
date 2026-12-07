@@ -1,0 +1,8 @@
+[{"id":"provider-chat","chat":{"history":{"currentId":"reply#1","messages":{
+  "prompt":{"id":"prompt","role":"user","content":"Which shelf?","timestamp":1700000010},
+  "reply#1":{"id":"reply#1","parentId":"prompt","role":"assistant","content":"Display copy","timestamp":1700000011,"output":[
+    {"type":"function_call","call_id":"original-id","name":"lookup_shelf","arguments":"{\"query\":\"card\"}","status":"completed",
+     "provider_function":{"name":"dispatch_tool","arguments":"{\"normalized\":true}","original_arguments":"{\"tool\":\"lookup_shelf\",\"args\":{\"query\":\"card\"}}"}},
+    {"type":"function_call_output","call_id":"original-id","status":"completed","output":[{"type":"input_text","text":"Shelf B"}]}
+  ]}
+}}}}]

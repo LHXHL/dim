@@ -1060,3 +1060,112 @@ async fn consume_live_error_finishes_the_current_fact_and_stops_its_suffix() {
     assert_eq!(dispatcher.sequence(), first);
     assert_eq!(*seen.lock().unwrap(), vec![first]);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn consume_shares_event_arc_attributes_drain_panics_and_drops_held_events_after_failure() {
+    let (agent, _session, root, timeline, dispatcher) = consume_branch().await;
+    let (owner, ctx) = consume_owner(&root).await;
+
+    let first_seen: Arc<Mutex<Vec<Arc<AgentEvent>>>> = Arc::new(Mutex::new(Vec::new()));
+    let second_seen: Arc<Mutex<Vec<Arc<AgentEvent>>>> = Arc::new(Mutex::new(Vec::new()));
+    for bucket in [&first_seen, &second_seen] {
+        let bucket = bucket.clone();
+        let recovering = timeline.clone();
+        bounded(dispatcher.consume(
+            &ctx,
+            "shared-arc".into(),
+            vec!["consume-flow/item".into()],
+            Arc::new(move || {
+                let timeline = recovering.clone();
+                Box::pin(async move { Ok(timeline.query(page(4096, true)).await?.through) })
+            }),
+            Arc::new(move |event| {
+                bucket.lock().unwrap().push(event);
+                Box::pin(async { Ok(()) })
+            }),
+        ))
+        .await
+        .unwrap();
+    }
+
+    let committed = timeline
+        .append(
+            EventKind::Extension(
+                ExtensionEvent::new("consume-flow", "item", serde_json::json!({})).unwrap(),
+            )
+            .into(),
+        )
+        .unwrap();
+    dispatched(&dispatcher, committed.sequence).await;
+    let a = first_seen.lock().unwrap().pop().expect("first consumer");
+    let b = second_seen.lock().unwrap().pop().expect("second consumer");
+    assert!(Arc::ptr_eq(&committed, &a));
+    assert!(Arc::ptr_eq(&committed, &b));
+    drop((committed, a, b));
+
+    let (panic_owner, panic_ctx) = consume_owner(&root).await;
+    let (started, mut starts) = unbounded_channel();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let recovering = timeline.clone();
+    let registration = {
+        let dispatcher = dispatcher.clone();
+        let release = release.clone();
+        tokio::spawn(async move {
+            dispatcher
+                .consume(
+                    &panic_ctx,
+                    "panicking-drain".into(),
+                    vec!["consume-flow/item".into()],
+                    Arc::new(move || {
+                        let started = started.clone();
+                        let timeline = recovering.clone();
+                        let release = release.clone();
+                        Box::pin(async move {
+                            let cut = timeline.query(page(4096, true)).await?.through;
+                            started.send(()).unwrap();
+                            release.notified().await;
+                            Ok(cut)
+                        })
+                    }),
+                    Arc::new(move |_event| {
+                        Box::pin(async move {
+                            panic!("drain boom");
+                        })
+                    }),
+                )
+                .await
+        })
+    };
+    bounded(starts.recv()).await.unwrap();
+    let held_seq = consume_fact(&timeline);
+    dispatched(&dispatcher, held_seq).await;
+    release.notify_one();
+    let error = bounded(registration).await.unwrap().unwrap_err();
+    assert!(
+        matches!(&error, AgentError::Fault { component, message } if component == "panicking-drain" && message.contains("drain boom")),
+        "expected attributed drain panic fault, got {error:?}"
+    );
+    assert!(dispatcher.failure().is_none());
+
+    let after_failure = timeline
+        .append(
+            EventKind::Extension(
+                ExtensionEvent::new("consume-flow", "item", serde_json::json!({})).unwrap(),
+            )
+            .into(),
+        )
+        .unwrap();
+    dispatched(&dispatcher, after_failure.sequence).await;
+    first_seen.lock().unwrap().clear();
+    second_seen.lock().unwrap().clear();
+    let count_before_dispose = Arc::strong_count(&after_failure);
+    bounded(panic_owner.dispose()).await.unwrap();
+    assert_eq!(
+        Arc::strong_count(&after_failure),
+        count_before_dispose,
+        "a failed consume registration must not retain subsequent events in held storage"
+    );
+
+    bounded(owner.dispose()).await.unwrap();
+    bounded(agent.close()).await.unwrap();
+}

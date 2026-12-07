@@ -544,6 +544,7 @@ const RUN_TOOLS: &[&str] = &[
     "loop",
     "member_approval_allow",
     "member_approval_reject",
+    "modality",
     "recall",
     "schedule",
     "settings",

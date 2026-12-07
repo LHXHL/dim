@@ -2,11 +2,15 @@ use crate::{
     Error, Outcome, Result,
     source::{SessionData, fingerprint},
 };
-use dim_agent_capabilities::file_storage::FileStorage;
+use dim_agent_capabilities::file_storage::{
+    Bytes, FileError, FileStorage, PathRequest, Permissions, ReadRequest, RemoveTarget, RootRef,
+    UpdateRequest, WriteRequest,
+};
 use dim_agent_runtime::{BranchRecord, SessionConfig, StoredEvent};
 use dim_agent_types::*;
 use dim_app_server::storage::SqliteStorage;
 use rusqlite::{Connection, OptionalExtension, params};
+use rutis::{Ctx, host::CtxHost};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -16,13 +20,15 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-pub(crate) const MAX_HISTORY_RECORD_BYTES: usize = 8 * 1024 * 1024;
-
 fn legacy_millis(text: &str) -> Result<u64> {
     let instant = dim_agent_capabilities::timestamp::parse(text)
         .map_err(|_| Error::Object("Legacy message timestamp is invalid".into()))?;
     u64::try_from(dim_agent_capabilities::timestamp::millis(instant))
         .map_err(|_| Error::Object("Legacy message timestamp is before the Unix epoch".into()))
+}
+
+pub(crate) fn rejected(message: impl Into<String>) -> FileError {
+    FileError::rejected("migration", message)
 }
 
 pub(crate) fn failure(_: impl std::fmt::Display) -> Error {
@@ -35,19 +41,22 @@ pub(crate) fn failure(_: impl std::fmt::Display) -> Error {
 pub(crate) struct Native {
     pub db: Mutex<Connection>,
     pub files: Arc<FileStorage>,
+    home: PathBuf,
     pub directory: PathBuf,
     _lease: File,
 }
 
 impl Native {
     pub async fn open(files: Arc<FileStorage>, directory: &Path) -> Result<Self> {
+        let home = PathBuf::from(files.root_path(RootRef { root: 0 }).await?.path);
         if !directory.as_os_str().is_empty() {
-            let relative = files.path(0, directory)?;
             files
-                .create_directory(&relative, &CancellationToken::new())
+                .create_directory(PathRequest {
+                    path: home.join(directory).to_string_lossy().into_owned(),
+                })
                 .await?;
         }
-        let path = files.root_path(0)?.join(directory).join("dimcode.sqlite");
+        let path = home.join(directory).join("dimcode.sqlite");
         let storage = SqliteStorage::open(path.clone()).map_err(|error| {
             Error::Target(format!(
                 "Cannot open native target store: {error}; target preserved"
@@ -78,6 +87,7 @@ impl Native {
         Ok(Self {
             db: Mutex::new(db),
             files,
+            home,
             directory: directory.to_owned(),
             _lease: lease,
         })
@@ -91,47 +101,67 @@ impl Native {
     ) -> Result<(String, String)> {
         let container = self.directory.join("dimcode.sqlite.session-files");
         self.files
-            .create_directory(&self.files.path(0, &container)?, cancel)
+            .create_directory(PathRequest {
+                path: self.home.join(&container).to_string_lossy().into_owned(),
+            })
             .await?;
         let id = uuid::Uuid::new_v4().to_string();
         let directory = container.join(&id);
         self.files
-            .create_directory(&self.files.path(0, &directory)?, cancel)
+            .create_directory(PathRequest {
+                path: self.home.join(&directory).to_string_lossy().into_owned(),
+            })
             .await?;
         let relative = directory.join(name);
-        #[cfg(unix)]
-        let permissions = Some(std::os::unix::fs::PermissionsExt::from_mode(0o400));
-        #[cfg(not(unix))]
-        let permissions = {
-            let mut permissions = std::fs::metadata(
-                self.files
-                    .root_path(0)?
-                    .join(&self.directory)
-                    .join("dimcode.sqlite"),
-            )
-            .map_err(failure)?
-            .permissions();
-            permissions.set_readonly(true);
-            Some(permissions)
-        };
+        let path = self.home.join(&relative).to_string_lossy().into_owned();
+        let bytes = Arc::new(Mutex::new(bytes));
+        let offset = Arc::new(Mutex::new(0usize));
+        let cancel = cancel.clone();
         let written = self
             .files
-            .replace(&self.files.path(0, &relative)?, bytes, permissions, cancel)
+            .write(
+                &Ctx::root().unwrap(),
+                WriteRequest {
+                    path: path.clone(),
+                    permissions: Permissions::PrivateReadOnly,
+                },
+                move || {
+                    let bytes = bytes.clone();
+                    let offset = offset.clone();
+                    let cancel = cancel.clone();
+                    Box::pin(async move {
+                        if cancel.is_cancelled() {
+                            return Err(FileError::cancelled());
+                        }
+                        let bytes = bytes.lock().unwrap();
+                        let mut offset = offset.lock().unwrap();
+                        if *offset == bytes.len() {
+                            return Ok(None);
+                        }
+                        let end = (*offset + 64 * 1024).min(bytes.len());
+                        let chunk = bytes[*offset..end].to_vec();
+                        *offset = end;
+                        Ok(Some(Bytes::new(chunk)))
+                    })
+                },
+            )
             .await;
         if written.is_err() {
             self.files
-                .remove(&self.files.path(0, &directory)?, &CancellationToken::new())
+                .remove(
+                    &Ctx::root().unwrap(),
+                    RemoveTarget::Path {
+                        path: self.home.join(&directory).to_string_lossy().into_owned(),
+                    },
+                )
                 .await?;
         }
         written?;
-        Ok((
-            id,
-            self.files
-                .root_path(0)?
-                .join(relative)
-                .to_string_lossy()
-                .into_owned(),
-        ))
+        Ok((id, path))
+    }
+
+    pub(crate) fn at(&self, relative: impl AsRef<Path>) -> String {
+        self.home.join(relative).to_string_lossy().into_owned()
     }
 
     pub async fn discard_files(&self, ids: &[String]) -> Result<()> {
@@ -149,11 +179,16 @@ impl Native {
             if !owned {
                 self.files
                     .remove(
-                        &self.files.path(
-                            0,
-                            self.directory.join("dimcode.sqlite.session-files").join(id),
-                        )?,
-                        &CancellationToken::new(),
+                        &Ctx::root().unwrap(),
+                        RemoveTarget::Path {
+                            path: self
+                                .home
+                                .join(&self.directory)
+                                .join("dimcode.sqlite.session-files")
+                                .join(id)
+                                .to_string_lossy()
+                                .into_owned(),
+                        },
                     )
                     .await?;
             }
@@ -276,23 +311,33 @@ impl Native {
         Ok(result)
     }
 
-    pub async fn settings(&self, source: &str, cancel: &CancellationToken) -> Result<Value> {
+    pub async fn settings(&self, source: &str, _cancel: &CancellationToken) -> Result<Value> {
         let key = format!("user/{source}");
         let document = match self.document(&key)? {
             Some(value) => value,
             None => match self
                 .files
-                .read(&self.files.path(0, format!("{source}.json"))?, cancel)
-                .await
+                .read(ReadRequest {
+                    path: self
+                        .home
+                        .join(format!("{source}.json"))
+                        .to_string_lossy()
+                        .into_owned(),
+                    offset: None,
+                    length: None,
+                })
+                .await?
+                .data
             {
-                Ok(bytes) => serde_json::from_slice(&bytes)
-                    .map_err(|_| Error::Object("Invalid target settings are preserved".into()))?,
-                Err(dim_agent_capabilities::file_storage::FileStorageError::Io(e))
-                    if e.kind() == std::io::ErrorKind::NotFound =>
-                {
-                    json!({})
+                None => json!({}),
+                Some(data) => {
+                    let bytes = data
+                        .decode()
+                        .map_err(|error| Error::Object(error.to_string()))?;
+                    serde_json::from_slice(&bytes).map_err(|_| {
+                        Error::Object("Invalid target settings are preserved".into())
+                    })?
                 }
-                Err(e) => return Err(e.into()),
             },
         };
         Ok(document)
@@ -314,73 +359,87 @@ impl Native {
                 return Ok(Outcome::AlreadyImported);
             }
         }
-        let path = self.files.path(0, "plugins.json")?;
-        let mut lease = self.files.lock(&path, cancel).await?;
-        let mut record: Value = match lease.read(cancel).await {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| {
-                Error::Object("Invalid target plugin configuration is preserved".into())
-            })?,
-            Err(dim_agent_capabilities::file_storage::FileStorageError::Io(e))
-                if e.kind() == std::io::ErrorKind::NotFound =>
-            {
-                json!({"version":1,"names":{}})
-            }
-            Err(e) => return Err(e.into()),
-        };
-        if record["version"] != 1
-            || !record.is_object()
-            || record
-                .as_object()
-                .unwrap()
-                .keys()
-                .any(|key| !["version", "installed", "names"].contains(&key.as_str()))
-        {
-            return Err(Error::Object(
-                "Unsupported target plugin configuration is preserved".into(),
-            ));
-        }
-        if record.get("names").is_none() {
-            record["names"] = json!({});
-        }
-        let names = record["names"]
-            .as_object_mut()
-            .ok_or_else(|| Error::Object("Invalid target plugin choices are preserved".into()))?;
-        if previous.is_some() {
-            if names.get(name) == Some(&json!({"off":!enabled})) {
-                Self::save_document(
-                    &self.db.lock().unwrap(),
-                    &receipt,
-                    &json!({"enabled":enabled,"complete":true}),
-                )?;
-                return Ok(Outcome::AlreadyImported);
-            }
-            return Ok(Outcome::Conflict);
-        }
-        if names.contains_key(name) {
-            return Ok(Outcome::Conflict);
-        }
-        if cancel.is_cancelled() {
+        let path = self.at("plugins.json");
+        let outcome = Arc::new(Mutex::new(None));
+        let slot = outcome.clone();
+        let receipt_key = receipt.clone();
+        let receipt_value = receipt.clone();
+        let previous_receipt = previous.clone();
+        let plugin = name.to_owned();
+        let cancelled = cancel.clone();
+        if cancelled.is_cancelled() {
             return Err(Error::Cancelled);
         }
         Self::save_document(
             &self.db.lock().unwrap(),
-            &receipt,
+            &receipt_key,
             &json!({"enabled":enabled,"complete":false}),
         )?;
-        names.insert(name.into(), json!({"off":!enabled}));
-        lease
-            .replace(
-                serde_json::to_vec_pretty(&record).map_err(failure)?,
-                None,
-                &CancellationToken::new(),
+        self.files
+            .update(
+                &Ctx::root().unwrap(),
+                UpdateRequest { path },
+                move |current| {
+                    let slot = slot.clone();
+                    let plugin = plugin.clone();
+                    let previous_receipt = previous_receipt.clone();
+                    Box::pin(async move {
+                        let mut record: Value = match current {
+                            None => json!({"version":1,"names":{}}),
+                            Some(data) => {
+                                let bytes =
+                                    data.decode().map_err(|error| rejected(error.to_string()))?;
+                                serde_json::from_slice(&bytes).map_err(|_| {
+                                    rejected("Invalid target plugin configuration is preserved")
+                                })?
+                            }
+                        };
+                        if record["version"] != 1
+                            || !record.is_object()
+                            || record.as_object().unwrap().keys().any(|key| {
+                                !["version", "installed", "names"].contains(&key.as_str())
+                            })
+                        {
+                            return Err(rejected(
+                                "Unsupported target plugin configuration is preserved",
+                            ));
+                        }
+                        if record.get("names").is_none() {
+                            record["names"] = json!({});
+                        }
+                        let names = record["names"].as_object_mut().ok_or_else(|| {
+                            rejected("Invalid target plugin choices are preserved")
+                        })?;
+                        if previous_receipt.is_some() {
+                            if names.get(&plugin) == Some(&json!({"off":!enabled})) {
+                                *slot.lock().unwrap() = Some(Outcome::AlreadyImported);
+                            } else {
+                                *slot.lock().unwrap() = Some(Outcome::Conflict);
+                            }
+                            return Ok(None);
+                        }
+                        if names.contains_key(&plugin) {
+                            *slot.lock().unwrap() = Some(Outcome::Conflict);
+                            return Ok(None);
+                        }
+                        names.insert(plugin, json!({"off":!enabled}));
+                        *slot.lock().unwrap() = Some(Outcome::Imported);
+                        let bytes = serde_json::to_vec_pretty(&record)
+                            .map_err(|error| rejected(error.to_string()))?;
+                        Ok(Some(Bytes::new(bytes)))
+                    })
+                },
             )
             .await?;
-        Self::save_document(
-            &self.db.lock().unwrap(),
-            &receipt,
-            &json!({"enabled":enabled,"complete":true}),
-        )?;
-        Ok(Outcome::Imported)
+        let outcome = outcome.lock().unwrap().take().expect("one plugin outcome");
+        if outcome == Outcome::Imported {
+            Self::save_document(
+                &self.db.lock().unwrap(),
+                &receipt_value,
+                &json!({"enabled":enabled,"complete":true}),
+            )?;
+        }
+        Ok(outcome)
     }
 
     pub fn session_receipt(&self, id: &str, digest: &str) -> Result<Option<(Outcome, String)>> {
@@ -441,11 +500,6 @@ impl Native {
     pub fn session(&self, data: &SessionData, digest: &str, files: &[String]) -> Result<String> {
         let session = uuid::Uuid::new_v4().to_string();
         let events = history(data)?;
-        for event in &events {
-            if serde_json::to_vec(&event.event).map_err(failure)?.len() > MAX_HISTORY_RECORD_BYTES {
-                return Err(Error::Object("Converted history record exceeds the native 8 MiB migration limit; Session retained in source".into()));
-            }
-        }
         let mut connection = self.db.lock().unwrap();
         let tx = connection.transaction().map_err(failure)?;
         let agent: Option<String> = tx
@@ -610,51 +664,15 @@ impl Native {
     }
 }
 
-pub(crate) fn history(data: &SessionData) -> Result<Vec<StoredEvent>> {
-    if let Some(error) = &data.context_error {
-        return Err(Error::Deferred(format!(
-            "Effective continuation cannot be represented: {error}; Session retained in source"
-        )));
-    }
-    let now = dim_agent_runtime::core::unix_millis();
-    let mut events = Vec::new();
-    fn push(
-        events: &mut Vec<StoredEvent>,
-        kind: EventKind,
-        id: Option<String>,
-        now: u64,
-    ) -> String {
-        let id = id.unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
-        let sequence = events.len() as u64 + 1;
-        events.push(StoredEvent {
-            event: Arc::new(AgentEvent {
-                id: id.clone(),
-                sequence,
-                create_at: now,
-                tags: Some(vec!["migration:legacy-import".into()]),
-                parent_call_id: None,
-                kind,
-            }),
-            trace: None,
-            batch_end: sequence,
-        });
-        id
-    }
-    push(&mut events,EventKind::Extension(ExtensionEvent::new("migration","imported",json!({"version":1,"source":"legacy-session","sourceSessionId":data.id,"meaning":"Imported history; historical execution is not resumed"})).map_err(Error::Object)?),None,now);
-    let marker = format!(
-        "Imported history from legacy Session {}. These messages and tool results were imported; no historical model request or tool was executed by this import.",
-        data.id
-    );
-    let mut pending_calls = BTreeMap::new();
+/// The native facts a legacy Session becomes. The mapping lives in `dim-import`; this adapter only
+/// turns a legacy record into the canonical transcript.
+fn legacy_transcript(data: &SessionData, now: u64) -> Result<dim_import::ImportedSession> {
+    let mut records = Vec::with_capacity(data.records.len());
     for record in &data.records {
-        let first = events.len();
-        let now = record
-            .created_at
-            .as_deref()
-            .map(legacy_millis)
-            .transpose()?
-            .unwrap_or(now);
-        let request = format!("import:{}", record.id);
+        let at = match record.created_at.as_deref() {
+            Some(text) => legacy_millis(text)?,
+            None => now,
+        };
         let parts = match &record.message.content {
             MessageContent::Parts(parts) => parts.clone(),
             MessageContent::Text(text) => vec![MessagePart::Text {
@@ -664,223 +682,79 @@ pub(crate) fn history(data: &SessionData) -> Result<Vec<StoredEvent>> {
                 end_time: None,
             }],
         };
-        match record.message.role {
-            Role::User => {
-                let mut content = Vec::new();
-                for part in parts {
-                    match part {
-                        MessagePart::Text { text, .. } => content.push(ContentBlock::Text { text }),
-                        MessagePart::Image { source } => {
-                            content.push(ContentBlock::Image { source })
-                        }
-                        _ => {
-                            return Err(Error::Deferred(
-                                "Legacy user content has no equivalent native input representation"
-                                    .into(),
-                            ));
-                        }
-                    }
-                }
-                let id = push(
-                    &mut events,
-                    EventKind::InputMessage(InputMessageData {
-                        user: Some(UserInput { content }),
-                        mode: Some(InputMode::Append),
-                        ..Default::default()
-                    }),
-                    None,
-                    now,
-                );
-                push(
-                    &mut events,
-                    EventKind::InputApplied(InputAppliedData {
-                        input_id: id.clone(),
-                        mode: Some(InputMode::Append),
-                    }),
-                    None,
-                    now,
-                );
-                push(
-                    &mut events,
-                    EventKind::InputConsumed(InputConsumedData { input_id: id }),
-                    None,
-                    now,
-                );
-            }
-            Role::Assistant => {
-                for part in &parts {
-                    let kind = match part {
-                        MessagePart::Text { text, .. } => Some(EventKind::Text(TextData {
-                            turn_id: request.clone(),
-                            request_id: request.clone(),
-                            delta: text.clone(),
-                        })),
-                        MessagePart::Thinking { thinking, .. } => {
-                            Some(EventKind::Thinking(ThinkingData {
-                                turn_id: request.clone(),
-                                request_id: request.clone(),
-                                delta: thinking.clone(),
-                            }))
-                        }
-                        MessagePart::ToolUse {
-                            id, name, input, ..
-                        } => {
-                            if pending_calls.insert(id.clone(), request.clone()).is_some() {
-                                return Err(Error::Deferred(
-                                    "Legacy history has ambiguous tool call IDs; Session retained in source".into(),
-                                ));
-                            }
-                            push(
-                                &mut events,
-                                EventKind::ToolUseStart(ToolUseStartData {
-                                    turn_id: request.clone(),
-                                    request_id: request.clone(),
-                                    call_id: id.clone(),
-                                    name: name.clone(),
-                                }),
-                                None,
-                                now,
-                            );
-                            Some(EventKind::ToolUse(ToolUseData {
-                                turn_id: request.clone(),
-                                request_id: request.clone(),
-                                call: ToolCall {
-                                    id: id.clone(),
-                                    name: name.clone(),
-                                    input: input.clone(),
-                                },
-                            }))
-                        }
-                        _ => None,
-                    };
-                    if let Some(kind) = kind {
-                        push(&mut events, kind, None, now);
-                    }
-                }
-                let finish_reason = if parts
-                    .iter()
-                    .any(|part| matches!(part, MessagePart::ToolUse { .. }))
-                {
-                    FinishReason::ToolUse
-                } else {
-                    FinishReason::EndTurn
-                };
-                push(
-                    &mut events,
-                    EventKind::ModelContent(ModelContentData {
-                        turn_id: request.clone(),
-                        request_id: request.clone(),
-                        content: parts,
-                    }),
-                    None,
-                    now,
-                );
-                push(
-                    &mut events,
-                    EventKind::ModelOutputEnd(ModelOutputEndData {
-                        turn_id: request.clone(),
-                        request_id: request.clone(),
-                        outcome: ModelOutputOutcome::Completed { finish_reason },
-                    }),
-                    None,
-                    now,
-                );
-            }
-            Role::ToolResult => {
-                for part in parts {
-                    if let MessagePart::ToolResult {
-                        tool_use_id,
-                        content,
-                        is_error,
-                        structured_content,
-                    } = part
-                    {
-                        let origin = pending_calls.remove(&tool_use_id).ok_or_else(|| {
-                            Error::Deferred(
-                                "Legacy history has an unmatched tool result; Session retained in source".into(),
-                            )
-                        })?;
-                        let result = ToolCallResult {
-                            call_id: tool_use_id,
-                            result: ToolResult {
-                                content,
-                                is_error,
-                                structured_content,
-                                blob_refs: None,
-                                background_task: None,
-                                context_messages: None,
-                                effects: None,
-                            },
-                        };
-                        push(
-                            &mut events,
-                            EventKind::ToolResult(ToolResultData {
-                                turn_id: origin.clone(),
-                                request_id: origin,
-                                call_event_id: None,
-                                results: vec![result],
-                            }),
-                            None,
-                            now,
-                        );
-                    } else {
-                        return Err(Error::Deferred(
-                            "Legacy tool result has incompatible parts".into(),
-                        ));
-                    }
-                }
-            }
-        }
-        let batch_end = events.len() as u64;
-        for record_event in &mut events[first..] {
-            record_event.batch_end = batch_end;
-            let tags = Arc::get_mut(&mut record_event.event)
-                .unwrap()
-                .tags
-                .as_mut()
-                .unwrap();
-            tags.push(format!("legacy-message:{}", record.id));
-            if !record.in_context {
-                tags.push("migration:context-excluded".into());
-            }
-        }
+        records.push(dim_import::Record {
+            role: match record.message.role {
+                Role::User => dim_import::Role::User,
+                Role::Assistant => dim_import::Role::Assistant,
+                Role::ToolResult => dim_import::Role::Tool,
+            },
+            at,
+            source_id: record.id.clone(),
+            in_context: record.in_context,
+            parts,
+            content: Some(record.message.content.clone()),
+        });
     }
-    if !pending_calls.is_empty() {
-        return Err(Error::Deferred(
-            "Legacy history has unfinished tool calls; Session retained in source".into(),
-        ));
-    }
-    let through = events.len() as u64;
-    let command = through + 1;
-    push(
-        &mut events,
-        EventKind::ContextCompact(ContextCompactData {}),
-        None,
-        now,
-    );
-    push(
-        &mut events,
-        EventKind::ContextCompactionStart(ContextCompactionStartData {
-            turn_id: None,
-            request_id: None,
-            command: Some(command),
-            through,
-            trigger: CompactionTrigger::Manual,
+    Ok(dim_import::ImportedSession {
+        version: dim_import::TRANSCRIPT_VERSION,
+        source: "migration".into(),
+        source_id: data.id.clone(),
+        cwd: data.cwd.clone(),
+        title: data.title.clone(),
+        model: None,
+        provenance: Some(dim_import::Provenance {
+            event: "migration/imported".into(),
+            data: serde_json::json!({
+                "version": 1,
+                "source": "legacy-session",
+                "sourceSessionId": data.id,
+                "meaning": "Imported history; historical execution is not resumed",
+            }),
+            tag: "migration:legacy-import".into(),
+            record_tag: "legacy-message".into(),
             strategy: "migration".into(),
+            context_source: Some("legacy-effective-context".into()),
+            label: "legacy".into(),
         }),
-        None,
-        now,
-    );
-    let cut = uuid::Uuid::now_v7().to_string();
-    let mut replacement = vec![Message::text(Role::User, marker)];
-    replacement.extend(
-        data.records
-            .iter()
-            .filter(|record| record.in_context)
-            .map(|record| record.message.clone()),
-    );
-    push(&mut events, EventKind::ContextCompaction(ContextCompactionData{turn_id:None,request_id:None,command:Some(command),start:Some(command+1),through,outcome:ContextCompactionResult::Completed{retain_from:cut.clone(),replacement,strategy:"migration".into(),context_baseline:Vec::new(),replacement_parts:None,pinned_inputs:None,digest_entries:None,diagnostics:Box::new(CompactionDiagnosticsRecord{reason:CompactionReason::Manual,trigger:CompactionTrigger::Manual,retain_from:Some(cut.clone()),retain_limit:None,estimated_input_tokens:0.0,estimated_output_tokens:None,entries_replaced:data.records.len() as u64,model_call_count:0,duration_ms:0,model_usage:None,insufficient_space:None,strategy:CompactionStrategyRecord{kind:"migration".into(),details:serde_json::from_value(json!({"source":"legacy-effective-context","tokenEstimateUnavailable":true})).map_err(failure)?}})}}),Some(cut),now);
-    Ok(events)
+        records,
+    })
+}
+
+pub(crate) fn history(data: &SessionData) -> Result<Vec<StoredEvent>> {
+    let now = dim_agent_runtime::core::unix_millis();
+    let transcript = legacy_transcript(data, now)?;
+    let facts = dim_import::facts_at(&transcript, now).map_err(|error| {
+        use dim_import::{ImportError, RefusalKind};
+        let oversized = || {
+            Error::Object(
+                "Converted history record exceeds the native 8 MiB migration limit; \
+                     Session retained in source"
+                    .into(),
+            )
+        };
+        match &error {
+            ImportError::OversizedHistory => oversized(),
+            ImportError::Refused { refusals }
+                if refusals
+                    .iter()
+                    .any(|refusal| refusal.kind == RefusalKind::OversizedRecord) =>
+            {
+                oversized()
+            }
+            ImportError::Refused { .. } => {
+                Error::Deferred(format!("{error:?}; Session retained in source"))
+            }
+            _ => Error::Object(format!("{error:?}")),
+        }
+    })?;
+    Ok(facts
+        .into_iter()
+        .map(|fact| StoredEvent {
+            event: Arc::new(fact.event),
+            trace: None,
+            batch_end: fact.batch_end,
+        })
+        .collect())
 }
 
 fn validate_settings(source: &str, value: &Value) -> Result<()> {
@@ -1014,5 +888,32 @@ mod tests {
     #[test]
     fn a_legacy_pre_epoch_fraction_is_rejected() {
         assert!(legacy_millis("1969-12-31T23:59:59.999999999Z").is_err());
+    }
+}
+
+#[cfg(test)]
+mod discard_tests {
+    use super::*;
+    use dim_agent_capabilities::file_storage::FileStoragePlugin;
+    use rutis::Ctx;
+    use rutis::host::CtxHost;
+
+    #[tokio::test]
+    async fn discard_files_uses_the_configured_target_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = Ctx::root().unwrap();
+        let plugin = root.plugin(FileStoragePlugin::new(vec![directory.path().to_path_buf()]));
+        (&plugin).await.unwrap();
+        let files = root.get::<FileStorage>().unwrap();
+        let native = Native::open(files, Path::new("rust")).await.unwrap();
+        let path = directory
+            .path()
+            .join("rust/dimcode.sqlite.session-files/attachments/data");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"attachment").unwrap();
+        native.discard_files(&["attachments".into()]).await.unwrap();
+        assert!(!path.exists());
+        plugin.dispose().await.unwrap();
+        root.shutdown().await.unwrap();
     }
 }

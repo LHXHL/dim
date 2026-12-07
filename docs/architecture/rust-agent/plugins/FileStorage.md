@@ -1,9 +1,13 @@
 # FileStorage
 
-Owner: [file_storage.rs](../../../../crates/dim-agent-capabilities/src/file_storage.rs)
+Owner: [file_storage.rs](../../../../crates/dim-agent-capabilities/src/file_storage.rs),
+[service.rs](../../../../crates/dim-agent-capabilities/src/file_storage/service.rs)
 and [windows.rs](../../../../crates/dim-agent-capabilities/src/file_storage/windows.rs).
-Provides authorized-root-relative file operations and leases with secure path
-traversal and serialized mutation, plus directory creation, listing and removal.
+
+Provides the process-scoped `fsHost` data face: authorized-root file operations,
+atomic replacement under one lock, an internal account marker and directory
+management. Business owners choose authorization, document formats and
+permissions.
 
 ## Dependencies
 
@@ -12,34 +16,89 @@ No injected services (`Deps = ()`).
 ## Events and lifetime
 
 No Timeline events. Each `apply` opens fresh root-directory handles; blocking
-operations and leases are tracked by that generation. Close stops admission,
-drains operations/leases and releases resources. Retained old service handles
-reject new operations. Clone the plugin to preserve append-only authorized-root
-indices across reload; rebuilding from the original list could reuse indices.
-Cancellation is checked before commit, not treated as rollback after installation.
-Roots reject symlinked traversal; this is a trusted host storage boundary, not
-isolation from the host or same-user processes. Do not automatically retry an
-uncertain committed mutation. The native `open` used by each operation receives
-exactly one already validated path component, never a multi-part path, so `..`
-or an intermediate symlink cannot escape the held parent handle. Native Windows
-opens leave `OBJECT_ATTRIBUTES.Attributes` at 0 so the actual directory's
-case-sensitivity setting governs lookup; forcing `OBJ_CASE_INSENSITIVE` or
-folding names would break case-sensitive directories and their aliases.
+operations are tracked by that generation. Close stops admission, drains
+accepted operations, releases every root descriptor and every internal account
+marker. Retained old service handles reject new operations. Clone the plugin to
+preserve append-only authorized-root indices across reload; rebuilding from the
+original list could reuse indices. Cancellation is checked before commit, not
+treated as rollback after installation. Roots reject symlinked traversal; this
+is a trusted host storage boundary, not isolation from the host or same-user
+processes. Do not automatically retry an uncertain committed mutation. The
+native `open` used by each operation receives exactly one already validated path
+component, never a multi-part path, so `..` or an intermediate symlink cannot
+escape the held parent handle. Native Windows opens leave
+`OBJECT_ATTRIBUTES.Attributes` at 0 so the actual directory's case-sensitivity
+setting governs lookup; forcing `OBJ_CASE_INSENSITIVE` or folding names would
+break case-sensitive directories and their aliases.
+
+## Operations
+
+`fsHost` is the only public face. Every operation takes an absolute path inside
+an authorized root; `add_root` and `root_path` are host values, not permissions.
+The Rust binding is the same `FileStorage` methods, called directly.
+
+| Operation | Request | Reply |
+| --- | --- | --- |
+| `root_path` | `{root}` | `{path}` |
+| `stat` | `{path}` | `{kind, size}` |
+| `read` | `{path, offset?, length?}` | `{data?, size, eof}` |
+| `write` | `{path, permissions?}` and a `source` callback | `{size}` |
+| `import` | `{path, source, maxBytes, permissions?}` | `{size}` |
+| `update` | `{path}` and a `change` callback | `{applied}` |
+| `create_directory` | `{path}` | — |
+| `list` | `{path}` | `{entries}` |
+| `remove` | `{path}` or `{parent, name}` | — |
+
+`stat` answers `file` with its size, `directory`, `other` (a link, reparse point
+or special file, never followed) or `missing`. `list` answers each entry's
+`name` and `kind`, sorted by name, without this module's lock, temporary and
+marker resources. A Unicode name is a string; other names keep their original
+Unix bytes or Windows UTF-16 code units. A listed name is passed unchanged to
+`remove({parent, name})`, which accepts one component below the listed
+directory.
+
+`read` is stateless: a whole document when neither `offset` nor `length` is
+given, limited to 16 MiB plus the text envelope; otherwise one page, where `length` is at most 64 KiB
+and the reply carries the file's `size` and whether the page reaches its end.
+`offset == size` is an empty last page, `offset > size` is `invalid`, and an
+absent file answers `data: null`. There is no read id or handle; a caller that
+pages supplies the offset itself.
+
+`write` pulls `source` after the key is held, one chunk at a time, each at most
+8 MiB, and replaces the target atomically. A source failure or cancellation
+removes the temporary file and leaves the target as it was. `import` copies a
+host regular file, opening it nonblocking and rejecting a symlink on Unix; a
+source that is missing, not a regular file or larger than `maxBytes` is
+`invalid`.
+
+`update` reads the current content while holding the file's key, passes it to
+`change`, and writes the returned bytes atomically. `change` returning `None`
+writes nothing: an existing file keeps its content, a missing file stays
+missing (`applied: false`).
+
+A write to `auth.json` takes the published `auth.json.lock` marker only inside
+that operation. `write`, `import`, `update` and `remove` each wait for the
+marker and release it before returning; callers never see or retain it.
+
+Root registration is a host-only Rust binding (`FileStorageRoots::add_root`), not a
+catalog operation; no plugin row can name it. Errors are one `FileError` value with a `code`: `invalid`, `missing_parent`, `too_large`,
+`rejected`, `io`, `unsynced`, `cancelled` or `closed`.
+`rejected` carries the code the failing callback threw in `reason`. A callback
+failure crossing the language bridge keeps that code.
 
 ## Authorized roots
 
 A root is its index and its path. Both are append-only: an index always names
-the same path, and a `FilePath` names its root for its generation's lifetime. A
-descriptor is not part of that identity. Registering an already registered path
-opens the directory the path names now and keeps the index: the root keeps
-serving the same directory when the path still names it, serves the new one when
-the path names another, and holds none when the path cannot be opened. Reading
-the directory's identity can fail, on a volume that does not report file IDs or
-while a deletion is pending; that comparison failing is not a registration
-failure, and the newly opened descriptor, whose component-wise walk already
-rejected links, serves the path.
-The root records no directory for that observation, so a later registration
-cannot mistake the path for one the root served before the failed read.
+the same path. Registering an already registered path opens the directory the
+path names now and keeps the index: the root keeps serving the same directory
+when the path still names it, serves the new one when the path names another,
+and holds none when the path cannot be opened. Reading the directory's identity
+can fail, on a volume that does not report file IDs or while a deletion is
+pending; that comparison failing is not a registration failure, and the newly
+opened descriptor, whose component-wise walk already rejected links, serves the
+path. The root records no directory for that observation, so a later
+registration cannot mistake the path for one the root served before the failed
+read.
 
 Every observation of one root is serialized with the slot transition it
 publishes, so an observation never overtakes or is overtaken by another. A
@@ -48,29 +107,18 @@ path's current identity. A directory another process replaces at the path is
 therefore reached when that path is registered again or after a release, not by
 every operation on the root.
 
-`release_root(index)` drops the descriptor and keeps the index, its path and
-every `FilePath` naming it. The next operation opens the directory the path
-names then, so a release withdraws no authorization and changes no index. A
-released root costs no descriptor until then, and an open that began before a
-release does not put its descriptor back.
+`release_root(index)` (host binding only, used by the App Server's project
+ownership settlement) drops the descriptor and keeps the index and its path. The
+next operation opens the directory the path names then, so a release withdraws
+no authorization and changes no index. A released root costs no descriptor until
+then, and an open that began before a release does not put its descriptor back.
 
-A root's slot is Open or Unavailable, at a generation. A lease is bound to the
-generation it locked: `replace` and `backup` through it fail with `invalid`
-unless the slot is Open at that generation, so a lease never writes into a
-directory the path no longer names. The generation advances when an observation
-reads an identity for the path that differs from the one the root serves, and
-when it reads one after none was recorded: the root cannot show that the
-directory is one it already served. A release, which names the same directory,
-leaves the lease valid, and so does an identity that cannot be read while the
-slot is Open: the storage cannot tell whether the path names another directory.
-A slot an observation could not open refuses its leases' mutations. An
-observation that opens the path and reads the directory the root served before
-it restores them; one that opens another directory, or cannot read one, starts a
-generation, so only leases locked through that open are admitted. A release does
-not clear that state because it reads no path. Their reads keep the files they
-pinned, and dropping them releases their locks. An open that a release overtook
-keeps no descriptor for the root, because the release dropped it, and the
-observation serves that operation alone.
+A root's slot is Open or Unavailable, at a generation. The generation advances
+when an observation reads an identity for the path that differs from the one the
+root serves, and when it reads one after none was recorded. An observation that
+opens the path and reads the directory the root served before it restores the
+generation; one that opens another directory, or cannot read one, starts a new
+one.
 
 The App Server releases a project's root once the last Session loaded from its
 cwd settles. `session.close`, `session.delete`, a Collaboration member's close,
@@ -78,88 +126,22 @@ an idle unload and `agent.close` each end one Session's ownership; a load
 records it before the Session appears in an Agent's Session list, so a Session
 still restoring owns the root. A restore that loaded no Session ends the
 ownership it registered itself, before its caller can be told either way, so a
-caller that stopped waiting leaves none behind. A loaded Session's ownership
-ends with its close, which the process observes even when it did not start the
-close, so a Session the runtime's fault supervisor stops releases its project
-too. A guard settles only the ownership its own load registered: the idle pass
-and a load's guard watch one close, and a guard that reaches it after a later
-load of the same Session ID registered a new ownership leaves that ownership
-and the root it holds. `agent.close` ends every ownership the Agent registered,
-including a Session whose build reached the runtime after the close began, and
-an Agent scope that unloads ends the ownerships of the Sessions its own close
-ended. A `session.detach` ends no ownership: the Session stays loaded and may
-still use the project, and its later close or unload releases the root. An
-authorization no Session used, from `hooks.catalog` or MCP management, owns
-nothing and keeps its descriptor until the next settlement on the same cwd or
-the process closes.
-FileStorage close still releases every descriptor. A reopened descriptor is not
-revalidated against an earlier one, because the path is the authorization and
-the authorization did not change.
+caller that stopped waiting leaves none behind. `session.detach` ends no
+ownership. An authorization no Session used, from `hooks.catalog` or MCP
+management, owns nothing and keeps its descriptor until the next settlement on
+the same cwd or the process closes.
 
-## Bounded reads
+## Locks and markers
 
-`read_limited(path, limit, cancel)` preserves the same authorized-handle traversal and cancellation as `read`. It checks the opened file's length before allocating contents, then checks each chunk before extending the buffer to cover concurrent growth. Exceeding the byte limit returns `Io(InvalidData)` without partial bytes or a write. The lease's own `read_limited(limit, cancel)` applies the same rule under the held lock; `read` is its unbounded case. The business caller chooses its byte limit.
-
-## Filesystem data face
-
-`fsHost.createDirectory`, `list` and `remove` resolve absolute paths in the owner's
-authorized roots. They use the directory creation, listing and removal contracts above.
-Pass a listed name unchanged to `remove({parent, name})`. A Unicode name is a string. Other names carry the original Unix bytes (`{Unix: number[]}`) or Windows UTF-16 code units (`{Windows: number[]}`). The owner accepts a single component below the listed directory.
-
-`fsHost.stat({path})` returns the entry kind and the size of a regular file, without following links. An absent entry has kind `missing`.
-
-`fsHost.readBytes({path, limit, leaseId?})` returns base64 bytes and the length. A file over the limit fails with `too_large`. Hooks reads the authorized project settings path through this operation. `lock({path})` returns a lease ID for reads of that same file. `replace({path, bytes, permissions?, leaseId?})` accepts base64 bytes and atomically replaces the target under the supplied lease or a new lock. `backup({leaseId, suffix, permissions?})` creates an exclusive sibling copy under the same lease. Explicit `unlock({leaseId})` or caller unload releases the lease.
-
-### Pinned reads
-
-The process `fsHost` name provides the pinned-reader operations from
-[resource faces §4.1](../../../design/resource-faces.md#41-methods), using this
-same FileStorage generation and reader registry. `openRead` resolves the supplied
-absolute path through the existing authorized-root traversal and pins that exact
-file. Replacing the path afterwards does not change the reader's bytes.
-
-The wire `openRead` operation requires a calling row to own retention; `readAt`
-and `closeRead` require only the reader id. These are trusted-plugin operations:
-an id identifies a reader, not caller authorization, and a plugin that receives
-another row's id can read or close it. Readers opened through native
-`FileStorage::open_read` have no caller retention to release through this face; attempting to close such an id returns `invalid`
-without unregistering it.
-
-`readAt` keeps the existing maximum of 64 KiB and independent offsets. Zero limit
-or an offset at/past the pinned length returns empty bytes. The wire encodes bytes
-as base64; the native binding reads the same reader id directly. Unknown, closed
-or prior-generation ids are `invalid`; unavailable storage is `node_unavailable`,
-a missing file is `not_found`, cancellation is `cancelled`, and other existing
-I/O failures are `io`. No extra read or normalization follows the owner's result.
-
-The calling row retains an opened reader until `closeRead` or that row's unload;
-registration finishes before `openRead` returns. Close removes the id before
-releasing retention, while reads already accepted finish under the owner's
-existing operation tracking. Dropping close before it is polled does nothing;
-once close removes the id, the existing context cleanup continues even if its
-wait is dropped. FileStorage close drains those operations and
-releases the same pinned handles, including readers retained by a caller. There
-is one reader registry and no separate connection table or read queue.
-
-In the Rust binding, `FsHost::open_read` takes the calling part's `&Ctx` and
-cancellation token along with the path. The context supplies the same cleanup
-registration that the wire binding obtains from its calling row; it is not a
-request field. Both return only `OpenRead {read_id, size}`. The public `FsHost`
-binding has these three operations, no owner dereference or native file handle;
-its methods directly return the existing owner's operation futures. Native
-FileStorage readers outside this face retain their original weak-registry/RAII
-lifetime while sharing the same generation's shutdown.
-
-## Leases and lock keys
-
-A lease locks a key file with the target's name in the reserved
+A writer locks a key file with the target's name in the reserved
 `.dim-file-storage-locks` directory beside the target, so the filesystem's own
-case and Unicode aliases of one name share one key. Releasing a lease keeps its
-key; only directory removal unlinks keys, one at a time while holding each. A
-lock counts only if its key is still linked once held. A key linked when locked
-stays linked while held, because only its holder unlinks it. A key unlinked
-before it was held is stale: the current key is resolved once more, and a
-second stale key returns `Locked`. Without that check, a lock racing a failed
+case and Unicode aliases of one name share one key. An operation waits while
+another writer holds the key and ends the wait by cancelling. Releasing a key
+keeps it; only directory removal unlinks keys, one at a time while holding each.
+A lock counts only if its key is still linked once held. A key linked when
+locked stays linked while held, because only its holder unlinks it. A key
+unlinked before it was held is stale: the current key is resolved once more, and
+a second stale key counts as held. Without that check, a lock racing a failed
 removal admitted a second holder:
 
 ```text
@@ -172,7 +154,7 @@ open key x (inode 1)
                           rmdir d fails, release keys
 lock inode 1              -> before: B and C both hold d/x
                           -> now: inode 1 is unlinked, so B reopens key x,
-                             finds inode 2 held and returns Locked
+                             finds inode 2 held and waits
 ```
 
 Creating a nonexclusive key creates it once and then opens that inode:
@@ -182,108 +164,87 @@ created the key.
 A replacement writes its temporary file in
 `.dim-file-storage-locks/.dim-file-storage-temps` under its key's name, so only
 that key's holder writes or removes it. A leftover from an interrupted
-replacement is discarded by the next replacement of that name. `replace_from`
-takes the replacement from a reader one 64 KiB chunk at a time with the same
-temporary file, permissions, rename and durability rules, so a replacement
-need not be held whole; a read that fails or is cancelled before the rename
-removes the temporary file and leaves the target as it was.
+replacement is discarded by the next replacement of that name. `write` and
+`import` pull their source one chunk at a time into that temporary file with the
+same permissions, rename and durability rules, so a replacement need not be
+held whole; a source that fails or is cancelled before the rename removes the
+temporary file and leaves the target as it was.
 
-`auth.json` also takes the TypeScript-compatible `auth.json.lock` marker, which
-is reclaimed only while holding the `auth.json` key. A marker is stale once it
-is older than 30 seconds and has no verified owner: its recorded PID must still
-be running and have started no later than the marker's recorded creation time.
-A reused PID, a permission-denied process probe or a missing PID or creation
-time does not establish ownership. The exception is a marker this
-process failed to release: it keeps the owner record, whose nonce only that
-marker carries, and reclaims the marker at once, so removal and locking need
-not wait for the process to exit. The marker is the external TypeScript wire
-format: PID, milliseconds since the Unix epoch (`Date.now()` in TypeScript),
-nonce and a trailing newline, with no other fields. Writers must use
-milliseconds, not seconds.
+`auth.json` also takes the TypeScript-compatible `auth.json.lock` marker. Marker
+creation and reclamation both run under the `auth.json` key, so the marker is
+the one external lock. A marker is stale once it is older than 30 seconds and
+has no verified owner: its recorded PID must still be running and have started
+no later than the marker's recorded creation time. A reused PID, a
+permission-denied process probe or a missing PID or creation time does not
+establish ownership. The exception is a marker this process failed to release:
+it keeps the owner record, whose nonce only that marker carries, and reclaims
+the marker at once, so removal and locking need not wait for the process to
+exit. The marker is the external TypeScript wire format: PID, milliseconds since
+the Unix epoch (`Date.now()` in TypeScript), nonce and a trailing newline, with
+no other fields. Writers must use milliseconds, not seconds.
 
-The start-time comparison on macOS, Linux, Android and Windows assumes wall-clock
-adjustments do not make the reported process start later than marker creation;
-otherwise a live owner's marker can be reclaimed after the grace period. Other
-Unix targets retain the marker conservatively while its PID probe succeeds.
+The start-time comparison on macOS, Linux, Android and Windows assumes
+wall-clock adjustments do not make the reported process start later than marker
+creation; otherwise a live owner's marker can be reclaimed after the grace
+period. Other Unix targets retain the marker conservatively while its PID probe
+succeeds.
 
-On Windows, releasing a `PhysicalLock` unlocks its byte range explicitly before
+On Windows, releasing a physical lock unlocks its byte range explicitly before
 release completes, because `CloseHandle` may defer the implicit unlock; a later
-generation would otherwise see a stale `Locked` lock.
+generation would otherwise see a stale held lock.
 
 ## Directory creation
 
 `create_directory` makes a path below an authorized root an existing business
-directory, one level at a time: its parent must exist and is reached as every
-operation reaches it, without following links. A missing directory is created
-relative to the held parent handle, with mode `0700` on Unix (`mkdirat`) and
-the parent's inherited DACL on Windows (`NtCreateFile` with `FILE_CREATE`). An
-existing business directory counts as created, so a retry is safe; any other
-existing entry (a file, link, reparse point or special file) fails with an I/O
-error and is left untouched.
+directory tree, one component at a time: every missing parent beneath the root
+is created with mode `0700` on Unix (`mkdirat`) and the parent's inherited DACL
+on Windows (`NtCreateFile` with `FILE_CREATE`). An existing business directory
+counts as created, so a retry is safe; a file, link, reparse point or special
+file at any existing component fails `invalid` and is left untouched. The call
+answers no path; callers that need an absolute work directory join it to
+`root_path`.
 
-Aliases are checked the way `lock` checks them, before anything is created. The
-parent's reserved directory is ensured first, so a name the filesystem equates
-with it is recognized by identity. Then the key for `auth.json.lock` is ensured
-and the key for the name is opened if it exists; if they are the same file, the
-name is an alias of the account marker. Both fail `InvalidPath`. The name's key
-is never created, so making a directory leaves no key behind in a parent that
-may never be removed, such as SessionStore's Session-files directory.
-
-```text
-create_directory(d/x):
-  open d (no links, never the reserved directory)       missing -> NotFound
-  ensure d/.dim-file-storage-locks
-  x is the reserved directory under another spelling?    -> InvalidPath
-  ensure key auth.json.lock; key x exists and is it?     -> InvalidPath
-  cancelled?                                             -> Cancelled
-  mkdirat(d, x, 0700); an existing entry is kept
-  x is not a business directory?                         -> Io, untouched
-  fsync d                                                fails -> Unsynced
-```
+Aliases are checked before anything is created. The parent's reserved directory
+is ensured first, so a name the filesystem equates with it is recognized by
+identity. Then the key for `auth.json.lock` is ensured and the key for the name
+is opened if it exists; if they are the same file, the name is an alias of the
+account marker. Both fail `invalid`. The name's key is never created, so making
+a directory leaves no key behind in a parent that may never be removed, such as
+SessionStore's Session-files directory.
 
 In both the created and the existing case the parent is synced before the call
-returns, so a retry after `Unsynced` confirms durability. Windows has no
-directory sync, as for replacement. Cancellation is checked up to the creation.
-
-`create_directories` makes a multi-level path an existing directory tree by
-calling that same one-level creation for each component, holding the opened
-parent between levels, and returns the absolute path the path names below the
-root. A component that already exists as a link, file or other non-directory
-fails `InvalidPath` and is left untouched, and so does an alias of a reserved
-resource; the returned path therefore names the result without a followed
-link. This is the primitive for handing a work directory to a helper process.
+returns, so a retry after `unsynced` confirms durability. Windows has no
+directory sync, as for replacement. Cancellation is checked before each level,
+and levels already created stay.
 
 ## Listing and removal
 
 `list` returns the entries of a directory below an authorized root, sorted by
-name, each a `File`, `Directory` or `Other` (a link, reparse point or special
-file, never followed). FileStorage's lock, temporary and account-marker
-resources are omitted, including names the filesystem equates with them.
+name, each a `file`, `directory` or `other`. FileStorage's lock, temporary and
+account-marker resources are omitted, including names the filesystem equates
+with them. Native entry names remain `OsString`; the exporting boundary chooses
+its UTF-8 policy, and one that returns a path-shaped name joins the resolved
+components with `/`, so the name round-trips through its own path resolution: on
+Unix a backslash is part of a name, and on Windows it is a separator.
 
-`EntryKind` serializes as `file`, `directory` or `other` for generated exports.
-Native entry names remain `OsString`; the exporting boundary chooses its UTF-8
-policy, and one that returns a path-shaped name joins the resolved components
-with `/`, so the name round-trips through its own path resolution: on Unix a
-backslash is part of a name, and on Windows it is a separator.
-
-`remove` makes an entry absent. Files, including those beneath a directory,
-are removed under the lock leases use, so removing a leased file, or a directory
-with a lease held anywhere beneath it, returns `Locked`. A link is removed
-itself. A directory is emptied depth first through directory handles, without
-following links or entering a filesystem mounted at or inside it (a Linux bind
-mount of the same filesystem is not detected). An explicit stack replaces
-recursion, so depth costs no thread stack. On Unix, removal holds one directory
-descriptor at a time: it returns to each parent through `..` and fails if that
-is no longer the directory it descended from, or starts again from the target if
-a concurrent removal deleted it. Windows holds a handle per level, since it
-cannot reopen a parent from a handle without a path.
+`remove` makes an entry absent. Files, including those beneath a directory, are
+removed under the key writers use, waiting for a holder until cancellation ends
+the wait with `cancelled`. A link is removed itself. A directory is emptied
+depth first through directory handles, without following links or entering a
+filesystem mounted at or inside it (a Linux bind mount of the same filesystem is
+not detected). An explicit stack replaces recursion, so depth costs no thread
+stack. On Unix, removal holds one directory descriptor at a time: it returns to
+each parent through `..` and fails if that is no longer the directory it
+descended from, or starts again from the target if a concurrent removal deleted
+it. Windows holds a handle per level, since it cannot reopen a parent from a
+handle without a path.
 
 Before emptying a directory, removal clears the leftovers that would stop
 every file in it from being locked: a non-directory in place of the lock
 directory or of the temporary directory inside it, and in the lock directory
 any link, or any directory other than the temporary one, such as a directory
-in place of a key. Keys are regular files and no `FilePath` reaches inside the lock
-directory, so no lease holds these. The one exception is a regular file in
+in place of a key. Keys are regular files and no path reaches inside the lock
+directory, so no writer holds these. The one exception is a regular file in
 place of the temporary directory, which can be a key, so it goes under its
 lock. Trees there are removed without locks, entering directories with
 reserved names as well, but never another filesystem. The temporary
@@ -295,13 +256,14 @@ Then the directory's other leftovers go first: entries with a reserved name,
 or with the identity of the lock directory or the account marker but another
 type. Examples are a resource from an earlier version and a marker that is a
 directory or a link. They follow the business rules, since on a
-case-insensitive volume an alias of a reserved name can be leased. Going first
+case-insensitive volume an alias of a reserved name can be written. Going first
 means a stray marker cannot block locking `auth.json` beside it. A file whose
 key the filesystem equates with the temporary directory, such as a file named
 `.dim-file-storage-temps`, or `.DIM-FILE-STORAGE-TEMPS` on a case-insensitive
-volume, cannot be locked, so no lease holds it; it is unlinked without a lock
-unless it is the account marker under another name. The directory's FileStorage resources go last and hold one
-key at a time, however many names the directory has used:
+volume, cannot be locked, so no writer holds it; it is unlinked without a lock
+unless it is the account marker under another name. The directory's FileStorage
+resources go last and hold one key at a time, however many names the directory
+has used:
 
 ```text
 remove(d), per directory, before its entries:
@@ -313,7 +275,7 @@ remove(d), per directory, before its entries:
 remove(d), once d's other entries are gone:
   auth.json.lock: holding key auth.json, reclaim it if stale; live -> Locked
   for each key k in .dim-file-storage-locks:
-    lock k                                             held -> Locked
+    lock k                                             held -> wait or cancel
     k unlinked by a concurrent removal?                -> skip it
     remove temps/k (a directory as a tree), unlink k, release k
   for each temps/t still left (written under a key taken since,
@@ -332,7 +294,7 @@ just before unlinking, which narrows the race without closing it.
 
 Locking and replacement never delete leftovers. A non-directory in place of
 the lock or temporary directory, or a directory in place of a key or a
-temporary file, makes `lock` or `replace` fail with an I/O error, without
+temporary file, makes a write or replacement fail with an I/O error, without
 following or writing through it, until the directory is removed.
 
 On Windows the replacement's temporary file is created with the target ACL in
@@ -348,21 +310,21 @@ locked. An absent entry counts as removed. Removal is not atomic: an error or
 cancellation can leave part of a tree, retrying is safe, and an owner that must
 not leak files after a crash reconciles by listing. Once the entry is absent,
 removal syncs its parent before it returns, also when the entry was already
-absent, so a completed removal survives a crash and a retry after `Unsynced`
+absent, so a completed removal survives a crash and a retry after `unsynced`
 confirms durability; an owner can order a commit after it, as SessionStore's
 Session delete does ([S5c](../../../design/appserver/session-deletion-and-fork.md#4-crash-convergence)).
-Windows has no directory sync, as for replacement. The
-owner orders removal after the directory's writers; entries or leases created
-meanwhile make it fail. A replacement racing the removal of its directory still
-commits: if removal deleted the empty temporary directory first, the
-replacement creates it again. Roots, the reserved directory and the account
-marker cannot be listed or removed.
+Windows has no directory sync, as for replacement. Removal is ordered after the
+directory's writers; entries or keys created meanwhile make it fail. A
+replacement racing the removal of its directory still commits: if removal
+deleted the empty temporary directory first, the replacement creates it again.
+Roots, the reserved directory and the account marker cannot be listed or
+removed.
 
-On Windows, every reparse point is listed as `Other` and never entered. Removal
+On Windows, every reparse point is listed as `other` and never entered. Removal
 deletes a junction or symbolic link itself, but refuses a volume mount point
 (a mount-point reparse point whose target is a `\??\Volume{…}` path) with
 `CrossesDevices`, as Unix refuses a directory on another filesystem; Unix lists
-such a directory as `Directory`. Listing and removal need a volume that reports
+such a directory as `directory`. Listing and removal need a volume that reports
 file IDs during enumeration, such as NTFS or ReFS. Elsewhere, such as on FAT,
 exFAT or some network shares, they fail with an `Unsupported` I/O error rather
 than list entries whose aliases of reserved names could not be recognized.
@@ -373,52 +335,35 @@ entry, with not found. Windows fails it with access denied, as it does a real
 denial (`STATUS_DELETE_PENDING` or `STATUS_FILE_DELETED`). FileStorage then
 checks whether the handle's directory or entry is pending deletion and, if
 so, reports not found. A real denial in a live directory stays an error. A
-file deleted while a lock resolves its stored name counts as missing, rather
+file deleted while a key resolves its stored name counts as missing, rather
 than taking the name NTFS gives deleted files, and a key that fails to lock
-once a removal unlinked it is stale on either platform. A lock racing the
-removal of its directory therefore resolves its key again or returns
-`Locked`, or not found once the directory is gone. A removal racing
-another removal of the same tree treats what the other deleted as removed,
-and starts again from its target if a directory it returns to was deleted.
+once a removal unlinked it is stale on either platform. A writer racing the
+removal of its directory therefore resolves its key again or waits, or gets
+not found once the directory is gone. A removal racing another removal of the
+same tree treats what the other deleted as removed, and starts again from its
+target if a directory it returns to was deleted.
+
+## Import
+
+`import(path, source, max_bytes, permissions)` copies a host absolute source
+file into the authorized destination under the destination's key. It opens and
+pins the source with `O_NONBLOCK | O_NOFOLLOW` on Unix, requires a regular file
+within `max_bytes`, and rejects length changes during copying. The source may
+lie outside every authorized root: the caller names a host file and the root
+constrains only the destination. The destination follows the replacement,
+permissions and cancellation contract above, and the operation answers the
+copied byte count.
 
 ## Tests
 
 [file_storage_flow.rs](../../../../crates/dim-agent-capabilities/tests/file_storage_flow.rs):
-`late_roots_preserve_indices_and_generation_boundaries_on_reload`,
-`a_recreated_directory_at_a_registered_path_is_read_through_it` (a directory
-replaced at a registered path keeps the index and the new directory serves the
-same `FilePath`), `a_released_root_opens_the_directory_its_path_names` (the
-released descriptor is closed, and the next operation opens the directory the
-path names then), `a_lease_on_a_replaced_root_refuses_its_next_replacement` (a
-lease locked in the old directory fails its next replacement and leaves the new
-directory untouched), `a_lease_survives_a_root_release`,
-`file_storage_flow` (path, lock, permission and platform checks),
-`directory_creation_stays_inside_the_authorized_root` (mode, an existing
-directory, a missing parent, aliases of the reserved directory and the account
-marker, an existing file or link, cancellation),
-`streaming_replacement_and_nested_directories_stay_inside_the_authorized_root`
-(replacement from a reader with a bounded read, a source that cancels part-way
-leaving the old contents and no temporary file, nested creation with modes, an
-existing directory, and a file or link at any level),
-`directory_listing_and_removal_stay_inside_the_authorized_root` (Session-file
-layout, reserved resources and aliases, leases held during partial removal,
-links, cancellation, leftovers with reserved names or of the wrong type, a
-leased alias of a reserved name, stray entries in the lock and temporary
-directories, a marker whose release failed) and
-`removal_scales_with_directory_size` (a directory that used 300 names and a
-1,000-level tree, removed under a 64-descriptor limit on a 256 KiB worker
-stack, where recursion overflowed at a few hundred levels). The unit
-tests `a_generation_follows_the_directory_an_observation_reads` (the directory a
-root serves keeps its generation, another directory starts one, an observation
-that cannot open the path keeps it, and reading the served directory again
-admits that generation's leases),
-`an_observation_a_release_overtook_installs_no_descriptor` (a release keeps the
-generation and holds no descriptor, and the open it overtook serves that
-operation alone) and
+the face's read/write/update/list/remove and account-marker flows. Error and concurrency
+cases not listed here are covered by the owner's unit tests where present. The unit tests
+`a_generation_follows_the_directory_an_observation_reads`,
+`an_observation_a_release_overtook_installs_no_descriptor` and
 `lock_keys_stay_exclusive_across_concurrent_directory_removal` in the owner
-module cover the slot transitions, the generation and the lock, removal and
-temporary-file interleavings that the public API cannot produce reliably. The
-App Server flows
+module cover the slot transitions and the lock, removal and temporary-file
+interleavings that the public API cannot produce reliably. The App Server flows
 `an_unloaded_session_releases_its_project_root`,
 `a_closed_session_releases_its_project_root`,
 `a_deleted_session_releases_its_project_root`,
@@ -428,47 +373,21 @@ App Server flows
 `a_replaced_project_directory_is_served_after_a_session_is_created`
 ([idle_unload.rs](../../../../crates/dim-app-server/tests/transport_flow/idle_unload.rs))
 check that a Session ending its use of a project releases the descriptor once no
-Session uses it, that a Session the runtime closes without an App Server call
-releases the root its load registered, that a replacement is served once the
-path is registered again, and that the authorization keeps its index. The unit
-test `a_closing_session_does_not_release_the_root_a_restore_owns`
+Session uses it, and that a replacement is served once the path is registered
+again. The unit test `a_closing_session_does_not_release_the_root_a_restore_owns`
 ([slots.rs](../../../../crates/dim-app-server/src/agents/tests/slots.rs)) holds a
-restore inside its Session part and closes another Session on the same cwd, which
-the loaded Sessions alone would read as the last use, and
+restore inside its Session part and closes another Session on the same cwd, and
 `a_refused_restore_settles_the_ownership_of_its_cancelled_caller` ends the
-ownership a restore registered when its caller stopped waiting. The unit tests
-`settlements_end_only_the_ownership_they_name`,
-`a_guard_dropped_after_a_later_load_keeps_that_loads_ownership`,
-`a_runtime_close_ends_the_project_ownership_it_did_not_start` and
-`a_delayed_close_watcher_keeps_the_ownership_of_the_load_after_it`
-([tests.rs](../../../../crates/dim-app-server/src/agents/tests.rs)) check that a
-settlement answers its project only when it removed the last owner, that an
-Agent close ends every ownership it registered, that a guard dropped after a
-later load of the same Session leaves that load's ownership, that a guard a
-Session hands to its close settles an ownership this process did not close, and
-that a first load's watcher delayed past the idle pass and a second load of the
-same Session ID leaves the ownership the second load registered.
+ownership a restore registered when its caller stopped waiting.
 
-## Native streaming reads
+## Managed OAuth
 
-`resolve(absolute)` identifies an existing authorized root without adding one;
-paths use the root's canonical spelling. `open_read(path, cancel)` traverses held
-directory handles and pins a regular file. Its `FileReader` reports the length
-at open and reads at explicit offsets, at most 64 KiB per call. Concurrent reads
-serialize access to the pinned descriptor; replacing a pathname does not change
-an existing reader. The producer keeps published files unchanged in place.
-
-Readers belong to the storage generation. Closing refuses new work, drains
-accepted reads and closes retained descriptors. Caller cancellation is checked
-before and after each bounded read. This native interface does not export binary
-callbacks through the language bridge. UiResources uses it for the protected
-resource routes in the [client UI contract](../../../design/client-ui-extensions.md).
-
-## Path import
-
-`import(path, source, limit, permissions, cancel)` copies an authorized absolute
-source file into the authorized destination using `replace_from`. It opens and
-pins the source, requires a regular file within the caller's limit, and rejects
-length changes during copying. On Unix the open is nonblocking and rejects a
-terminal symlink. The destination follows the existing lease, atomic replacement,
-permissions and cancellation contract. The operation returns the copied byte count.
+The two managed providers (`managed_oauth.rs`) and DimOAuth each serialize
+login, refresh and logout in a process queue: read, request the token outside
+the store callback, `update` the record, then change in-memory state. Several
+modules share `auth.json`; each update merges only that owner's fields and
+preserves the others. A refresh whose write-back fails reports the failure;
+`unsynced` counts as success. When the provider has rotated a refresh token and
+the record is unchanged, the next refresh is refused with `rejected` and the
+record becomes `rejected` until the user signs in again
+([managed_oauth.rs](../../../../crates/dim-app-server/src/managed_oauth.rs)).

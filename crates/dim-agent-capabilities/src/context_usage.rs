@@ -46,6 +46,8 @@ pub(crate) struct UsageEvidence {
     base: sources::RequestBase,
     estimate: Estimate,
     limits: Limits,
+    replays: bool,
+    replay_ratio: f64,
     pub boundary: Option<LastEntry>,
 }
 
@@ -61,6 +63,7 @@ pub(crate) struct LastEntry {
 pub(crate) struct PreparedEstimate {
     estimate: Estimate,
     algorithm: Option<String>,
+    replays: bool,
     limits: Limits,
 }
 
@@ -71,6 +74,9 @@ impl PreparedEstimate {
             algorithm: model
                 .contribution_counter()
                 .map(|counter| counter.algorithm().to_owned()),
+            replays: model
+                .contribution_counter()
+                .is_some_and(|counter| counter.replays_provider_output()),
             limits: Limits {
                 window: model.context_window(),
                 output: model.output_tokens(),
@@ -85,6 +91,10 @@ impl PreparedEstimate {
                 == model
                     .contribution_counter()
                     .map(|counter| counter.algorithm())
+            && self.replays
+                == model
+                    .contribution_counter()
+                    .is_some_and(|counter| counter.replays_provider_output())
             && self.limits
                 == (Limits {
                     window: model.context_window(),
@@ -100,6 +110,9 @@ impl UsageEvidence {
         (model
             .contribution_counter()
             .is_some_and(|counter| counter.algorithm() == self.base.algorithm)
+            && model
+                .contribution_counter()
+                .is_some_and(|counter| counter.replays_provider_output() == self.replays)
             && self.limits
                 == (Limits {
                     window: model.context_window(),
@@ -108,10 +121,14 @@ impl UsageEvidence {
                 }))
         .then(|| self.estimate.clone())
     }
+
+    pub(crate) fn replay_ratio(&self) -> f64 {
+        self.replay_ratio
+    }
 }
 
 const RESULT: &str = "context-usage/recovered";
-const SCHEMA: &str = "context-usage/v5";
+const SCHEMA: &str = "context-usage/v6";
 const COVERED: &str = "context-usage/covered";
 const SOURCES: &[&str] = &[
     "context/configured",
@@ -146,6 +163,11 @@ struct CounterConfiguration {
     control_identity: Option<String>,
     #[serde(default)]
     configured_tools: Option<bool>,
+    /// Whether this counter folds provider response record bytes into its
+    /// message contribution. Absent and false for statistics written before
+    /// the split.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    replays_provider_output: bool,
     algorithm: String,
     fixed: Contribution,
     limits: Limits,
@@ -153,7 +175,11 @@ struct CounterConfiguration {
 
 impl CounterConfiguration {
     fn identity(&self) -> Result<String> {
-        fingerprint(&(&self.request_identity, &self.limits))
+        fingerprint(&(
+            &self.request_identity,
+            &self.limits,
+            self.replays_provider_output,
+        ))
     }
 }
 
@@ -172,6 +198,10 @@ struct Compression {
     cut: Key,
     removed: Contribution,
     replacement: Contribution,
+    #[serde(default, skip_serializing_if = "zero")]
+    removed_replay_bytes: u64,
+    #[serde(default, skip_serializing_if = "zero")]
+    replacement_replay_bytes: u64,
     #[serde(default)]
     removed_messages: Option<u64>,
     #[serde(default)]
@@ -366,18 +396,41 @@ fn subtract(left: Contribution, right: Contribution) -> Result<Contribution> {
     })
 }
 
-fn total(summary: &Summary) -> Result<Contribution> {
-    let messages = match &summary.compression {
+fn total(summary: &Summary, replays: bool) -> Result<Contribution> {
+    let mut messages = match &summary.compression {
         Some(compression) => add(
             subtract(summary.ordinary, compression.removed)?,
             compression.replacement,
         )?,
         None => summary.ordinary,
     };
+    if replays {
+        messages.serialized_bytes = messages
+            .serialized_bytes
+            .checked_add(replay_bytes(summary)?)
+            .ok_or_else(|| fault("numeric byte total overflow"))?;
+    }
     match &summary.configuration {
         Some(Configuration::Ready { counter }) => add(counter.fixed, messages),
         _ => Ok(messages),
     }
+}
+
+/// The provider response record bytes of the active context: the cumulative
+/// gross replay bytes less the removed prefix plus the replacement.
+fn replay_bytes(summary: &Summary) -> Result<u64> {
+    match &summary.compression {
+        Some(compression) => summary
+            .replay_bytes
+            .checked_sub(compression.removed_replay_bytes)
+            .and_then(|value| value.checked_add(compression.replacement_replay_bytes))
+            .ok_or_else(|| fault("numeric replay prefix exceeds its total")),
+        None => Ok(summary.replay_bytes),
+    }
+}
+
+fn zero(value: &u64) -> bool {
+    *value == 0
 }
 
 fn fingerprint<T: Serialize>(value: &T) -> Result<String> {
@@ -386,8 +439,8 @@ fn fingerprint<T: Serialize>(value: &T) -> Result<String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
-fn control_identity(request: &ModelRequest, algorithm: &str) -> Result<String> {
-    fingerprint(&(
+fn control_identity(request: &ModelRequest, algorithm: &str, replays: bool) -> Result<String> {
+    let identity = fingerprint(&(
         &request.provider_id,
         &request.model_id,
         &request.capability_snapshot,
@@ -402,12 +455,17 @@ fn control_identity(request: &ModelRequest, algorithm: &str) -> Result<String> {
             .map(|metadata| &metadata.extensions)
             .filter(|extensions| !extensions.is_empty()),
         algorithm,
-    ))
+    ))?;
+    if replays {
+        fingerprint(&(identity, true))
+    } else {
+        Ok(identity)
+    }
 }
 
-fn request_identity(request: &ModelRequest, algorithm: &str) -> Result<String> {
+fn request_identity(request: &ModelRequest, algorithm: &str, replays: bool) -> Result<String> {
     fingerprint(&(
-        control_identity(request, algorithm)?,
+        control_identity(request, algorithm, replays)?,
         fingerprint(&(&request.system, &request.tools))?,
     ))
 }
@@ -447,6 +505,7 @@ fn request(
 fn estimation<'a>(
     summary: &'a Summary,
     request: Option<(f64, &str)>,
+    replay_ratio: f64,
 ) -> std::result::Result<(Estimate, &'a CounterConfiguration), ContextOpError> {
     let configuration = match &summary.configuration {
         Some(Configuration::Ready { counter }) => counter,
@@ -462,9 +521,12 @@ fn estimation<'a>(
     };
     let local = match request {
         Some((local, _)) => local,
-        None => summary
-            .local
-            .ok_or_else(|| ContextOpError::Read(fault("missing local estimate")))?,
+        None => {
+            let plain = summary
+                .local
+                .ok_or_else(|| ContextOpError::Read(fault("missing local estimate")))?;
+            plain + replay_bytes(summary).map_err(ContextOpError::Read)? as f64 * replay_ratio
+        }
     };
     let identity = configuration.identity().map_err(ContextOpError::Read)?;
     let compatible = summary.calibration.as_ref().filter(|baseline| {
@@ -503,8 +565,9 @@ fn reading(
     through: u64,
     summary: &Summary,
     request: Option<(f64, &str)>,
+    replay_ratio: f64,
 ) -> std::result::Result<UsageRead, ContextOpError> {
-    let (estimate, configuration) = estimation(summary, request)?;
+    let (estimate, configuration) = estimation(summary, request, replay_ratio)?;
     Ok(UsageRead {
         through,
         context_window: configuration.limits.window,
@@ -513,6 +576,78 @@ fn reading(
         estimated_input_tokens: estimate.input,
         baseline_source: estimate.source,
     })
+}
+
+/// The usage of the retained history under one counter: every entry's
+/// contribution and the replacement of the compaction in effect. The caller
+/// adds the configuration's fixed contribution and the request estimate.
+fn history_summary(
+    history: &[crate::history::HistoryEntry],
+    compaction: Option<&AgentEvent>,
+    compaction_cut: Option<&TimelinePosition>,
+    branches: &[String],
+    counter: &dyn crate::host::ContextCounter,
+) -> Result<Summary> {
+    let key = |position: &TimelinePosition| -> Result<Key> {
+        Ok(Key {
+            branch: branches
+                .iter()
+                .position(|branch| *branch == position.branch_id)
+                .ok_or_else(|| fault("usage source outside branch chain"))?
+                as u32,
+            sequence: position.sequence,
+        })
+    };
+    let empty = counter.fixed(None, None);
+    let mut summary = Summary::default();
+    for entry in history {
+        sources::message(
+            &mut summary,
+            counter,
+            (empty, counter.estimate(empty)),
+            &entry.message,
+        )?;
+        summary.last_entry = Some(LastEntry {
+            at: key(&entry.position)?,
+            id: Some(entry.id.clone()),
+        });
+    }
+    if let Some(event) = compaction {
+        let EventKind::ContextCompaction(data) = &event.kind else {
+            unreachable!("completed compaction")
+        };
+        let ContextCompactionResult::Completed {
+            replacement,
+            context_baseline,
+            ..
+        } = &data.outcome
+        else {
+            unreachable!("completed compaction")
+        };
+        let mut contribution = Contribution::default();
+        let mut replacement_replay_bytes = 0u64;
+        for message in replacement
+            .iter()
+            .chain(context_baseline.iter().map(|entry| entry.message.as_ref()))
+        {
+            let (plain, replay) = counter.message_parts(message);
+            contribution = add(contribution, plain)?;
+            replacement_replay_bytes = replacement_replay_bytes
+                .checked_add(replay)
+                .ok_or_else(|| fault("replay byte overflow"))?;
+        }
+        summary.compression = Some(Compression {
+            event_id: event.id.clone(),
+            cut: key(compaction_cut.expect("resolved compaction cut"))?,
+            removed: Contribution::default(),
+            replacement: contribution,
+            removed_replay_bytes: 0,
+            replacement_replay_bytes,
+            removed_messages: Some(0),
+            replacement_messages: Some((replacement.len() + context_baseline.len()) as u64),
+        });
+    }
+    Ok(summary)
 }
 
 impl ContextUsage {
@@ -532,65 +667,14 @@ impl ContextUsage {
         let Some(counter) = model.contribution_counter() else {
             return Ok(None);
         };
-        let mut summary = Summary::default();
-        let key = |position: &TimelinePosition| -> Result<Key> {
-            Ok(Key {
-                branch: source
-                    .branches
-                    .iter()
-                    .position(|branch| *branch == position.branch_id)
-                    .ok_or_else(|| fault("initial usage source outside branch chain"))?
-                    as u32,
-                sequence: position.sequence,
-            })
-        };
-        let empty = counter.fixed(None, None);
-        for entry in history {
-            sources::message(
-                &mut summary,
-                counter,
-                (empty, counter.estimate(empty)),
-                &entry.message,
-            )
-            .map_err(|error| HostError::failed(error.to_string()))?;
-            summary.last_entry = Some(LastEntry {
-                at: key(&entry.position).map_err(|error| HostError::failed(error.to_string()))?,
-                id: Some(entry.id.clone()),
-            });
-        }
-        if let Some(event) = source.compaction.as_deref() {
-            let EventKind::ContextCompaction(data) = &event.kind else {
-                unreachable!("completed compaction")
-            };
-            let ContextCompactionResult::Completed {
-                replacement,
-                context_baseline,
-                ..
-            } = &data.outcome
-            else {
-                unreachable!("completed compaction")
-            };
-            let mut contribution = Contribution::default();
-            for message in replacement
-                .iter()
-                .chain(context_baseline.iter().map(|entry| entry.message.as_ref()))
-            {
-                contribution = add(contribution, counter.message(message))
-                    .map_err(|error| HostError::failed(error.to_string()))?;
-            }
-            summary.compression = Some(Compression {
-                event_id: event.id.clone(),
-                cut: key(source
-                    .compaction_cut
-                    .as_ref()
-                    .expect("resolved compaction cut"))
-                .map_err(|error| HostError::failed(error.to_string()))?,
-                removed: Contribution::default(),
-                replacement: contribution,
-                removed_messages: Some(0),
-                replacement_messages: Some((replacement.len() + context_baseline.len()) as u64),
-            });
-        }
+        let summary = history_summary(
+            history,
+            source.compaction.as_deref(),
+            source.compaction_cut.as_ref(),
+            &source.branches,
+            counter,
+        )
+        .map_err(|error| HostError::failed(error.to_string()))?;
         let fixed = counter.fixed(
             request.system.as_deref(),
             request.tools.as_deref().map(Vec::as_slice),
@@ -598,7 +682,8 @@ impl ContextUsage {
         let input = counter.estimate(
             add(
                 fixed,
-                total(&summary).map_err(|error| HostError::failed(error.to_string()))?,
+                total(&summary, counter.replays_provider_output())
+                    .map_err(|error| HostError::failed(error.to_string()))?,
             )
             .map_err(|error| HostError::failed(error.to_string()))?,
         );
@@ -855,12 +940,24 @@ impl ContextUsage {
         if active_count != request_value.messages.len() as u64 {
             return Ok(None);
         }
-        let identity = request_identity(request_value, &counter.algorithm)
+        let actual = view
+            .model
+            .as_ref()
+            .and_then(|model| model.contribution_counter());
+        let replays = actual.map_or(counter.replays_provider_output, |actual| {
+            actual.replays_provider_output()
+        });
+        let replay_ratio = if replays {
+            actual.map_or(0., |actual| actual.replay_ratio())
+        } else {
+            0.
+        };
+        let identity = request_identity(request_value, &counter.algorithm, replays)
             .map_err(|error| HostError::failed(error.to_string()))?;
         let request_local = if identity == counter.request_identity {
             None
         } else {
-            let actual_control = control_identity(request_value, &counter.algorithm)
+            let actual_control = control_identity(request_value, &counter.algorithm, replays)
                 .map_err(|error| HostError::failed(error.to_string()))?;
             if counter.control_identity.as_deref() != Some(actual_control.as_str()) {
                 return Ok(None);
@@ -890,7 +987,7 @@ impl ContextUsage {
                     request_value.tools.as_deref().map(Vec::as_slice),
                 )
             });
-            let contribution = total(&summary)
+            let contribution = total(&summary, replays)
                 .and_then(|total| subtract(total, counter.fixed))
                 .and_then(|messages| add(messages, fixed))
                 .map_err(|error| HostError::failed(error.to_string()))?;
@@ -899,9 +996,10 @@ impl ContextUsage {
         let (estimate, _) = estimation(
             &summary,
             request_local.map(|local| (local, identity.as_str())),
+            replay_ratio,
         )
         .map_err(|error| HostError::failed(error.to_string()))?;
-        if total(&summary)
+        if total(&summary, replays)
             .map_err(|error| HostError::failed(error.to_string()))?
             .images
             == 0
@@ -923,7 +1021,13 @@ impl ContextUsage {
                     request_identity: request_local.map(|_| identity),
                     algorithm: counter.algorithm.clone(),
                     local: request_local
-                        .or(summary.local)
+                        .or_else(|| {
+                            summary.local.and_then(|local| {
+                                replay_bytes(&summary)
+                                    .ok()
+                                    .map(|replay| local + replay as f64 * replay_ratio)
+                            })
+                        })
                         .ok_or_else(|| HostError::failed("Missing request estimate"))?,
                 },
             });
@@ -932,6 +1036,8 @@ impl ContextUsage {
             boundary: summary.last_entry.clone(),
             estimate,
             limits: counter.limits.clone(),
+            replays,
+            replay_ratio,
             base: sources::RequestBase {
                 epoch: state.epoch.clone(),
                 source: TimelinePosition {
@@ -976,6 +1082,7 @@ impl ContextUsage {
             evidence.base.current.as_ref(),
             key(after)?,
             key(&evidence.base.source)?,
+            evidence.replay_ratio(),
         )
         .await
         .map_err(|error| HostError::failed(error.to_string()))
@@ -1022,16 +1129,24 @@ impl ContextUsage {
                 .current_tools(counter, model.as_ref(), through)
                 .await
                 .map_err(ContextOpError::Read)?;
+            let counter_model = model.contribution_counter();
+            let replays = counter_model.map_or(counter.replays_provider_output, |actual| {
+                actual.replays_provider_output()
+            });
+            let replay_ratio = if replays {
+                counter_model.map_or(0., |actual| actual.replay_ratio())
+            } else {
+                0.
+            };
             if fixed.fixed == counter.fixed {
-                return reading(through, &summary, None);
+                return reading(through, &summary, None, replay_ratio);
             }
-            let counter_model = model
-                .contribution_counter()
+            let counter_model = counter_model
                 .ok_or_else(|| ContextOpError::Read(fault("missing additive counter")))?;
             let local = counter_model.estimate(
                 add(
                     subtract(
-                        total(&summary).map_err(ContextOpError::Read)?,
+                        total(&summary, replays).map_err(ContextOpError::Read)?,
                         counter.fixed,
                     )
                     .map_err(ContextOpError::Read)?,
@@ -1039,9 +1154,14 @@ impl ContextUsage {
                 )
                 .map_err(ContextOpError::Read)?,
             );
-            return reading(through, &summary, Some((local, &fixed.identity)));
+            return reading(
+                through,
+                &summary,
+                Some((local, &fixed.identity)),
+                replay_ratio,
+            );
         }
-        reading(through, &summary, None)
+        reading(through, &summary, None, 0.)
     }
 
     /// The position of the last model request at or before `through`.

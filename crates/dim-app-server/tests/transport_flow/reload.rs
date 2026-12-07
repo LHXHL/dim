@@ -911,6 +911,161 @@ async fn state_notifications_follow_a_loop_reload() {
     server.join().await.unwrap();
 }
 
+/// A Loop reload is the empty window for the turn identity: the attach reply
+/// reads no state and names no turn, the notices resume once the successor
+/// settles the unfinished turn, and the next turn names its own identity.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attach_during_a_loop_reload_names_no_turn_and_the_successor_names_a_new_one() {
+    use dim_agent_capabilities::{
+        adapters::DefaultPrepareModelPlugin,
+        history::HistoryRenderer,
+        host::{
+            CompactionStrategyHost, ContextModelHost, IdentityContext, ModelHost,
+            PrepareContextHost,
+        },
+    };
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    defaults::install(&mut builder);
+    builder
+        .session_value(Arc::new(HistoryRenderer::default()))
+        .process_value(Arc::new(ModelHost(Arc::new(GatedModel {
+            entered: entered.clone(),
+            release: release.clone(),
+            gated: std::sync::atomic::AtomicBool::new(true),
+        }))))
+        .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
+        .session_value(Arc::new(ContextModelHost(None)))
+        .session_value(Arc::new(CompactionStrategyHost(None)))
+        .require_feature(
+            Feature::new("PrepareModelHost").session("PrepareModelHost", |names| {
+                Ok(Box::new(DefaultPrepareModelPlugin::new(names)?))
+            }),
+        );
+    let tools = ToolReload::default();
+    tools.install(&mut builder, Arc::new(MockTools));
+    let server = serve(
+        builder,
+        ServerConfig {
+            unix_path: Some(
+                std::path::PathBuf::from("/tmp")
+                    .join(format!("dim-turn-reload-{}/s", uuid::Uuid::new_v4())),
+            ),
+            websocket_address: None,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client.rpc("session.create", create(json!([]))).await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = server.agent().unwrap().get_session(&sid).unwrap();
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":sid})).await);
+    assert_ok(
+        &client
+            .rpc("session.submit", json!({"sessionId":sid,"text":"held"}))
+            .await,
+    );
+    settled("the model request is in flight", entered.notified()).await;
+    let active = loop {
+        let notice = client.notice("session.state").await;
+        if notice["params"]["running"] == json!(true) {
+            break notice;
+        }
+    };
+    let before = active["params"]["turnId"]
+        .as_str()
+        .expect("the running turn names itself")
+        .to_owned();
+
+    let gate = tools.hold_next();
+    let mut unloaded = session.watch("main").unwrap();
+    let restart = tokio::spawn({
+        let tools = tools.clone();
+        async move { tools.restart().await }
+    });
+    settled("the Loop unloaded", async {
+        while session.state("main").is_ok() {
+            unloaded.changed().await.unwrap();
+        }
+    })
+    .await;
+    let mut watcher = Client::new_version(&server, false, 3).await;
+    let attached = watcher
+        .rpc("session.attach", json!({"sessionId":sid}))
+        .await;
+    assert_ok(&attached);
+    assert_eq!(attached["result"]["running"], json!(false));
+    assert!(
+        attached["result"].get("turnId").is_none(),
+        "a reloading Loop has no turn to name: {attached}"
+    );
+
+    gate.notify_one();
+    restart.await.unwrap();
+    release.notify_one();
+    let recovered = loop {
+        let notice = watcher.notice("session.state").await;
+        if notice["params"]["running"] == json!(false) {
+            break notice;
+        }
+    };
+    assert_eq!(recovered["params"]["branchId"], "main");
+    assert!(
+        recovered["params"].get("turnId").is_none(),
+        "the failed turn takes its identity with it: {recovered}"
+    );
+
+    watcher.notices.clear();
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({"sessionId":sid,"text":"tool:wait {\"millis\":60000}"}),
+            )
+            .await,
+    );
+    let next = loop {
+        let notice = watcher.notice("session.state").await;
+        if notice["params"]["running"] == json!(true) {
+            break notice;
+        }
+    };
+    let turn = next["params"]["turnId"]
+        .as_str()
+        .expect("the successor names its new turn")
+        .to_owned();
+    assert_ne!(turn, before);
+    assert_ok(
+        &client
+            .rpc("session.stop", json!({"sessionId":sid,"branchId":"main"}))
+            .await,
+    );
+    let ended = loop {
+        let notice = watcher.notice("session.event").await;
+        let event = &notice["params"]["event"];
+        if event["type"] == json!("turn")
+            && event["name"] == json!("end")
+            && event["data"]["turn_id"] == json!(turn)
+        {
+            break event["data"]["turn_id"].as_str().unwrap().to_owned();
+        }
+    };
+    assert_eq!(ended, turn);
+    let idle = loop {
+        let notice = watcher.notice("session.state").await;
+        if notice["params"]["running"] == json!(false) {
+            break notice;
+        }
+    };
+    assert!(idle["params"].get("turnId").is_none());
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
 fn system_of(prompt: &SystemPrompt) -> String {
     match prompt {
         SystemPrompt::Text(text) => text.clone(),

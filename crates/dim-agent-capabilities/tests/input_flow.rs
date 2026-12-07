@@ -475,6 +475,7 @@ struct GatedStore {
     entered: Mutex<Option<oneshot::Sender<()>>>,
     release: Mutex<Option<oneshot::Receiver<()>>>,
     query_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    submission_queries: AtomicUsize,
 }
 
 impl GatedStore {
@@ -571,8 +572,13 @@ impl TimelineStore for GatedStore {
                 if conditions.iter().any(|condition| matches!(condition,
                     dim_agent_runtime::QueryFilter::Compare {
                         left: dim_agent_runtime::QueryOperand::Field { path }, ..
+                    } | dim_agent_runtime::QueryFilter::In {
+                        value: dim_agent_runtime::QueryOperand::Field { path }, ..
                     } if path == "data.submission_id"))
         );
+        if submission {
+            self.submission_queries.fetch_add(1, Ordering::SeqCst);
+        }
         let gate = submission
             .then(|| self.query_gate.lock().unwrap().take())
             .flatten();
@@ -656,4 +662,194 @@ async fn concurrent_batches_recheck_submissions_before_the_atomic_commit() {
         );
         host.close().await.unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batch_replay_preserves_caller_order_and_detects_historical_ambiguity() {
+    let store = Arc::new(GatedStore::default());
+    let Fixture { host, session } = start(store.clone()).await;
+    store.submission_queries.store(0, Ordering::SeqCst);
+    let committed = session
+        .inputs(
+            vec![
+                input("test:first", "first"),
+                input("test:second", "second"),
+                input("test:third", "third"),
+            ],
+            "main",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.submission_queries.load(Ordering::SeqCst),
+        1,
+        "a multi-input batch checks all submission ids in one query"
+    );
+    let reversed = session
+        .inputs(
+            vec![
+                input("test:third", "third"),
+                input("test:first", "first"),
+                input("test:second", "second"),
+            ],
+            "main",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        reversed
+            .iter()
+            .map(|event| event.sequence)
+            .collect::<Vec<_>>(),
+        [
+            committed[2].sequence,
+            committed[0].sequence,
+            committed[1].sequence,
+        ],
+        "a replayed batch returns committed inputs in the caller's order"
+    );
+    let timeline = session.line_of("main").unwrap().timeline().clone();
+    timeline
+        .append(EventKind::InputMessage(input("test:dup", "one")).into())
+        .unwrap();
+    timeline
+        .append(EventKind::InputMessage(input("test:dup", "two")).into())
+        .unwrap();
+    let error = session
+        .inputs(
+            vec![
+                input("test:first", "first"),
+                input("test:dup", "one"),
+                input("test:new", "new"),
+            ],
+            "main",
+        )
+        .await;
+    assert!(
+        matches!(error, Err(AgentError::AmbiguousSubmission(ref id)) if id == "test:dup"),
+        "a duplicate historical submission id fails the batch with ambiguity: {error:?}"
+    );
+    assert!(
+        session.lookup("main", "test:new").await.unwrap().is_none(),
+        "an ambiguous batch commits nothing"
+    );
+    host.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_non_input_writes_do_not_retry_submission_checks_while_input_if_head_moves() {
+    let store = Arc::new(GatedStore::default());
+    let Fixture { host, session } = start(store.clone()).await;
+    let timeline = session.line_of("main").unwrap().timeline().clone();
+    let text_delta = |n: u32| {
+        EventKind::Text(dim_agent_types::TextData {
+            turn_id: "turn-stream".into(),
+            request_id: "req-stream".into(),
+            delta: format!("chunk-{n}"),
+        })
+        .into()
+    };
+
+    store.submission_queries.store(0, Ordering::SeqCst);
+    let (entered, waiting) = oneshot::channel();
+    let (release, held) = oneshot::channel();
+    *store.query_gate.lock().unwrap() = Some((entered, held));
+    let writer = session.clone();
+    let single = tokio::spawn(async move {
+        writer
+            .input(input("test:stream-single", "hello"), "main")
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    for n in 0..5 {
+        timeline.append(text_delta(n)).unwrap();
+    }
+    release.send(()).unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(10), single)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(text_of(&event), "hello");
+    assert_eq!(
+        store.submission_queries.load(Ordering::SeqCst),
+        1,
+        "non-input streaming events must not trigger a submission re-query"
+    );
+
+    store.submission_queries.store(0, Ordering::SeqCst);
+    let (entered, waiting) = oneshot::channel();
+    let (release, held) = oneshot::channel();
+    *store.query_gate.lock().unwrap() = Some((entered, held));
+    let writer = session.clone();
+    let batch = tokio::spawn(async move {
+        writer
+            .inputs(
+                vec![
+                    input("test:stream-batch-1", "b1"),
+                    input("test:stream-batch-2", "b2"),
+                ],
+                "main",
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    for n in 5..10 {
+        timeline.append(text_delta(n)).unwrap();
+    }
+    release.send(()).unwrap();
+    let committed = tokio::time::timeout(Duration::from_secs(10), batch)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(committed.len(), 2);
+    assert_eq!(
+        store.submission_queries.load(Ordering::SeqCst),
+        1,
+        "non-input streaming events must not retry batch submission checks"
+    );
+
+    let head = timeline.committed();
+    let (entered, waiting) = oneshot::channel();
+    let (release, held) = oneshot::channel();
+    *store.query_gate.lock().unwrap() = Some((entered, held));
+    let writer = session.clone();
+    let conditional = tokio::spawn(async move {
+        writer
+            .line_of("main")
+            .unwrap()
+            .context()
+            .input_if_head(input("test:stream-moved", "moved"), head)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    timeline.append(text_delta(10)).unwrap();
+    release.send(()).unwrap();
+    let moved = tokio::time::timeout(Duration::from_secs(10), conditional)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        moved.is_none(),
+        "input_if_head must still return None when any event moves the head"
+    );
+    assert!(
+        session
+            .lookup("main", "test:stream-moved")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    host.close().await.unwrap();
 }

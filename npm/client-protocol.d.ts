@@ -345,7 +345,8 @@ export type MemberApprovalDescriptor = {
 }
 export type MemberApprovalDetail = { state: "pending"; approvalId: string; descriptor: MemberApprovalDescriptor } | { state: "ended" }
 
-export type StateNotice = { sessionId: string; branchId: string; running: boolean; stopping: boolean }
+/** `turnId` is the active turn on protocol v3 and later, absent while the line is idle or reloading (#2290). */
+export type StateNotice = { sessionId: string; branchId: string; running: boolean; stopping: boolean; turnId?: string }
 export type HistoryQuery = { after?: number; through?: number; limit: number }
 export type SubmitInput = { user: UserInput; mode: "queue" | "steer"; submissionId: string }
 export type JsonValue = null | boolean | number | string | JsonValue[] | JsonObject;

@@ -1,4 +1,5 @@
 use super::*;
+use crate::postgres_request_fixture as request_fixture;
 use crate::storage::{
     PostgresTimelineStore,
     backup::lock_database,
@@ -35,9 +36,7 @@ async fn publish(store: &SqliteTimelineStore, key: &TimelineKey, kinds: Vec<Even
     done.await.unwrap().unwrap();
 }
 
-#[tokio::test]
-#[ignore = "requires a disposable PostgreSQL database URI in DIM_TEST_POSTGRES_URL_FILE"]
-async fn sqlite_import_rolls_back_retries_and_keeps_history_and_shared_files() {
+async fn isolated_schema() -> (Arc<PostgresStorage>, String, url::Url) {
     let config =
         std::env::var_os("DIM_TEST_POSTGRES_URL_FILE").expect("DIM_TEST_POSTGRES_URL_FILE");
     let admin = PostgresStorage::open_url_file(Path::new(&config))
@@ -63,7 +62,14 @@ async fn sqlite_import_rolls_back_retries_and_keeps_history_and_shared_files() {
             .get::<_, String>(0),
         schema
     );
+    (pg, schema, url)
+}
 
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database URI in DIM_TEST_POSTGRES_URL_FILE"]
+async fn sqlite_import_rolls_back_retries_and_keeps_history_and_shared_files() {
+    let (pg, schema, _) = isolated_schema().await;
+    let client = pg.client().await.unwrap();
     let fixture = Fixture::new().await;
     fixture.session("origin").await;
     fixture.session("fork").await;
@@ -299,7 +305,7 @@ async fn sqlite_import_rolls_back_retries_and_keeps_history_and_shared_files() {
     ).await.unwrap().get(0);
     assert!(preserved);
 
-    let files = SessionFiles::with_postgres(
+    let files = Files::with_postgres(
         fixture.db.clone(),
         pg.clone(),
         fixture.root.clone(),
@@ -334,20 +340,163 @@ async fn sqlite_import_rolls_back_retries_and_keeps_history_and_shared_files() {
     files.remove_output("fork").await.unwrap();
     round_trip.rollback_session("fork").await.unwrap();
     assert!(log.is_file());
-    assert!(files.0.sweep().await);
+    assert!(files.sweep().await);
     assert!(attachment.path.is_file());
     assert!(!new_file.path.exists());
     files.remove_output("origin").await.unwrap();
     round_trip.rollback_session("origin").await.unwrap();
     assert!(!log.exists());
-    assert!(files.0.sweep().await);
+    assert!(files.sweep().await);
     assert!(!attachment.path.exists() && !new_file.path.exists());
     files.close().await;
     round_trip.shutdown().await.unwrap();
     drop(native);
     fixture.close().await;
-    admin_client
+    client
         .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
         .await
         .unwrap();
+}
+
+async fn append_requests(store: &dyn TimelineStore, key: &TimelineKey, rows: &[StoredEvent]) {
+    let (sent, done) = tokio::sync::oneshot::channel();
+    store
+        .append(
+            key.clone(),
+            rows.to_vec(),
+            Box::new(move |r| sent.send(r).unwrap()),
+        )
+        .unwrap();
+    done.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database URI in DIM_TEST_POSTGRES_URL_FILE"]
+async fn historical_sqlite_request_import_matches_direct_and_forks_own_their_cut() {
+    for format in [57, 58] {
+        let fixture = Fixture::new().await;
+        let database = fixture.home.join("dimcode.sqlite");
+        let key = TimelineKey {
+            session_id: "origin".into(),
+            branch_id: "main".into(),
+        };
+        fixture.session(&key.session_id).await;
+        let (direct, reference, _) = isolated_schema().await;
+        let direct_store = PostgresTimelineStore::new(direct.clone());
+        direct_store
+            .create_session(&key.session_id, &SessionConfig::default())
+            .await
+            .unwrap();
+        for step in 0..4 {
+            let mut batch = request_fixture::pair(step);
+            // v57 retains the first key order for equal values. Feed both writers that wire form.
+            batch[0].trace.as_mut().unwrap().original.kind = batch[0].event.kind.clone();
+            append_requests(fixture.timeline.as_ref(), &key, &batch).await;
+            append_requests(direct_store.as_ref(), &key, &batch).await;
+        }
+        let history = fixture.timeline.read(&key, 1..=8).await.unwrap();
+        fixture.timeline.close().await.unwrap();
+        fixture.db.close().await.unwrap();
+        if format == 57 {
+            fixture.connection().execute_batch("DROP TABLE agent_store_format; CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 57)); INSERT INTO agent_store_format VALUES(57)").unwrap();
+        }
+        let before = std::fs::read(&database).unwrap();
+        let (mut pg, schema, url) = isolated_schema().await;
+        for attempt in 0..2 {
+            if format == 58 && attempt == 1 {
+                // Keep a real import receipt and file binding across the v2 to v3 admission.
+                let client = pg.client().await.unwrap();
+                request_fixture::legacy_rows(&client, 2, &history).await;
+                drop(client);
+                drop(pg);
+                pg = PostgresStorage::open(url.as_str()).await.unwrap();
+            }
+            assert_eq!(import_postgres(&database, &pg).await.unwrap(), 1);
+            assert_eq!(std::fs::read(&database).unwrap(), before);
+            assert_eq!(
+                fixture
+                    .connection()
+                    .query_row("SELECT version FROM agent_store_format", [], |r| r
+                        .get::<_, u32>(0))
+                    .unwrap(),
+                format
+            );
+        }
+        let other = Fixture::new().await;
+        other.timeline.close().await.unwrap();
+        other.db.close().await.unwrap();
+        assert!(
+            import_postgres(&other.home.join("dimcode.sqlite"), &pg)
+                .await
+                .is_err()
+        );
+        other.close().await;
+        let client = pg.client().await.unwrap();
+        for table in [
+            "timeline_events",
+            "timeline_payloads",
+            "timeline_branches",
+            "timeline_request_content",
+        ] {
+            let diff = client.query_one(&format!("SELECT count(*) FROM ((SELECT * FROM {table} EXCEPT ALL SELECT * FROM {reference}.{table}) UNION ALL (SELECT * FROM {reference}.{table} EXCEPT ALL SELECT * FROM {table})) delta"),&[]).await.unwrap();
+            assert_eq!(diff.get::<_, i64>(0), 0, "{table}");
+        }
+        let store = PostgresTimelineStore::new(pg.clone());
+        let fork = TimelineKey {
+            session_id: "fork".into(),
+            ..key.clone()
+        };
+        pg.fork_session(
+            &key.session_id,
+            &fork.session_id,
+            4,
+            &pg.session_config_text(&key.session_id)
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        direct_store
+            .create_session(&fork.session_id, &SessionConfig::default())
+            .await
+            .unwrap();
+        for pair in history[..4].as_chunks::<2>().0 {
+            append_requests(direct_store.as_ref(), &fork, pair).await;
+        }
+        let cut = client.query_one(&format!("SELECT NOT EXISTS(SELECT * FROM timeline_request_content WHERE session_id='fork' EXCEPT ALL SELECT * FROM {reference}.timeline_request_content WHERE session_id='fork')"), &[]).await.unwrap();
+        assert!(
+            cut.get::<_, bool>(0),
+            "fork retained content beyond the cut"
+        );
+        let (remove, keep, end) = if format == 57 {
+            (&key, &fork, 4)
+        } else {
+            (&fork, &key, 8)
+        };
+        store.rollback_session(&remove.session_id).await.unwrap();
+        let remaining = client
+            .query_one(
+                "SELECT count(*) FROM timeline_request_content WHERE session_id=$1",
+                &[&remove.session_id],
+            )
+            .await
+            .unwrap();
+        assert_eq!(remaining.get::<_, i64>(0), 0);
+        assert_eq!(
+            serde_json::to_vec(&store.read(keep, 1..=end).await.unwrap()).unwrap(),
+            serde_json::to_vec(&history[..end as usize]).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_vec(&store.trace(keep, 3).await.unwrap()).unwrap(),
+            serde_json::to_vec(&history[2].trace).unwrap()
+        );
+        store.shutdown().await.unwrap();
+        direct_store.shutdown().await.unwrap();
+        client
+            .batch_execute(&format!("DROP SCHEMA {schema},{reference} CASCADE"))
+            .await
+            .unwrap();
+        fixture.close().await;
+    }
 }

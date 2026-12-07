@@ -163,7 +163,7 @@ pub(crate) async fn settled_request_output(
             return Ok(None);
         }
         let Some(position) = successor(&segments, position) else {
-            return Ok(settled_output_message(Vec::new(), completed));
+            return Ok(settled_output_message(Vec::new(), None, completed));
         };
         begin = Some(position);
     } else if legacy_flush {
@@ -171,11 +171,16 @@ pub(crate) async fn settled_request_output(
     }
 
     let mut parts = Vec::new();
+    let mut response_output = None;
     let mut full = query(request_id, through, &["step/model-content"]);
     full.from = begin.clone();
     full.query.pick = Some(QueryPick::Last);
     full.query.select = QuerySelect::Fields {
-        fields: vec!["data.content".into(), "position".into()],
+        fields: vec![
+            "data.content".into(),
+            "data.response_output".into(),
+            "position".into(),
+        ],
     };
     full.page.as_mut().unwrap().limit = NonZeroU64::MIN;
     let QueryOutput::Rows { rows } = timeline.query(full).await?.result else {
@@ -184,17 +189,26 @@ pub(crate) async fn settled_request_output(
     if let Some(row) = rows.into_iter().next() {
         let [
             QueryValue::Value { value: content },
+            output,
             QueryValue::Value { value: position },
-        ] = <[_; 2]>::try_from(row.values).expect("complete output properties")
+        ] = <[_; 3]>::try_from(row.values).expect("complete output properties")
         else {
             unreachable!("complete output properties exist")
         };
         parts = serde_json::from_value(content)
             .map_err(|error| AgentError::fault("History", error.to_string()))?;
+        response_output = match output {
+            QueryValue::Missing => None,
+            QueryValue::Value { value } => Some(
+                serde_json::from_value(value)
+                    .map_err(|error| AgentError::fault("History", error.to_string()))?,
+            ),
+            QueryValue::Elements { .. } => unreachable!("a response output is an object"),
+        };
         let position = serde_json::from_value(position)
             .map_err(|error| AgentError::fault("History", error.to_string()))?;
         let Some(position) = successor(&segments, position) else {
-            return Ok(settled_output_message(parts, completed));
+            return Ok(settled_output_message(parts, response_output, completed));
         };
         begin = Some(position);
     }
@@ -236,5 +250,5 @@ pub(crate) async fn settled_request_output(
         let Some(next) = reply.next else { break };
         fragments.page.as_mut().unwrap().after = Some(next);
     }
-    Ok(settled_output_message(parts, completed))
+    Ok(settled_output_message(parts, response_output, completed))
 }

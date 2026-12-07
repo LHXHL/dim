@@ -11,6 +11,11 @@ use serde::{Deserialize, Serialize};
 /// structured MCP identities.
 pub const MCP_IDENTITY_FEATURE: &str = "session.mcp.identity";
 
+/// The hello feature that negotiates the per-turn provider web-search switch:
+/// the daemon advertises it in `HelloResult.features`, and a connection that
+/// names it in `Hello.features` receives `web_search` on `input/message`.
+pub const WEB_SEARCH_FEATURE: &str = "session.submit.webSearch";
+
 /// The entry and server-side tool name a published MCP tool was minted from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

@@ -6525,6 +6525,7 @@ async fn vendor_routes_agree_across_selection_and_actual_http_execution() {
                         file_id: None,
                     },
                 }]),
+                response_output: None,
             }],
         );
         request.capability_snapshot = selection.capability_snapshot;
@@ -6671,6 +6672,7 @@ async fn the_builtin_xai_route_takes_only_the_native_xai_image_formats() {
                 },
                 dim_agent_types::MessagePart::Image { source: png },
             ]),
+            response_output: None,
         }],
     );
     request.capability_snapshot = selection.capability_snapshot;
@@ -6725,6 +6727,7 @@ async fn the_builtin_xai_route_takes_only_the_native_xai_image_formats() {
                     content: dim_agent_types::MessageContent::Parts(vec![
                         dim_agent_types::MessagePart::Image { source: gif },
                     ]),
+                    response_output: None,
                 }],
                 max_output_tokens: None,
             },
@@ -13045,6 +13048,9 @@ async fn measure_on_demand_provider_reads() {
 
 #[path = "provider_flow/indexed.rs"]
 mod indexed;
+
+#[path = "provider_flow/route_context.rs"]
+mod route_context;
 
 #[path = "provider_flow/identity.rs"]
 mod identity;

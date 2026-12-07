@@ -2,7 +2,7 @@ pub mod read;
 
 use crate::{
     context_policy::{CompactionStep, ContextPolicy, configured_request},
-    history::HistoryRenderer,
+    history::{HistoryRenderer, StreamedFold},
     host::{
         CompactionStrategyHost, ContextModelHost, HostError, PrepareModelHost, ToolExecutionContext,
     },
@@ -52,6 +52,16 @@ struct Request {
     /// (model-retry-recovery §6.2).
     chain: Option<FailureChain>,
 }
+/// The work one `step/model-start` hands to the preparation task.
+struct Preparation {
+    through: u64,
+    turn_start: u64,
+    turn_id: String,
+    request_id: String,
+    recovery: Option<ContextPrepareData>,
+    chain: Option<FailureChain>,
+    web_search: bool,
+}
 struct Turn {
     id: String,
     /// `turn/start` was dispatched; before that the turn only guards
@@ -74,6 +84,9 @@ struct Turn {
     /// the step deferred still spends one retry budget with the request that
     /// failed.
     deferred: Option<FailureChain>,
+    /// The turn's provider web-search switch, adopted from the inputs it
+    /// consumed and kept for every request until `turn/end`.
+    web_search: bool,
 }
 /// An applied input waiting for this Loop to consume it.
 struct Applied {
@@ -127,6 +140,10 @@ pub struct AgentLoop {
     turn: Mutex<Option<Turn>>,
     /// Locked after `turn`.
     compaction: Mutex<CompactionSlot>,
+    /// Incremental context fold retained across steps of the active turn only;
+    /// cleared on turn end, interrupt, compaction, rebuild, and unload. Locked
+    /// after `turn`.
+    projection: Mutex<Option<StreamedFold>>,
     observable: Arc<StateCell<LoopSnapshot>>,
     timeline: Arc<Timeline>,
     /// Sequence of the last `stop/interrupt`. Inputs applied before it that
@@ -168,6 +185,9 @@ impl AgentLoop {
 }
 
 impl AgentLoop {
+    fn clear_projection(&self) {
+        *self.projection.lock().unwrap() = None;
+    }
     fn publish(&self, slot: &Option<Turn>) {
         let open = slot.as_ref().filter(|turn| turn.opened_at.is_some());
         let phase = match slot {
@@ -256,6 +276,7 @@ impl AgentLoop {
             failed: None,
             continued: false,
             deferred: None,
+            web_search: false,
         });
         self.timeline
             .append(EventKind::TurnStart(TurnStartData { turn_id: id }).into())?;
@@ -284,6 +305,7 @@ impl AgentLoop {
             return Err(AgentError::fault("Loop", "turn ended twice"));
         }
         turn.ending = true;
+        self.clear_projection();
         let outcome = match &turn.failed {
             Some(error) => TurnOutcome::Failed {
                 error: error.clone(),
@@ -373,6 +395,7 @@ impl AgentLoop {
         if self.lifecycle.is_cancelled() {
             return;
         }
+        self.clear_projection();
         let cancel = self.lifecycle.child_token();
         let command = compaction.command.as_mut().expect("a waiting step");
         command.running = Some(cancel.clone());
@@ -981,6 +1004,7 @@ impl AgentLoop {
                     failed: Some(CAPABILITY_RELOADING.into()),
                     continued: false,
                     deferred: None,
+                    web_search: false,
                 });
                 query.from = Some(TimelinePosition {
                     branch_id: self.branch.clone(),
@@ -1183,6 +1207,7 @@ impl AgentLoop {
             }
         }
         let mut slot = self.turn.lock().unwrap();
+        self.clear_projection();
         *slot = restored;
         self.ending.store(ending, Ordering::Release);
         self.publish(&slot);
@@ -1234,24 +1259,26 @@ impl AgentLoop {
         );
         Ok(through)
     }
-    fn start_preparation(
-        self: &Arc<Self>,
-        through: u64,
-        turn_start: u64,
-        turn_id: String,
-        request_id: String,
-        recovery: Option<ContextPrepareData>,
-        chain: Option<FailureChain>,
-    ) -> CancellationToken {
+    fn start_preparation(self: &Arc<Self>, preparation: Preparation) -> CancellationToken {
         let cancel = self.lifecycle.child_token();
         let result_cancel = cancel.clone();
         let owner = self.clone();
-        let mut through = through;
         self.tasks.spawn(async move {
+            let Preparation {
+                mut through,
+                turn_start,
+                turn_id,
+                request_id,
+                recovery,
+                chain,
+                web_search,
+            } = preparation;
+            let previous = owner.projection.lock().unwrap().take();
             let work = AssertUnwindSafe(async {
                 let tool_mode = owner.binding.effective_mode();
                 through = through.max(owner.timeline.sequence());
                 if let Some(mut source) = recovery {
+                    drop(previous);
                     owner
                         .binding
                         .transfer(&source.request_id, &request_id)
@@ -1260,12 +1287,13 @@ impl AgentLoop {
                     source.request_id = request_id.clone();
                     return Ok((source, None));
                 }
-                let streamed = owner
+                let fold = owner
                     .history
-                    .rendered_stream(&owner.timeline, through, 256)
+                    .rendered_stream_incremental(&owner.timeline, through, 256, previous)
                     .await?;
+                let streamed = fold.context();
                 let (prefix, entries, configuration, prompt) = (
-                    crate::context_policy::PolicyContext::from_stream(&streamed),
+                    crate::context_policy::PolicyContext::from_stream(streamed),
                     &streamed.history,
                     &streamed.configuration,
                     streamed.prompt.clone(),
@@ -1318,6 +1346,18 @@ impl AgentLoop {
                 };
                 let metadata = settings.metadata.get_or_insert_default();
                 metadata.session_id = Some(owner.session_id.clone());
+                let web_search = entries
+                    .iter()
+                    .rev()
+                    .find_map(|entry| {
+                        entry.web_search.filter(|_| {
+                            entry.operator
+                                && entry.position.branch_id == owner.branch
+                                && entry.position.sequence >= turn_start
+                        })
+                    })
+                    .unwrap_or(web_search);
+                metadata.web_search = web_search.then_some(true);
                 let current = entries.iter().rposition(|entry| {
                     entry.operator && entry.position.branch_id == owner.branch
                         && entry.position.sequence >= turn_start
@@ -1339,17 +1379,14 @@ impl AgentLoop {
                     prompt,
                     recovery: None,
                     failure_chain: chain,
-                }, Some(streamed)))
+                }, Some(fold)))
             }).catch_unwind();
             let result = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Ok(Err(AgentError::Cancelled("Context read cancelled".into()))),
                 result = work => result,
             };
-            let result: Result<(
-                ContextPrepareData,
-                Option<crate::history::StreamedContext>,
-            )> = match result {
+            let result: Result<(ContextPrepareData, Option<StreamedFold>)> = match result {
                 Ok(result) => result,
                 Err(panic) => {
                     owner.dispatcher.fail(AgentError::fault(
@@ -1385,6 +1422,7 @@ impl AgentLoop {
                     })
                     .or_else(|| request.replaced.then(|| REPLACED_BY_STEER.to_owned()));
                 request.preparation = None;
+                let mut next_fold = None;
                 let kind = match reason {
                     Some(reason) => EventKind::ModelOutputEnd(ModelOutputEndData {
                         turn_id,
@@ -1392,9 +1430,12 @@ impl AgentLoop {
                         outcome: ModelOutputOutcome::Cancelled { reason },
                     }),
                     None => match result {
-                        Ok((source, projection)) => {
-                            if let Some(projection) = projection {
-                                owner.preparation.provide_projection(&source, projection);
+                        Ok((source, fold)) => {
+                            if let Some(fold) = fold {
+                                owner
+                                    .preparation
+                                    .provide_projection(&source, fold.context().clone());
+                                next_fold = Some(fold);
                             }
                             request.source = Some(source.clone());
                             EventKind::ContextPrepare(source)
@@ -1412,6 +1453,9 @@ impl AgentLoop {
                     },
                 };
                 owner.timeline.append(kind.into())?;
+                if let Some(fold) = next_fold {
+                    *owner.projection.lock().unwrap() = Some(fold);
+                }
                 Ok(())
             })();
             if let Err(error) = submitted {
@@ -1464,6 +1508,7 @@ impl AgentLoop {
                         self.interrupted_at.store(event.sequence, Ordering::Release);
                     }
                 }
+                self.clear_projection();
                 {
                     let mut compaction = self.compaction.lock().unwrap();
                     match compaction.command.as_ref() {
@@ -1530,6 +1575,7 @@ impl AgentLoop {
                     return Err(AgentError::fault("Loop", "unexpected turn/end"));
                 }
                 *slot = None;
+                self.clear_projection();
                 self.binding.retain_only(None);
                 self.publish(&slot);
                 let mut compaction = self.compaction.lock().unwrap();
@@ -1598,6 +1644,7 @@ impl AgentLoop {
                 return Ok(());
             }
             EventKind::ContextCompaction(data) => {
+                self.clear_projection();
                 let mut compaction = self.compaction.lock().unwrap();
                 let Some(command) = compaction
                     .command
@@ -1621,6 +1668,19 @@ impl AgentLoop {
             // Results closing calls that were never dispatched settle no batch
             // (ADR agent-029); Loop writes some of them with its turn end.
             EventKind::ToolResult(data) if data.call_event_id.is_none() => return Ok(()),
+            // The prepared request states the switch its consumed inputs
+            // chose; every later request of the turn keeps it.
+            EventKind::ContextPrepare(data) => {
+                if let Some(turn) = slot.as_mut().filter(|turn| turn.id == data.turn_id) {
+                    turn.web_search = data
+                        .request
+                        .metadata
+                        .as_ref()
+                        .and_then(|metadata| metadata.web_search)
+                        .unwrap_or(false);
+                }
+                return Ok(());
+            }
             _ => {}
         }
         let turn = slot
@@ -1675,14 +1735,15 @@ impl AgentLoop {
                     )?;
                     return Ok(());
                 }
-                request.preparation = Some(self.start_preparation(
-                    event.sequence,
-                    turn.opened_at.expect("only open turns prepare requests"),
-                    turn.id.clone(),
-                    request.id.clone(),
-                    request.source.clone(),
-                    request.chain.clone(),
-                ));
+                request.preparation = Some(self.start_preparation(Preparation {
+                    through: event.sequence,
+                    turn_start: turn.opened_at.expect("only open turns prepare requests"),
+                    turn_id: turn.id.clone(),
+                    request_id: request.id.clone(),
+                    recovery: request.source.clone(),
+                    chain: request.chain.clone(),
+                    web_search: turn.web_search,
+                }));
             }
             EventKind::ToolUseStart(data) if request.stage == Stage::Model => {
                 request.started.push(data.call_id.clone())
@@ -1928,6 +1989,7 @@ impl DynPlugin for LoopPlugin {
             let service = Arc::new(AgentLoop {
                 turn: Mutex::new(None),
                 compaction: Mutex::new(CompactionSlot::default()),
+                projection: Mutex::new(None),
                 observable: Arc::new(StateCell::new(LoopSnapshot::default())),
                 timeline,
                 interrupted_at: AtomicU64::new(0),
@@ -1951,6 +2013,7 @@ impl DynPlugin for LoopPlugin {
                 owner.lifecycle.cancel();
                 owner.tasks.close();
                 owner.tasks.wait().await;
+                owner.clear_projection();
                 Ok(())
             })?;
             let owner = service.clone();
@@ -1974,6 +2037,7 @@ impl DynPlugin for LoopPlugin {
                         "step/tool-start",
                         "step/tool-completed",
                         "step/tool-result",
+                        "context/prepare",
                         "context/compact",
                         "context/compaction",
                     ]
@@ -1985,7 +2049,7 @@ impl DynPlugin for LoopPlugin {
                     }),
                     Arc::new(move |event| {
                         let owner = owner.clone();
-                        Box::pin(async move { owner.on_event(Arc::new(event)) })
+                        Box::pin(async move { owner.on_event(event) })
                     }),
                 )
                 .await?;

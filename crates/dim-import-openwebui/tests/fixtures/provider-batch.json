@@ -1,0 +1,11 @@
+[{"id":"batch-chat","chat":{"history":{"currentId":"reply","messages":{
+  "prompt":{"id":"prompt","role":"user","content":"Read both shelves.","timestamp":1700000010},
+  "reply":{"id":"reply","parentId":"prompt","role":"assistant","content":"Display copy","timestamp":1700000011,"output":[
+    {"type":"function_call","call_id":"batch-id","name":"shelf_a","arguments":"{}","status":"completed",
+     "provider_batch":{"call_id":"batch-id","size":2,"tool_name":"shelf_a","function":{"name":"dispatch_tools","arguments":"{\"calls\":[\"shelf_a\",\"shelf_b\"]}"}}},
+    {"type":"function_call","call_id":"batch-id-2","name":"shelf_b","arguments":"{}","status":"completed",
+     "provider_batch":{"call_id":"batch-id","size":2,"tool_name":"shelf_b","function":{"name":"dispatch_tools","arguments":"{\"calls\":[\"shelf_a\",\"shelf_b\"]}"}}},
+    {"type":"function_call_output","call_id":"batch-id-2","status":"completed","output":[{"type":"input_text","text":"Second shelf"}]},
+    {"type":"function_call_output","call_id":"batch-id","status":"completed","output":[{"type":"input_text","text":"First shelf"}]}
+  ]}
+}}}}]

@@ -312,14 +312,15 @@ impl BranchRuntime {
                 ..BranchStatus::default()
             });
         }
-        let phase = match self.loop_state() {
-            Ok(state) => state.state().phase,
-            Err(_) if lifecycle == BranchPhase::Closing => LoopPhase::Idle,
+        let snapshot = match self.loop_state() {
+            Ok(state) => state.state(),
+            Err(_) if lifecycle == BranchPhase::Closing => LoopSnapshot::default(),
             Err(error) => return Err(error),
         };
         Ok(BranchStatus {
-            running: phase != LoopPhase::Idle,
-            stopping: phase == LoopPhase::Stopping,
+            running: snapshot.phase != LoopPhase::Idle,
+            stopping: snapshot.phase == LoopPhase::Stopping,
+            turn_id: snapshot.turn_id,
             closed: false,
             failure,
         })

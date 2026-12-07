@@ -14,6 +14,7 @@ import { onBeforeUnmount, onMounted, ref, shallowRef } from "vue"
 import { useI18n } from "vue-i18n"
 import { useToastStore } from "../../stores/toast"
 import { markdownLinkPath } from "./markdown-links"
+import { copyTextForClick } from "./markdown-copy"
 
 defineProps<{
   content: string
@@ -44,15 +45,33 @@ onMounted(async () => {
 
 onBeforeUnmount(() => observer?.disconnect())
 
-/** A workspace path is not a page: copy it instead of letting the click leave the session. */
-async function onLinkClick(event: MouseEvent): Promise<void> {
-  const anchor = event.target instanceof Element ? event.target.closest("a[href]") : null
+/**
+ * A click copies: a workspace path, because it is not a page the browser can open,
+ * or the inline code and LaTeX source markdown-copy recognises. Selecting text
+ * ends with a click too, so a selection leaves both targets alone — a link whose
+ * text is inline code reaches this handler with both, and the guard covers each.
+ * Navigating away stays prevented either way.
+ */
+async function onMarkdownClick(event: MouseEvent): Promise<void> {
+  const target = event.target
+  if (!(target instanceof Element)) return
+  const anchor = target.closest("a[href]")
   const path = anchor === null ? undefined : markdownLinkPath(anchor.getAttribute("href") ?? "")
-  if (path === undefined) return
-  event.preventDefault()
+  if (path !== undefined) event.preventDefault()
+  if (window.getSelection()?.isCollapsed === false) return
+  if (path !== undefined) {
+    await copy(path, t("chat.pathCopied"))
+    return
+  }
+  const text = copyTextForClick(target)
+  if (text === undefined) return
+  await copy(text, t("chat.copied"))
+}
+
+async function copy(text: string, title: string): Promise<void> {
   try {
-    await copyText(path)
-    toast.push({ tone: "success", title: t("chat.pathCopied"), description: path })
+    await copyText(text)
+    toast.push({ tone: "success", title, description: text })
   } catch {
     toast.push({ tone: "danger", title: t("chat.copyFailed") })
   }
@@ -73,7 +92,7 @@ async function onLinkClick(event: MouseEvent): Promise<void> {
     html-policy="escape"
     mode="chat"
     :node-virtual="false"
-    @click="onLinkClick"
+    @click="onMarkdownClick"
   />
   <div v-else class="chat-markdown chat-markdown--pending">{{ content }}</div>
 </template>

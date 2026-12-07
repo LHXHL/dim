@@ -91,6 +91,7 @@ impl Connection {
             submission_id: params.submission_id,
             user,
             mode: params.mode,
+            web_search: params.web_search,
             ..InputMessageData::default()
         };
         // The checks' contexts are appended to the operator's own content, so
@@ -211,7 +212,11 @@ impl Connection {
                 };
                 if let Some(event) = event {
                     return Ok(Reply::Submit(SubmitResult {
-                        event,
+                        event: wire::ProductEvent::input_message(
+                            event,
+                            self.protocol_version(),
+                            self.web_search_input(),
+                        ),
                         warnings: Vec::new(),
                     }));
                 }
@@ -285,7 +290,14 @@ impl Connection {
                 return Err(publication_unknown());
             }
         }
-        Ok(Reply::Submit(SubmitResult { event, warnings }))
+        Ok(Reply::Submit(SubmitResult {
+            event: wire::ProductEvent::input_message(
+                event,
+                self.protocol_version(),
+                self.web_search_input(),
+            ),
+            warnings,
+        }))
     }
 
     pub(super) async fn input_lookup(
@@ -303,7 +315,13 @@ impl Connection {
                 .await
                 .map_err(RpcError::from)?
             {
-                Some(event) => InputLookupResult::Accepted { event },
+                Some(event) => InputLookupResult::Accepted {
+                    event: wire::ProductEvent::input_message(
+                        event,
+                        self.protocol_version(),
+                        self.web_search_input(),
+                    ),
+                },
                 None => InputLookupResult::Unknown,
             },
         ))
@@ -446,8 +464,18 @@ impl Connection {
                 },
             };
             let read = match &open {
-                Some(line) => HistoryRead::Open(line, self.protocol_version(), self.mcp_identity()),
-                None => HistoryRead::Ended(&tree, self.protocol_version(), self.mcp_identity()),
+                Some(line) => HistoryRead::Open(
+                    line,
+                    self.protocol_version(),
+                    self.mcp_identity(),
+                    self.web_search_input(),
+                ),
+                None => HistoryRead::Ended(
+                    &tree,
+                    self.protocol_version(),
+                    self.mcp_identity(),
+                    self.web_search_input(),
+                ),
             };
             let reply = if transcript {
                 display_transcript(&read, branch, before, limit, through).await
@@ -466,8 +494,12 @@ impl Connection {
                         .as_ref()
                         .is_some_and(|data| data.app_error == "branch_ended") =>
                 {
-                    let ended =
-                        HistoryRead::Ended(&tree, self.protocol_version(), self.mcp_identity());
+                    let ended = HistoryRead::Ended(
+                        &tree,
+                        self.protocol_version(),
+                        self.mcp_identity(),
+                        self.web_search_input(),
+                    );
                     if transcript {
                         display_transcript(&ended, branch, before, limit, through).await
                     } else if tail {
@@ -497,8 +529,18 @@ impl Connection {
             },
         };
         let read = match &open {
-            Some(line) => HistoryRead::Open(line, self.protocol_version(), self.mcp_identity()),
-            None => HistoryRead::Ended(&tree, self.protocol_version(), self.mcp_identity()),
+            Some(line) => HistoryRead::Open(
+                line,
+                self.protocol_version(),
+                self.mcp_identity(),
+                self.web_search_input(),
+            ),
+            None => HistoryRead::Ended(
+                &tree,
+                self.protocol_version(),
+                self.mcp_identity(),
+                self.web_search_input(),
+            ),
         };
         let reply = forward_page(&read, branch, after, limit, through, display).await;
         let reply = match reply {
@@ -509,7 +551,12 @@ impl Connection {
                     .is_some_and(|data| data.app_error == "branch_ended") =>
             {
                 forward_page(
-                    &HistoryRead::Ended(&tree, self.protocol_version(), self.mcp_identity()),
+                    &HistoryRead::Ended(
+                        &tree,
+                        self.protocol_version(),
+                        self.mcp_identity(),
+                        self.web_search_input(),
+                    ),
                     branch,
                     after,
                     limit,
@@ -665,7 +712,12 @@ impl Connection {
         };
         let entries = if let Some(line) = &line {
             match scan_keys(
-                &HistoryRead::Open(line, self.protocol_version(), self.mcp_identity()),
+                &HistoryRead::Open(
+                    line,
+                    self.protocol_version(),
+                    self.mcp_identity(),
+                    self.web_search_input(),
+                ),
                 branch,
                 through,
             )
@@ -683,7 +735,12 @@ impl Connection {
                         .session_service::<TimelineTree>()
                         .map_err(keys_error)?;
                     scan_keys(
-                        &HistoryRead::Ended(&tree, self.protocol_version(), self.mcp_identity()),
+                        &HistoryRead::Ended(
+                            &tree,
+                            self.protocol_version(),
+                            self.mcp_identity(),
+                            self.web_search_input(),
+                        ),
                         branch,
                         through,
                     )
@@ -696,7 +753,12 @@ impl Connection {
                 .session_service::<TimelineTree>()
                 .map_err(keys_error)?;
             scan_keys(
-                &HistoryRead::Ended(&tree, self.protocol_version(), self.mcp_identity()),
+                &HistoryRead::Ended(
+                    &tree,
+                    self.protocol_version(),
+                    self.mcp_identity(),
+                    self.web_search_input(),
+                ),
                 branch,
                 through,
             )
@@ -1252,8 +1314,8 @@ async fn turn_window(
 /// Timeline, through its Session, or an ended line's stored history, through
 /// the tree that owns its fixed head (ADR 021 D2).
 enum HistoryRead<'a> {
-    Open(&'a dim_agent_runtime::Line, u32, bool),
-    Ended(&'a TimelineTree, u32, bool),
+    Open(&'a dim_agent_runtime::Line, u32, bool, bool),
+    Ended(&'a TimelineTree, u32, bool, bool),
 }
 
 impl HistoryRead<'_> {
@@ -1263,21 +1325,27 @@ impl HistoryRead<'_> {
         query: TimelineQuery,
     ) -> Result<dim_agent_runtime::TimelineQueryReply, AgentError> {
         match self {
-            Self::Open(line, _, _) => line.query(query).await,
-            Self::Ended(tree, _, _) => tree.read(branch.to_owned(), query).await,
+            Self::Open(line, _, _, _) => line.query(query).await,
+            Self::Ended(tree, _, _, _) => tree.read(branch.to_owned(), query).await,
         }
     }
 
     async fn batch_end(&self, branch: &str, sequence: u64) -> Result<(), AgentError> {
         match self {
-            Self::Open(line, _, _) => line.batch_end(sequence).await,
-            Self::Ended(tree, _, _) => tree.batch_end(branch.to_owned(), sequence).await,
+            Self::Open(line, _, _, _) => line.batch_end(sequence).await,
+            Self::Ended(tree, _, _, _) => tree.batch_end(branch.to_owned(), sequence).await,
         }
     }
 
     fn mcp_identity(&self) -> bool {
         match self {
-            Self::Open(_, _, mcp) | Self::Ended(_, _, mcp) => *mcp,
+            Self::Open(_, _, mcp, _) | Self::Ended(_, _, mcp, _) => *mcp,
+        }
+    }
+
+    fn web_search_input(&self) -> bool {
+        match self {
+            Self::Open(_, _, _, web_search) | Self::Ended(_, _, _, web_search) => *web_search,
         }
     }
 }
@@ -1602,7 +1670,7 @@ async fn display_transcript(
         });
     };
     let version = match read {
-        HistoryRead::Open(_, v, _) | HistoryRead::Ended(_, v, _) => *v,
+        HistoryRead::Open(_, v, _, _) | HistoryRead::Ended(_, v, _, _) => *v,
     };
     let mut kept = Vec::new();
     let mut bytes = 0;
@@ -1635,6 +1703,7 @@ async fn display_transcript(
                 version,
                 &identities,
                 read.mcp_identity(),
+                read.web_search_input(),
             )?);
         }
         let summaries: Vec<_> = batch
@@ -1876,11 +1945,17 @@ async fn window_items(
         unreachable!("event selection returns events")
     };
     let version = match read {
-        HistoryRead::Open(_, version, _) | HistoryRead::Ended(_, version, _) => *version,
+        HistoryRead::Open(_, version, _, _) | HistoryRead::Ended(_, version, _, _) => *version,
     };
     let events: Vec<_> = events.into_iter().map(|row| row.event).collect();
     let identities = resolver.resolve(read, branch, &events, version).await?;
-    let mut visible = history_items(events, version, &identities, read.mcp_identity())?;
+    let mut visible = history_items(
+        events,
+        version,
+        &identities,
+        read.mcp_identity(),
+        read.web_search_input(),
+    )?;
     if display {
         visible.extend(
             compaction_items(
@@ -1937,7 +2012,7 @@ async fn compaction_items(
     filter: QueryFilter,
 ) -> Result<Vec<HistoryItem>, RpcError> {
     let version = match read {
-        HistoryRead::Open(_, v, _) | HistoryRead::Ended(_, v, _) => *v,
+        HistoryRead::Open(_, v, _, _) | HistoryRead::Ended(_, v, _, _) => *v,
     };
     let mut visible = Vec::new();
     let reply = read
@@ -2063,6 +2138,7 @@ async fn compaction_items(
             version,
             &HashMap::new(),
             read.mcp_identity(),
+            read.web_search_input(),
         )?);
     }
     visible.sort_unstable_by_key(|item| item.sequence);
@@ -2084,6 +2160,7 @@ fn history_items(
     version: u32,
     identities: &HashMap<u64, Arc<ToolIdentities>>,
     mcp_identity: bool,
+    web_search: bool,
 ) -> Result<Vec<HistoryItem>, RpcError> {
     let mut items = Vec::with_capacity(events.len());
     for event in events {
@@ -2093,6 +2170,7 @@ fn history_items(
             version,
             identities.get(&sequence).cloned(),
             mcp_identity,
+            web_search,
         ) {
             Some(product) => Some(
                 serde_json::value::to_raw_value(&product)

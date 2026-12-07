@@ -954,14 +954,17 @@ export function readNotification(method: string, value: unknown): Notification |
         branchId: str(params, "branchId", method),
         event: readEvent(params.item, `${method}.item`),
       }
-    case "session.state":
+    case "session.state": {
+      const turnId = optStr(params, "turnId", method)
       return {
         method,
         sessionId: str(params, "sessionId", method),
         branchId: str(params, "branchId", method),
         running: bool(params, "running", method),
         stopping: bool(params, "stopping", method),
+        ...(turnId === undefined ? {} : { turnId }),
       }
+    }
     case "session.model.progress": {
       const requestId = optStr(params, "requestId", method)
       const thinkingPartId = optStr(params, "thinkingPartId", method)
@@ -1132,7 +1135,10 @@ export function readBranchDetail(value: unknown): BranchEntry {
 }
 
 export function readAttached(value: unknown): ModelId {
-  return modelId(obj(value, "session.attach").model, "session.attach.model")
+  const at = "session.attach"
+  const source = obj(value, at)
+  optStr(source, "turnId", at)
+  return modelId(source.model, `${at}.model`)
 }
 
 export type InputPage = { branchId: string; through: number; inputs: import("./protocol").QueuedInput[]; next: unknown }

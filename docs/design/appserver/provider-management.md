@@ -480,6 +480,17 @@ selection and answer the existing catalog or `{version}`. A client that rereads
 only the edited row requests the summary; the committed version is the CAS token
 for its next write. Absent `reply` keeps the full reply for existing callers.
 
+For a model or preference write, `reply:"summary"` answers the committed version
+alone: the write does not construct the catalog or management view it would
+discard. A write that names one model reads that model's header, descriptor and
+state plus only the validation and naming inputs it needs, and writes that
+model's owned rows and the Provider version. A preference-only write leaves the
+name index untouched. A display-name or alias change replaces only that model's
+naming rows, so the collision component a reader reaches is the one a full
+rebuild would produce. Creation checks the target ID through the index; deletion
+clears the target's owned references in the same transaction. A full reply still
+constructs the complete edit snapshot.
+
 The client generates and retains the UUID before sending. `create` accepts only
 a canonical lowercase hyphenated UUID; another value returns
 `provider_invalid_config`. It never derives identity from the name. Existing
@@ -1109,6 +1120,12 @@ resolved route, not the catalog's `vision` flag or a vendor name in a model ID.
 Text and image references do not trigger this rule. The limit travels only
 with the resolved connection and is not a catalog, settings or storage field.
 Aimux applies it at its [HTTP send boundary](../../../crates/dim-agent-aimux/README.md).
+
+`providerWebSearch` is not a declared capability a source or an edit may set: Provider derives it at
+the serving boundary from the route alone — the official DeepSeek Responses endpoint with
+`deepseek-flash` and no `Host` override ([Provider web search §2](../deepseek-web-search.md#2-route-and-capability)).
+It is false and omitted for every other route, and a later base-URL edit moves it without touching
+the stored descriptor or an override.
 
 ### 3.6 Selectable models for process owners
 

@@ -15,6 +15,10 @@ name = "provider_memory_flow"
 path = "tests/provider_memory_flow.rs"
 
 [[test]]
+name = "provider_scoped_writes"
+path = "tests/provider_scoped_writes.rs"
+
+[[test]]
 name = "app_server_flow"
 path = "tests/app_server_flow.rs"
 

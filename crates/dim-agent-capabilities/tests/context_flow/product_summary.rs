@@ -370,6 +370,7 @@ fn product_contributions_preserve_the_complete_request_counting_contract() {
     let multipart = Message {
         role: Role::ToolResult,
         content: MessageContent::Parts(multipart),
+        response_output: None,
     };
     let expected = ContextContribution {
         serialized_bytes: ordinary_bytes + r#"{"type":"text","text":"中\n\"x"}"#.len() as u64,
@@ -1594,6 +1595,7 @@ async fn startup_summaries_keep_selection_and_strategy_reasoning_without_narrowi
         );
         selected.metadata = Some(RequestMetadata {
             turn_input: None,
+            web_search: None,
             session_id: Some("old-session".into()),
             run_id: Some("old-run".into()),
             trace_id: Some("old-trace".into()),
@@ -2840,4 +2842,152 @@ async fn product_session_on_session_prompt(
         .await
         .unwrap();
     (agent, session)
+}
+
+fn replay_record(text: usize) -> dim_agent_types::ProviderResponseOutput {
+    dim_agent_types::ProviderResponseOutput {
+        model_id: "deepseek-flash".into(),
+        endpoint: "https://api.deepseek.com/responses".into(),
+        items: vec![
+            serde_json::json!({
+                "type": "message",
+                "id": "m",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "x".repeat(text)}]
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        ],
+    }
+}
+
+fn replay_request(
+    model_id: &str,
+    provider_web_search: bool,
+    record: dim_agent_types::ProviderResponseOutput,
+) -> ModelRequest {
+    let capabilities = ModelCapabilities {
+        provider_web_search,
+        ..ModelCapabilities::with_limits(4_000, 100)
+    };
+    let mut request = ModelRequest::new(
+        "fixture",
+        model_id,
+        vec![
+            Message::text(Role::User, "q"),
+            Message {
+                role: Role::Assistant,
+                content: MessageContent::Parts(vec![MessagePart::Text {
+                    provider_metadata: None,
+                    text: "short".into(),
+                    start_time: None,
+                    end_time: None,
+                }]),
+                response_output: Some(record),
+            },
+        ],
+    );
+    request.capability_snapshot = Some(ModelCapabilitySnapshot {
+        target: ModelId {
+            provider_id: "fixture".into(),
+            model_id: model_id.into(),
+        },
+        capabilities,
+        reasoning: None,
+        service_tier: None,
+    });
+    request
+}
+
+/// A message that carries a provider response record counts the larger of its
+/// plain content and the record's compact JSON, never both, on the route that
+/// hands the record back.
+#[test]
+fn a_response_record_counts_as_the_larger_of_content_and_record() {
+    let record = replay_record(2_000);
+    let request = replay_request("deepseek-flash", true, record.clone());
+    let model = dim_agent_capabilities::context_model::window_facts(4_000, 100., &request);
+    let counter = model.contribution_counter().unwrap();
+    let content = MessageContent::Parts(vec![MessagePart::Text {
+        provider_metadata: None,
+        text: "short".into(),
+        start_time: None,
+        end_time: None,
+    }]);
+    let ordinary = counter
+        .message(&Message {
+            role: Role::Assistant,
+            content: content.clone(),
+            response_output: None,
+        })
+        .serialized_bytes;
+    let record_bytes = serde_json::to_vec(&record).unwrap().len() as u64;
+    let with_record = counter.message(&Message {
+        role: Role::Assistant,
+        content: content.clone(),
+        response_output: Some(record.clone()),
+    });
+    assert_eq!(with_record.serialized_bytes, record_bytes);
+
+    let long = MessageContent::Parts(vec![MessagePart::Text {
+        provider_metadata: None,
+        text: "y".repeat(record_bytes as usize * 2),
+        start_time: None,
+        end_time: None,
+    }]);
+    let long_bytes = counter
+        .message(&Message {
+            role: Role::Assistant,
+            content: long.clone(),
+            response_output: None,
+        })
+        .serialized_bytes;
+    assert!(long_bytes > record_bytes);
+    let counted = counter.message(&Message {
+        role: Role::Assistant,
+        content: long,
+        response_output: Some(record),
+    });
+    assert_eq!(counted.serialized_bytes, long_bytes);
+    assert_eq!(
+        ordinary,
+        counter
+            .message(&Message {
+                role: Role::Assistant,
+                content,
+                response_output: None,
+            })
+            .serialized_bytes
+    );
+}
+
+/// The budget charges the record only to a request that will hand it back: the
+/// official route for the record's model. Another model, and a same-named
+/// connection off the route, use the plain content and are not pushed into
+/// compaction by a record they never send.
+#[test]
+fn a_response_record_counts_only_on_the_route_that_replays_it() {
+    let record = replay_record(16_000);
+    let record_tokens = serde_json::to_vec(&record).unwrap().len() as f64 / 4.;
+    let official_request = replay_request("deepseek-flash", true, record.clone());
+    let official =
+        dim_agent_capabilities::context_model::window_facts(4_000, 100., &official_request);
+    assert!(
+        record_tokens > official.threshold_tokens(),
+        "the record alone crosses the trigger, so counting it is observable"
+    );
+    assert!(
+        official.count_tokens(&official_request) > official.threshold_tokens(),
+        "the official route is charged for the record it hands back"
+    );
+
+    for (model_id, provider_web_search) in [("deepseek-flash", false), ("other-model", true)] {
+        let request = replay_request(model_id, provider_web_search, record.clone());
+        let model = dim_agent_capabilities::context_model::window_facts(4_000, 100., &request);
+        assert!(
+            model.count_tokens(&request) <= model.threshold_tokens(),
+            "{model_id} with provider web search {provider_web_search} will not replay the record"
+        );
+    }
 }

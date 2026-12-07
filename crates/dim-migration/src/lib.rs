@@ -10,7 +10,9 @@ mod settings;
 mod source;
 pub mod terminal;
 
-use dim_agent_capabilities::file_storage::{FileStorage, FileStorageError, FileStoragePlugin};
+use dim_agent_capabilities::file_storage::{
+    FileError, FileStorage, FileStoragePlugin, FileStorageRoots, RootRef,
+};
 use rutis::host::ErrorKind;
 use rutis::{Ctx, Plugin};
 use serde::{Deserialize, Serialize};
@@ -38,16 +40,16 @@ pub enum Error {
     #[error("{0}")]
     Target(String),
     #[error("{0}")]
-    Storage(FileStorageError),
+    Storage(FileError),
     #[error("Migration terminal output failed: {0}")]
     Terminal(std::io::Error),
     #[error("Migration was cancelled after accepted work settled")]
     Cancelled,
 }
-impl From<FileStorageError> for Error {
-    fn from(error: FileStorageError) -> Self {
+impl From<FileError> for Error {
+    fn from(error: FileError) -> Self {
         match error {
-            FileStorageError::Cancelled => Self::Cancelled,
+            FileError::Cancelled { .. } => Self::Cancelled,
             error => Self::Storage(error),
         }
     }
@@ -151,6 +153,7 @@ impl Plugin for MigrationPlugin {
                 "Migration FileStorage is unavailable".into(),
             ))
         })?;
+        let roots = Arc::new(FileStorageRoots::new(files.clone()));
         let (progress, _) = watch::channel(None);
         let ledger = ledger::Ledger::open(files, progress.clone())
             .await
@@ -158,6 +161,7 @@ impl Plugin for MigrationPlugin {
                 rutis::Error::from(ErrorKind::PluginFailed(error.to_string().into()))
             })?;
         let service = Arc::new(Migration {
+            roots,
             ledger,
             stopping: CancellationToken::new(),
             tasks: TaskTracker::new(),
@@ -182,6 +186,7 @@ impl Plugin for MigrationPlugin {
 }
 
 pub struct Migration {
+    roots: Arc<FileStorageRoots>,
     ledger: ledger::Ledger,
     stopping: CancellationToken,
     tasks: TaskTracker,
@@ -210,7 +215,8 @@ impl Migration {
                 "Exit legacy CLI and Desktop using this home, then pass --source-stopped".into(),
             ));
         }
-        let source_home = validate_source_home(&source_home, &self.ledger.files.root_path(0)?)?;
+        let home = self.ledger.files.root_path(RootRef { root: 0 }).await?;
+        let source_home = validate_source_home(&source_home, std::path::Path::new(&home.path))?;
         let task = {
             let _guard = self.admission.lock().unwrap();
             if self.stopping.is_cancelled() {
@@ -258,6 +264,7 @@ impl Migration {
             self.tasks.spawn(async move {
                 let source = source::Source::open(
                     owner.ledger.files.clone(),
+                    owner.roots.clone(),
                     source_home,
                     0,
                     &owner.stopping,

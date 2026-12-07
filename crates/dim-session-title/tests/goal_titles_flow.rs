@@ -223,6 +223,7 @@ impl Flow {
                     retire: false,
                 }],
                 mode: Some(InputMode::Append),
+                web_search: None,
                 handover: None,
             })
             .into(),

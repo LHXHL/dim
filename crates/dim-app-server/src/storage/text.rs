@@ -2,6 +2,7 @@ use super::sqlite::error;
 use dim_agent_runtime::{Result, TimelineReadScope};
 use rusqlite::{Connection, OptionalExtension, params, types::Value as SqlValue};
 use serde_json::Value;
+use std::collections::HashMap;
 
 pub(super) const SCHEMA: &[(&str, &str)] = &[
     (
@@ -60,29 +61,102 @@ pub(super) fn restrict_coverage(connection: &Connection) -> Result<()> {
     connection.execute_batch(&format!("DELETE FROM timeline_text WHERE property='data' AND NOT EXISTS(SELECT 1 FROM timeline_events e WHERE e.session_id=timeline_text.session_id AND e.branch_id=timeline_text.branch_id AND e.sequence=timeline_text.physical_sequence AND {indexed})")).map_err(error)
 }
 
+#[derive(Default)]
+pub(super) struct TextTails {
+    entries: HashMap<(String, String), (String, bool)>,
+}
+
+impl TextTails {
+    fn get_or_load(
+        &mut self,
+        connection: &Connection,
+        session: &str,
+        branch: &str,
+        request: &str,
+    ) -> Result<&mut (String, bool)> {
+        let key = (branch.to_owned(), request.to_owned());
+        if !self.entries.contains_key(&key) {
+            let tail: Option<String> = connection
+                .prepare_cached(
+                    "SELECT tail FROM timeline_text_tails WHERE session_id=?1 AND branch_id=?2 AND request_id=?3",
+                )
+                .map_err(error)?
+                .query_row(params![session, branch, request], |row| row.get(0))
+                .optional()
+                .map_err(error)?;
+            self.entries
+                .insert(key.clone(), (tail.unwrap_or_default(), false));
+        }
+        Ok(self.entries.get_mut(&key).expect("tail entry was loaded"))
+    }
+
+    pub(super) fn flush(&mut self, connection: &Connection, session: &str) -> Result<()> {
+        if !self.entries.values().any(|(_, dirty)| *dirty) {
+            return Ok(());
+        }
+        let mut statement = connection
+            .prepare_cached(
+                "INSERT INTO timeline_text_tails VALUES(?1,?2,?3,?4) ON CONFLICT(session_id,branch_id,request_id) DO UPDATE SET tail=excluded.tail",
+            )
+            .map_err(error)?;
+        for ((branch, request), (tail, dirty)) in &mut self.entries {
+            if *dirty {
+                statement
+                    .execute(params![session, branch, request, tail.as_str()])
+                    .map_err(error)?;
+                *dirty = false;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn last_chars(text: &str, max_chars: usize) -> &str {
+    match max_chars
+        .checked_sub(1)
+        .and_then(|index| text.char_indices().rev().nth(index))
+    {
+        Some((start, _)) => &text[start..],
+        None => text,
+    }
+}
+
 fn document(
     connection: &Connection,
     location: (&str, &str),
-    sequence: u64,
-    physical: u64,
+    sequences: (u64, u64),
     field: &str,
     key: &str,
     text: &str,
+    fresh: bool,
 ) -> Result<()> {
     let (session, branch) = location;
-    let id: i64 = connection
-        .prepare_cached("INSERT INTO timeline_text(session_id,branch_id,sequence,physical_sequence,property,partition_key) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(session_id,branch_id,sequence,property) DO UPDATE SET physical_sequence=excluded.physical_sequence,partition_key=excluded.partition_key RETURNING id")
-        .map_err(error)?
-        .query_row(
-            params![session, branch, sequence as i64, physical as i64, field, key],
-            |row| row.get(0),
-        )
-        .map_err(error)?;
-    connection
-        .prepare_cached("DELETE FROM timeline_text_fts WHERE rowid=?1")
-        .map_err(error)?
-        .execute([id])
-        .map_err(error)?;
+    let (sequence, physical) = sequences;
+    let id: i64 = if fresh {
+        connection
+            .prepare_cached("INSERT INTO timeline_text(session_id,branch_id,sequence,physical_sequence,property,partition_key) VALUES(?1,?2,?3,?4,?5,?6) RETURNING id")
+            .map_err(error)?
+            .query_row(
+                params![session, branch, sequence as i64, physical as i64, field, key],
+                |row| row.get(0),
+            )
+            .map_err(error)?
+    } else {
+        let id: i64 = connection
+            .prepare_cached("INSERT INTO timeline_text(session_id,branch_id,sequence,physical_sequence,property,partition_key) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(session_id,branch_id,sequence,property) DO UPDATE SET physical_sequence=excluded.physical_sequence,partition_key=excluded.partition_key RETURNING id")
+            .map_err(error)?
+            .query_row(
+                params![session, branch, sequence as i64, physical as i64, field, key],
+                |row| row.get(0),
+            )
+            .map_err(error)?;
+        connection
+            .prepare_cached("DELETE FROM timeline_text_fts WHERE rowid=?1")
+            .map_err(error)?
+            .execute([id])
+            .map_err(error)?;
+        id
+    };
     connection
         .prepare_cached("INSERT INTO timeline_text_fts(rowid,text) VALUES(?1,?2)")
         .map_err(error)?
@@ -91,12 +165,43 @@ fn document(
     Ok(())
 }
 
+pub(super) fn write_event(
+    connection: &Connection,
+    session: &str,
+    branch: &str,
+    physical: u64,
+    event: &Value,
+    tails: &mut TextTails,
+) -> Result<()> {
+    index_event(
+        connection,
+        session,
+        branch,
+        physical,
+        event,
+        true,
+        Some(tails),
+    )
+}
+
 pub(super) fn event(
     connection: &Connection,
     session: &str,
     branch: &str,
     physical: u64,
     event: &Value,
+) -> Result<()> {
+    index_event(connection, session, branch, physical, event, false, None)
+}
+
+fn index_event(
+    connection: &Connection,
+    session: &str,
+    branch: &str,
+    physical: u64,
+    event: &Value,
+    fresh: bool,
+    tails: Option<&mut TextTails>,
 ) -> Result<()> {
     let sequence = event["sequence"]
         .as_u64()
@@ -120,11 +225,11 @@ pub(super) fn event(
         document(
             connection,
             (session, branch),
-            sequence,
-            physical,
+            (sequence, physical),
             "data",
             &key,
             &data.to_string(),
+            fresh,
         )?;
     }
     if kind == "step/text" {
@@ -132,26 +237,50 @@ pub(super) fn event(
         let delta = data["delta"]
             .as_str()
             .ok_or_else(|| error("text event has no delta"))?;
-        let tail: Option<String>=connection.prepare_cached("SELECT tail FROM timeline_text_tails WHERE session_id=?1 AND branch_id=?2 AND request_id=?3").map_err(error)?.query_row(params![session,branch,request],|row|row.get(0)).optional().map_err(error)?;
-        let text = tail.unwrap_or_default() + delta;
-        document(
-            connection,
-            (session, branch),
-            sequence,
-            physical,
-            "data.delta",
-            &key,
-            &text,
-        )?;
-        let tail: String = text
-            .chars()
-            .rev()
-            .take(199)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        connection.prepare_cached("INSERT INTO timeline_text_tails VALUES(?1,?2,?3,?4) ON CONFLICT(session_id,branch_id,request_id) DO UPDATE SET tail=excluded.tail").map_err(error)?.execute(params![session,branch,request,tail]).map_err(error)?;
+        match tails {
+            Some(tails) => {
+                let (tail, dirty) = tails.get_or_load(connection, session, branch, request)?;
+                let mut text = String::with_capacity(tail.len() + delta.len());
+                text.push_str(tail);
+                text.push_str(delta);
+                document(
+                    connection,
+                    (session, branch),
+                    (sequence, physical),
+                    "data.delta",
+                    &key,
+                    &text,
+                    fresh,
+                )?;
+                tail.clear();
+                tail.push_str(last_chars(&text, 199));
+                *dirty = true;
+            }
+            None => {
+                let tail: Option<String> = connection
+                    .prepare_cached("SELECT tail FROM timeline_text_tails WHERE session_id=?1 AND branch_id=?2 AND request_id=?3")
+                    .map_err(error)?
+                    .query_row(params![session, branch, request], |row| row.get(0))
+                    .optional()
+                    .map_err(error)?;
+                let text = tail.unwrap_or_default() + delta;
+                document(
+                    connection,
+                    (session, branch),
+                    (sequence, physical),
+                    "data.delta",
+                    &key,
+                    &text,
+                    fresh,
+                )?;
+                let tail = last_chars(&text, 199);
+                connection
+                    .prepare_cached("INSERT INTO timeline_text_tails VALUES(?1,?2,?3,?4) ON CONFLICT(session_id,branch_id,request_id) DO UPDATE SET tail=excluded.tail")
+                    .map_err(error)?
+                    .execute(params![session, branch, request, tail])
+                    .map_err(error)?;
+            }
+        }
     }
     Ok(())
 }

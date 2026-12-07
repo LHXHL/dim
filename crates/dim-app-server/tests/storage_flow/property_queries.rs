@@ -1610,17 +1610,35 @@ async fn submission_identity_queries_use_the_index_for_hits_and_misses() {
             .await
             .unwrap();
         let mut measured = Vec::new();
-        for (id, count) in [(format!("submission-{size}"), 1), ("missing".into(), 0)] {
+        for (id_filter, limit, count) in [
+            (
+                eq("data.submission_id", json!(format!("submission-{size}"))),
+                2,
+                1,
+            ),
+            (eq("data.submission_id", json!("missing")), 2, 0),
+            (
+                QueryFilter::In {
+                    value: QueryOperand::Field {
+                        path: "data.submission_id".into(),
+                    },
+                    values: vec![
+                        json!("submission-1"),
+                        json!(format!("submission-{size}")),
+                        json!("missing"),
+                    ],
+                },
+                4,
+                2,
+            ),
+        ] {
             let mut query = fields(&["id"]);
             query.filter = Some(QueryFilter::And {
-                conditions: vec![
-                    eq("kind", json!("input/message")),
-                    eq("data.submission_id", json!(id)),
-                ],
+                conditions: vec![eq("kind", json!("input/message")), id_filter],
             });
             store.record_query_statistics();
             let result = store
-                .query(&scope(size), &query, Some(&page(2)))
+                .query(&scope(size), &query, Some(&page(limit)))
                 .await
                 .unwrap();
             let stats = store.take_query_statistics();
@@ -1635,8 +1653,12 @@ async fn submission_identity_queries_use_the_index_for_hits_and_misses() {
                     .flat_map(|s| &s.plan)
                     .any(|line| line.contains("SEARCH")
                         && line.contains("timeline_input_submissions")
-                        && line.contains("<expr>=?")),
+                        && line.contains("<expr>")),
                 "submission identity must constrain the expression index: {stats:?}"
+            );
+            assert!(
+                stats.iter().all(|s| s.full_scan_steps == 0),
+                "submission identity lookup must not full-scan: {stats:?}"
             );
             measured.push(stats.iter().map(|s| s.vm_steps).sum::<i32>());
         }
@@ -3793,6 +3815,246 @@ async fn query_cursors_reject_changed_logical_scope_and_queries_in_both_stores()
             assert!(
                 matches!(&error, AgentError::InvalidInput(message) if message.contains("cursor belongs to another query or scope")),
                 "{backend} {name}: expected cursor binding rejection, got {error}"
+            );
+        }
+    }
+    sqlite.close().await.unwrap();
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn incomplete_query_tails_are_rejected_in_sqlite_and_memory() {
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let sqlite = SqliteTimelineStore::new(db.clone());
+    let memory = MemoryTimelineStore::default();
+    let records = vec![
+        record(
+            1,
+            EventKind::InputMessage(InputMessageData::text("a", None)),
+        ),
+        record(
+            2,
+            EventKind::InputMessage(InputMessageData::text("b", None)),
+        ),
+    ];
+    sqlite
+        .create_session("properties", &SessionConfig::default())
+        .await
+        .unwrap();
+    append(&sqlite, key("properties", "main"), records.clone())
+        .await
+        .unwrap();
+    memory
+        .create_session("properties", &SessionConfig::default())
+        .await
+        .unwrap();
+    memory
+        .append(key("properties", "main"), records, Box::new(|r| r.unwrap()))
+        .unwrap();
+
+    let mut missing_tail = scope(3);
+    missing_tail.segments[0].stored_through = 2;
+    let mut gapped_tail = scope(4);
+    gapped_tail.segments[0].stored_through = 2;
+    gapped_tail.segments[0].tail = vec![Arc::new(AgentEvent {
+        id: "tail-4".into(),
+        sequence: 4,
+        create_at: 4,
+        tags: None,
+        parent_call_id: None,
+        kind: EventKind::InputMessage(InputMessageData::text("d", None)),
+    })];
+
+    let backends: [(&str, &dyn TimelineStore); 2] =
+        [("sqlite", sqlite.as_ref()), ("memory", &memory)];
+    for (name, store) in backends {
+        for bad_scope in [&missing_tail, &gapped_tail] {
+            let error = store
+                .query(bad_scope, &fields(&["id"]), Some(&page(10)))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&error, AgentError::Storage(message) if message == "incomplete Timeline query tail"),
+                "{name}: expected incomplete tail error, got {error}"
+            );
+        }
+    }
+    sqlite.close().await.unwrap();
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn coalesced_same_round_output_deltas_preserve_splits_identities_tails_and_fts() {
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    store
+        .create_session("coalesce", &SessionConfig::default())
+        .await
+        .unwrap();
+    let mut records = Vec::new();
+    for seq in 1..=60u64 {
+        let delta = match seq {
+            10 => "prefix-cross".to_owned(),
+            11 => "boundary-token ".to_owned(),
+            59 => "中文".repeat(120),
+            60 => "结尾marker".to_owned(),
+            _ => format!("chunk-{seq:02}-{} ", "a".repeat(90)),
+        };
+        let mut item = record(
+            seq,
+            EventKind::Text(TextData {
+                turn_id: "turn-1".into(),
+                request_id: "req-1".into(),
+                delta,
+            }),
+        );
+        Arc::make_mut(&mut item.event).create_at = 1_000;
+        records.push(item);
+    }
+    append(&store, key("coalesce", "main"), records)
+        .await
+        .unwrap();
+
+    let mut query = fields(&["position.sequence", "id"]);
+    query.filter = Some(QueryFilter::TextCandidate {
+        field: "data.delta".into(),
+        partition_by: vec!["kind".into(), "data.request_id".into()],
+        terms: vec!["crossboundary".into()],
+    });
+    let mut read_scope = scope(60);
+    read_scope.key = key("coalesce", "main");
+    let reply = store
+        .query(&read_scope, &query, Some(&page(100)))
+        .await
+        .unwrap();
+    let dim_agent_runtime::QueryOutput::Rows { rows } = reply.result else {
+        panic!("expected rows");
+    };
+    assert_eq!(rows.len(), 60);
+
+    let all = store.read(&key("coalesce", "main"), 1..=60).await.unwrap();
+    assert_eq!(all.len(), 60);
+    for (idx, stored) in all.iter().enumerate() {
+        assert_eq!(stored.event.sequence, (idx + 1) as u64);
+    }
+
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+
+    let connection = Connection::open(&database.0).unwrap();
+    let physical_rows: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM timeline_events WHERE session_id='coalesce'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        physical_rows > 1 && physical_rows < 10,
+        "60 ~100B deltas must coalesce into a few ~4KB physical rows, got {physical_rows}"
+    );
+    let output_ids: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM timeline_output_ids WHERE session_id='coalesce'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(output_ids, 60);
+    let tail: String = connection
+        .query_row(
+            "SELECT tail FROM timeline_text_tails WHERE session_id='coalesce' AND branch_id='main' AND request_id='req-1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(tail.chars().count(), 199);
+    assert!(tail.ends_with("结尾marker"));
+}
+
+#[tokio::test]
+async fn text_candidate_terms_match_across_stores_for_alphanumeric_punctuation_and_fallback() {
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let sqlite = SqliteTimelineStore::new(db.clone());
+    let memory = MemoryTimelineStore::default();
+    let records = vec![
+        record(
+            1,
+            EventKind::InputMessage(InputMessageData::text("match foo_bar and v2-alpha", None)),
+        ),
+        record(
+            2,
+            EventKind::InputMessage(InputMessageData::text("endpoint http:8080 k=val123", None)),
+        ),
+        record(
+            3,
+            EventKind::InputMessage(InputMessageData::text("中文内容与短词 go", None)),
+        ),
+    ];
+    sqlite
+        .create_session("properties", &SessionConfig::default())
+        .await
+        .unwrap();
+    append(&sqlite, key("properties", "main"), records.clone())
+        .await
+        .unwrap();
+    memory
+        .create_session("properties", &SessionConfig::default())
+        .await
+        .unwrap();
+    memory
+        .append(key("properties", "main"), records, Box::new(|r| r.unwrap()))
+        .unwrap();
+
+    for (terms, expected_ids, expect_fts) in [
+        (vec!["foo_bar"], vec!["event-1"], true),
+        (vec!["v2-alpha"], vec!["event-1"], true),
+        (vec!["http:8080", "k=val123"], vec!["event-2"], true),
+        (vec!["中文"], vec!["event-1", "event-2", "event-3"], false),
+        (vec!["go"], vec!["event-1", "event-2", "event-3"], false),
+    ] {
+        let mut query = fields(&["id"]);
+        query.filter = Some(QueryFilter::TextCandidate {
+            field: "data".into(),
+            partition_by: vec![],
+            terms: terms.iter().map(|t| (*t).into()).collect(),
+        });
+        sqlite.record_query_statistics();
+        let sql_reply = sqlite
+            .query(&scope(3), &query, Some(&page(10)))
+            .await
+            .unwrap();
+        let stats = sqlite.take_query_statistics();
+        let mem_reply = memory
+            .query(&scope(3), &query, Some(&page(10)))
+            .await
+            .unwrap();
+        let extract = |reply: dim_agent_runtime::QueryResult| {
+            let dim_agent_runtime::QueryOutput::Rows { rows } = reply.result else {
+                panic!("expected rows");
+            };
+            rows.into_iter()
+                .map(|row| match row.values.as_slice() {
+                    [dim_agent_runtime::QueryValue::Value { value }] => {
+                        value.as_str().unwrap().to_owned()
+                    }
+                    _ => panic!("expected id string"),
+                })
+                .collect::<Vec<_>>()
+        };
+        let expected: Vec<String> = expected_ids.into_iter().map(str::to_owned).collect();
+        assert_eq!(extract(sql_reply), expected, "sqlite terms={terms:?}");
+        assert_eq!(extract(mem_reply), expected, "memory terms={terms:?}");
+        if expect_fts {
+            assert!(
+                stats
+                    .iter()
+                    .flat_map(|s| &s.plan)
+                    .any(|line| line.contains("timeline_text_fts")),
+                "indexed terms {terms:?} must hit FTS: {stats:?}"
             );
         }
     }

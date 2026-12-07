@@ -1,6 +1,6 @@
 //! The subscription file `eventhub/subscriptions.json` (design §2.2, A.5):
 //! one inner v1 JSON document inside the host's `{version, text}` envelope,
-//! which [`FileScope`] reads and writes. The part reads the file
+//! which [`PluginFiles`] reads and writes. The part reads the file
 //! once when it applies; the subscriptions and the guide records live in the
 //! install's state, and every change writes the file through the running
 //! generation's handle under the install's change lock and then replaces that
@@ -11,7 +11,9 @@ use crate::{
     state::InstanceState,
 };
 use dim_agent_types::InputMode;
-use dim_app_server::plugin_files::{FileScope, PluginFileError};
+use dim_app_server::plugin_files::{PluginFileError, PluginFiles, WithLock, WithLockChange};
+use rutis::Ctx;
+use rutis::host::CtxHost;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -93,7 +95,8 @@ pub struct GuideRecord {
 }
 
 /// The file's contents as the part holds them (design §2.2).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Document {
     pub(crate) subscriptions: Vec<Subscription>,
     pub(crate) guides: Vec<GuideRecord>,
@@ -236,12 +239,12 @@ fn encode(document: &Document) -> String {
 /// a detached publish still runs after its generation ended lands where the
 /// next generation reads it (design §2.1, A.5).
 pub(crate) struct Store {
-    files: Arc<FileScope>,
+    files: Arc<PluginFiles>,
     state: Arc<InstanceState>,
 }
 
 impl Store {
-    pub(crate) fn new(files: Arc<FileScope>, state: Arc<InstanceState>) -> Self {
+    pub(crate) fn new(files: Arc<PluginFiles>, state: Arc<InstanceState>) -> Self {
         Self { files, state }
     }
 
@@ -252,11 +255,34 @@ impl Store {
     /// its bytes stay unchanged.
     pub(crate) async fn reload(&self) -> Result<(), String> {
         let _guard = self.state.change_lock().await;
-        let document = self
+        let caller = Ctx::root().map_err(|_| "event hub has no runtime")?;
+        let value = self
             .files
-            .with_lock(SUBSCRIPTIONS_FILE, |current| (None, decode(current)))
+            .with_lock(
+                &caller,
+                WithLock {
+                    name: SUBSCRIPTIONS_FILE.into(),
+                },
+                move |current| {
+                    Box::pin(async move {
+                        match decode(current.as_deref()) {
+                            Ok(document) => Ok(Some(WithLockChange {
+                                text: None,
+                                value: serde_json::to_value(document)
+                                    .map_err(|error| PluginFileError::Io(error.to_string()))?,
+                            })),
+                            Err(error) => Err(PluginFileError::Rejected {
+                                reason: "eventhub".into(),
+                                message: error,
+                            }),
+                        }
+                    })
+                },
+            )
             .await
-            .map_err(|error| error.to_string())??;
+            .map_err(|error| error.to_string())?;
+        let document: Document =
+            serde_json::from_value(value).map_err(|error| error.to_string())?;
         self.state.replace_subscriptions(document);
         Ok(())
     }
@@ -283,36 +309,60 @@ impl Store {
         change: impl FnOnce(&mut Document) -> Result<(bool, R), EventHubError> + Send + 'static,
     ) -> Result<R, EventHubError>
     where
-        R: Send + 'static,
+        R: Send + Serialize + serde::de::DeserializeOwned + 'static,
     {
         let _guard = self.state.change_lock().await;
+        let caller = Ctx::root().map_err(|_| EventHubError::storage("event hub has no runtime"))?;
+        let change = std::sync::Arc::new(std::sync::Mutex::new(Some(change)));
         let outcome = self
             .files
-            .with_lock(SUBSCRIPTIONS_FILE, move |current| {
-                let mut document = match decode(current) {
-                    Ok(document) => document,
-                    Err(error) => {
-                        return (None, Err(EventHubError::storage(error)));
-                    }
-                };
-                match change(&mut document) {
-                    Ok((true, value)) => {
-                        document.prune_guides();
-                        (Some(encode(&document)), Ok((Some(document), value)))
-                    }
-                    Ok((false, value)) => (None, Ok((None, value))),
-                    Err(error) => (None, Err(error)),
-                }
-            })
-            .await;
-        let outcome = match outcome {
-            Ok(outcome) => outcome,
-            Err(error) => return Err(storage_error(error)),
-        };
-        let (document, value) = outcome?;
-        if let Some(document) = document {
-            self.state.replace_subscriptions(document);
-        }
+            .with_lock(
+                &caller,
+                WithLock {
+                    name: SUBSCRIPTIONS_FILE.into(),
+                },
+                move |current| {
+                    let change = change
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .expect("one subscription change");
+                    Box::pin(async move {
+                        let mut document = match decode(current.as_deref()) {
+                            Ok(document) => document,
+                            Err(error) => {
+                                return Err(PluginFileError::Rejected {
+                                    reason: "eventhub".into(),
+                                    message: error,
+                                });
+                            }
+                        };
+                        let (text, value) = match change(&mut document) {
+                            Ok((true, value)) => {
+                                document.prune_guides();
+                                (Some(encode(&document)), value)
+                            }
+                            Ok((false, value)) => (None, value),
+                            Err(error) => {
+                                return Err(PluginFileError::Rejected {
+                                    reason: error.code.into(),
+                                    message: error.message,
+                                });
+                            }
+                        };
+                        Ok(Some(WithLockChange {
+                            text,
+                            value: serde_json::to_value((document, value))
+                                .map_err(|error| PluginFileError::Io(error.to_string()))?,
+                        }))
+                    })
+                },
+            )
+            .await
+            .map_err(storage_error)?;
+        let (document, value): (Document, R) = serde_json::from_value(outcome)
+            .map_err(|error| EventHubError::storage(error.to_string()))?;
+        self.state.replace_subscriptions(document);
         Ok(value)
     }
 }
@@ -320,5 +370,14 @@ impl Store {
 /// A failed file transaction is the design's `storage`: the change did not
 /// happen and the in-memory copy is unchanged (design A.5, Appendix C).
 fn storage_error(error: PluginFileError) -> EventHubError {
-    EventHubError::storage(error.to_string())
+    match error {
+        PluginFileError::Rejected { reason, message } => match reason.as_str() {
+            "limit_reached" => EventHubError::new("limit_reached", message),
+            "subscription_unknown" => EventHubError::new("subscription_unknown", message),
+            "invalid_params" => EventHubError::invalid_params(message),
+            "invalid_event" => EventHubError::invalid_event(message),
+            _ => EventHubError::storage(message),
+        },
+        error => EventHubError::storage(error.to_string()),
+    }
 }

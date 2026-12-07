@@ -5,7 +5,7 @@
 //! Process facts are captured at apply; exec shell preferences are read at use
 //! time. Shell problems are returned as data, never raised during assembly.
 use crate::execution_settings::ExecutionSettingsHost;
-use crate::file_storage::{FileStorage, FileStorageError};
+use crate::file_storage::{FileStorage, ReadRequest, RootRef};
 use crate::toolchain::{InstalledToolchain, ToolchainSourceHost};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use dim_agent_runtime::Names;
@@ -238,6 +238,9 @@ const ENVIRONMENT: &[&str] = &[
     "PAGER",
     "GIT_PAGER",
     "GH_PAGER",
+    // The product home this daemon serves: a command it starts reads the
+    // home as `DIMCODE_HOME`, as a hook does (Hooks §7).
+    "DIMCODE_HOME",
     #[cfg(target_os = "macos")]
     "DEVELOPER_DIR",
     #[cfg(target_os = "macos")]
@@ -320,6 +323,11 @@ pub struct HostPlatform {
     /// The installed runtimes a started process finds at the end of its
     /// `PATH`; `None` is a host that installs none.
     toolchain: Option<Arc<ToolchainSourceHost>>,
+    /// The product home this daemon serves. A started process reads it as
+    /// `DIMCODE_HOME`, so `dimcode` from an `exec` command reaches this
+    /// daemon rather than another home; `None` is a host without one, and
+    /// nothing is set.
+    product_home: Option<PathBuf>,
 }
 
 struct ResolvedShell {
@@ -903,6 +911,7 @@ impl HostPlatform {
             stopping: Arc::default(),
             execution: facts.execution.map(Arc::new),
             toolchain: facts.toolchain.map(Arc::new),
+            product_home: None,
         })
     }
     /// The command for `spec` with a cleared environment; `stdin` is the caller's choice.
@@ -2319,6 +2328,12 @@ fn windows_network_share(path: &Path) -> bool {
 /// TS `buildEnv`: the service start environment with forced overrides.
 fn build_env(platform: &HostPlatform) -> Vec<(OsString, OsString)> {
     let mut env: Vec<(OsString, OsString)> = platform.env.clone();
+    // The daemon's own home, not one the shell happened to export: a child
+    // that reads `DIMCODE_HOME` must reach this daemon.
+    env.retain(|(key, _)| key != "DIMCODE_HOME");
+    if let Some(home) = &platform.product_home {
+        env.push(("DIMCODE_HOME".into(), home.clone().into_os_string()));
+    }
     if platform.os == Os::Windows
         && let Some(entry) = env.iter_mut().find(|(key, _)| {
             key.to_str()
@@ -2726,6 +2741,7 @@ pub struct HostPlatformPlugin {
     storage: Option<Key<FileStorage>>,
     execution: Key<ExecutionSettingsHost>,
     toolchain: Key<ToolchainSourceHost>,
+    product_home: Option<PathBuf>,
 }
 impl HostPlatformPlugin {
     pub fn new(names: &Names<'_>, config: HostPlatformConfig) -> rutis::Result<Self> {
@@ -2739,7 +2755,14 @@ impl HostPlatformPlugin {
             storage,
             execution,
             toolchain,
+            product_home: None,
         })
+    }
+    /// The product home a started process reads as `DIMCODE_HOME`: the home
+    /// the host serves, or `None` for a host that serves none.
+    pub fn with_product_home(mut self, home: Option<PathBuf>) -> Self {
+        self.product_home = home;
+        self
     }
 }
 /// File storage only when a local configuration source is configured.
@@ -2785,6 +2808,7 @@ impl DynPlugin for HostPlatformPlugin {
             if let Some(home) = &self.config.home {
                 platform.home = home.clone();
             }
+            platform.product_home = self.product_home.clone();
             platform.shell_file = shell_file;
             let execution = ctx.require_at(&self.execution)?;
             platform.execution = Some(execution.clone());
@@ -2815,17 +2839,31 @@ async fn read_config(
     root: usize,
     relative: &Path,
 ) -> Result<Option<Vec<u8>>, String> {
-    let failed = |error: FileStorageError| {
+    let failed = |error: crate::file_storage::FileError| {
         format!(
             "Failed to read exec shell config: {}: {error}",
             relative.display()
         )
     };
-    let path = storage.path(root, relative).map_err(failed)?;
-    match storage.read(&path, &CancellationToken::new()).await {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(FileStorageError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(failed(error)),
+    let base = storage
+        .root_path(RootRef { root })
+        .await
+        .map_err(failed)?
+        .path;
+    let reply = storage
+        .read(ReadRequest {
+            path: std::path::PathBuf::from(base)
+                .join(relative)
+                .to_string_lossy()
+                .into_owned(),
+            offset: None,
+            length: None,
+        })
+        .await
+        .map_err(failed)?;
+    match reply.data {
+        None => Ok(None),
+        Some(data) => data.decode().map(Some).map_err(failed),
     }
 }
 
@@ -4084,6 +4122,7 @@ async fn job_released(pid: u32, tree: Option<&[u32]>) -> bool {
     }
     #[cfg(windows)]
     {
+        let _ = pid;
         tree.is_some_and(|tree| tree.iter().copied().all(|pid| !native::process_alive(pid)))
     }
 }

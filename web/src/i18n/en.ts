@@ -11,6 +11,7 @@ const en = {
   "brand.product": "Dim",
   "brand.webHost": "Web workspace",
   "chat.composer": "Message composer",
+  "chat.copied": "Copied",
   "chat.copyFailed": "Clipboard access failed.",
   "chat.emptyTimeline": "Send a message to begin.",
   "chat.pathCopied": "Path copied",

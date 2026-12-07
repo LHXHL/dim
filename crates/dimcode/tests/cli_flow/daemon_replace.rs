@@ -37,6 +37,92 @@ pub(super) fn describe_client(home: &Home, output: &Output) -> String {
     )
 }
 
+struct SpawnedClient {
+    label: &'static str,
+    pid: u32,
+    ppid: u32,
+    pgid: String,
+    started: Instant,
+}
+
+struct ReapedClient {
+    spawned: SpawnedClient,
+    elapsed: Duration,
+    output: Output,
+}
+
+fn spawn_client(home: &Home, label: &'static str) -> (Child, SpawnedClient) {
+    let child = home
+        .command()
+        .args(["models", "fixture"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    let pid = child.id();
+    // SAFETY: `pid` names the child this test spawned and has not waited on.
+    let pgid = match unsafe { libc::getpgid(pid as libc::pid_t) } {
+        -1 => format!("unavailable: {}", std::io::Error::last_os_error()),
+        pgid => pgid.to_string(),
+    };
+    let spawned = SpawnedClient {
+        label,
+        pid,
+        ppid: std::process::id(),
+        pgid,
+        started,
+    };
+    (child, spawned)
+}
+
+fn wait_client(spawned: SpawnedClient, child: Child) -> ReapedClient {
+    let output = wait(child);
+    ReapedClient {
+        elapsed: spawned.started.elapsed(),
+        spawned,
+        output,
+    }
+}
+
+fn describe_replacement_client(home: &Home, client: &ReapedClient) -> String {
+    format!(
+        "{}: pid={}, ppid={}, pgid={}, ran for {:.2?}:\n{}",
+        client.spawned.label,
+        client.spawned.pid,
+        client.spawned.ppid,
+        client.spawned.pgid,
+        client.elapsed,
+        describe_client(home, &client.output),
+    )
+}
+
+fn processes_naming(home: &Home) -> String {
+    let path = home.0.to_str().expect("a test home is UTF-8");
+    let output = match Command::new("ps")
+        .args(["-ww", "-axo", "pid,ppid,pgid,stat,command"])
+        .output()
+    {
+        Ok(output) if output.status.success() => output,
+        Ok(output) => {
+            return format!(
+                "ps exited {} while listing processes naming {path}",
+                output.status
+            );
+        }
+        Err(error) => {
+            return format!("ps could not run while listing processes naming {path}: {error}");
+        }
+    };
+    let listing = String::from_utf8_lossy(&output.stdout);
+    let naming: Vec<&str> = listing.lines().filter(|line| line.contains(path)).collect();
+    if naming.is_empty() {
+        format!("no process names {path}")
+    } else {
+        format!("processes naming {path}:\n{}", naming.join("\n"))
+    }
+}
+
 fn old_hello(server: &str, features: Value) -> Value {
     json!({
         "instanceId": "old",
@@ -307,29 +393,20 @@ fn two_starting_clients_replace_an_idle_daemon_once() {
                 .shutdown(std::net::Shutdown::Write)
                 .unwrap();
         });
-        let spawn = |home: &Home| {
-            home.command()
-                .args(["models", "fixture"])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap()
-        };
-        let first = spawn(&home);
-        let first_pid = first.id();
-        let second = spawn(&home);
-        let second_pid = second.id();
-        let (first, second) = (wait(first), wait(second));
-        for (label, pid, output) in [
-            ("first", first_pid, &first),
-            ("second", second_pid, &second),
-        ] {
-            assert!(
-                output.status.success(),
-                "iteration {iteration}, {label}, pid={pid}:\n{}",
-                describe_client(&home, output)
-            );
-        }
+        let (first, first_client) = spawn_client(&home, "first");
+        let (second, second_client) = spawn_client(&home, "second");
+        let (first, second) = thread::scope(|scope| {
+            let first = scope.spawn(move || wait_client(first_client, first));
+            let second = scope.spawn(move || wait_client(second_client, second));
+            (first.join().unwrap(), second.join().unwrap())
+        });
+        assert!(
+            first.output.status.success() && second.output.status.success(),
+            "iteration {iteration}: both clients must exit 0:\n{}\n{}\n{}",
+            describe_replacement_client(&home, &first),
+            describe_replacement_client(&home, &second),
+            processes_naming(&home),
+        );
         daemon.join().unwrap();
         assert_eq!(
             shutdowns.load(Ordering::SeqCst),

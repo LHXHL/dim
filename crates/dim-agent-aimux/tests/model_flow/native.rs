@@ -110,6 +110,7 @@ async fn bedrock_native_auth_stream_and_continuation_are_first_party() {
                         },
                     },
                 ]),
+                response_output: None,
             }],
         );
         request.tools = Some(MockTools.definitions().into());
@@ -160,6 +161,7 @@ async fn bedrock_native_auth_stream_and_continuation_are_first_party() {
             Arc::new(Message {
                 role: Role::Assistant,
                 content: MessageContent::Parts(replay),
+                response_output: None,
             }),
             Arc::new(Message {
                 role: Role::ToolResult,
@@ -169,6 +171,7 @@ async fn bedrock_native_auth_stream_and_continuation_are_first_party() {
                     structured_content: None,
                     is_error: None,
                 }]),
+                response_output: None,
             }),
         ];
         let mut replay_stream = host
@@ -307,6 +310,7 @@ async fn bedrock_native_auth_stream_and_continuation_are_first_party() {
                         signature: Some("signature".into()),
                     }),
                 }]),
+                response_output: None,
             }],
         );
         invalid.config = Some(ModelConfig::default());
@@ -339,6 +343,7 @@ async fn bedrock_native_auth_stream_and_continuation_are_first_party() {
                         },
                     },
                 ]),
+                response_output: None,
             }],
         );
         assert!(matches!(
@@ -702,6 +707,7 @@ async fn xai_native_continuation_roundtrips_and_owner_releases_streams() {
         Message {
             role: Role::Assistant,
             content: MessageContent::Parts(replay),
+            response_output: None,
         },
         Message {
             role: Role::ToolResult,
@@ -711,6 +717,7 @@ async fn xai_native_continuation_roundtrips_and_owner_releases_streams() {
                 is_error: None,
                 structured_content: None,
             }]),
+            response_output: None,
         },
     ]
     .into_iter()
@@ -942,6 +949,7 @@ async fn xai_responses_content_parts_keep_their_blocks() {
                         }),
                     },
                 ]),
+                response_output: None,
             },
         ],
     );
@@ -3833,6 +3841,7 @@ async fn native_unsigned_thinking_completes_and_is_not_replayed() {
                             provider_metadata: None,
                         },
                     ]),
+                    response_output: None,
                 }],
             ));
             let connection = ModelConnection::Http(HttpModelConnection {
@@ -3918,6 +3927,7 @@ async fn native_unsigned_thinking_completes_and_is_not_replayed() {
                             provider_metadata: None,
                         },
                     ]),
+                    response_output: None,
                 }],
             ));
             let connection = ModelConnection::Bedrock(BedrockModelConnection {
@@ -4004,7 +4014,7 @@ async fn native_content_keeps_unsigned_thinking_and_respects_committed_tools() {
                     Message {role:Role::Assistant,content:MessageContent::Parts(vec![
                         MessagePart::Thinking {thinking:"signed".into(),start_time:None,end_time:None,provider_metadata:Some(ContentMetadata::Anthropic {signature:"original-signature".into()})},
                         MessagePart::Text {text:"kept".into(),start_time:None,end_time:None,provider_metadata:None},
-                    ])}
+                    ]), response_output: None}
                 ]));
                 let connection = ModelConnection::Http(HttpModelConnection {
                     protocol: ModelProtocol::Anthropic,
@@ -4404,6 +4414,7 @@ async fn native_bedrock_leaves_stored_chat_thinking_out_of_the_turn() {
                             provider_metadata: None,
                         },
                     ]),
+                    response_output: None,
                 },
                 Message::text(Role::User, "again"),
             ],
@@ -4716,6 +4727,7 @@ fn error_tool_result_request(is_error: bool) -> ModelRequest {
                     input,
                     start_time: None,
                 }]),
+                response_output: None,
             },
             Message {
                 role: Role::ToolResult,
@@ -4738,6 +4750,7 @@ fn error_tool_result_request(is_error: bool) -> ModelRequest {
                     structured_content: None,
                     is_error: Some(is_error),
                 }]),
+                response_output: None,
             },
         ],
     );
@@ -5076,6 +5089,7 @@ async fn a_stored_summary_index_loads_and_continues() {
             Message {
                 role: Role::Assistant,
                 content: MessageContent::Parts(vec![loaded]),
+                response_output: None,
             },
         ],
     );
@@ -5850,6 +5864,7 @@ async fn the_http_body_budget_counts_wire_bytes_and_retries_only_with_smaller_hi
                     },
                 },
             ]),
+            response_output: None,
         }],
     );
     request.system = Some(Arc::new(SystemPrompt::Text("Answer briefly".into())));
@@ -6364,10 +6379,12 @@ async fn chatgpt_plan_replays_namespaced_tool_calls_without_stored_responses() {
         Arc::new(Message {
             role: Role::Assistant,
             content: MessageContent::Parts(parts),
+            response_output: None,
         }),
         Arc::new(Message {
             role: Role::ToolResult,
             content: MessageContent::Parts(tool_results),
+            response_output: None,
         }),
     ]);
     let mut result = host

@@ -7,11 +7,16 @@ use tokio::sync::watch;
 /// Facade view of one branch, read on query: Loop's execution phase plus
 /// branch lifecycle.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct BranchStatus {
     pub running: bool,
     pub stopping: bool,
     pub closed: bool,
     pub failure: Option<String>,
+    /// The active turn's identity: the `turn_id` its `turn/start` and
+    /// `turn/end` carry. Absent unless a started turn is running or stopping.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
 }
 
 /// Read-only publication progress for durable receipt and lifecycle observation.

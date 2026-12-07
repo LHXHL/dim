@@ -17,7 +17,9 @@ use dim_agent_capabilities::prompt_suggestion;
 use dim_agent_capabilities::timeline_tree::BranchToolConfig;
 use dim_agent_capabilities::workspace_tools::WorkspaceToolsConfig;
 use dim_agent_runtime::testing::branch_events;
-use dim_agent_types::{EventKind, Message, MessageContent, MessagePart, ModelRequest, Role};
+use dim_agent_types::{
+    EventKind, Message, MessageContent, MessagePart, ModelRequest, ProviderToolOutput, Role,
+};
 use std::sync::Mutex;
 
 #[derive(Clone)]
@@ -26,6 +28,7 @@ enum Reply {
     Chunks(Vec<String>),
     Thinking,
     ThinkingThenText { thinking: String, text: String },
+    ProviderToolThenText { text: String },
 }
 
 struct Scripted {
@@ -214,6 +217,27 @@ impl ModelDriver for Scripted {
                     chunks.push(Ok(ModelChunk::Content(vec![MessagePart::Thinking {
                         provider_metadata: None,
                         thinking: "considering".into(),
+                        start_time: None,
+                        end_time: None,
+                    }])));
+                    ModelStopReason::EndTurn
+                }
+                Reply::ProviderToolThenText { text } => {
+                    chunks.push(Ok(ModelChunk::ProviderTool(ProviderToolOutput {
+                        call_id: "s1".into(),
+                        name: "deepseek_web_search".into(),
+                        input: json!({"type": "search", "query": "q"})
+                            .as_object()
+                            .unwrap()
+                            .clone(),
+                        output: json!({"status": "completed"}).as_object().unwrap().clone(),
+                        is_error: false,
+                    })));
+                    chunks.push(Ok(ModelChunk::Text(text.clone())));
+                    chunks.push(Ok(ModelChunk::TextEnd));
+                    chunks.push(Ok(ModelChunk::Content(vec![MessagePart::Text {
+                        provider_metadata: None,
+                        text,
                         start_time: None,
                         end_time: None,
                     }])));
@@ -1399,6 +1423,30 @@ async fn an_invalid_reply_clears_invalid() {
             "{reply:?} was offered"
         );
     }
+    fixture.end().await;
+}
+
+/// A provider-executed tool call in the suggestion stream disqualifies the
+/// reply even when valid text follows it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_provider_tool_call_in_the_suggestion_stream_offers_nothing() {
+    let fixture = serve_fixture(Reply::ProviderToolThenText {
+        text: "run the tests".into(),
+    })
+    .await;
+    let (mut client, id) = create(&fixture, true).await;
+    submit(&mut client, &id, "add a test").await;
+    let turn = latest_turn(&mut client, &id).await;
+    configure(&mut client, json!({"enabled":true,"maxChars":80})).await;
+    assert_eq!(
+        suggest(&mut client, &id, &turn).await,
+        json!({"accepted": true})
+    );
+    let cleared = suggestion_notice(&mut client, "cleared").await;
+    assert_eq!(
+        cleared["params"]["data"]["reason"], "failed",
+        "a provider tool call means no offer, text or not"
+    );
     fixture.end().await;
 }
 

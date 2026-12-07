@@ -145,6 +145,17 @@ pub(super) async fn read(
     )
 }
 
+/// One page of [`finished`]: its terminal facts at the fixed cutoff and the
+/// opaque continuation for older ones, `None` on the last page.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FinishedTasks {
+    branch_id: String,
+    through: u64,
+    tasks: Vec<FinishedExec>,
+    next: Option<QueryCursor>,
+}
+
 /// The newest [`FINISHED_LIMIT`] `exec/ended` facts at the cutoff, each with
 /// the `exec/started` it ends, newest end first.
 pub(super) async fn finished(
@@ -159,8 +170,14 @@ pub(super) async fn finished(
         _session_id: String,
         branch_id: String,
         through: Option<u64>,
+        after: Option<QueryCursor>,
     }
     let p: Params = params(value)?;
+    if p.after.is_some() && p.through.is_none() {
+        return Err(RpcError::invalid(
+            "finished exec pages require the original through",
+        ));
+    }
     let kind = |kind: &str| QueryFilter::In {
         value: QueryOperand::Field {
             path: "kind".into(),
@@ -186,7 +203,7 @@ pub(super) async fn finished(
         },
         page: Some(QueryPage {
             limit: NonZeroU64::new(FINISHED_LIMIT).unwrap(),
-            after: None,
+            after: p.after,
         }),
     };
     let ended = tokio::select! {
@@ -194,6 +211,7 @@ pub(super) async fn finished(
         result = tree.read(p.branch_id.clone(), query.clone()) => result?,
     };
     let through = ended.through;
+    let next = ended.next;
     let QueryOutput::Rows { rows } = ended.result else {
         unreachable!("end fields")
     };
@@ -216,6 +234,9 @@ pub(super) async fn finished(
     let mut tasks = Vec::new();
     if !ends.is_empty() {
         query.through = Some(through);
+        // The terminal cursor belongs only to the terminal-fact query. The
+        // associated start lookup has different bindings.
+        query.page.as_mut().unwrap().after = None;
         query.query.filter = Some(QueryFilter::And {
             conditions: vec![
                 kind("exec/started"),
@@ -294,7 +315,13 @@ pub(super) async fn finished(
             }
         }
     }
-    Ok(json!({"branchId":p.branch_id,"through":through,"tasks":tasks}))
+    Ok(serde_json::to_value(FinishedTasks {
+        branch_id: p.branch_id,
+        through,
+        tasks,
+        next,
+    })
+    .expect("finished exec reply contains JSON data"))
 }
 
 /// Each call's index in the `step/tool-call` of its model request, for the

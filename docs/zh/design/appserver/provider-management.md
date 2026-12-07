@@ -267,6 +267,12 @@ Provider 列表 -> 连接配置 -> 保存（摘要与提交版本）
 
 `provider.models.edit` 与 `provider.models.reset` 接受同样的可选 `reply`，分别答复既有 catalog 或 `{version}`。只重读所改行的客户端请求 summary，提交后的版本即其下次写入的 CAS 令牌；省略 `reply` 时对既有调用方保留完整答复。
 
+模型或偏好写入使用 `reply:"summary"` 时只答复已提交版本：写入不再构建随后会被丢掉的
+catalog 或管理视图。指定单个模型的写入只读取该模型的头部、描述符和状态，以及所需的
+校验与命名输入，只写该模型自有的行和 Provider 版本。只改偏好时不动名称索引。
+显示名或别名变化只替换该模型的命名行，读取方到达的冲突分量与整份重建一致。
+创建通过索引检查目标 ID；删除在同一事务清掉目标自有的引用。完整答复仍构建完整编辑快照。
+
 客户端发送前生成并保留 UUID。create 只接受规范的小写、带连字符 UUID，其他值返回
 `provider_invalid_config`，不从名称生成 identity。已有内置/导入的非 UUID ID 对其他方法
 仍然有效。回复不确定时按该 ID
@@ -624,6 +630,11 @@ Session 保留已采用的能力快照。模型变为未声明的 Session 仍可
 存储记录以缺省键表示缺失。[#522 格式决定](../../../design/appserver/native-storage-format.md#522-v26-格式决定)
 是引入它的格式决定，§6 说明升级对既有记录做了什么：清单投影的模型在 `metadata.raw` 中保留它来自的清单项目，
 因此该项目声明的上限即使存储条目没有标记也仍是声明，只删除没有任何来源声明的上限。
+
+`providerWebSearch` 不是来源或编辑可以声明的能力：Provider 在服务边界只按路由派生它——官方
+DeepSeek Responses 端点、`deepseek-flash`、且没有覆盖 `Host`
+（[Provider web search §2](../deepseek-web-search.md#2-路由与能力)）。其他路由一律为
+false 且省略；之后改 base URL 会让它随之变化，而不触碰已存描述或覆盖项。
 
 ### 3.6 供进程 owner 读取的可选模型
 

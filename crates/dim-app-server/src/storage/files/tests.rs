@@ -89,7 +89,7 @@ struct Fixture {
     root: Ctx,
     db: Arc<SqliteStorage>,
     timeline: Arc<SqliteTimelineStore>,
-    files: SessionFiles,
+    files: Files,
 }
 impl Fixture {
     async fn new() -> Self {
@@ -104,7 +104,7 @@ impl Fixture {
             .unwrap();
         let db = SqliteStorage::open(home.join("dimcode.sqlite")).unwrap();
         let timeline = SqliteTimelineStore::new(db.clone());
-        let files = SessionFiles::new(db.clone(), root.clone(), 0, Arc::new(Notify::new()));
+        let files = Files::new(db.clone(), root.clone(), 0, Arc::new(Notify::new()));
         Self {
             home,
             root,
@@ -204,7 +204,7 @@ async fn a_fork_shares_files_until_their_last_owner_is_released() {
     assert_eq!(fixture.rows(), [format!("{}|-|2", stored.file_id)]);
 
     fixture.timeline.rollback_session("source").await.unwrap();
-    assert!(fixture.files.0.sweep().await);
+    assert!(fixture.files.sweep().await);
     assert_eq!(fixture.rows(), [format!("{}|-|1", stored.file_id)]);
     assert_eq!(identity(&stored.path), before);
     assert_eq!(std::fs::read(&stored.path).unwrap(), b"pasted");
@@ -212,7 +212,7 @@ async fn a_fork_shares_files_until_their_last_owner_is_released() {
 
     fixture.timeline.rollback_session("fork").await.unwrap();
     assert_eq!(fixture.rows(), [format!("{}|-|0", stored.file_id)]);
-    assert!(fixture.files.0.sweep().await);
+    assert!(fixture.files.sweep().await);
     assert!(fixture.rows().is_empty());
     assert!(fixture.entries().is_empty());
     fixture.close().await;
@@ -284,7 +284,7 @@ async fn puts_ended_before_txn_2_are_abandoned_and_swept() {
             .join("paste.txt");
         assert_eq!(std::fs::read(written).unwrap(), b"pasted");
     }
-    assert!(fixture.files.0.sweep().await);
+    assert!(fixture.files.sweep().await);
     assert!(fixture.rows().is_empty());
     assert!(fixture.entries().is_empty());
     fixture.close().await;
@@ -338,7 +338,7 @@ async fn an_interrupted_delete_converges_on_retry_and_the_next_sweep() {
     assert!(!store.delete_session("unknown").await.unwrap());
     assert_eq!(sessions(), ["kept", "kept"]);
 
-    let next = SessionFiles::new(
+    let next = Files::new(
         fixture.db.clone(),
         fixture.root.clone(),
         0,

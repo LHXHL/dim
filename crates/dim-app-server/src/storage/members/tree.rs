@@ -1,8 +1,10 @@
 use super::super::sqlite::error;
 use dim_agent_runtime::Result;
 use rusqlite::{Connection, params};
+use std::{cell::RefCell, collections::HashMap};
 use tokio_util::sync::CancellationToken;
 
+#[derive(Clone, Copy)]
 struct Node {
     sequence: i64,
     left: Option<i64>,
@@ -11,14 +13,32 @@ struct Node {
 }
 
 pub(super) struct Tree<'a> {
-    pub connection: &'a Connection,
-    pub session: &'a str,
+    connection: &'a Connection,
+    session: &'a str,
+    nodes: RefCell<HashMap<i64, Node>>,
     #[cfg(feature = "testing")]
-    pub statistics: Option<&'a super::super::query::Statistics>,
+    statistics: Option<&'a super::super::query::Statistics>,
 }
 
-impl Tree<'_> {
+impl<'a> Tree<'a> {
+    pub(super) fn new(
+        connection: &'a Connection,
+        session: &'a str,
+        #[cfg(feature = "testing")] statistics: Option<&'a super::super::query::Statistics>,
+    ) -> Self {
+        Self {
+            connection,
+            session,
+            nodes: RefCell::new(HashMap::new()),
+            #[cfg(feature = "testing")]
+            statistics,
+        }
+    }
+
     fn load(&self, id: i64) -> Result<Node> {
+        if let Some(&node) = self.nodes.borrow().get(&id) {
+            return Ok(node);
+        }
         let sql = "SELECT sequence,left_id,right_id,height FROM timeline_member_nodes WHERE session_id=?1 AND id=?2";
         let mut statement = self.connection.prepare_cached(sql).map_err(error)?;
         #[cfg(feature = "testing")]
@@ -60,6 +80,7 @@ impl Tree<'_> {
         {
             return Err(error("invalid member tree node"));
         }
+        self.nodes.borrow_mut().insert(id, node);
         Ok(node)
     }
 
@@ -74,7 +95,9 @@ impl Tree<'_> {
             .map_err(error)?
             .execute(params![self.session, node.sequence, node.left, node.right, height])
             .map_err(error)?;
-        Ok(self.connection.last_insert_rowid())
+        let id = self.connection.last_insert_rowid();
+        self.nodes.borrow_mut().insert(id, Node { height, ..*node });
+        Ok(id)
     }
 
     fn rotate_left(&self, mut node: Node) -> Result<i64> {

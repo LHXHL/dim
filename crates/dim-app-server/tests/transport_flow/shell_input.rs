@@ -8,6 +8,7 @@ use dim_agent_capabilities::{
 use dim_agent_runtime::BranchLifecycle;
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::chain_events;
+use dim_agent_types::{ExecEndedData, ExecStatus};
 use rutis::host::CtxHost;
 use std::{
     io::Write,
@@ -1165,6 +1166,128 @@ impl Shell {
         );
         dim_app_server::permission_rules::install(&mut builder);
         defaults::mock_model_hosts(&mut builder);
+        let probe = Probe::default();
+        let slot = probe.clone();
+        builder.require_feature(
+            Feature::new("test.shell-probe").session("test.shell-probe", move |names| {
+                Ok(Box::new(ProbePlugin::new(names, slot.clone())?))
+            }),
+        );
+        let close_gate = Arc::new(CloseGate::default());
+        let gate = close_gate.clone();
+        builder.require_feature(
+            Feature::new("test.shell-close-gate").branch("test.shell-close-gate", move |names| {
+                Ok(Box::new(CloseGatePlugin::new(names, gate.clone())?))
+            }),
+        );
+        let model = models.default_model().clone();
+        let server = serve(
+            builder,
+            ServerConfig {
+                target_home: Some(target.clone()),
+                model_catalog: Some(models),
+                unix_path: Some(target.join("daemon.sock")),
+                session_defaults: dim_agent_runtime::SessionConfig {
+                    model: dim_agent_types::ModelSelection {
+                        provider_id: model.provider_id,
+                        model_id: model.model_id,
+                        capability_snapshot: None,
+                        config: None,
+                        metadata: None,
+                    },
+                    tools: Some(vec![]),
+                    ..Default::default()
+                },
+                idle_unload_after: grace,
+                session_typescript,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut client = Client::new_version(&server, false, 3).await;
+        let mut params = json!({"cwd": work});
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(session.as_object().unwrap().clone());
+        let created = client.rpc("session.create", params).await;
+        let sid = created["result"]["sessionId"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{created}"))
+            .to_owned();
+        Self {
+            server,
+            client,
+            sid,
+            probe,
+            close_gate,
+            home,
+            work,
+        }
+    }
+    /// As [`Self::launch_with`], answering model requests with `model`.
+    async fn launch_with_model(
+        session: Value,
+        model: Arc<dyn dim_agent_capabilities::host::ModelDriver>,
+    ) -> Self {
+        Self::launch_unloading_with_model(
+            session,
+            ServerConfig::default().idle_unload_after,
+            None,
+            model,
+        )
+        .await
+    }
+    /// As [`Self::launch_unloading`], answering model requests with `driver`.
+    async fn launch_unloading_with_model(
+        session: Value,
+        grace: Duration,
+        session_typescript: Option<dim_app_server::session_typescript::SessionTypeScriptConfig>,
+        driver: Arc<dyn dim_agent_capabilities::host::ModelDriver>,
+    ) -> Self {
+        let home = PathBuf::from("/tmp").join(format!("dsh-{}", uuid::Uuid::new_v4()));
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&home)
+            .unwrap();
+        let work = home.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let target = home.join("rust");
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&target)
+            .unwrap();
+        set_shell(&target, "/bin/sh");
+        let models = Arc::new(
+            dim_agent_aimux::AimuxModels::from_config(
+                serde_json::from_value::<dim_agent_aimux::config::ModelConfigFile>(json!({
+                    "defaultModel": {"providerId": "local", "modelId": "mock"},
+                    "providers": [{"id": "local", "kind": "openai-compatible",
+                        "baseUrl": "https://model.example/v1", "models": [{"id": "mock", "contextWindow": 128000, "maxOutputTokens": 4096, "config": {"maxTokens": 64}}]}],
+                }))
+                .unwrap(),
+            )
+            .unwrap(),
+        );
+        let mut builder = AgentBuilder::new(AgentConfig::default());
+        defaults::install_local_execution(
+            &mut builder,
+            ModelProviderPlugin::new,
+            WorkspaceToolsConfig {
+                boundary: None,
+                output_root: target.join("outputs"),
+            },
+            dim_agent_capabilities::timeline_tree::BranchToolConfig::default(),
+        );
+        dim_app_server::permission_rules::install(&mut builder);
+        defaults::mock_model_hosts_with_model(
+            &mut builder,
+            dim_agent_capabilities::history::HistoryRenderer::default(),
+            driver,
+        );
         let probe = Probe::default();
         let slot = probe.clone();
         builder.require_feature(
@@ -2597,5 +2720,522 @@ async fn reloading_shell_input_before_the_spawn_starts_nothing() {
     drop(held);
     assert_eq!(shell.list().await, json!([]));
     assert!(!shell.work.join("ran").exists());
+    shell.shutdown().await;
+}
+
+/// Echoes like the mock host, except that `exec-batch <n>` starts `n`
+/// background `exec` calls in one model response: one parallel batch whose
+/// calls carry `position` and, on odd indices, an optional title.
+struct BatchExecModel;
+impl BatchExecModel {
+    fn text(message: &dim_agent_types::Message) -> String {
+        match &message.content {
+            dim_agent_types::MessageContent::Text(text) => text.clone(),
+            dim_agent_types::MessageContent::Parts(parts) => parts
+                .iter()
+                .filter_map(|part| match part {
+                    dim_agent_types::MessagePart::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        }
+    }
+}
+impl dim_agent_capabilities::host::ModelDriver for BatchExecModel {
+    fn invoke(
+        &self,
+        request: Arc<dim_agent_types::ModelRequest>,
+        connection: dim_agent_capabilities::host::ModelConnection,
+        cancel: CancellationToken,
+    ) -> dim_agent_capabilities::host::HostFuture<'_, dim_agent_capabilities::host::ModelStream>
+    {
+        use dim_agent_capabilities::host::{ModelChunk, ModelStopReason, ModelStream};
+        let count = dim_agent_capabilities::adapters::EchoModel::last_message(&request)
+            .filter(|message| message.role == dim_agent_types::Role::User)
+            .and_then(|message| {
+                Self::text(message)
+                    .strip_prefix("exec-batch ")
+                    .map(str::to_owned)
+            })
+            .and_then(|count| count.parse::<usize>().ok());
+        let Some(count) = count else {
+            return dim_agent_capabilities::host::ModelDriver::invoke(
+                &dim_agent_capabilities::adapters::EchoModel,
+                request,
+                connection,
+                cancel,
+            );
+        };
+        Box::pin(async move {
+            let mut chunks = vec![Ok(ModelChunk::MessageStart {
+                message_id: "exec-batch".into(),
+            })];
+            for index in 0..count {
+                let id = format!("exec-{index}");
+                let mut input = json!({
+                    "command": format!("printf 'task-{index}\\n'"),
+                    "runInBackground": true,
+                    "timeoutMs": -1,
+                });
+                if index % 2 == 1 {
+                    input["title"] = json!(format!("Task {index}"));
+                }
+                chunks.push(Ok(ModelChunk::ToolStart {
+                    id: id.clone(),
+                    name: "exec".into(),
+                }));
+                chunks.push(Ok(ModelChunk::ToolUse(dim_agent_types::ToolCall {
+                    id,
+                    name: "exec".into(),
+                    input: serde_json::from_value(input).expect("exec input"),
+                })));
+            }
+            chunks.push(Ok(ModelChunk::MessageStop {
+                message_id: "exec-batch".into(),
+                reason: ModelStopReason::ToolUse,
+            }));
+            Ok(Box::pin(futures_util::stream::iter(chunks)) as ModelStream)
+        })
+    }
+}
+
+/// The `exec/ended` data of the next `count` finished background execs.
+async fn exec_ends(shell: &mut Shell, count: usize) -> Vec<Value> {
+    let mut ends = Vec::new();
+    while ends.len() < count {
+        let notice = shell.client.notice("session.event").await;
+        let event = &notice["params"]["event"];
+        if event["type"] == "exec" && event["name"] == "ended" {
+            ends.push(event["data"].clone());
+        }
+    }
+    ends
+}
+
+/// One `session.exec.finished` read, omitting absent optional members.
+async fn finished_page(
+    shell: &mut Shell,
+    branch: &str,
+    through: Option<u64>,
+    after: Option<Value>,
+) -> Value {
+    let mut params = json!({"sessionId": shell.sid, "branchId": branch});
+    if let Some(through) = through {
+        params["through"] = json!(through);
+    }
+    if let Some(after) = after {
+        params["after"] = after;
+    }
+    shell.client.rpc("session.exec.finished", params).await
+}
+
+/// A reply as a client built before the optional `next` member decodes it:
+/// unknown members are ignored and every task stays a strict `FinishedExec`.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LegacyFinishedTasks {
+    branch_id: String,
+    through: u64,
+    tasks: Vec<dim_agent_types::FinishedExec>,
+}
+
+/// The 51st-oldest finished exec stays reachable through the `next` cursor at
+/// the first page's fixed cutoff, across an idle unload and a new connection;
+/// the cursor contract rejects a missing cutoff, a changed cutoff, a foreign
+/// branch, a forged binding and a malformed cursor without writing anything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn finished_exec_pages_follow_a_fixed_cutoff_across_a_restore() {
+    let mut shell = Shell::launch_with_model(
+        json!({"tools":["exec"], "permissionPolicy":{"preset":"full-access"}}),
+        Arc::new(BatchExecModel),
+    )
+    .await;
+    let session = shell
+        .server
+        .agent()
+        .unwrap()
+        .get_session(&shell.sid)
+        .unwrap();
+    assert_ok(
+        &shell
+            .client
+            .rpc("session.attach", json!({"sessionId":shell.sid}))
+            .await,
+    );
+    assert_ok(
+        &shell
+            .client
+            .rpc(
+                "session.submit",
+                json!({"sessionId":shell.sid,"branchId":"main","text":"exec-batch 51"}),
+            )
+            .await,
+    );
+    settled(
+        "all 51 background execs report their end",
+        exec_ends(&mut shell, 51),
+    )
+    .await;
+    session.idle("main").await.unwrap();
+
+    let first = finished_page(&mut shell, "main", None, None).await;
+    assert_ok(&first);
+    let page = &first["result"];
+    assert_eq!(page["branchId"], json!("main"));
+    let tasks = page["tasks"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{first}"));
+    assert_eq!(tasks.len(), 50, "{first}");
+    assert!(page.get("next").is_some(), "{first}");
+    assert!(!page["next"].is_null(), "{first}");
+    let ended_at: Vec<u64> = tasks
+        .iter()
+        .map(|task| task["endedAt"].as_u64().unwrap())
+        .collect();
+    assert!(
+        ended_at.windows(2).all(|pair| pair[0] >= pair[1]),
+        "newest end first: {ended_at:?}"
+    );
+    for task in tasks {
+        let call = task["start"]["callId"].as_str().unwrap();
+        let index: usize = call
+            .strip_prefix("exec-")
+            .unwrap_or_else(|| panic!("{task}"))
+            .parse()
+            .unwrap();
+        assert_eq!(
+            task["start"]["position"],
+            json!(index),
+            "a parallel batch keeps its call position: {task}"
+        );
+        if index % 2 == 1 {
+            assert_eq!(
+                task["start"]["title"],
+                json!(format!("Task {index}")),
+                "{task}"
+            );
+        } else {
+            assert!(task["start"].get("title").is_none(), "{task}");
+        }
+    }
+    let legacy: LegacyFinishedTasks =
+        serde_json::from_value(page.clone()).expect("a client without next decodes the first page");
+    assert_eq!(legacy.branch_id, "main");
+    assert_eq!(legacy.through, page["through"].as_u64().unwrap());
+    assert_eq!(legacy.tasks.len(), 50);
+    assert_eq!(
+        serde_json::to_value(&legacy.tasks).unwrap(),
+        page["tasks"],
+        "strict tasks keep the reply's fields"
+    );
+
+    let through = page["through"].as_u64().unwrap();
+    let next = page["next"].clone();
+    let sequence = session.sequence("main").unwrap();
+
+    let no_through = finished_page(&mut shell, "main", None, Some(next.clone())).await;
+    assert_eq!(no_through["error"]["code"], json!(-32602), "{no_through}");
+    assert_eq!(app_error(&no_through), "invalid_params");
+    assert_eq!(session.sequence("main").unwrap(), sequence);
+
+    let changed_cutoff =
+        finished_page(&mut shell, "main", Some(through + 1), Some(next.clone())).await;
+    assert_eq!(
+        app_error(&changed_cutoff),
+        "session_invalid_input",
+        "{changed_cutoff}"
+    );
+    assert_eq!(session.sequence("main").unwrap(), sequence);
+
+    let mut forged = next.clone();
+    forged["binding"] = json!("forged");
+    let forged = finished_page(&mut shell, "main", Some(through), Some(forged)).await;
+    assert_eq!(app_error(&forged), "session_invalid_input", "{forged}");
+    assert_eq!(session.sequence("main").unwrap(), sequence);
+
+    let corrupt = finished_page(
+        &mut shell,
+        "main",
+        Some(through),
+        Some(json!("not a cursor")),
+    )
+    .await;
+    assert_eq!(corrupt["error"]["code"], json!(-32602), "{corrupt}");
+    assert_eq!(app_error(&corrupt), "invalid_params");
+    assert_eq!(session.sequence("main").unwrap(), sequence);
+
+    let unknown = shell
+        .client
+        .rpc(
+            "session.exec.finished",
+            json!({"sessionId":shell.sid,"branchId":"main","through":through,"cursor":next}),
+        )
+        .await;
+    assert_eq!(unknown["error"]["code"], json!(-32602), "{unknown}");
+    assert_eq!(app_error(&unknown), "invalid_params");
+    assert_eq!(session.sequence("main").unwrap(), sequence);
+
+    let future = finished_page(
+        &mut shell,
+        "main",
+        Some(session.sequence("main").unwrap() + 1),
+        None,
+    )
+    .await;
+    assert_eq!(app_error(&future), "session_invalid_input", "{future}");
+    assert_eq!(session.sequence("main").unwrap(), sequence);
+
+    assert_ok(
+        &shell
+            .client
+            .rpc(
+                "session.submit",
+                json!({"sessionId":shell.sid,"branchId":"main","text":"exec-batch 1"}),
+            )
+            .await,
+    );
+    let ended = settled(
+        "the 52nd background exec reports its end",
+        exec_ends(&mut shell, 1),
+    )
+    .await;
+    let newest_task = ended[0]["task_id"].as_str().unwrap().to_owned();
+    session.idle("main").await.unwrap();
+
+    assert!(shell.unload().await);
+    let mut restored = Client::new_version(&shell.server, false, 3).await;
+    let second = restored
+        .rpc(
+            "session.exec.finished",
+            json!({"sessionId":shell.sid,"branchId":"main","through":through,"after":next}),
+        )
+        .await;
+    assert_ok(&second);
+    let second_page = &second["result"];
+    assert_eq!(second_page["through"], json!(through));
+    assert_eq!(
+        second_page["tasks"].as_array().unwrap().len(),
+        1,
+        "{second}"
+    );
+    assert!(second_page.get("next").is_some(), "{second}");
+    assert!(second_page["next"].is_null(), "{second}");
+    let legacy: LegacyFinishedTasks = serde_json::from_value(second_page.clone())
+        .expect("a client without next decodes the last page");
+    assert_eq!(legacy.branch_id, "main");
+    assert_eq!(legacy.through, through);
+    assert_eq!(legacy.tasks.len(), 1);
+    assert_eq!(
+        serde_json::to_value(&legacy.tasks).unwrap(),
+        second_page["tasks"]
+    );
+
+    let oldest = &second_page["tasks"][0];
+    let oldest_index: usize = oldest["start"]["callId"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("exec-")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let oldest_task = oldest["start"]["taskId"].as_str().unwrap().to_owned();
+    let output = restored
+        .rpc(
+            "session.exec.output.page",
+            json!({"sessionId":shell.sid,"branchId":"main","taskId":oldest_task,"cursor":0,"limit":64}),
+        )
+        .await;
+    assert_ok(&output);
+    assert_eq!(
+        output["result"]["text"],
+        json!(format!("task-{oldest_index}\n")),
+        "{output}"
+    );
+
+    let mut ids: std::collections::BTreeSet<String> = tasks
+        .iter()
+        .map(|task| task["start"]["taskId"].as_str().unwrap().to_owned())
+        .collect();
+    ids.insert(oldest_task.clone());
+    assert_eq!(ids.len(), 51, "{ids:?}");
+    assert!(
+        !ids.contains(&newest_task),
+        "the 52nd task is past the cutoff"
+    );
+
+    let fresh = restored
+        .rpc(
+            "session.exec.finished",
+            json!({"sessionId":shell.sid,"branchId":"main"}),
+        )
+        .await;
+    assert_ok(&fresh);
+    assert_eq!(
+        fresh["result"]["tasks"][0]["start"]["taskId"],
+        json!(newest_task),
+        "a fresh first page starts at the newest end: {fresh}"
+    );
+    assert_eq!(fresh["result"]["tasks"].as_array().unwrap().len(), 50);
+    shell.shutdown().await;
+}
+
+/// Finished exec pages keep their shape at the tail: `next` is null for zero,
+/// one and exactly 50 rows; an ended child line keeps paging past 50; and an
+/// `exec/ended` whose start is not on the line is omitted from `tasks` while
+/// still advancing the cursor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn finished_exec_pages_cover_tails_ended_lines_and_sparse_rows() {
+    let mut shell = Shell::launch_with_model(
+        json!({"tools":["exec","branch"], "permissionPolicy":{"preset":"full-access"}}),
+        Arc::new(BatchExecModel),
+    )
+    .await;
+    let session = shell
+        .server
+        .agent()
+        .unwrap()
+        .get_session(&shell.sid)
+        .unwrap();
+    assert_ok(
+        &shell
+            .client
+            .rpc("session.attach", json!({"sessionId":shell.sid}))
+            .await,
+    );
+    let created = shell
+        .client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId":shell.sid,"parentBranchId":"main","at":0,"prompt":"branch"}),
+        )
+        .await;
+    assert_ok(&created);
+    let child = created["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    session.idle(&child).await.unwrap();
+
+    let empty = finished_page(&mut shell, &child, None, None).await;
+    assert_ok(&empty);
+    assert_eq!(empty["result"]["tasks"], json!([]));
+    assert!(empty["result"].get("next").is_some(), "{empty}");
+    assert!(empty["result"]["next"].is_null(), "{empty}");
+
+    for (count, text) in [(1, "the first exec ends"), (49, "49 more execs end")] {
+        assert_ok(
+            &shell
+                .client
+                .rpc(
+                    "session.submit",
+                    json!({"sessionId":shell.sid,"branchId":child,"text":format!("exec-batch {count}")}),
+                )
+                .await,
+        );
+        settled(text, exec_ends(&mut shell, count)).await;
+        session.idle(&child).await.unwrap();
+    }
+    let fifty = finished_page(&mut shell, &child, None, None).await;
+    assert_ok(&fifty);
+    assert_eq!(fifty["result"]["tasks"].as_array().unwrap().len(), 50);
+    assert!(fifty["result"].get("next").is_some(), "{fifty}");
+    assert!(fifty["result"]["next"].is_null(), "{fifty}");
+
+    assert_ok(
+        &shell
+            .client
+            .rpc(
+                "session.submit",
+                json!({"sessionId":shell.sid,"branchId":child,"text":"exec-batch 2"}),
+            )
+            .await,
+    );
+    settled("the last two execs end", exec_ends(&mut shell, 2)).await;
+    session.idle(&child).await.unwrap();
+
+    let line = session.line_of(&child).unwrap();
+    let timeline = line.timeline();
+    let orphan = timeline
+        .append(
+            EventKind::ExecEnded(ExecEndedData {
+                task_id: "orphan-exec".into(),
+                status: ExecStatus::Cancelled,
+                result: ToolResult::text("orphan"),
+            })
+            .into(),
+        )
+        .unwrap();
+    let mut published = timeline.watch();
+    settled(
+        "the orphan end publishes",
+        published.wait_for(|(sequence, closed)| *sequence >= orphan.sequence || *closed),
+    )
+    .await
+    .unwrap();
+    session.idle(&child).await.unwrap();
+
+    assert_ok(
+        &shell
+            .client
+            .rpc(
+                "session.branch_end",
+                json!({"sessionId":shell.sid,"branchId":child}),
+            )
+            .await,
+    );
+
+    let first = finished_page(&mut shell, &child, None, None).await;
+    assert_ok(&first);
+    let tasks = first["result"]["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 49, "the orphan end is filtered: {first}");
+    assert!(first["result"].get("next").is_some(), "{first}");
+    assert!(!first["result"]["next"].is_null(), "{first}");
+    assert!(
+        !tasks
+            .iter()
+            .any(|task| task["start"]["taskId"] == json!("orphan-exec")),
+        "{first}"
+    );
+    let legacy: LegacyFinishedTasks = serde_json::from_value(first["result"].clone())
+        .expect("a client without next decodes an ended line");
+    assert_eq!(legacy.branch_id, child);
+    assert_eq!(legacy.tasks.len(), 49);
+    assert_eq!(
+        serde_json::to_value(&legacy.tasks).unwrap(),
+        first["result"]["tasks"]
+    );
+
+    let through = first["result"]["through"].as_u64().unwrap();
+    let next = first["result"]["next"].clone();
+    let second = finished_page(&mut shell, &child, Some(through), Some(next.clone())).await;
+    assert_ok(&second);
+    assert_eq!(
+        second["result"]["tasks"].as_array().unwrap().len(),
+        3,
+        "{second}"
+    );
+    assert!(second["result"].get("next").is_some(), "{second}");
+    assert!(second["result"]["next"].is_null(), "{second}");
+    let legacy: LegacyFinishedTasks = serde_json::from_value(second["result"].clone())
+        .expect("a client without next decodes the last page");
+    assert_eq!(legacy.tasks.len(), 3);
+    let mut ids: std::collections::BTreeSet<String> = tasks
+        .iter()
+        .map(|task| task["start"]["taskId"].as_str().unwrap().to_owned())
+        .collect();
+    ids.extend(
+        second["result"]["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|task| task["start"]["taskId"].as_str().unwrap().to_owned()),
+    );
+    assert_eq!(ids.len(), 52, "the two pages cover every real task once");
+
+    let main_sequence = session.sequence("main").unwrap();
+    let cross = finished_page(&mut shell, "main", Some(main_sequence), Some(next)).await;
+    assert_eq!(app_error(&cross), "session_invalid_input", "{cross}");
+    assert_eq!(session.sequence("main").unwrap(), main_sequence);
     shell.shutdown().await;
 }

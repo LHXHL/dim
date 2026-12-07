@@ -198,7 +198,7 @@ fn reachable(schema: &Value, pointer: &str) -> bool {
 }
 
 impl SettingsService {
-    fn declared(&self, source: &str, scope: SettingsScope) -> Result<(Arc<Declared>, FilePath)> {
+    fn declared(&self, source: &str, scope: SettingsScope) -> Result<(Arc<Declared>, String)> {
         let declared = self
             .sources
             .get(source)
@@ -303,7 +303,7 @@ impl SettingsError {
             | SettingsError::Invalid(_) => "invalid_document",
             SettingsError::UserOnlyField(_) => "user_only_field",
             SettingsError::Conflict => "conflict",
-            SettingsError::Storage(FileStorageError::Unsynced(_)) => "unsynced",
+            SettingsError::Storage(FileError::Unsynced { .. }) => "unsynced",
             SettingsError::Closed => "closed",
             SettingsError::Cancelled => "cancelled",
             SettingsError::Storage(_) | SettingsError::Persistence | SettingsError::Worker(_) => {

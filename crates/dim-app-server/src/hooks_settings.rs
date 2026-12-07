@@ -8,7 +8,7 @@ use crate::{
     settings::{BusinessDocument, SettingsError, SettingsScope, SettingsService, SettingsSnapshot},
 };
 use dim_agent_capabilities::{
-    file_storage::{FileStorageError, FsHost},
+    file_storage::{FileError, FileStorage, ReadRequest},
     hooks::{
         HookGroup, HookSourceId, HookSourceSnapshot, HookSourceState, HookSourcesHost,
         HookSourcesSnapshot, HooksDocument, ReadHookSources, entries,
@@ -130,7 +130,7 @@ fn plugin_sources(documents: HooksPlugins) -> Vec<HookSourceSnapshot> {
 /// root Settings authorized for the workspace.
 struct SettingsHookSources {
     settings: Arc<SettingsService>,
-    files: Arc<FsHost>,
+    files: Arc<FileStorage>,
     home: Option<PathBuf>,
 }
 
@@ -212,36 +212,44 @@ impl SettingsHookSources {
         &self,
         root: usize,
         projects: &HooksProjects,
-        cancel: &CancellationToken,
+        _cancel: &CancellationToken,
     ) -> Result<HookSourceSnapshot, dim_agent_capabilities::host::HostError> {
         let workspace = self.settings.project_path(root).map_err(host_error)?;
         let workspace_key = workspace.to_string_lossy().into_owned();
         let path = workspace.join(PROJECT_FILE);
         let state = match self
             .files
-            .read_bytes(&path, PROJECT_FILE_LIMIT, None, cancel)
+            .read(ReadRequest {
+                path: path.to_string_lossy().into_owned(),
+                offset: None,
+                length: None,
+            })
             .await
         {
-            Ok(bytes) => match serde_json::from_slice::<HooksDocument>(&bytes) {
-                Ok(document) => {
-                    return Ok(HookSourceSnapshot {
-                        id: HookSourceId::Project,
-                        path: Some(path),
-                        enabled: projects.enabled.contains(&workspace_key),
-                        state: HookSourceState::Ok,
-                        document: Some(document),
-                    });
-                }
-                Err(error) => HookSourceState::Invalid(format!(
-                    "invalid hook document at line {}, column {}",
-                    error.line(),
-                    error.column()
-                )),
-            },
-            Err(FileStorageError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                HookSourceState::Missing
+            Ok(reply) if reply.data.is_none() => HookSourceState::Missing,
+            Ok(reply) if reply.size > PROJECT_FILE_LIMIT as u64 => {
+                HookSourceState::Invalid("file exceeds read byte limit".into())
             }
-            Err(FileStorageError::Cancelled) => {
+            Ok(reply) => match reply.data.and_then(|data| data.decode().ok()) {
+                None => HookSourceState::Invalid("the hook document is not base64".into()),
+                Some(bytes) => match serde_json::from_slice::<HooksDocument>(&bytes) {
+                    Ok(document) => {
+                        return Ok(HookSourceSnapshot {
+                            id: HookSourceId::Project,
+                            path: Some(path),
+                            enabled: projects.enabled.contains(&workspace_key),
+                            state: HookSourceState::Ok,
+                            document: Some(document),
+                        });
+                    }
+                    Err(error) => HookSourceState::Invalid(format!(
+                        "invalid hook document at line {}, column {}",
+                        error.line(),
+                        error.column()
+                    )),
+                },
+            },
+            Err(FileError::Cancelled { .. }) => {
                 return Err(dim_agent_capabilities::host::HostError::Cancelled(
                     "hook sources read cancelled".into(),
                 ));
@@ -287,7 +295,7 @@ pub fn install(builder: &mut AgentBuilder, product_home: Option<PathBuf>) {
 struct HookSourcesPlugin {
     host: Key<HookSourcesHost>,
     settings: Key<SettingsService>,
-    files: Key<FsHost>,
+    files: Key<FileStorage>,
     home: Option<PathBuf>,
 }
 impl HookSourcesPlugin {
@@ -399,7 +407,7 @@ fn error(error: SettingsError) -> RpcError {
 /// The port over this host's Settings and files.
 fn reader(
     settings: &Arc<SettingsService>,
-    files: &Arc<FsHost>,
+    files: &Arc<FileStorage>,
     home: Option<PathBuf>,
 ) -> Arc<SettingsHookSources> {
     Arc::new(SettingsHookSources {
@@ -656,7 +664,7 @@ impl HooksService {
 /// Process owner of the `hooks` sources and their management methods.
 pub struct HooksSettingsPlugin {
     settings: Key<SettingsService>,
-    files: Key<FsHost>,
+    files: Key<FileStorage>,
     methods: Key<ManagementMethods>,
     product_home: Option<PathBuf>,
 }
@@ -885,7 +893,7 @@ mod tests {
             .await
             .unwrap();
         let settings = root.get::<SettingsService>().unwrap();
-        let files = root.get::<FsHost>().unwrap();
+        let files = root.get::<FileStorage>().unwrap();
         let sources = SettingsHookSources {
             settings: settings.clone(),
             files,

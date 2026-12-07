@@ -2,6 +2,30 @@
 use super::*;
 use crate::model_catalog::FieldUpdate;
 
+/// A model write's reply: the full catalog by default, the committed version
+/// alone for a caller that rereads only the rows it needs.
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum ModelUpdateReply {
+    Full(Box<ProviderCatalog>),
+    Summary(VersionReply),
+}
+
+/// A preference write's reply: the full management view by default, the
+/// committed version alone for a summary caller.
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum PreferencesUpdateReply {
+    Full(Box<ManagementProvider>),
+    Summary(VersionReply),
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VersionReply {
+    pub version: u32,
+}
+
 pub(super) fn validate_context_window(
     requested: u64,
     maximum: Option<u64>,
@@ -61,7 +85,163 @@ impl PreferencesPatch {
     }
 }
 
+/// The rows one known-target static write owns: descriptor rows by source,
+/// state fields, the target's selection and whether its name row changes.
+struct TargetWrite {
+    models: Vec<(&'static str, Option<ModelEntry>)>,
+    state: Vec<(&'static str, Option<Value>)>,
+    selection: bool,
+    name: bool,
+}
+
+impl TargetWrite {
+    fn new() -> Self {
+        Self {
+            models: Vec::new(),
+            state: Vec::new(),
+            selection: false,
+            name: false,
+        }
+    }
+}
+
+fn require_static_credential(record: &StaticProviderRecord) -> Result<(), ProviderError> {
+    if record.enabled
+        && record.credential_authority == CredentialAuthority::Static
+        && record.auth != StaticAuth::Anonymous
+        && record.credential.is_none()
+    {
+        return Err(ProviderError::AuthRequired);
+    }
+    Ok(())
+}
+
 impl ProviderService {
+    async fn mutate_static_target(
+        self: &Arc<Self>,
+        provider_id: String,
+        expected_version: u32,
+        model_id: String,
+        reply: UpdateReplyKind,
+        change: impl FnOnce(
+            &mut StaticProviderRecord,
+            &rusqlite::Transaction<'_>,
+        ) -> Result<TargetWrite, ProviderError>
+        + Send
+        + 'static,
+        cancel: &CancellationToken,
+    ) -> Result<(StaticProviderRecord, Option<StaticProviderRecord>), ProviderError> {
+        self.adopt_provider(&provider_id, cancel).await?;
+        let db = self.db.clone();
+        let bundled = self.bundled.clone();
+        self.owned(cancel, move |_| {
+            Box::pin(async move {
+                db.run(move |connection| {
+                    Ok((|| -> Result<_, ProviderError> {
+                        let tx = connection.transaction()?;
+                        let mut record = persistence::static_read(
+                            &tx,
+                            &provider_id,
+                            persistence::Models::One(&model_id),
+                        )?
+                        .ok_or(ProviderError::NotFound)?;
+                        if record.version != expected_version {
+                            return Err(ProviderError::Conflict(
+                                "Provider version changed; reread before retrying".into(),
+                            ));
+                        }
+                        let write = change(&mut record, &tx)?;
+                        require_static_credential(&record)?;
+                        record.version =
+                            record.version.checked_add(1).ok_or(ProviderError::Failed)?;
+                        validate_static_record(&provider_id, &mut record)
+                            .map_err(|error| ProviderError::InvalidConfig(error.to_string()))?;
+                        let sourced = persistence::base(&tx, &provider_id, &bundled)?.is_some();
+                        let persisted = PersistedProviderRecord::Static(Box::new(record.clone()));
+                        persistence::write_scoped_header(
+                            &tx,
+                            &provider_id,
+                            record.version,
+                            &persisted,
+                            &bundled,
+                        )?;
+                        for (source, entry) in &write.models {
+                            if *source == "default" && sourced {
+                                continue;
+                            }
+                            match entry {
+                                Some(entry) => persistence::write_model_row(
+                                    &tx,
+                                    &provider_id,
+                                    source,
+                                    &model_id,
+                                    &serde_json::to_value(entry)?,
+                                )?,
+                                None => persistence::delete_model_row(
+                                    &tx,
+                                    &provider_id,
+                                    source,
+                                    &model_id,
+                                )?,
+                            }
+                        }
+                        for (field, value) in &write.state {
+                            match value {
+                                Some(value) => persistence::write_state(
+                                    &tx,
+                                    &provider_id,
+                                    &model_id,
+                                    field,
+                                    value,
+                                )?,
+                                None => persistence::delete_state(
+                                    &tx,
+                                    &provider_id,
+                                    &model_id,
+                                    field,
+                                )?,
+                            }
+                        }
+                        if write.selection {
+                            tx.execute(
+                                "DELETE FROM provider_selections WHERE provider_id=?1 AND model_id=?2",
+                                params![provider_id, model_id],
+                            )?;
+                        }
+                        if write.name {
+                            persistence::write_target_name(
+                                &tx,
+                                &provider_id,
+                                &persisted,
+                                &model_id,
+                                sourced,
+                                &bundled,
+                            )?;
+                        }
+                        persistence::finish_scoped_write(
+                            &tx,
+                            &provider_id,
+                            &persisted,
+                            &bundled,
+                        )?;
+                        let full = if reply == UpdateReplyKind::Full {
+                            Some(
+                                read_stored_static(&tx, &provider_id)?
+                                    .ok_or(ProviderError::NotFound)?,
+                            )
+                        } else {
+                            None
+                        };
+                        tx.commit()?;
+                        Ok((record, full))
+                    })())
+                })
+                .await?
+            })
+        })
+        .await
+    }
+
     pub(super) async fn mutate_static(
         self: &Arc<Self>,
         provider_id: String,
@@ -89,13 +269,7 @@ impl ProviderService {
                             ));
                         }
                         change(&mut record, &tx)?;
-                        if record.enabled
-                            && record.credential_authority == CredentialAuthority::Static
-                            && record.auth != StaticAuth::Anonymous
-                            && record.credential.is_none()
-                        {
-                            return Err(ProviderError::AuthRequired);
-                        }
+                        require_static_credential(&record)?;
                         record.version =
                             record.version.checked_add(1).ok_or(ProviderError::Failed)?;
                         validate_static_record(&provider_id, &mut record)
@@ -124,6 +298,31 @@ impl ProviderService {
         patch: PreferencesPatch,
         cancel: &CancellationToken,
     ) -> Result<ManagementProvider, ProviderError> {
+        match self
+            .update_preferences_reply(
+                provider_id,
+                expected_version,
+                model_id,
+                patch,
+                UpdateReplyKind::Full,
+                cancel,
+            )
+            .await?
+        {
+            PreferencesUpdateReply::Full(provider) => Ok(*provider),
+            PreferencesUpdateReply::Summary(_) => unreachable!("full reply was requested"),
+        }
+    }
+
+    pub async fn update_preferences_reply(
+        self: &Arc<Self>,
+        provider_id: String,
+        expected_version: u32,
+        model_id: String,
+        patch: PreferencesPatch,
+        reply: UpdateReplyKind,
+        cancel: &CancellationToken,
+    ) -> Result<PreferencesUpdateReply, ProviderError> {
         if patch.reasoning_effort.is_none() && patch.service_tier.is_none() {
             return Err(ProviderError::InvalidConfig(
                 "Preference patch must not be empty".into(),
@@ -132,10 +331,13 @@ impl ProviderService {
         if !self.oauth.contains(&provider_id, cancel).await? {
             let id = provider_id.clone();
             let bundled = self.bundled.clone();
-            let record = self
-                .mutate_static(
+            let target = model_id.clone();
+            let (record, full) = self
+                .mutate_static_target(
                     provider_id.clone(),
                     expected_version,
+                    target,
+                    reply,
                     move |record, _| {
                         let model = static_models(&bundled, &id, record, true, None)
                             .into_iter()
@@ -148,17 +350,32 @@ impl ProviderService {
                             .cloned()
                             .unwrap_or_default();
                         patch.apply(&mut preferences);
-                        if preferences == ModelPreferences::default() {
+                        let value = if preferences == ModelPreferences::default() {
                             record.model_preferences.remove(&model_id);
+                            None
                         } else {
+                            let value = serde_json::to_value(&preferences)?;
                             record.model_preferences.insert(model_id, preferences);
-                        }
-                        Ok(())
+                            Some(value)
+                        };
+                        let mut write = TargetWrite::new();
+                        write.state.push(("modelPreferences", value));
+                        Ok(write)
                     },
                     cancel,
                 )
                 .await?;
-            return self.static_management(provider_id, record, cancel).await;
+            return match reply {
+                UpdateReplyKind::Full => {
+                    let record = full.ok_or(ProviderError::NotFound)?;
+                    Ok(PreferencesUpdateReply::Full(Box::new(
+                        self.static_management(provider_id, record, cancel).await?,
+                    )))
+                }
+                UpdateReplyKind::Summary => Ok(PreferencesUpdateReply::Summary(VersionReply {
+                    version: record.version,
+                })),
+            };
         }
         let descriptor = self
             .oauth
@@ -171,8 +388,9 @@ impl ProviderService {
         let owner = self.clone();
         let current = account.clone();
         let bundled = self.bundled.clone();
+        let reply_bundled = bundled.clone();
         let catalog_bundled = bundled.clone();
-        let record = self
+        let (record, full) = self
             .owned(cancel, move |_| {
                 Box::pin(async move {
                     owner
@@ -180,14 +398,18 @@ impl ProviderService {
                         .run(move |connection| {
                             Ok((|| -> Result<_, ProviderError> {
                                 let tx = connection.transaction()?;
-                                let mut record = read_catalog(&tx, &provider_id)?
-                                    .ok_or(ProviderError::NotFound)?;
+                                let mut record = match persistence::read(
+                                    &tx,
+                                    &provider_id,
+                                    persistence::Models::One(&model_id),
+                                )? {
+                                    Some(PersistedProviderRecord::Managed(record)) => *record,
+                                    Some(_) => return Err(ProviderError::NotFound),
+                                    None => return Err(ProviderError::NotFound),
+                                };
                                 record.check_write(&provider_id, expected_version, &current)?;
                                 let model = record
-                                    .catalog(&catalog_bundled)
-                                    .models
-                                    .into_iter()
-                                    .find(|model| model.id == model_id)
+                                    .model(&catalog_bundled, &model_id)
                                     .ok_or(ProviderError::NotFound)?;
                                 patch.validate(&model, &provider_id)?;
                                 let mut preferences = record
@@ -196,48 +418,124 @@ impl ProviderService {
                                     .cloned()
                                     .unwrap_or_default();
                                 patch.apply(&mut preferences);
-                                if preferences == ModelPreferences::default() {
+                                let value = if preferences == ModelPreferences::default() {
                                     record.model_preferences.remove(&model_id);
+                                    None
                                 } else {
-                                    record.model_preferences.insert(model_id, preferences);
-                                }
+                                    let value = serde_json::to_value(&preferences)?;
+                                    record
+                                        .model_preferences
+                                        .insert(model_id.clone(), preferences);
+                                    Some(value)
+                                };
                                 record.version =
                                     record.version.checked_add(1).ok_or(ProviderError::Failed)?;
-                                save_catalog(&tx, &provider_id, &record)?;
+                                validate_catalog(record.version, &record)?;
+                                let persisted =
+                                    PersistedProviderRecord::Managed(Box::new(record.clone()));
+                                persistence::write_scoped_header(
+                                    &tx,
+                                    &provider_id,
+                                    record.version,
+                                    &persisted,
+                                    &bundled,
+                                )?;
+                                match value {
+                                    Some(value) => persistence::write_state(
+                                        &tx,
+                                        &provider_id,
+                                        &model_id,
+                                        "modelPreferences",
+                                        &value,
+                                    )?,
+                                    None => persistence::delete_state(
+                                        &tx,
+                                        &provider_id,
+                                        &model_id,
+                                        "modelPreferences",
+                                    )?,
+                                }
+                                persistence::finish_scoped_write(
+                                    &tx,
+                                    &provider_id,
+                                    &persisted,
+                                    &bundled,
+                                )?;
+                                let full = if reply == UpdateReplyKind::Full {
+                                    Some(
+                                        read_catalog(&tx, &provider_id)?
+                                            .ok_or(ProviderError::NotFound)?,
+                                    )
+                                } else {
+                                    None
+                                };
                                 tx.commit()?;
-                                Ok(record)
+                                Ok((record, full))
                             })())
                         })
                         .await?
                 })
             })
             .await?;
-        Ok(Self::managed_management(
-            descriptor,
-            account,
-            Some(record),
-            &bundled,
-        ))
+        match reply {
+            UpdateReplyKind::Full => {
+                let record = full.ok_or(ProviderError::NotFound)?;
+                Ok(PreferencesUpdateReply::Full(Box::new(
+                    Self::managed_management(descriptor, account, Some(record), &reply_bundled),
+                )))
+            }
+            UpdateReplyKind::Summary => Ok(PreferencesUpdateReply::Summary(VersionReply {
+                version: record.version,
+            })),
+        }
     }
 
     pub async fn create_model(
         self: &Arc<Self>,
         provider_id: String,
         expected_version: u32,
-        mut model: ModelEntry,
+        model: ModelEntry,
         cancel: &CancellationToken,
     ) -> Result<ProviderCatalog, ProviderError> {
+        match self
+            .create_model_reply(
+                provider_id,
+                expected_version,
+                model,
+                UpdateReplyKind::Full,
+                cancel,
+            )
+            .await?
+        {
+            ModelUpdateReply::Full(catalog) => Ok(*catalog),
+            ModelUpdateReply::Summary(_) => unreachable!("full reply was requested"),
+        }
+    }
+
+    pub async fn create_model_reply(
+        self: &Arc<Self>,
+        provider_id: String,
+        expected_version: u32,
+        mut model: ModelEntry,
+        reply: UpdateReplyKind,
+        cancel: &CancellationToken,
+    ) -> Result<ModelUpdateReply, ProviderError> {
         if self.oauth.contains(&provider_id, cancel).await? {
             return Err(ProviderError::Unsupported(
                 "Account catalogs do not accept user models".into(),
             ));
         }
         let id = provider_id.clone();
-        let record = self
-            .mutate_static(
+        let scoped = id.clone();
+        let bundled = self.bundled.clone();
+        let target = model.model_id.clone();
+        let (record, full) = self
+            .mutate_static_target(
                 provider_id,
                 expected_version,
-                move |record, _| {
+                target,
+                reply,
+                move |record, tx| {
                     if record.credential_authority != CredentialAuthority::Static {
                         return Err(ProviderError::Unsupported(
                             "Account catalogs do not accept user models".into(),
@@ -261,6 +559,7 @@ impl ProviderService {
                         .iter()
                         .chain(&record.user_models)
                         .any(|entry| entry.model_id == model.model_id)
+                        || persistence::model_indexed(tx, &scoped, &model.model_id, &bundled)?
                     {
                         return Err(ProviderError::Conflict("Model ID already exists".into()));
                     }
@@ -270,13 +569,36 @@ impl ProviderService {
                     record.disabled_model_ids.retain(|id| id != &model.model_id);
                     record.model_preferences.remove(&model.model_id);
                     record.endpoint_overrides.remove(&model.model_id);
+                    let saved = model.clone();
                     record.user_models.push(model);
-                    Ok(())
+                    let mut write = TargetWrite::new();
+                    write.models = vec![("override", None), ("user", Some(saved))];
+                    write.state = vec![
+                        ("disabledModelIds", None),
+                        ("modelPreferences", None),
+                        ("endpointOverrides", None),
+                    ];
+                    write.name = true;
+                    Ok(write)
                 },
                 cancel,
             )
             .await?;
-        Ok(static_catalog(&self.bundled, &id, &record, true, None))
+        match reply {
+            UpdateReplyKind::Full => {
+                let record = full.ok_or(ProviderError::NotFound)?;
+                Ok(ModelUpdateReply::Full(Box::new(static_catalog(
+                    &self.bundled,
+                    &id,
+                    &record,
+                    true,
+                    None,
+                ))))
+            }
+            UpdateReplyKind::Summary => Ok(ModelUpdateReply::Summary(VersionReply {
+                version: record.version,
+            })),
+        }
     }
 
     pub async fn delete_model(
@@ -286,22 +608,48 @@ impl ProviderService {
         model_id: String,
         cancel: &CancellationToken,
     ) -> Result<ProviderCatalog, ProviderError> {
+        match self
+            .delete_model_reply(
+                provider_id,
+                expected_version,
+                model_id,
+                UpdateReplyKind::Full,
+                cancel,
+            )
+            .await?
+        {
+            ModelUpdateReply::Full(catalog) => Ok(*catalog),
+            ModelUpdateReply::Summary(_) => unreachable!("full reply was requested"),
+        }
+    }
+
+    pub async fn delete_model_reply(
+        self: &Arc<Self>,
+        provider_id: String,
+        expected_version: u32,
+        model_id: String,
+        reply: UpdateReplyKind,
+        cancel: &CancellationToken,
+    ) -> Result<ModelUpdateReply, ProviderError> {
         if self.oauth.contains(&provider_id, cancel).await? {
             return Err(ProviderError::Unsupported(
                 "Account catalogs do not own user models".into(),
             ));
         }
         let id = provider_id.clone();
-        let record = self
-            .mutate_static(
-                provider_id.clone(),
+        let target = model_id.clone();
+        let (record, full) = self
+            .mutate_static_target(
+                provider_id,
                 expected_version,
-                move |record, tx| {
-                    let Some(index) = record
+                target,
+                reply,
+                move |record, _| {
+                    if !record
                         .user_models
                         .iter()
-                        .position(|entry| entry.model_id == model_id)
-                    else {
+                        .any(|entry| entry.model_id == model_id)
+                    {
                         return Err(
                             if record.models.iter().any(|entry| entry.model_id == model_id) {
                                 ProviderError::Unsupported("Only user models can be deleted".into())
@@ -309,21 +657,42 @@ impl ProviderService {
                                 ProviderError::NotFound
                             },
                         );
-                    };
-                    record.user_models.remove(index);
+                    }
+                    record
+                        .user_models
+                        .retain(|entry| entry.model_id != model_id);
                     record.disabled_model_ids.retain(|id| id != &model_id);
                     record.model_preferences.remove(&model_id);
                     record.endpoint_overrides.remove(&model_id);
-                    tx.execute(
-                        "DELETE FROM provider_selections WHERE provider_id=?1 AND model_id=?2",
-                        params![provider_id, model_id],
-                    )?;
-                    Ok(())
+                    let mut write = TargetWrite::new();
+                    write.models = vec![("user", None)];
+                    write.state = vec![
+                        ("disabledModelIds", None),
+                        ("modelPreferences", None),
+                        ("endpointOverrides", None),
+                    ];
+                    write.selection = true;
+                    write.name = true;
+                    Ok(write)
                 },
                 cancel,
             )
             .await?;
-        Ok(static_catalog(&self.bundled, &id, &record, true, None))
+        match reply {
+            UpdateReplyKind::Full => {
+                let record = full.ok_or(ProviderError::NotFound)?;
+                Ok(ModelUpdateReply::Full(Box::new(static_catalog(
+                    &self.bundled,
+                    &id,
+                    &record,
+                    true,
+                    None,
+                ))))
+            }
+            UpdateReplyKind::Summary => Ok(ModelUpdateReply::Summary(VersionReply {
+                version: record.version,
+            })),
+        }
     }
 
     pub async fn update_model_config(
@@ -331,9 +700,34 @@ impl ProviderService {
         provider_id: String,
         expected_version: u32,
         model_id: String,
-        mut edit: Option<ModelEdit>,
+        edit: Option<ModelEdit>,
         cancel: &CancellationToken,
     ) -> Result<ProviderCatalog, ProviderError> {
+        match self
+            .update_model_config_reply(
+                provider_id,
+                expected_version,
+                model_id,
+                edit,
+                UpdateReplyKind::Full,
+                cancel,
+            )
+            .await?
+        {
+            ModelUpdateReply::Full(catalog) => Ok(*catalog),
+            ModelUpdateReply::Summary(_) => unreachable!("full reply was requested"),
+        }
+    }
+
+    pub async fn update_model_config_reply(
+        self: &Arc<Self>,
+        provider_id: String,
+        expected_version: u32,
+        model_id: String,
+        mut edit: Option<ModelEdit>,
+        reply: UpdateReplyKind,
+        cancel: &CancellationToken,
+    ) -> Result<ModelUpdateReply, ProviderError> {
         if edit
             .as_ref()
             .and_then(|edit| edit.display_name.as_ref())
@@ -394,10 +788,13 @@ impl ProviderService {
             let bundled = self.bundled.clone();
             let id = provider_id.clone();
             let result_id = id.clone();
-            let record = self
-                .mutate_static(
+            let target = model_id.clone();
+            let (record, full) = self
+                .mutate_static_target(
                     provider_id,
                     expected_version,
+                    target,
+                    reply,
                     move |record, _| {
                         let user = record
                             .user_models
@@ -408,6 +805,7 @@ impl ProviderService {
                         {
                             return Err(ProviderError::NotFound);
                         }
+                        let mut write = TargetWrite::new();
                         if let Some(endpoint) = endpoint {
                             if record.driver_kind != "new-api-router"
                                 || record.credential_authority != CredentialAuthority::Static
@@ -423,10 +821,15 @@ impl ProviderService {
                                             "Endpoint is not an executable model protocol".into(),
                                         ));
                                     }
+                                    write.state.push((
+                                        "endpointOverrides",
+                                        Some(serde_json::to_value(value)?),
+                                    ));
                                     record.endpoint_overrides.insert(model_id.clone(), value);
                                 }
                                 FieldUpdate::Clear => {
                                     record.endpoint_overrides.remove(&model_id);
+                                    write.state.push(("endpointOverrides", None));
                                 }
                             }
                         }
@@ -438,14 +841,19 @@ impl ProviderService {
                                             "Model alias must not be empty".into(),
                                         ));
                                     }
-                                    record
-                                        .model_aliases
-                                        .insert(model_id.clone(), value.trim().to_owned());
+                                    let value = value.trim().to_owned();
+                                    write.state.push((
+                                        "modelAliases",
+                                        Some(serde_json::Value::String(value.clone())),
+                                    ));
+                                    record.model_aliases.insert(model_id.clone(), value);
                                 }
                                 FieldUpdate::Clear => {
                                     record.model_aliases.remove(&model_id);
+                                    write.state.push(("modelAliases", None));
                                 }
                             }
+                            write.name = true;
                         }
                         let index = record
                             .model_config_overrides
@@ -453,6 +861,7 @@ impl ProviderService {
                             .position(|entry| entry.model_id == model_id);
                         match edit {
                             Some(edit) if descriptor => {
+                                let names = edit.display_name.is_some();
                                 let mut current = static_entries(&bundled, &id, record)
                                     .into_iter()
                                     .find(|entry| entry.model_id == model_id)
@@ -472,7 +881,8 @@ impl ProviderService {
                                 }
                                 let mut next = bundled.merge_visible_edit(&current, edit);
                                 if let Some(user) = user {
-                                    record.user_models[user] = next;
+                                    record.user_models[user] = next.clone();
+                                    write.models.push(("user", Some(next)));
                                 } else {
                                     // The edit writes a clone of the row it
                                     // applies to with every edit marked, so
@@ -481,11 +891,13 @@ impl ProviderService {
                                     // an override and never carries the mark.
                                     next.normalized_override = true;
                                     if let Some(index) = index {
-                                        record.model_config_overrides[index] = next;
+                                        record.model_config_overrides[index] = next.clone();
                                     } else {
-                                        record.model_config_overrides.push(next);
+                                        record.model_config_overrides.push(next.clone());
                                     }
+                                    write.models.push(("override", Some(next)));
                                 }
+                                write.name |= names;
                             }
                             Some(_) => {}
                             None => {
@@ -497,20 +909,30 @@ impl ProviderService {
                                 record
                                     .model_config_overrides
                                     .remove(index.ok_or(ProviderError::NotFound)?);
+                                write.models.push(("override", None));
+                                write.name = true;
                             }
                         }
-                        Ok(())
+                        Ok(write)
                     },
                     cancel,
                 )
                 .await?;
-            return Ok(static_catalog(
-                &self.bundled,
-                &result_id,
-                &record,
-                available,
-                None,
-            ));
+            return match reply {
+                UpdateReplyKind::Full => {
+                    let record = full.ok_or(ProviderError::NotFound)?;
+                    Ok(ModelUpdateReply::Full(Box::new(static_catalog(
+                        &self.bundled,
+                        &result_id,
+                        &record,
+                        available,
+                        None,
+                    ))))
+                }
+                UpdateReplyKind::Summary => Ok(ModelUpdateReply::Summary(VersionReply {
+                    version: record.version,
+                })),
+            };
         }
         if endpoint.is_some() {
             return Err(ProviderError::Unsupported(
@@ -518,91 +940,190 @@ impl ProviderService {
             ));
         }
         let owner = self.clone();
-        self.owned(cancel, move |cancel| {
-            Box::pin(async move {
-                let account = owner.oauth.status(&provider_id, &cancel).await?;
-                let bundled = owner.bundled.clone();
-                owner
-                    .db
-                    .run(move |connection| {
-                        Ok((|| -> Result<_, ProviderError> {
-                            let tx = connection.transaction()?;
-                            let mut record =
-                                read_catalog(&tx, &provider_id)?.ok_or(ProviderError::NotFound)?;
-                            record.check_write(&provider_id, expected_version, &account)?;
-                            let index = record
-                                .model_config_overrides
-                                .iter()
-                                .position(|entry| entry.model_id == model_id);
-                            let default = record
-                                .models
-                                .iter()
-                                .find(|entry| entry.entry.model_id == model_id)
-                                .ok_or(ProviderError::NotFound)?;
-                            if let Some(alias) = alias {
-                                match alias {
-                                    FieldUpdate::Set { value } => {
-                                        if value.trim().is_empty() {
-                                            return Err(ProviderError::InvalidConfig(
-                                                "Model alias must not be empty".into(),
+        let (record, full) = self
+            .owned(cancel, move |cancel| {
+                Box::pin(async move {
+                    let account = owner.oauth.status(&provider_id, &cancel).await?;
+                    let bundled = owner.bundled.clone();
+                    owner
+                        .db
+                        .run(move |connection| {
+                            Ok((|| -> Result<_, ProviderError> {
+                                let tx = connection.transaction()?;
+                                let mut record = match persistence::read(
+                                    &tx,
+                                    &provider_id,
+                                    persistence::Models::One(&model_id),
+                                )? {
+                                    Some(PersistedProviderRecord::Managed(record)) => *record,
+                                    Some(_) => return Err(ProviderError::NotFound),
+                                    None => return Err(ProviderError::NotFound),
+                                };
+                                record.check_write(&provider_id, expected_version, &account)?;
+                                let mut write = TargetWrite::new();
+                                let index = record
+                                    .model_config_overrides
+                                    .iter()
+                                    .position(|entry| entry.model_id == model_id);
+                                let default = record
+                                    .models
+                                    .iter()
+                                    .find(|entry| entry.entry.model_id == model_id)
+                                    .ok_or(ProviderError::NotFound)?;
+                                if let Some(alias) = alias {
+                                    match alias {
+                                        FieldUpdate::Set { value } => {
+                                            if value.trim().is_empty() {
+                                                return Err(ProviderError::InvalidConfig(
+                                                    "Model alias must not be empty".into(),
+                                                ));
+                                            }
+                                            let value = value.trim().to_owned();
+                                            write.state.push((
+                                                "modelAliases",
+                                                Some(serde_json::Value::String(value.clone())),
                                             ));
+                                            record.model_aliases.insert(model_id.clone(), value);
                                         }
+                                        FieldUpdate::Clear => {
+                                            record.model_aliases.remove(&model_id);
+                                            write.state.push(("modelAliases", None));
+                                        }
+                                    }
+                                    write.name = true;
+                                }
+                                match edit {
+                                    Some(edit) if descriptor => {
+                                        let names = edit.display_name.is_some();
+                                        // The edit may clone the record's stored
+                                        // override, which a pre-upgrade write left
+                                        // as a legacy clone: its pin set is not
+                                        // complete, so the pins it carries must be
+                                        // fastened against the row before the edit
+                                        // may declare the clone normalized. The
+                                        // static branch needs no such step because
+                                        // it clones the effective entry, which the
+                                        // read path has already inferred (#2189).
+                                        let mut base = index
+                                            .map(|index| {
+                                                record.model_config_overrides[index].clone()
+                                            })
+                                            .unwrap_or_else(|| default.entry.clone());
+                                        infer_capability_edits(&default.entry, &mut base);
+                                        let mut next = bundled.merge_visible_edit(&base, edit);
+                                        // As on the static record: the edit writes
+                                        // a clone whose every edit is marked, so
+                                        // the stored override is normalized at
+                                        // birth (#2189).
+                                        next.normalized_override = true;
+                                        if let Some(index) = index {
+                                            record.model_config_overrides[index] = next.clone();
+                                        } else {
+                                            record.model_config_overrides.push(next.clone());
+                                        }
+                                        write.models.push(("override", Some(next)));
+                                        write.name |= names;
+                                    }
+                                    // An alias-only edit writes no descriptor, the
+                                    // same as on a static record.
+                                    Some(_) => {}
+                                    None => {
                                         record
-                                            .model_aliases
-                                            .insert(model_id.clone(), value.trim().to_owned());
-                                    }
-                                    FieldUpdate::Clear => {
-                                        record.model_aliases.remove(&model_id);
-                                    }
-                                }
-                            }
-                            match edit {
-                                Some(edit) if descriptor => {
-                                    // The edit may clone the record's stored
-                                    // override, which a pre-upgrade write left
-                                    // as a legacy clone: its pin set is not
-                                    // complete, so the pins it carries must be
-                                    // fastened against the row before the edit
-                                    // may declare the clone normalized. The
-                                    // static branch needs no such step because
-                                    // it clones the effective entry, which the
-                                    // read path has already inferred (#2189).
-                                    let mut base = index
-                                        .map(|index| record.model_config_overrides[index].clone())
-                                        .unwrap_or_else(|| default.entry.clone());
-                                    infer_capability_edits(&default.entry, &mut base);
-                                    let mut next = bundled.merge_visible_edit(&base, edit);
-                                    // As on the static record: the edit writes
-                                    // a clone whose every edit is marked, so
-                                    // the stored override is normalized at
-                                    // birth (#2189).
-                                    next.normalized_override = true;
-                                    if let Some(index) = index {
-                                        record.model_config_overrides[index] = next;
-                                    } else {
-                                        record.model_config_overrides.push(next);
+                                            .model_config_overrides
+                                            .remove(index.ok_or(ProviderError::NotFound)?);
+                                        write.models.push(("override", None));
+                                        write.name = true;
                                     }
                                 }
-                                // An alias-only edit writes no descriptor, the
-                                // same as on a static record.
-                                Some(_) => {}
-                                None => {
-                                    record
-                                        .model_config_overrides
-                                        .remove(index.ok_or(ProviderError::NotFound)?);
+                                record.version =
+                                    record.version.checked_add(1).ok_or(ProviderError::Failed)?;
+                                validate_catalog(record.version, &record)?;
+                                let persisted =
+                                    PersistedProviderRecord::Managed(Box::new(record.clone()));
+                                persistence::write_scoped_header(
+                                    &tx,
+                                    &provider_id,
+                                    record.version,
+                                    &persisted,
+                                    &bundled,
+                                )?;
+                                for (source, entry) in &write.models {
+                                    match entry {
+                                        Some(entry) => persistence::write_model_row(
+                                            &tx,
+                                            &provider_id,
+                                            source,
+                                            &model_id,
+                                            &serde_json::to_value(entry)?,
+                                        )?,
+                                        None => persistence::delete_model_row(
+                                            &tx,
+                                            &provider_id,
+                                            source,
+                                            &model_id,
+                                        )?,
+                                    }
                                 }
-                            }
-                            record.version =
-                                record.version.checked_add(1).ok_or(ProviderError::Failed)?;
-                            save_catalog(&tx, &provider_id, &record)?;
-                            tx.commit()?;
-                            Ok(record.catalog(&bundled))
-                        })())
-                    })
-                    .await?
+                                for (field, value) in &write.state {
+                                    match value {
+                                        Some(value) => persistence::write_state(
+                                            &tx,
+                                            &provider_id,
+                                            &model_id,
+                                            field,
+                                            value,
+                                        )?,
+                                        None => persistence::delete_state(
+                                            &tx,
+                                            &provider_id,
+                                            &model_id,
+                                            field,
+                                        )?,
+                                    }
+                                }
+                                if write.name {
+                                    persistence::write_target_name(
+                                        &tx,
+                                        &provider_id,
+                                        &persisted,
+                                        &model_id,
+                                        false,
+                                        &bundled,
+                                    )?;
+                                }
+                                persistence::finish_scoped_write(
+                                    &tx,
+                                    &provider_id,
+                                    &persisted,
+                                    &bundled,
+                                )?;
+                                let full = if reply == UpdateReplyKind::Full {
+                                    Some(
+                                        read_catalog(&tx, &provider_id)?
+                                            .ok_or(ProviderError::NotFound)?,
+                                    )
+                                } else {
+                                    None
+                                };
+                                tx.commit()?;
+                                Ok((record, full))
+                            })())
+                        })
+                        .await?
+                })
             })
-        })
-        .await
+            .await?;
+        match reply {
+            UpdateReplyKind::Full => {
+                let record = full.ok_or(ProviderError::NotFound)?;
+                Ok(ModelUpdateReply::Full(Box::new(
+                    record.catalog(&self.bundled),
+                )))
+            }
+            UpdateReplyKind::Summary => Ok(ModelUpdateReply::Summary(VersionReply {
+                version: record.version,
+            })),
+        }
     }
 
     pub async fn set_model_enabled(
@@ -783,5 +1304,29 @@ impl ProviderService {
             })
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_static_record_without_a_credential_requires_authentication() {
+        let bundled = BundledCatalog::load().unwrap();
+        let mut record = bundled_seed(bundled.provider_header("deepseek").unwrap()).unwrap();
+        record.enabled = true;
+        record.credential = None;
+        assert!(matches!(
+            require_static_credential(&record),
+            Err(ProviderError::AuthRequired)
+        ));
+        record.credential = Some(StaticCredential::Inline(ProviderSecret::Token(
+            "key".into(),
+        )));
+        assert!(require_static_credential(&record).is_ok());
+        record.credential = None;
+        record.auth = StaticAuth::Anonymous;
+        assert!(require_static_credential(&record).is_ok());
     }
 }

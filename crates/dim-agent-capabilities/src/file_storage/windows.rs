@@ -637,7 +637,7 @@ pub(super) fn read_user_file(parent: &File, name: &OsString) -> io::Result<File>
     }
     Ok(file)
 }
-pub(super) fn permissions(parent: &File, name: &OsString) -> io::Result<Option<Permissions>> {
+pub(super) fn permissions(parent: &File, name: &OsString) -> io::Result<Option<FsPermissions>> {
     match read_user_file(parent, name) {
         Ok(file) => Ok(Some(file.metadata()?.permissions())),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -782,7 +782,7 @@ pub(crate) fn create_temp(
     name: &OsString,
     business_parent: &File,
     target: &OsString,
-    _: Option<&Permissions>,
+    _: Option<&FsPermissions>,
 ) -> io::Result<File> {
     let security = match open(
         Some(business_parent),
@@ -1032,6 +1032,35 @@ impl Ancestors {
         Ok(parent)
     }
 }
+pub(super) fn process_started_at(pid: u32) -> io::Result<u64> {
+    let handle = unsafe { OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+    let mut times = [FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    }; 4];
+    let inspected = unsafe {
+        GetProcessTimes(
+            handle.as_raw_handle(),
+            times.as_mut_ptr(),
+            times.as_mut_ptr().add(1),
+            times.as_mut_ptr().add(2),
+            times.as_mut_ptr().add(3),
+        )
+    };
+    if inspected == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let ticks = (u64::from(times[0].dwHighDateTime) << 32) | u64::from(times[0].dwLowDateTime);
+    ticks
+        .checked_sub(116_444_736_000_000_000)
+        .map(|ticks| ticks / 10_000)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid process start time"))
+}
+
 pub(super) fn process_owns_marker(pid: u32, created_at: u64) -> io::Result<bool> {
     let handle = unsafe { OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if handle.is_null() {

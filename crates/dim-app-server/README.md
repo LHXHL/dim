@@ -532,41 +532,19 @@ The embedding host must provision each consumer's parent directories before
 enabling it: `withLock` returns `io` for a missing parent and does not create it.
 A host without a product home names its plugin root in `ServerConfig.plugin_files`. The `dimcode` development profile (`--model-config`) uses its `--home` directory, so the root and its `scheduler/` directory are provisioned there.
 
-A plugin with a row-bound scope declares `inject: ['pluginFiles']` and opens a fresh scope during each `apply`. Register `scope.close()` with `ctx.effect` immediately after opening, then register business cleanup. The host chooses the authorized product root; the plugin supplies relative file paths only. This is a trusted-plugin API, not a sandbox for untrusted Node code.
+A plugin with a row-bound face declares `inject: ['pluginFiles']`. The host chooses the authorized product root; the plugin supplies relative file paths only. This is a trusted-plugin API, not a sandbox for untrusted Node code. There is no scope object, no `open`/`close`, no lease and no `backup`: a row drains its own work on unload, and the host owns generation close.
 
-A scope offers `withLock(name, callback, cancelled?)`, `list(prefix)`, `remove(name)`, `directory(name)`, `openRead(name)` and `writeStream(name, next)`; a lease offers `read()`, `replace(text)`, `backup(suffix)`, `readBytes()` and `replaceBytes(bytes)`. Every name is a path relative to the authorized root, resolved through FileStorage: `..`, an absolute path and this module's reserved names fail `invalid_path`.
+`pluginFiles` exposes `withLock({name}, work)`, `read({name, offset, length})`, `readBytes({name})`, `replaceBytes({name, bytes})`, `write({name}, source)`, `createDirectory({name})`, `list({prefix})` and `remove({name})`. Every name is a path relative to the authorized root, resolved through FileStorage: `..`, an absolute path and this module's reserved names fail `invalid_path`.
 
-`list(prefix)` returns one level of the directory `prefix`, sorted by name, each entry its name relative to the authorized root and its kind (`file`, `directory`, or `other` for a link or special file, never followed). A returned name is the stored components joined by `/`, so it can be passed straight to another operation; on Unix a backslash is part of a name, and on Windows it is a separator. It does not recurse and does not enter a directory entry, and the root itself is not listed, so a prefix names a directory. An entry whose name is not valid UTF-8 is omitted: these operations address names as strings, so it could not be read either, but removing the directory removes it. `remove(name)` removes a file, or a directory and everything beneath it. A file a lease holds, and a directory with a lease held beneath it, fail `locked`; an absent entry counts as removed, so a retry is safe. Removal is not atomic: an error can leave part of a tree removed.
+`list({prefix})` returns one level of the directory `prefix`, sorted by name, each entry its name relative to the authorized root and its kind (`file`, `directory`, or `other` for a link or special file, never followed). A returned name is the stored components joined by `/`, so it can be passed straight to another operation; on Unix a backslash is part of a name, and on Windows it is a separator. It does not recurse and does not enter a directory entry, and the root itself is not listed, so a prefix names a directory. An entry whose name is not valid UTF-8 is omitted: these operations address names as strings, so it could not be read either, but removing the directory removes it. `remove({name})` removes a file, or a directory and everything beneath it. A file a writer holds, and a directory with a writer beneath it, is waited for; an absent entry counts as removed, so a retry is safe. Removal is not atomic: an error can leave part of a tree removed.
 
-Every file is either a text envelope or raw bytes. `read()` and `replace(text)` use the envelope below. `readBytes()` returns the file's bytes whole, so a text file returns its stored envelope; `replaceBytes(bytes)` writes raw bytes with no envelope. A text read of a raw file fails `invalid_data` and leaves it untouched. Both byte operations are whole-buffer and capped at [`MAX_WHOLE_FILE_BYTES`](src/plugin_files.rs) (8 MiB), which bounds one allocation; a file over the cap fails `invalid_data` before it is read, and a replacement over it fails `invalid_data` without writing. A text `replace` is admitted when its serialized record fits the runtime's 16 MiB frame; a larger one fails that call with a `BindingError` coded `bad-value` naming the limit, and leaves the file unchanged. rutis 0.23 chunks a larger call frame up to the deployment's `max_transfer`, so the runtime no longer refuses a call at the 16 MiB boundary; limits that a Dim face does not enforce are not guaranteed. For larger files use a pinned reader or a streamed replacement as described below.
+Every file is either a text envelope or raw bytes. `withLock` and `read` use the envelope below; `readBytes({name})` returns the file's bytes whole, so a text file returns its stored envelope; `replaceBytes({name, bytes})` writes raw bytes with no envelope. A text read of a raw file fails `invalid_data` and leaves it untouched. Both byte operations are whole-buffer and capped at [`MAX_WHOLE_FILE_BYTES`](src/plugin_files.rs) (8 MiB), which bounds one allocation; a file over the cap fails `invalid_data` before it is read, and a replacement over it fails `invalid_data` without writing. `write({name}, source)` pulls chunks of at most 8 MiB until the source returns null, replaces the file atomically and preserves the old content on failure or cancellation; it has no envelope and no whole-buffer bound.
 
-`PluginFiles::open(ctx)` ties a Rust scope to its row. EventHub uses `PluginFiles::scope(Some(ctx.clone()))` so admitted publishes can finish their writes across a row restart. The caller releases its last `Arc<FileScope>` after those operations settle. Stopping the file provider cancels and drains its active operations. The scope’s `with_lock(name, change)` runs `change` on the inner text under the file's lock. `change` receives `None` for a missing file and returns the replacement text (`None` keeps the file as it is) together with its own result. The host writes and checks the same `{version: 1, text}` envelope. An envelope that is not version 1 fails with `InvalidData` before `change` runs, and its bytes stay unchanged.
+`withLock({name}, work)` runs `work` on the inner text under the file's key. `work` receives `None` for a missing file and returns `{text, value}`; a missing `text` keeps the file as it is, and the call answers `value`. The host writes and checks the same `{version: 1, text}` envelope. An envelope that is not version 1 fails with `invalid_data` before `work` runs, and its bytes stay unchanged.
 
-The file scope also provides these operations.
+Import `PluginFiles` with `import type { PluginFiles } from 'dimcode/plugin'`. The [SDK declarations](../../npm/plugin.d.ts) define the method types; the [plugin author's guide](../../docs/typescript-plugin-authoring.md) shows their use.
 
-| Method | Value |
-| --- | --- |
-| `read_bytes(name)` | the whole file, envelope included, or `None` when absent; over the cap is `InvalidData` |
-| `open_read(name)` | `OpenRead { read_id, size }` for `FsHost::read_at` and `close_read`, or `None` when absent |
-| `write_stream(name, source)` | replaces the file from a reader under its lock; no envelope and no size bound |
-| `list(prefix)` | one level under `prefix`, each a `PluginFileEntry { name, kind }` |
-| `remove(name)` | a file or a directory tree; `Locked` while a lease holds it or a file beneath it |
-| `directory(name)` | makes the directory and its missing parents (mode 0700) and returns the absolute path |
-
-`write_stream` writes through FileStorage's own temporary file and atomic rename, so a failure or cancellation leaves the old content and no temporary file. `directory` is for handing a work directory to a helper process: a link or other non-directory at any existing component fails `InvalidPath`, so the returned path never names a followed link. The path names what the call created; a component replaced by a link afterwards is outside its control. A plugin calls `scope.directory(name)` for the node-local path. `scope.openRead(name)` returns null for a missing file or the pinned reader ID and size for `fsHost.readAt` and `fsHost.closeRead`. The opening row owns the reader until explicit close or unload. `scope.writeStream(name, next)` pulls one byte chunk per callback until the source returns null. A source failure discards the partial replacement.
-
-Import `PluginFiles`, `FileScope`, `FileLease`, `FileEntry` and `FileResult` with
-`import type { PluginFiles } from 'dimcode/plugin'`. The
-[SDK declarations](../../npm/plugin.d.ts) define the method types; the
-[plugin author's guide](../../docs/typescript-plugin-authoring.md) shows their use.
-`quiesce()` synchronously returns null; `close()` waits for admitted work and
-resolves to null. Awaiting either remains valid.
-
-`withLock` holds the native FileStorage lease through the complete callback, including asynchronous work. Reads validate the storage record below and return its UTF-8 text; a missing file returns null. Replacement is atomic and flushed, with Unix mode 0600 and native Windows DACL handling. `backup` creates a flushed, exclusive sibling copy with an alphanumeric/hyphen suffix. A failed partial backup is retained; an existing backup is never overwritten. Storage errors expose only fixed codes, never file contents or exception text. An error after replacement does not imply rollback or authorize replaying remote side effects.
-
-Use a fresh suffix for each backup attempt, such as `before-reset-<UUID>`. An `exists` result does not prove the earlier backup completed. After a failed backup, stop the destructive operation, address the storage failure, and create a successful backup with a new suffix before proceeding. Retained partial backups require explicit operator inspection and cleanup; the lease has no deletion API. Host worker failures return `internal`, distinct from invalid arguments or paths. Callback exceptions retain Rutis rejection semantics and still revoke the lease.
-
-Quiesce rejects new transactions and cancels acquisition, but permits an acquired transaction to persist before close joins it. The optional Promise cancels acquisition when it settles; Node must settle it on ordinary completion too so a pending exported Promise cannot hold runtime drain open. Rutis 0.10 does not encode Node AbortSignal arguments; do not pass one. Escaped file callbacks are revoked before releasing the lease. Abandoning the caller does not abandon issued I/O. Runtime loss revokes the lease after admitted native I/O settles; it cannot guarantee persistence of an external side effect whose result died with the runtime.
+`withLock` holds the native FileStorage key through the complete callback, including asynchronous work. Reads validate the storage record below and return its UTF-8 text; a missing file returns null. Replacement is atomic and flushed, with Unix mode 0600 and native Windows DACL handling. Storage errors expose only fixed codes, never file contents or exception text. An error after replacement does not imply rollback or authorize replaying remote side effects. There is no lease, backup, quiesce or close operation: a row drains its own work on unload, and the host owns generation close.
 
 Bytes a plugin stores pass through this trusted local bridge. They must never be forwarded to terminal RPC, model requests, history, diagnostics or logs. Startup follows current loader row identities: Rutis may replace an offline JS row when it discovers its declared injections, so a disposed provisional fiber is not itself a startup failure. A row that remains disposed consumes the remaining startup deadline before reporting its terminal state; an explicit failed state still fails immediately.
 
@@ -581,12 +559,12 @@ payload schema:
 
 Both fields are required; `version` is the integer `1`, `text` is a string,
 and additional fields are invalid. The host does not parse or validate `text`.
-`replace(text)` atomically writes this envelope through the existing FileStorage
-lease, preserving the existing permissions, durability and cancellation rules.
-`read()` decodes and validates the envelope at this external storage boundary
-and returns only `text`; a missing file still returns `null`. Only `read` and
-`replace` use the envelope; `readBytes` and `replaceBytes` carry the file's
-bytes as they are.
+`withLock` atomically writes this envelope through FileStorage's key,
+preserving the existing permissions, durability and cancellation rules.
+`read` decodes and validates the envelope at this external storage boundary
+and returns only `text`; a missing file still returns `null`. Only `withLock`
+and `read` use the envelope; `readBytes({name})` and `replaceBytes({name, bytes})`
+carry the file's bytes as they are.
 
 An unversioned file, malformed record, unknown version or invalid UTF-8 returns
 the existing fixed `invalid_data` error, without file contents or parser details.
@@ -598,12 +576,7 @@ explicitly decide whether to recreate that state or preserve it for manual
 recovery. The host never resets, converts or deletes these files on read. This
 baseline is separate from native SQLite storage and changes no database format.
 
-`backup(suffix)` remains a byte-for-byte copy of the stored file, including its
-envelope or any rejected legacy bytes. A backup must not decode, re-encode or
-upgrade its source. An explicit `replace` writes version 1; the caller still owns
-the decision to replace existing data and to make a successful backup first.
-`readBytes` and `replaceBytes` do not use this envelope: a binary file is raw
-bytes, and a text file's bytes are its envelope.
+`readBytes({name})` and `replaceBytes({name, bytes})` do not use this envelope: a binary file is raw bytes, and a text file's bytes are its envelope. There is no backup operation: a caller that needs one writes it through the same face before replacing.
 
 ##### Rule check
 
@@ -620,8 +593,8 @@ None (§4 rule 8). Existing atomic
 replacement, listing, removal and directory primitives cover the operations.
 Acceptance uses disposable plugin roots to verify round-trip text and binary
 files, stored version, reopen, version rejection with byte preservation, the
-whole-buffer bound, listings, removal under a held lease, work directories and
-unchanged transaction/backup/lifecycle behavior.
+whole-buffer bound, listings, removal under a held key, work directories and
+unchanged transaction/lifecycle behavior.
 
 ## Managed provider contract
 

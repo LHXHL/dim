@@ -8,12 +8,13 @@ use aimux_providers::{
     anthropic::{AnthropicProviderSettings, create_anthropic},
     bedrock::{AmazonBedrockProviderSettings, create_amazon_bedrock},
     google::{GoogleProviderSettings, create_google},
+    open_responses::{OpenResponsesProviderSettings, create_open_responses},
     openai::{OpenAIProviderSettings, create_openai},
     openai_compatible::{OpenAICompatibleProviderSettings, create_openai_compatible},
     xai::{XAIProviderSettings, create_xai},
 };
 use dim_agent_capabilities::host::*;
-use dim_agent_types::ModelRequest;
+use dim_agent_types::{ModelRequest, deepseek_responses_base_url};
 use futures_util::{Stream, StreamExt};
 use std::{
     collections::HashMap,
@@ -439,15 +440,27 @@ fn provider_headers(identity: &ModelIdentity, credential: Option<&str>) -> Heade
     headers
 }
 
+/// The route facts a model builder needs.
+struct BuildRoute<'a> {
+    base_url: &'a str,
+    protocol: &'a ModelProtocol,
+    preset: Option<&'a str>,
+    official_deepseek: Option<&'a str>,
+}
+
 fn build_model(
     connection: &ModelConnection,
-    base_url: &str,
-    protocol: &ModelProtocol,
-    preset: Option<&str>,
+    route: BuildRoute<'_>,
     model_id: &str,
     identity: &ModelIdentity,
     fetch: FetchFunction,
 ) -> Result<Arc<dyn LanguageModel>, AiMuxError> {
+    let BuildRoute {
+        base_url,
+        protocol,
+        preset,
+        official_deepseek,
+    } = route;
     if matches!(connection, ModelConnection::Local) {
         return Err(AiMuxError::invalid_argument(
             "Aimux requires a resolved model connection",
@@ -512,6 +525,14 @@ fn build_model(
             Ok(Arc::new(provider.chat(model_id)))
         }
         ModelProtocol::OpenaiResponses => {
+            if let Some(base) = official_deepseek {
+                let mut settings = OpenResponsesProviderSettings::new("deepseek", base);
+                settings.api_key = Some(Resolvable::Value(String::new()));
+                settings.headers = Some(Resolvable::Value(identity_headers(Some("authorization"))));
+                settings.fetch = Some(fetch);
+                let provider = create_open_responses(settings)?;
+                return Ok(Arc::new(provider.responses(model_id)));
+            }
             let provider = create_openai(OpenAIProviderSettings {
                 base_url: Some(base_url),
                 api_key: Some(String::new()),
@@ -727,6 +748,14 @@ impl ModelDriver for AimuxDriver {
                 ModelConnection::Bedrock(connection) => split_query(&connection.base_url),
                 ModelConnection::Local => unreachable!("the connection was checked above"),
             };
+            let official_deepseek = deepseek_responses_base_url(
+                protocol,
+                &base_url,
+                &request.model_id,
+                connection_headers
+                    .keys()
+                    .any(|name| name.eq_ignore_ascii_case("host")),
+            );
             let model_limit = request
                 .capability_snapshot
                 .as_ref()
@@ -772,7 +801,14 @@ impl ModelDriver for AimuxDriver {
                 mut options,
                 tool_names,
                 recording,
-            } = request::convert(&request, &protocol, preset)?;
+            } = request::convert_on_route(
+                &request,
+                &protocol,
+                preset,
+                request::ResponseRoute {
+                    official_deepseek: official_deepseek.is_some(),
+                },
+            )?;
             if preset == Some(OPENAI_CODEX_PRESET) {
                 options.max_output_tokens = None;
                 options
@@ -816,9 +852,12 @@ impl ModelDriver for AimuxDriver {
             options.abort_signal = Some(abort.clone());
             let model = match build_model(
                 &connection,
-                &base_url,
-                &protocol,
-                preset,
+                BuildRoute {
+                    base_url: &base_url,
+                    protocol: &protocol,
+                    preset,
+                    official_deepseek: official_deepseek.as_deref(),
+                },
                 &request.model_id,
                 &self.identity,
                 fetch,
@@ -984,14 +1023,14 @@ impl ModelDriver for AimuxDriver {
             if let Some(pending) = pending.as_mut() {
                 pending.disarm();
             }
-            let stream = stream::convert(
+            let stream = stream::convert_on_route(
                 result,
                 tool_names,
                 protocol,
-                cancel,
-                abort,
+                stream::StreamStops { cancel, abort },
                 self.generation.clone(),
                 lease,
+                official_deepseek.is_some(),
             );
             let mut streams = self.streams.lock().unwrap();
             if self.generation.is_cancelled() {

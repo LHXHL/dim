@@ -5,7 +5,10 @@ pub use resources::{PublishFile, ResourceRef, UiResources};
 
 use crate::methods::ManagementMethods;
 use dim_agent_capabilities::{
-    file_storage::{EntryKind, FileStorage},
+    file_storage::{
+        AddRoot, EntryKind, FileStorage, FileStorageRoots, Listing, PathRequest, ReadRequest,
+        RootRef, StatKind,
+    },
     methods::{Interruption, MethodCall, MethodDecl, params, reply},
 };
 use dim_agent_runtime::{Names, PartRegistry, PartScope};
@@ -87,6 +90,7 @@ impl Configuration {
 }
 
 pub struct UiExtensions {
+    roots: Arc<FileStorageRoots>,
     configuration: Arc<Configuration>,
     files: Arc<FileStorage>,
     cache: PathBuf,
@@ -243,28 +247,38 @@ impl UiExtensions {
     ) -> Result<BTreeSet<String>, String> {
         let cancel = &self.reads.stop;
         let source = self
-            .files
-            .register_root(
-                root.parent().ok_or("UI root needs a parent")?.to_path_buf(),
-                cancel,
-            )
+            .roots
+            .add_root(AddRoot {
+                path: root
+                    .parent()
+                    .ok_or("UI root needs a parent")?
+                    .to_string_lossy()
+                    .into_owned(),
+            })
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| error.to_string())?
+            .root;
+        let source_path = self
+            .files
+            .root_path(RootRef { root: source })
+            .await
+            .map_err(|error| error.to_string())?
+            .path;
         let base = PathBuf::from(root.file_name().ok_or("UI root needs a basename")?);
         let mut pending = vec![base.clone()];
         let mut paths = BTreeSet::new();
         while let Some(directory) = pending.pop() {
-            let path = self
+            let path = Path::new(&source_path)
+                .join(&directory)
+                .to_string_lossy()
+                .into_owned();
+            let Listing { entries } = self
                 .files
-                .path(source, &directory)
-                .map_err(|error| error.to_string())?;
-            for entry in self
-                .files
-                .list(&path, cancel)
+                .list(PathRequest { path })
                 .await
-                .map_err(|error| error.to_string())?
-            {
-                let relative = directory.join(&entry.name);
+                .map_err(|error| error.to_string())?;
+            for entry in entries {
+                let relative = directory.join(entry.name.as_os());
                 let target = relative.strip_prefix(&base).expect("descendant of UI root");
                 match entry.kind {
                     EntryKind::Directory => {
@@ -280,21 +294,24 @@ impl UiExtensions {
                         {
                             continue;
                         }
-                        let path = self
-                            .files
-                            .path(source, &relative)
-                            .map_err(|error| error.to_string())?;
+                        let path = Path::new(&source_path)
+                            .join(&relative)
+                            .to_string_lossy()
+                            .into_owned();
                         let name = target
                             .to_str()
                             .ok_or("UI resources must have UTF-8 paths")?
                             .replace(std::path::MAIN_SEPARATOR, "/");
                         manifest::relative(&name)?;
                         let copied: Result<(), String> = async {
-                            let file = self
+                            let stat = self
                                 .files
-                                .open_read(&path, cancel)
+                                .stat(PathRequest { path: path.clone() })
                                 .await
                                 .map_err(|error| error.to_string())?;
+                            if stat.kind != StatKind::File {
+                                return Err("UI resource is not a regular file".into());
+                            }
                             let mut output = tokio::fs::OpenOptions::new()
                                 .write(true)
                                 .create_new(true)
@@ -302,11 +319,25 @@ impl UiExtensions {
                                 .await
                                 .map_err(|error| error.to_string())?;
                             let mut offset = 0;
-                            while offset < file.len() {
-                                let bytes = file
-                                    .read_at(offset, 65536, cancel)
+                            while offset < stat.size {
+                                let page = self
+                                    .files
+                                    .read(ReadRequest {
+                                        path: path.clone(),
+                                        offset: Some(offset),
+                                        length: Some(
+                                            dim_agent_capabilities::file_storage::PAGE_LIMIT,
+                                        ),
+                                    })
                                     .await
                                     .map_err(|error| error.to_string())?;
+                                let Some(data) = page.data else {
+                                    return Err("UI resource disappeared".into());
+                                };
+                                let bytes = data.decode().map_err(|error| error.to_string())?;
+                                if bytes.is_empty() {
+                                    break;
+                                }
                                 output
                                     .write_all(&bytes)
                                     .await
@@ -368,18 +399,24 @@ impl UiExtensions {
         if !snapshot.paths.contains(relative) {
             return Err(gone());
         }
-        let path = self
+        let path = snapshot
+            .directory
+            .join(relative)
+            .to_string_lossy()
+            .into_owned();
+        let stat = self
             .files
-            .resolve(&snapshot.directory.join(relative))
-            .map_err(file_error)?;
-        let file = self
-            .files
-            .open_read(&path, &snapshot.reads.stop)
+            .stat(PathRequest { path: path.clone() })
             .await
             .map_err(file_error)?;
+        if stat.kind != StatKind::File {
+            return Err(gone());
+        }
         let (media_type, attachment) = mime(relative);
         Ok(Read {
-            file,
+            files: self.files.clone(),
+            path,
+            total: stat.size,
             stop: snapshot.reads.stop.clone(),
             token,
             media_type: media_type.into(),
@@ -448,6 +485,9 @@ impl DynPlugin for UiExtensionsPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let files = ctx.require_at(&self.files)?;
+            let roots = ctx.get::<FileStorageRoots>().ok_or_else(|| {
+                ErrorKind::PluginFailed("UiExtensions FileStorageRoots is unavailable".into())
+            })?;
             crate::create_private_directory(&self.configuration.cache)
                 .map_err(|error| ErrorKind::PluginFailed(error.into()))?;
             let mut stale = tokio::fs::read_dir(&self.configuration.cache)
@@ -475,6 +515,7 @@ impl DynPlugin for UiExtensionsPlugin {
             crate::create_private_directory(&cache)
                 .map_err(|error| ErrorKind::PluginFailed(error.into()))?;
             let service = Arc::new(UiExtensions {
+                roots,
                 configuration: self.configuration.clone(),
                 files,
                 cache,
@@ -489,10 +530,12 @@ impl DynPlugin for UiExtensionsPlugin {
                 Ok(())
             })?;
             service
-                .files
-                .register_root(self.configuration.cache.clone(), &ctx.cancellation_token())
+                .roots
+                .add_root(AddRoot {
+                    path: self.configuration.cache.to_string_lossy().into_owned(),
+                })
                 .await
-                .map_err(|error| ErrorKind::PluginFailed(error.into()))?;
+                .map_err(|error| ErrorKind::PluginFailed(error.to_string().into()))?;
             let sources = self.configuration.sources.lock().unwrap().clone();
             for (plugin, (name, package)) in sources {
                 if let Err(error) = service.register(&plugin, &name, Some(&package)).await {

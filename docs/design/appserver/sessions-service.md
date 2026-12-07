@@ -176,6 +176,7 @@ are the contract's ([A.1](../contracts/session-access.md#a1-the-sessions-service
   "agent?": "string",                                  // Agent id; absent: the default Agent
   "cwd": "string",                                     // absolute
   "model?": { "providerId": "string", "modelId": "string" },
+  "reasoningEffort?": "string",
   "policy?": { /* PermissionPolicy */ },
   "starter?": { "sessionId": "string", "branchId": "string" },
   "origin?": "automation",                             // absent: the caller's own work, `internal`
@@ -237,6 +238,10 @@ Workflow run, reads `sessionPermissions.permissionDefaults` and passes that poli
 | Protocol version | `PROTOCOL_VERSION` (3): written to the record, and registered with `insert_version` after creation, as `session.create` and Collaboration do. Rpc serves a loaded Session only once its version is registered, and current clients list it. Creation and registration run in one task, so they finish together even if the caller stops waiting |
 | Record | Prepared creation (`AgentIndex::create_session`): project authorization, then the owned record, as for `session.create` |
 
+`reasoningEffort` applies to the model selected by the ordinary launch order: explicit request, Agent profile, then the workspace/global catalog rules. Provider validates it against the selected model's capabilities and configures the request. An unsupported effort is refused without trying another model. Omission uses catalog defaults. Saved chat preferences do not participate. An effort override requires a catalog-backed launch. A direct `sessions.launch` with an explicit `model` and no `reasoningEffort` can still use the supplied model IDs on a host without a catalog.
+
+`validateLaunchModel({cwd, agent?, model?, reasoningEffort?})` runs this same Agent and model resolution as a cancellable read. It requires a catalog-backed host and returns `{ok: true, value: null}` when the request is valid. It does not create a Session, change preferences, or reserve a launch id. It checks model selection only. The launch still resolves against live state and applies its ordinary permission cap. Invalid working directories, unselectable models and unsupported effort use `rejected`. Missing Agents use `agent_unknown`, reloads use `reloading`, and operational failures use `failed`. Launches without an explicit effort keep their existing model-selection error behavior. An explicitly selected model that becomes unavailable before launch fails before Session creation.
+
 **Managed worktree.** The optional `worktree` request and reply use the same owner types and creation/association/rollback path as `session.create`; their meaning belongs to [managed worktrees §3](../worktree-management.md#3-创建). Callers send the member only when `hello.features` advertises `sessions.launch.worktree` (native store and product home required). Without it, creation and the reply are unchanged. Git creation starts inside the owned creation task, so dropping the caller's result cannot abandon a half-created worktree. A failed Session creation invokes the owner's uncancelled, non-forcing cleanup and leaves unsafe-to-remove residue visible to `worktree.list`. Launch's existing policy cap, origin and non-interactive behavior are unchanged.
 
 Errors: `rejected` (shape, `cwd`, empty tool names in `policy`, an `origin` other than `automation`, a `title` that
@@ -247,7 +252,7 @@ Agent, a starter that cannot be restored, Session build, or managed-worktree cre
 **Idempotency.** A caller that supplies `launchId` gets one Session per key. The first successful creation
 persists `{launchId, fingerprint, sessionId, policy, worktree?}` in the Session store; a later call with the same
 key and fingerprint replies that record without creating another Session, across process restarts. A published key whose Session was deleted replies `session_closed` and is never reused. A user delete marks the mapping published before the Session rows go, so the key answers `session_closed` even if creation had not finished publication; only a creation rollback discards an unpublished mapping. A key reused with a different request
-(`agent`, `cwd`, `model`, `policy`, `starter`, `origin`, `title` or `worktree`) replies `rejected`. A reservation
+(`agent`, `cwd`, `model`, `reasoningEffort`, `policy`, `starter`, `origin`, `title` or `worktree`) replies `rejected`. Omitting `reasoningEffort` preserves existing fingerprints. A reservation
 whose creation never committed is recovered by the next call with the same key: it removes the stale reservation
 and retries creation; a live reservation replies `reloading`. Without `launchId`, launch is non-idempotent as before
 and a lost reply can leave an empty Session.
@@ -969,6 +974,7 @@ pub struct LaunchRequest {
     pub agent: Option<String>,
     pub cwd: String,
     pub model: Option<ModelId>,
+    pub reasoning_effort: Option<String>,
     pub policy: Option<PermissionPolicy>,
     pub starter: Option<SessionRef>,
 }

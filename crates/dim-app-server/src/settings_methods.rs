@@ -10,7 +10,7 @@ use crate::{
     },
 };
 use dim_agent_capabilities::{
-    file_storage::FileStorageError,
+    file_storage::FileError,
     methods::{Interruption, MethodCall, MethodDecl, RpcError, params, reply},
 };
 use dim_agent_runtime::Names;
@@ -106,7 +106,7 @@ fn wire(error: SettingsError) -> RpcError {
         SettingsError::Cancelled => "operation_interrupted",
         SettingsError::UnknownSource => "settings_unknown_source",
         SettingsError::Conflict => "settings_conflict",
-        SettingsError::Storage(FileStorageError::Unsynced(_)) => "settings_unsynced",
+        SettingsError::Storage(FileError::Unsynced { .. }) => "settings_unsynced",
         _ => "settings_failed",
     };
     RpcError::app(-32000, kind, error.to_string())

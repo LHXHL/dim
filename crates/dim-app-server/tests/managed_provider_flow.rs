@@ -57,6 +57,9 @@ struct Fixture {
     observe_entered: Notify,
     observe_resume: Notify,
     empty_catalog: AtomicBool,
+    /// The number of models the fixture's catalog lists; 0 means the single
+    /// bundled fixture model existing tests expect.
+    catalog_size: AtomicUsize,
     /// The service tier the fixture's catalog states for its model.
     service_tier: Mutex<Option<dim_app_server::model_catalog::ModelServiceTier>>,
     /// The account transitions this provider reports, when it reports them.
@@ -234,9 +237,34 @@ impl ManagedProvider for Provider {
     fn catalog(&self, _: &str, _: CancellationToken) -> ManagedFuture<ManagedCatalog> {
         let empty = self.0.empty_catalog.load(Ordering::SeqCst);
         let service_tier = self.0.service_tier.lock().unwrap().clone();
+        let catalog_size = self.0.catalog_size.load(Ordering::SeqCst);
         Box::pin(async move {
             let models = if empty {
                 vec![]
+            } else if catalog_size > 1 {
+                let mut entry = dim_app_server::model_catalog::BundledCatalog::load()
+                    .unwrap()
+                    .model("deepseek", "deepseek-v4-flash")
+                    .unwrap();
+                entry.metadata.get_or_insert_default().service_tier = service_tier;
+                let mut models = vec![dim_app_server::managed_provider::ManagedModel {
+                    entry,
+                    protocol: ModelProtocol::OpenaiCompatible,
+                    unavailable_reason: None,
+                    zdr: false,
+                }];
+                for index in 1..catalog_size {
+                    let mut entry = models[0].entry.clone();
+                    entry.model_id = format!("fixture-{index:04}");
+                    entry.display_name = format!("Fixture {index:04}");
+                    models.push(dim_app_server::managed_provider::ManagedModel {
+                        entry,
+                        protocol: ModelProtocol::OpenaiCompatible,
+                        unavailable_reason: None,
+                        zdr: false,
+                    });
+                }
+                models
             } else {
                 let mut entry = dim_app_server::model_catalog::BundledCatalog::load()
                     .unwrap()
@@ -1131,4 +1159,189 @@ async fn an_account_catalogs_service_tier_states_only_a_usable_set() {
     })
     .await
     .expect("the account catalog's service tier settles");
+}
+
+/// A known-target summary write on a 4096-model account catalog decodes and
+/// rewrites only the target, exactly as a static Provider does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_account_catalog_summary_write_scopes_to_its_target() {
+    use dim_app_server::provider::{ModelQuery, ProviderPlugin, ProviderService};
+    use std::path::Path;
+
+    fn install_probe(db: &rusqlite::Connection) {
+        let mut sql =
+            String::from("CREATE TABLE write_probe (table_name TEXT NOT NULL, op TEXT NOT NULL);");
+        for table in [
+            "provider_models",
+            "provider_model_state",
+            "provider_names",
+            "provider_name_keys",
+        ] {
+            for (suffix, op) in [
+                ("insert", "INSERT"),
+                ("update", "UPDATE"),
+                ("delete", "DELETE"),
+            ] {
+                sql.push_str(&format!(
+                    "CREATE TRIGGER {table}_{suffix} AFTER {op} ON {table} BEGIN INSERT INTO write_probe VALUES ('{table}','{suffix}'); END;"
+                ));
+            }
+        }
+        db.execute_batch(&sql).unwrap();
+    }
+    fn probe(db: &rusqlite::Connection, table: &str, op: &str) -> u32 {
+        db.query_row(
+            "SELECT count(*) FROM write_probe WHERE table_name=?1 AND op=?2",
+            rusqlite::params![table, op],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+    async fn rpc(
+        methods: &dim_app_server::methods::ManagementMethods,
+        name: &str,
+        params: serde_json::Value,
+        cancel: &CancellationToken,
+    ) -> serde_json::Value {
+        methods
+            .provider(name)
+            .unwrap()
+            .accept(name.into(), params, None, cancel.clone(), |_| {})
+            .unwrap()
+            .reply
+            .await
+            .unwrap()
+            .unwrap()
+    }
+    async fn active(view: &rutis::host::FiberView) {
+        let mut status = view.watch();
+        while status.borrow().state != FiberState::Active {
+            assert_ne!(
+                status.borrow().state,
+                FiberState::Failed,
+                "{:?}",
+                *status.borrow()
+            );
+            status.changed().await.unwrap();
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let home: &Path = directory.path();
+    let home = home.canonicalize().unwrap();
+    let (root, fixture, _, _) = setup().await;
+    let catalog = dim_app_server::catalog();
+    let build = rutis_loader::resolve::Build::default();
+    let names = dim_agent_runtime::Names::copy(&catalog, &build);
+    let dependencies = [
+        root.plugin(
+            dim_agent_capabilities::file_storage::FileStoragePlugin::new(vec![home.clone()]),
+        ),
+        root.plugin(dim_app_server::storage::SqliteStoragePlugin::new(
+            home.join("native.sqlite"),
+        )),
+        root.plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names, 0).unwrap()),
+        root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names, 0).unwrap()),
+        root.plugin(dim_agent_aimux::AimuxPlugin::default()),
+    ];
+    for dependency in &dependencies {
+        active(dependency).await;
+    }
+    active(&root.plugin(ProviderPlugin::new(&names).unwrap())).await;
+    let provider = root.get::<ProviderService>().unwrap();
+    let cancel = CancellationToken::new();
+    fixture.catalog_size.store(4096, Ordering::SeqCst);
+    let catalog = provider.refresh("fixture".into(), &cancel).await.unwrap();
+    assert_eq!(catalog.models.len(), 4096);
+    let version = catalog.version;
+    let target = "fixture-2048";
+    let before = catalog
+        .models
+        .iter()
+        .find(|model| model.id == target)
+        .unwrap()
+        .name
+        .clone();
+    let db = rusqlite::Connection::open(home.join("native.sqlite")).unwrap();
+    install_probe(&db);
+    let methods = root
+        .get::<dim_app_server::methods::ManagementMethods>()
+        .unwrap();
+
+    let written = rpc(
+        &methods,
+        "provider.models.edit",
+        serde_json::json!({"providerId":"fixture","expectedVersion":version,
+            "modelId":target,"edit":{"displayName":"Renamed 2048"},"reply":"summary"}),
+        &cancel,
+    )
+    .await;
+    assert_eq!(written, serde_json::json!({"version":version + 1}));
+    assert_eq!(
+        (
+            probe(&db, "provider_names", "delete"),
+            probe(&db, "provider_names", "insert")
+        ),
+        (1, 1),
+        "only the edited account model's name row is replaced"
+    );
+    assert_eq!(
+        probe(&db, "provider_name_keys", "insert"),
+        3,
+        "the edited account model gains its display, fallback and equality keys"
+    );
+    assert_eq!(
+        (
+            probe(&db, "provider_models", "insert"),
+            probe(&db, "provider_models", "update")
+        ),
+        (1, 0),
+        "the edit writes one override row and moves no listed row"
+    );
+    let after = provider
+        .catalog_for("fixture".into(), &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    let exact = provider
+        .query_models(
+            ModelQuery {
+                provider_id: Some("fixture".into()),
+                model_id: Some(target.into()),
+                ..Default::default()
+            },
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let catalog_name = after
+        .models
+        .iter()
+        .find(|model| model.id == target)
+        .unwrap()
+        .name
+        .clone();
+    assert_eq!(exact.models[0].model.name, catalog_name, "{before}");
+    assert_eq!(catalog_name, "Renamed 2048");
+
+    db.execute("DELETE FROM write_probe", []).unwrap();
+    let written = rpc(
+        &methods,
+        "provider.preferences.update",
+        serde_json::json!({"providerId":"fixture","expectedVersion":version + 1,
+            "modelId":target,"patch":{"reasoningEffort":{"action":"clear"}},
+            "reply":"summary"}),
+        &cancel,
+    )
+    .await;
+    assert_eq!(written, serde_json::json!({"version":version + 2}));
+    assert_eq!(
+        (
+            probe(&db, "provider_names", "insert") + probe(&db, "provider_names", "delete"),
+            probe(&db, "provider_name_keys", "insert") + probe(&db, "provider_name_keys", "delete"),
+        ),
+        (0, 0),
+        "a preference-only write leaves the account name index alone"
+    );
+    root.shutdown().await.unwrap();
 }

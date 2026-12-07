@@ -1,0 +1,5 @@
+{
+  "name": "modality",
+  "description": "A Skill that teaches the agent to generate and read media through the Modality commands",
+  "skills": "skills"
+}

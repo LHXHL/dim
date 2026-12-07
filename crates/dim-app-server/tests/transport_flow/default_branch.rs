@@ -140,7 +140,7 @@ async fn wait_running(session: &dim_agent_runtime::Session, branch: &str) {
 }
 
 /// Waits until `branch` holds `count` notes.
-async fn wait_notes(client: &mut Client, session: &str, branch: &str, count: usize) {
+pub(super) async fn wait_notes(client: &mut Client, session: &str, branch: &str, count: usize) {
     tokio::time::timeout(Duration::from_secs(10), async {
         while notes(client, session, branch).await.len() < count {
             tokio::time::sleep(Duration::from_millis(10)).await;

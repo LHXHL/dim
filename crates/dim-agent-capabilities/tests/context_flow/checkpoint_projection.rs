@@ -1101,6 +1101,7 @@ fn assistant(parts: Vec<MessagePart>) -> Message {
     Message {
         role: Role::Assistant,
         content: MessageContent::Parts(parts),
+        response_output: None,
     }
 }
 

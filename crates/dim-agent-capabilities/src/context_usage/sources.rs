@@ -50,12 +50,16 @@ pub(super) fn message(
     empty: (Contribution, f64),
     message: &Message,
 ) -> Result<()> {
-    let contribution = counter.message(message);
+    let (contribution, replay) = counter.message_parts(message);
     let growth = counter.estimate(add(empty.0, contribution)?) - empty.1;
     if !growth.is_finite() || growth < 0. {
         return Err(fault("invalid message growth contribution"));
     }
     summary.ordinary = add(summary.ordinary, contribution)?;
+    summary.replay_bytes = summary
+        .replay_bytes
+        .checked_add(replay)
+        .ok_or_else(|| fault("replay byte overflow"))?;
     summary.message_count = summary
         .message_count
         .map(|count| {
@@ -123,7 +127,7 @@ impl ContextUsage {
                 }
                 let mut summary = machine.state.summary();
                 summary.join(&initial.summary)?;
-                summary.local = Some(counter.estimate(total(&summary)?));
+                summary.local = Some(counter.estimate(total(&summary, false)?));
                 machine.state.current = Some(
                     machine
                         .numeric
@@ -224,7 +228,7 @@ impl ContextUsage {
                 Some("context-usage/v1" | "context-usage/v2" | "context-usage/v3") => {
                     legacy::restore(data, &id)?
                 }
-                Some("context-usage/v4" | SCHEMA) => {
+                Some("context-usage/v4" | "context-usage/v5" | SCHEMA) => {
                     let saved: Recovered =
                         serde_json::from_value(data).map_err(|error| fault(error.to_string()))?;
                     if saved.schema == "context-usage/v4" && saved.state.legacy_result.is_some() {
@@ -272,7 +276,8 @@ impl ContextUsage {
             numeric
                 .validate_current(saved.state.current.as_ref())
                 .await?;
-            total(&saved.state.summary())?;
+            total(&saved.state.summary(), false)?;
+            total(&saved.state.summary(), true)?;
             let inherited = position.branch_id != self.timeline.branch_id();
             if !inherited
                 && let Some(row) = self
@@ -329,8 +334,11 @@ impl ContextUsage {
                     .and_then(|point| point.totals.configuration.as_mut())
                 {
                     if counter.control_identity.is_none() {
-                        counter.control_identity =
-                            Some(control_identity(&request, &counter.algorithm)?);
+                        counter.control_identity = Some(control_identity(
+                            &request,
+                            &counter.algorithm,
+                            counter.replays_provider_output,
+                        )?);
                     }
                     if counter.configured_tools.is_none() {
                         counter.configured_tools = Some(self.configured_tools(id, through).await?);
@@ -547,7 +555,8 @@ impl ContextUsage {
                 }
                 let empty = counter.fixed(None, None);
                 machine.empty = (empty, counter.estimate(empty));
-                let identity = request_identity(&request, counter.algorithm())?;
+                let replays = counter.replays_provider_output();
+                let identity = request_identity(&request, counter.algorithm(), replays)?;
                 let previous = machine.state.summary().configuration;
                 let fixed = match previous {
                     Some(Configuration::Ready { counter: previous })
@@ -565,8 +574,13 @@ impl ContextUsage {
                     counter: Box::new(CounterConfiguration {
                         event_id: id,
                         request_identity: identity,
-                        control_identity: Some(control_identity(&request, counter.algorithm())?),
+                        control_identity: Some(control_identity(
+                            &request,
+                            counter.algorithm(),
+                            replays,
+                        )?),
                         configured_tools: Some(request.tools.is_some()),
+                        replays_provider_output: replays,
                         algorithm: counter.algorithm().into(),
                         fixed,
                         limits,
@@ -662,7 +676,7 @@ impl ContextUsage {
                     .as_ref()
                     .and_then(|model| model.contribution_counter())
                     .ok_or_else(|| fault("missing ready usage counter"))?;
-                let local = counter.estimate(total(&next)?);
+                let local = counter.estimate(total(&next, false)?);
                 if !local.is_finite() || local < 0. {
                     return Err(fault("invalid local usage estimate"));
                 }
@@ -957,13 +971,19 @@ impl ContextUsage {
                 let replacement: Vec<Message> = decode(replacement)?;
                 let baseline: Vec<ContextBaselineEntry> = optional(baseline)?.unwrap_or_default();
                 let mut contribution = Contribution::default();
+                let mut replacement_replay_bytes = 0u64;
                 for message in replacement
                     .iter()
                     .chain(baseline.iter().map(|entry| entry.message.as_ref()))
                 {
-                    contribution = add(contribution, counter.message(message))?;
+                    let (plain, replay) = counter.message_parts(message);
+                    contribution = add(contribution, plain)?;
+                    replacement_replay_bytes = replacement_replay_bytes
+                        .checked_add(replay)
+                        .ok_or_else(|| fault("replay byte overflow"))?;
                 }
                 let removed = prefix.ordinary;
+                let removed_replay_bytes = prefix.replay_bytes;
                 if current
                     .last_entry
                     .as_ref()
@@ -976,6 +996,8 @@ impl ContextUsage {
                     cut,
                     removed,
                     replacement: contribution,
+                    removed_replay_bytes,
+                    replacement_replay_bytes,
                     removed_messages: prefix.message_count,
                     replacement_messages: Some((replacement.len() + baseline.len()) as u64),
                 });

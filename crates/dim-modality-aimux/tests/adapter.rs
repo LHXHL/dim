@@ -153,12 +153,26 @@ fn connection_with_timeout(base_url: &str, model: &str, timeout_ms: u64) -> Moda
     connection
 }
 
+/// Removes a test's temporary directory when its runtime drops the task that
+/// holds this guard.
+struct CleanupDir(PathBuf);
+impl Drop for CleanupDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn work_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "dim-modality-aimux-{name}-{}",
         uuid::Uuid::new_v4()
     ));
-    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir(&dir).unwrap();
+    let cleanup = CleanupDir(dir.clone());
+    tokio::spawn(async move {
+        let _cleanup = cleanup;
+        std::future::pending::<()>().await;
+    });
     dir
 }
 

@@ -1,0 +1,36 @@
+[package]
+name = "dim-import"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Source-agnostic import of foreign conversations as native Session history"
+autotests = false
+
+[[test]]
+name = "preview_flow"
+path = "tests/preview_flow.rs"
+
+[[test]]
+name = "facts_flow"
+path = "tests/facts_flow.rs"
+
+[[test]]
+name = "face_flow"
+path = "tests/face_flow.rs"
+
+[dependencies]
+dim-agent-types.workspace = true
+rutis.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid = { workspace = true, features = ["v7"] }
+
+[dev-dependencies]
+rutis.workspace = true
+rutis-bridge.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

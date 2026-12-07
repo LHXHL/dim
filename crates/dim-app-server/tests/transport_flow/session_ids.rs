@@ -10,13 +10,13 @@ use std::os::unix::fs::DirBuilderExt;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_empty_session_id_is_invalid_params_and_an_unknown_one_stays_closed() {
-    let home = std::path::PathBuf::from("/tmp").join(format!("dsi-{}", uuid::Uuid::new_v4()));
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&home)
-        .unwrap();
-    let native = home.join("rust");
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::Builder::new()
+        .prefix("dsi-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .expect("a home directory under /tmp");
+    let native = home.path().join("rust");
     std::fs::DirBuilder::new()
         .mode(0o700)
         .create(&native)
@@ -36,7 +36,7 @@ async fn an_empty_session_id_is_invalid_params_and_an_unknown_one_stays_closed()
     let server = serve(
         builder,
         ServerConfig {
-            product_home: Some(home.clone()),
+            product_home: Some(home.path().to_path_buf()),
             target_home: Some(native.clone()),
             unix_path: Some(native.join("daemon.sock")),
             ..Default::default()
@@ -44,6 +44,10 @@ async fn an_empty_session_id_is_invalid_params_and_an_unknown_one_stays_closed()
     )
     .await
     .unwrap();
+    tokio::spawn(async move {
+        let _home = home;
+        std::future::pending::<()>().await;
+    });
     let mut client = Client::new_version(&server, false, 3).await;
     // A built-in, a contributed method with more params, and one that never
     // acquires the Session: all resolve it through the same authorization.

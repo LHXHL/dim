@@ -32,16 +32,16 @@ ContextUsage 是现有上下文功能内的独立 branch Capability，维护有�
 
 数字结果的完整字段：
 
-- 顶层：`schema=context-usage/v5`、`source_through`、`epoch`、`branches`、`initialized`、`current`。
+- 顶层：`schema=context-usage/v6`、`source_through`、`epoch`、`branches`、`initialized`、`current`。
 - `initialized={branch,sequence}`：本epoch首次建立当前累计值的来源截止，branch是branches中的序号。缺少旧统计时不因此补写更早位置。
 - 可选 `legacy_result`：被复用的v1–v3统计事件ID；只读引用，不复制或改写它的节点。仅在真实统计变更后的正常结果中保存，不为升级单独写一份。
 - `current={at:{branch,sequence},totals}`：at 是累计值对应的来源位置；不另存重复的 boundary_sequence。
-- `totals.configuration`：Ready 时保存 event_id、request_identity、control_identity、configured_tools、algorithm、fixed 和 limits(window/output/threshold)；不支持/不可用有明确状态。
-- `totals.ordinary={serialized_bytes,images}`、`message_count`、`last_entry={id,at}`、`local`、`growth`：普通消息累计贡献、条数、最后条目、本地估算及压缩策略用的累计增长数字。message_count为整数或null；null仅表示旧统计未保存条数，不表示0。
-- `totals.compression`：event_id、cut、removed、replacement、removed_messages、replacement_messages，或缺省。
+- `totals.configuration`：Ready 时保存 event_id、request_identity、control_identity、configured_tools、replays_provider_output、algorithm、fixed 和 limits(window/output/threshold)；不支持/不可用有明确状态。
+- `totals.ordinary={serialized_bytes,images}`、`replay_bytes`、`message_count`、`last_entry={id,at}`、`local`、`growth`：普通消息累计贡献、官方路由上会交回的 provider 记录字节（缺省0）、条数、最后条目、本地估算及压缩策略用的累计增长数字。message_count为整数或null；null仅表示旧统计未保存条数，不表示0。`local` 与 `growth` 只含普通正文；读取时按当前路由另加回放字节。
+- `totals.compression`：event_id、cut、removed、replacement、removed_replay_bytes、replacement_replay_bytes、removed_messages、replacement_messages，或缺省。
 - `totals.calibration`：request_id、request_at、anchor_at、configuration、compression、request_identity、local、prompt_tokens，或缺省。
 
-不新写root或数字节点，不复制逐消息正文、所有请求、Weak引用、started/settled数组。兼容读取可以按legacy_result访问已存在的旧节点。当前用量是固定贡献+ordinary−removed+本次replacement/基线。每次压缩替换上一份 replacement，而不是累加历次摘要。
+不新写root或数字节点，不复制逐消息正文、所有请求、Weak引用、started/settled数组。兼容读取可以按legacy_result访问已存在的旧节点。当前用量是固定贡献+ordinary−removed+本次replacement/基线，当前路由交回记录时再加replay_bytes−removed_replay_bytes+replacement_replay_bytes。每次压缩替换上一份 replacement，而不是累加历次摘要。
 
 current.at 是这份累计值对应的来源位置；source_through 是本份结果已处理到的位置。无效果来源只提高处理位置，不产生新 current。两者不能互相替代，否则压缩可能漏掉已经计入的消息。
 
@@ -103,9 +103,9 @@ S 在订阅实时来源之前固定。发布后才启动数字任务，但不能
 
 ### 6.1 统计版本与旧数据
 
-新写私有统计使用context-usage/v5；读取v4原有数值及v1–v3累计数字。v5允许旧统计未保存的message_count、压缩消息条数和控制缓存字段缺失或为null，并增加可选legacy_result。缺失消息条数不使用数值证据的请求快捷校验；请求沿已有实际请求校验，不把未知条数填0，不为建立无法证明的provider关联读取旧请求。v4没有这些缺失语义，缺字段仍按损坏处理。
+新写私有统计使用context-usage/v6；读取v5与v4原有数值及v1–v3累计数字。v6在v5字段之外增加回放字节：Summary.replay_bytes 与 Compression.removed_replay_bytes/replacement_replay_bytes，缺省为0；v5及更早没有这些字段，读作0，因为该功能之前的历史没有 provider 回放记录。v5允许旧统计未保存的message_count、压缩消息条数和控制缓存字段缺失或为null，并增加可选legacy_result。缺失消息条数不使用数值证据的请求快捷校验；请求沿已有实际请求校验，不把未知条数填0，不为建立无法证明的provider关联读取旧请求。v4没有这些缺失语义，缺字段仍按损坏处理。
 
-这是私有派生统计的显式版本决定，native v41、公开事件和Query API不变。Store将扩展data视为所属owner的数据；现有epoch/源位置索引字段不变。不把不兼容结构继续标成v4。旧统计原字节保留；未知schema、算法不兼容和实际读取的坏引用报错，不猜测、不重算掩盖。
+这是私有派生统计的显式版本决定，native v58、公开事件和Query API不变。Store将扩展data视为所属owner的数据；现有epoch/源位置索引字段不变。不把不兼容结构继续标成v5。旧统计原字节保留；未知schema、算法不兼容和实际读取的坏引用报错，不猜测、不重算掩盖。
 
 v1–v3恢复从最新结果的state.root.summary取得ordinary、固定贡献、压缩、基准、last_entry和growth。source_through、branches与可见截止必须合法，算法须匹配。恢复时补取配置的实际控制字段和tools声明存在性，只探测未覆盖源后缀是否存在；有来源则等待实际请求，不读取来源正文，无新来源时0旧消息计数、0数字补写。未来需要升级前切点的累计值时，先按ID读取legacy_result及所需数字节点，整段已累计范围直接采用它的summary，只读取落在切点上的节点；不回放消息，不把旧节点改写为新事件。
 

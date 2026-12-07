@@ -173,6 +173,7 @@ pub async fn deliver(shared: &Shared, run_id: &str) -> Delivery {
             retire: false,
         }],
         user: None,
+        web_search: None,
         handover: None,
     };
     match deliver_input(

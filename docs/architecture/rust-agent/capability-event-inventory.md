@@ -36,7 +36,7 @@
 | HooksBranch | 按已消费事实运行 Hooks，采用有效输出 | input/message；读取 input、turn、approval、tool 等触发事实 | [实现](../../../crates/dim-agent-capabilities/src/hooks/runner.rs) / [说明](plugins/Hooks.md) |
 | ShellSession | 持续 shell 执行与命令队列，把后台任务和前台超时转后台的命令交给 BackgroundExec | 不直接写 Timeline 事实；命令终态由 BackgroundExec 发布 | [实现](../../../crates/dim-agent-capabilities/src/shell_session.rs) |
 
-## 核心 Timeline 事件（50 个具体 key）
+## 核心 Timeline 事件（52 个具体 key）
 
 逐项来自 [EventKind 及 key 映射](../../../crates/dim-agent-types/src/events.rs)。下面的写入方与读取方
 是已知的主要路径，**不是排他名单，也不声称穷举所有查询和客户端**。读取包括实时消费、
@@ -79,6 +79,8 @@
 | `step/tool-use` | 模型给出工具调用参数 | ModelProvider 的输出处理 | Loop、BranchLine、协作、历史投影 |
 | `step/model-content` | 模型结构化内容 | ModelProvider 的输出处理 | 历史/客户端投影、PromptSuggestion |
 | `step/model-output-end` | 模型步骤输出终态 | ModelProvider、ContextPreparation；Loop 恢复结算 | Loop、ContextUsage、协作/历史查询 |
+| `step/provider-tool` | provider 自己执行的工具调用与其结果（模型输出，不是本地工具） | ModelProvider 的输出处理（官方 DeepSeek Responses 路由） | v3+ 客户端投影 |
+| `step/source` | 模型回复引用的一条来源，带 provider 的位置数据 | ModelProvider 的输出处理（官方 DeepSeek Responses 路由） | v3+ 客户端投影 |
 | `step/tool-call` | 已交接给执行器的工具调用 | Loop | ToolExecutor、协作审批 |
 | `step/tool-start` | 工具执行开始 | ToolExecutor | Loop、恢复/诊断查询 |
 | `step/tool-completed` | 工具执行已完成，待交接结果 | ToolExecutor | Loop |

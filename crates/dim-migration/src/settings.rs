@@ -4,7 +4,8 @@ mod web;
 
 use crate::native::Native;
 use crate::{Error, Migration, ObjectResult, Outcome, Result, TaskState, source::Source};
-use dim_agent_capabilities::file_storage::FileStorageError;
+use dim_agent_capabilities::file_storage::{Bytes, FileError, UpdateRequest};
+use rutis::{Ctx, host::CtxHost};
 use serde_json::{Map, Value, json};
 
 async fn record(
@@ -79,6 +80,16 @@ async fn fill(
     Ok(())
 }
 
+enum FileFill {
+    Conflict(&'static str),
+    Merged {
+        results: Vec<(String, Outcome)>,
+        configured: std::collections::BTreeSet<String>,
+        changed: bool,
+        complete: bool,
+    },
+}
+
 async fn file_fill(
     owner: &Migration,
     task: &TaskState,
@@ -91,105 +102,144 @@ async fn file_fill(
     }
     let key = format!("migration/file/{name}");
     let coverage = target.document(&key)?;
-    let mut configured: std::collections::BTreeSet<String> = coverage
+    let previous_complete = coverage
+        .as_ref()
+        .is_some_and(|value| value["complete"] == true);
+    let configured: std::collections::BTreeSet<String> = coverage
         .as_ref()
         .and_then(|value| value.get("fields"))
         .map(|value| serde_json::from_value(value.clone()).map_err(crate::native::failure))
         .transpose()?
         .unwrap_or_default();
-    let path = owner.ledger.files.path(0, name)?;
-    let mut lease = owner.ledger.files.lock(&path, &owner.stopping).await?;
-    let mut current: Value = match lease.read(&owner.stopping).await {
-        Ok(bytes) => match serde_json::from_slice(&bytes) {
-            Ok(document) => document,
-            Err(_) => {
-                return record(
-                    owner,
-                    task,
-                    name.into(),
-                    Outcome::Conflict,
-                    Some("Invalid target configuration is preserved".into()),
-                )
-                .await;
-            }
-        },
-        Err(FileStorageError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-            json!({})
-        }
-        Err(error) => return Err(error.into()),
-    };
-    let Some(members) = current.as_object_mut() else {
-        return record(
-            owner,
-            task,
-            name.into(),
-            Outcome::Conflict,
-            Some("Non-object target configuration is preserved".into()),
+    let path = target.at(name);
+    let fields = std::sync::Arc::new(std::sync::Mutex::new(Some(fields)));
+    let configured = std::sync::Arc::new(std::sync::Mutex::new(configured));
+    let file_name = name.to_owned();
+    let outcome = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let slot = outcome.clone();
+    crate::engine::check(owner, &task.id).await?;
+    target
+        .files
+        .update(
+            &Ctx::root().unwrap(),
+            UpdateRequest { path },
+            move |current| {
+                let fields = fields.lock().unwrap().take();
+                let slot = slot.clone();
+                let configured = configured.clone();
+                let name = file_name.clone();
+                Box::pin(async move {
+                    let Some(fields) = fields else {
+                        return Ok(None);
+                    };
+                    let mut current: Value = match current {
+                        None => json!({}),
+                        Some(data) => {
+                            let bytes = data
+                                .decode()
+                                .map_err(|error| FileError::invalid(error.to_string()))?;
+                            match serde_json::from_slice(&bytes) {
+                                Ok(document) => document,
+                                Err(_) => {
+                                    *slot.lock().unwrap() = Some(FileFill::Conflict(
+                                        "Invalid target configuration is preserved",
+                                    ));
+                                    return Ok(None);
+                                }
+                            }
+                        }
+                    };
+                    let Some(members) = current.as_object_mut() else {
+                        *slot.lock().unwrap() = Some(FileFill::Conflict(
+                            "Non-object target configuration is preserved",
+                        ));
+                        return Ok(None);
+                    };
+                    let existed = !members.is_empty();
+                    let mut configured = configured.lock().unwrap().clone();
+                    configured.extend(members.keys().cloned());
+                    let mut changed = false;
+                    let mut results = Vec::new();
+                    for (field, value) in fields {
+                        let outcome = match members.get(&field) {
+                            Some(existing) if existing == &value => Outcome::AlreadyImported,
+                            Some(_) => Outcome::Conflict,
+                            None if configured.contains(&field) => {
+                                if previous_complete {
+                                    Outcome::Deleted
+                                } else {
+                                    Outcome::Conflict
+                                }
+                            }
+                            None if name == "exec-shell.json" && existed => Outcome::Conflict,
+                            None => {
+                                members.insert(field.clone(), value);
+                                configured.insert(field.clone());
+                                changed = true;
+                                Outcome::Imported
+                            }
+                        };
+                        results.push((field, outcome));
+                    }
+                    *slot.lock().unwrap() = Some(FileFill::Merged {
+                        results,
+                        configured,
+                        changed,
+                        complete: changed || previous_complete,
+                    });
+                    if changed {
+                        Ok(Some(Bytes::new(
+                            serde_json::to_vec_pretty(&current)
+                                .map_err(|_| FileError::invalid("Cannot encode client settings"))?,
+                        )))
+                    } else {
+                        Ok(None)
+                    }
+                })
+            },
         )
-        .await;
-    };
-    let existed = !members.is_empty();
-    configured.extend(members.keys().cloned());
-    let mut changed = false;
-    let mut results = Vec::new();
-    for (field, value) in fields {
-        let outcome = match members.get(&field) {
-            Some(existing) if existing == &value => Outcome::AlreadyImported,
-            Some(_) => Outcome::Conflict,
-            None if configured.contains(&field) => {
-                if coverage
-                    .as_ref()
-                    .is_some_and(|value| value["complete"] == true)
-                {
-                    Outcome::Deleted
-                } else {
-                    Outcome::Conflict
-                }
-            }
-            None if name == "exec-shell.json" && existed => Outcome::Conflict,
-            None => {
-                members.insert(field.clone(), value);
-                configured.insert(field.clone());
-                changed = true;
-                Outcome::Imported
-            }
-        };
-        results.push((field, outcome));
-    }
-    if changed {
-        let bytes = serde_json::to_vec_pretty(&current)
-            .map_err(|_| Error::Target("Cannot encode client settings".into()))?;
-        #[cfg(unix)]
-        let permissions = Some(std::os::unix::fs::PermissionsExt::from_mode(0o600));
-        #[cfg(not(unix))]
-        let permissions = None;
-        crate::engine::check(owner, &task.id).await?;
-        Native::save_document(
-            &target.db.lock().unwrap(),
-            &key,
-            &json!({"fields":configured,"complete":false}),
-        )?;
-        lease
-            .replace(
-                bytes,
-                permissions,
-                &tokio_util::sync::CancellationToken::new(),
+        .await?;
+    let fill = outcome.lock().unwrap().take();
+    match fill {
+        Some(FileFill::Conflict(reason)) => {
+            record(
+                owner,
+                task,
+                name.into(),
+                Outcome::Conflict,
+                Some(reason.into()),
             )
             .await?;
-    }
-    if changed
-        || coverage
-            .as_ref()
-            .is_none_or(|value| value["complete"] == true)
-    {
-        Native::save_document(
-            &target.db.lock().unwrap(),
-            &key,
-            &json!({"fields":configured,"complete":true}),
-        )?;
-    }
-    for (field, outcome) in results {
-        record(owner, task, format!("{name}.{field}"), outcome, None).await?;
+        }
+        Some(FileFill::Merged {
+            results,
+            configured,
+            changed,
+            complete,
+        }) => {
+            if changed {
+                Native::save_document(
+                    &target.db.lock().unwrap(),
+                    &key,
+                    &json!({"fields":configured,"complete":false}),
+                )?;
+            }
+            if complete {
+                Native::save_document(
+                    &target.db.lock().unwrap(),
+                    &key,
+                    &json!({"fields":configured,"complete":true}),
+                )?;
+            }
+            for (field, outcome) in results {
+                record(owner, task, format!("{name}.{field}"), outcome, None).await?;
+            }
+        }
+        None => {
+            return Err(Error::Target(
+                "Settings update completed without an outcome".into(),
+            ));
+        }
     }
     Ok(())
 }

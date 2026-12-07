@@ -77,6 +77,7 @@ fn native_events() -> Vec<AgentEvent> {
                 structured_content: None,
                 is_error: Some(false),
             }]),
+            response_output: None,
         }]),
         ..Default::default()
     };

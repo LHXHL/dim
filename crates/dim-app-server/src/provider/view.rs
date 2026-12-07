@@ -240,6 +240,8 @@ impl ProviderService {
         record: StaticProviderRecord,
         cancel: &CancellationToken,
     ) -> Result<ManagementProvider, ProviderError> {
+        #[cfg(feature = "testing")]
+        read_work::management_projection();
         let info = self
             .static_management_info(provider_id.clone(), &record, cancel)
             .await?;
@@ -366,6 +368,8 @@ impl ProviderService {
         record: Option<ProviderRecord>,
         bundled: &BundledCatalog,
     ) -> ManagementProvider {
+        #[cfg(feature = "testing")]
+        read_work::management_projection();
         let info = Self::managed_management_info(descriptor, account.clone(), record.as_ref());
         let unavailable = if account.account.is_none() {
             Some("account_required")

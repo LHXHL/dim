@@ -328,7 +328,7 @@ impl InputQueue {
             }
         }
     }
-    async fn on_event(&self, mut event: AgentEvent) -> Result<()> {
+    async fn on_event(&self, event: Arc<AgentEvent>) -> Result<()> {
         if matches!(
             event.kind,
             EventKind::InputApplied(_) | EventKind::InputDeleted(_)
@@ -336,16 +336,26 @@ impl InputQueue {
             self.publish_ready(&mut self.pending_snapshot.lock().unwrap());
             return Ok(());
         }
-        if let EventKind::InputWithdraw(InputWithdrawData {
-            steer: Some(candidate),
-            ..
-        }) = &mut event.kind
-        {
-            self.restore_candidate(&event.id, event.sequence, candidate)
-                .await?;
-        }
+        let restored = if matches!(
+            &event.kind,
+            EventKind::InputWithdraw(InputWithdrawData { steer: Some(_), .. })
+        ) {
+            let mut owned = (*event).clone();
+            if let EventKind::InputWithdraw(InputWithdrawData {
+                steer: Some(candidate),
+                ..
+            }) = &mut owned.kind
+            {
+                self.restore_candidate(&owned.id, owned.sequence, candidate)
+                    .await?;
+            }
+            Some(owned)
+        } else {
+            None
+        };
+        let event = restored.as_ref().unwrap_or(event.as_ref());
         let mut state = self.state.lock().unwrap();
-        let decisions = state.step(&event);
+        let decisions = state.step(event);
         let (published, answer) = self.write(decisions, event.sequence)?;
         self.publish(published, state.queued);
         if matches!(event.kind, EventKind::InputWithdraw(_)) {
@@ -917,16 +927,19 @@ impl DynPlugin for InputMethodsPlugin {
                             return pending::read(&tree, value, &cancel).await;
                         }
                         let p: WithdrawParams = params(value)?;
-                        let user = match (p.steer, p.steer_sequence) {
+                        let (user, web_search) = match (p.steer, p.steer_sequence) {
                             (Some(_), Some(_)) => return Err(RpcError::invalid("steer and steerSequence are mutually exclusive")),
-                            (None, Some(sequence)) => Some(tokio::select! {
-                                biased;
-                                _ = cancel.cancelled() => return Err(RpcError::interrupted()),
-                                result = pending::original_user(
-                                    &tree, &p.branch_id, &p.input_id, sequence,
-                                ) => result?,
-                            }),
-                            (user, None) => user,
+                            (None, Some(sequence)) => {
+                                let original = tokio::select! {
+                                    biased;
+                                    _ = cancel.cancelled() => return Err(RpcError::interrupted()),
+                                    result = pending::original_input(
+                                        &tree, &p.branch_id, &p.input_id, sequence,
+                                    ) => result?,
+                                };
+                                (original.user, original.web_search)
+                            }
+                            (user, None) => (user, None),
                         };
                         if let Some(user) = &user {
                             SessionFiles::validate_uploads(
@@ -936,6 +949,7 @@ impl DynPlugin for InputMethodsPlugin {
                         let steer = user.map(|user| InputMessageData {
                             user: Some(user),
                             mode: Some(InputMode::Steer),
+                            web_search,
                             ..Default::default()
                         });
                         // The owner runs the submit checks for a Steer

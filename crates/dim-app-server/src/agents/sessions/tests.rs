@@ -154,6 +154,7 @@ async fn launch_lifecycle(postgres: Option<std::path::PathBuf>) {
         agent: None,
         cwd: directory.to_string_lossy().into_owned(),
         model: None,
+        reasoning_effort: None,
         policy: None,
         starter: None,
         origin: None,
@@ -323,6 +324,7 @@ async fn a_launch_without_a_starter_is_read_only_unless_it_requests_a_policy() {
         agent: None,
         cwd: directory.to_string_lossy().into_owned(),
         model: None,
+        reasoning_effort: None,
         policy,
         starter: None,
         origin: None,
@@ -390,6 +392,7 @@ async fn launch_id_reclaims_a_stale_reservation() {
         agent: None,
         cwd: directory.to_string_lossy().into_owned(),
         model: None,
+        reasoning_effort: None,
         policy: None,
         starter: None,
         origin: None,
@@ -425,6 +428,7 @@ fn an_omitted_tool_or_skill_list_keeps_the_stored_fingerprint() {
         agent: None,
         cwd: "/work".into(),
         model: None,
+        reasoning_effort: None,
         policy: None,
         starter: None,
         origin: None,
@@ -444,6 +448,11 @@ fn an_omitted_tool_or_skill_list_keeps_the_stored_fingerprint() {
         skills: Some(vec!["review".into()]),
         ..request.clone()
     };
+    let effort = LaunchRequest {
+        reasoning_effort: Some("high".into()),
+        ..request.clone()
+    };
+    assert_ne!(launch_fingerprint(&effort).unwrap(), stored);
     assert_ne!(launch_fingerprint(&tools).unwrap(), stored);
     assert_ne!(launch_fingerprint(&skills).unwrap(), stored);
 }
@@ -479,6 +488,7 @@ async fn a_failed_resolution_does_not_consume_the_launch_id() {
         agent: Some("no-such-agent".into()),
         cwd: directory.to_string_lossy().into_owned(),
         model: None,
+        reasoning_effort: None,
         policy: None,
         starter: None,
         origin: None,
@@ -494,6 +504,7 @@ async fn a_failed_resolution_does_not_consume_the_launch_id() {
         agent: None,
         cwd: directory.to_string_lossy().into_owned(),
         model: None,
+        reasoning_effort: None,
         policy: None,
         starter: None,
         origin: None,

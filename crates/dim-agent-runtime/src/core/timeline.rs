@@ -14,10 +14,13 @@ use rutis::service;
 use rutis::{Ctx, Disposer, Event};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     num::NonZeroU64,
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::watch;
@@ -91,8 +94,8 @@ pub struct ContextHistory {
 pub struct Timeline(Arc<Inner>);
 struct Inner {
     ctx: Ctx,
-    /// The branch instance that names the private before-commit channel.
-    instance: InstanceId,
+    before_name: String,
+    before_hooks: Arc<AtomicUsize>,
     key: TimelineKey,
     ancestors: Vec<(String, u64)>,
     store: Arc<dyn TimelineStore>,
@@ -127,6 +130,7 @@ struct Data {
     hot: VecDeque<StoredEvent>,
     allocated: u64,
     published: u64,
+    last_input_sequence: u64,
     closing: bool,
     closed: bool,
     failure: Option<AgentError>,
@@ -137,6 +141,37 @@ impl Data {
     /// every allocated event is published.
     fn accepts_appends(&self) -> bool {
         !self.closing && self.failure.is_none() && self.allocated == self.published
+    }
+
+    fn hot_get(&self, sequence: u64) -> Option<&StoredEvent> {
+        let first = self.hot.front()?.event.sequence;
+        let offset = usize::try_from(sequence.checked_sub(first)?).ok()?;
+        let record = self.hot.get(offset)?;
+        debug_assert_eq!(record.event.sequence, sequence);
+        Some(record)
+    }
+
+    fn hot_tail(&self, after: u64, through: u64) -> Vec<Arc<AgentEvent>> {
+        if through <= after {
+            return Vec::new();
+        }
+        let Some(first) = self.hot.front().map(|r| r.event.sequence) else {
+            return Vec::new();
+        };
+        let last = self.hot.back().map_or(0, |r| r.event.sequence);
+        let start_seq = after.saturating_add(1).max(first);
+        let end_seq = through.min(last);
+        if start_seq > end_seq {
+            return Vec::new();
+        }
+        let start = usize::try_from(start_seq - first).unwrap_or(self.hot.len());
+        let count = usize::try_from(end_seq - start_seq + 1).unwrap_or(0);
+        self.hot
+            .iter()
+            .skip(start)
+            .take(count)
+            .map(|record| record.event.clone())
+            .collect()
     }
 }
 /// The reply from one reply per segment: facts in chain order and then
@@ -198,7 +233,8 @@ impl Timeline {
     ) -> Self {
         Self(Arc::new(Inner {
             ctx,
-            instance,
+            before_name: format!("dim/timeline/{instance}/before"),
+            before_hooks: Arc::new(AtomicUsize::new(0)),
             key,
             ancestors,
             store,
@@ -206,6 +242,7 @@ impl Timeline {
             data: Mutex::new(Data {
                 allocated: sequence,
                 published: sequence,
+                last_input_sequence: sequence,
                 ..Default::default()
             }),
             commit: Mutex::new(()),
@@ -293,21 +330,30 @@ impl Timeline {
         expected: Option<u64>,
         admit: impl FnOnce() -> Result<()>,
     ) -> Result<Appended> {
+        let mut checked_through = 0;
+        let mut matched = HashMap::new();
         loop {
-            let through = self.committed();
-            let found = match &data.submission_id {
-                Some(id) => self.submission(id, through).await?,
-                None => None,
-            };
+            if let Some(id) = data.submission_id.as_deref() {
+                let through = self.committed();
+                if through > checked_through {
+                    let from = (checked_through > 0).then_some(checked_through + 1);
+                    self.submissions_in(&[id], from, through, &mut matched)
+                        .await?;
+                    checked_through = through;
+                }
+            }
             let _append = AppendGuard::enter()?;
             let _commit = self.0.commit.lock().unwrap();
             if expected.is_some_and(|expected| self.committed() != expected) {
                 return Ok(Appended::Moved);
             }
-            if data.submission_id.is_some() && self.committed() != through {
-                continue;
+            if let Some(id) = data.submission_id.as_deref() {
+                let ids = HashSet::from([id]);
+                if !self.scan_hot_submissions(&ids, checked_through, &mut matched)? {
+                    continue;
+                }
             }
-            if let Some(input) = found {
+            if let Some(input) = data.submission_id.as_deref().and_then(|id| matched.get(id)) {
                 return Ok(Appended::Existing(input.sequence));
             }
             admit()?;
@@ -326,8 +372,9 @@ impl Timeline {
         admit: impl FnOnce() -> Result<()>,
     ) -> Result<AppendedBatch> {
         let mut ids = HashSet::with_capacity(inputs.len());
+        let mut ordered = Vec::with_capacity(inputs.len());
         for input in &inputs {
-            let Some(id) = &input.submission_id else {
+            let Some(id) = input.submission_id.as_deref() else {
                 return Err(AgentError::InvalidInput(
                     "every input in a batch must carry a submission id".into(),
                 ));
@@ -337,25 +384,30 @@ impl Timeline {
                     "submission id {id} appears more than once in one batch"
                 )));
             }
+            ordered.push(id);
         }
+        let mut checked_through = 0;
+        let mut matched = HashMap::new();
         loop {
             let through = self.committed();
-            let mut found = Vec::with_capacity(inputs.len());
-            let mut pending = Vec::new();
-            for input in &inputs {
-                let id = input
-                    .submission_id
-                    .as_deref()
-                    .expect("validated submission id");
-                match self.submission(id, through).await? {
-                    Some(input) => found.push(input.sequence),
-                    None => pending.push(id),
-                }
+            if through > checked_through {
+                let from = (checked_through > 0).then_some(checked_through + 1);
+                self.submissions_in(&ordered, from, through, &mut matched)
+                    .await?;
+                checked_through = through;
             }
             let _append = AppendGuard::enter()?;
             let _commit = self.0.commit.lock().unwrap();
-            if self.committed() != through {
+            if !self.scan_hot_submissions(&ids, checked_through, &mut matched)? {
                 continue;
+            }
+            let mut found = Vec::with_capacity(inputs.len());
+            let mut pending = Vec::new();
+            for &id in &ordered {
+                match matched.get(id) {
+                    Some(input) => found.push(input.sequence),
+                    None => pending.push(id),
+                }
             }
             if pending.is_empty() {
                 return Ok(AppendedBatch::Existing(found));
@@ -382,77 +434,146 @@ impl Timeline {
         id: &str,
         through: u64,
     ) -> Result<Option<SubmissionInput>> {
-        let reply = self
-            .query(TimelineQuery {
-                scope: TimelineQueryScope::Branch,
-                from: None,
-                through: Some(through),
-                include_publishing: true,
-                query: QuerySpec {
-                    filter: Some(QueryFilter::And {
-                        conditions: vec![
-                            QueryFilter::Compare {
-                                left: QueryOperand::Field {
-                                    path: "kind".into(),
+        let mut matched = HashMap::new();
+        self.submissions_in(&[id], None, through, &mut matched)
+            .await?;
+        Ok(matched.remove(id))
+    }
+    /// Looks up all committed inputs matching `ids` in `from..=through`.
+    /// Every id in `ids` must be distinct; more than one match for any id is ambiguous.
+    async fn submissions_in(
+        &self,
+        ids: &[&str],
+        from: Option<u64>,
+        through: u64,
+        matched: &mut HashMap<String, SubmissionInput>,
+    ) -> Result<()> {
+        const CHUNK: usize = 500;
+        if ids.is_empty() || through == 0 || from.is_some_and(|start| start > through) {
+            return Ok(());
+        }
+        let from = from.map(|sequence| TimelinePosition {
+            branch_id: self.0.key.branch_id.clone(),
+            sequence,
+        });
+        for chunk in ids.chunks(CHUNK) {
+            let single = match chunk {
+                [id] => Some(*id),
+                _ => None,
+            };
+            let id_filter = match single {
+                Some(id) => QueryFilter::Compare {
+                    left: QueryOperand::Field {
+                        path: "data.submission_id".into(),
+                    },
+                    comparison: QueryComparison::Eq,
+                    right: QueryOperand::Value { value: id.into() },
+                },
+                None => QueryFilter::In {
+                    value: QueryOperand::Field {
+                        path: "data.submission_id".into(),
+                    },
+                    values: chunk.iter().map(|id| (*id).into()).collect(),
+                },
+            };
+            let fields = if single.is_some() {
+                vec!["id".into(), "position.sequence".into()]
+            } else {
+                vec![
+                    "data.submission_id".into(),
+                    "id".into(),
+                    "position.sequence".into(),
+                ]
+            };
+            // For N distinct ids, N + 1 rows either exhausts all matches (<= N rows)
+            // or contains at least one duplicate id by the pigeonhole principle.
+            let limit = NonZeroU64::new((chunk.len() + 1) as u64)
+                .expect("submission batch limit is nonzero");
+            let reply = self
+                .query(TimelineQuery {
+                    scope: TimelineQueryScope::Branch,
+                    from: from.clone(),
+                    through: Some(through),
+                    include_publishing: true,
+                    query: QuerySpec {
+                        filter: Some(QueryFilter::And {
+                            conditions: vec![
+                                QueryFilter::Compare {
+                                    left: QueryOperand::Field {
+                                        path: "kind".into(),
+                                    },
+                                    comparison: QueryComparison::Eq,
+                                    right: QueryOperand::Value {
+                                        value: "input/message".into(),
+                                    },
                                 },
-                                comparison: QueryComparison::Eq,
-                                right: QueryOperand::Value {
-                                    value: "input/message".into(),
-                                },
+                                id_filter,
+                            ],
+                        }),
+                        select: QuerySelect::Fields { fields },
+                        group_by: Vec::new(),
+                        pick: None,
+                        order_by: Vec::new(),
+                    },
+                    page: Some(QueryPage { limit, after: None }),
+                })
+                .await?;
+            let QueryOutput::Rows { rows } = reply.result else {
+                unreachable!("submission lookup selects input identities")
+            };
+            for row in rows {
+                let (submission_id, id, sequence) = if let Some(single_id) = single {
+                    let Ok(
+                        [
+                            QueryValue::Value {
+                                value: serde_json::Value::String(id),
                             },
-                            QueryFilter::Compare {
-                                left: QueryOperand::Field {
-                                    path: "data.submission_id".into(),
-                                },
-                                comparison: QueryComparison::Eq,
-                                right: QueryOperand::Value { value: id.into() },
+                            QueryValue::Value {
+                                value: serde_json::Value::Number(sequence),
                             },
                         ],
-                    }),
-                    select: QuerySelect::Fields {
-                        fields: vec!["id".into(), "position.sequence".into()],
-                    },
-                    group_by: Vec::new(),
-                    pick: None,
-                    order_by: Vec::new(),
-                },
-                page: Some(QueryPage {
-                    limit: NonZeroU64::new(2).expect("two inputs distinguish ambiguity"),
-                    after: None,
-                }),
-            })
-            .await?;
-        let QueryOutput::Rows { mut rows } = reply.result else {
-            unreachable!("submission lookup selects input identities")
-        };
-        if rows.len() > 1 {
-            return Err(AgentError::AmbiguousSubmission(id.into()));
+                    ) = <[_; 2]>::try_from(row.values)
+                    else {
+                        return Err(AgentError::fault(
+                            "timeline.input",
+                            "a submission has no event identity or position",
+                        ));
+                    };
+                    (single_id.to_owned(), id, sequence)
+                } else {
+                    let Ok(
+                        [
+                            QueryValue::Value {
+                                value: serde_json::Value::String(submission_id),
+                            },
+                            QueryValue::Value {
+                                value: serde_json::Value::String(id),
+                            },
+                            QueryValue::Value {
+                                value: serde_json::Value::Number(sequence),
+                            },
+                        ],
+                    ) = <[_; 3]>::try_from(row.values)
+                    else {
+                        return Err(AgentError::fault(
+                            "timeline.input",
+                            "a submission has no event identity or position",
+                        ));
+                    };
+                    (submission_id, id, sequence)
+                };
+                let sequence = sequence
+                    .as_u64()
+                    .expect("event sequences are unsigned integers");
+                if matched
+                    .insert(submission_id.clone(), SubmissionInput { id, sequence })
+                    .is_some()
+                {
+                    return Err(AgentError::AmbiguousSubmission(submission_id));
+                }
+            }
         }
-        let Some(row) = rows.pop() else {
-            return Ok(None);
-        };
-        let Ok(
-            [
-                QueryValue::Value {
-                    value: serde_json::Value::String(id),
-                },
-                QueryValue::Value {
-                    value: serde_json::Value::Number(sequence),
-                },
-            ],
-        ) = <[_; 2]>::try_from(row.values)
-        else {
-            return Err(AgentError::fault(
-                "timeline.input",
-                "a submission has no event identity or position",
-            ));
-        };
-        Ok(Some(SubmissionInput {
-            id,
-            sequence: sequence
-                .as_u64()
-                .expect("event sequences are unsigned integers"),
-        }))
+        Ok(())
     }
     /// Commits a batch; the caller holds the append guard and commit lock.
     fn commit(
@@ -474,29 +595,42 @@ impl Timeline {
             }
             data.allocated + 1
         };
-        let mut records = Vec::new();
-        let mut events = Vec::new();
+        let has_before = self.0.before_hooks.load(Ordering::Acquire) > 0;
+        let mut records = Vec::with_capacity(originals.len());
+        let mut events = Vec::with_capacity(originals.len());
         for original in originals {
-            let offered = Arc::new(BeforeCommit {
-                name: self.before_name(),
-                draft: original.clone(),
-                steps: Mutex::default(),
-            });
-            let result = self
-                .0
-                .ctx
-                .waterfall(offered.clone())
-                .sync(|offered| Ok(Some(offered.draft.clone())));
-            let (mut original, mut draft, mut steps) = match result {
-                Ok(Some(draft)) => {
-                    let steps = std::mem::take(&mut *offered.steps.lock().unwrap());
-                    (original, draft, steps)
+            let (original, mut draft, mut steps) = if !has_before {
+                (None, original, Vec::new())
+            } else {
+                let offered = Arc::new(BeforeCommit {
+                    name: self.0.before_name.clone(),
+                    draft: original.clone(),
+                    steps: Mutex::default(),
+                });
+                let result = self
+                    .0
+                    .ctx
+                    .waterfall(offered.clone())
+                    .sync(|offered| Ok(Some(offered.draft.clone())));
+                match result {
+                    Ok(Some(draft)) => {
+                        let steps = std::mem::take(&mut *offered.steps.lock().unwrap());
+                        (Some(original), draft, steps)
+                    }
+                    Ok(None) => (None, original, Vec::new()),
+                    Err(error) => {
+                        tracing::warn!(
+                            branch = %self.0.key.branch_id,
+                            error = %error,
+                            "timeline before hook failed; committing original event"
+                        );
+                        (None, original, Vec::new())
+                    }
                 }
-                Ok(None) | Err(_) => (original.clone(), original, Vec::new()),
             };
             let event_id = draft
                 .id
-                .or_else(|| original.id.clone())
+                .or_else(|| original.as_ref().and_then(|o| o.id.clone()))
                 .unwrap_or_else(|| Uuid::now_v7().to_string());
             let create_at = create_at.unwrap_or_else(unix_millis);
             if let Some(kind) = draft.kind.commit_companion(&event_id) {
@@ -522,6 +656,7 @@ impl Timeline {
                 kind: draft.kind,
             });
             let trace = (!steps.is_empty()).then(|| {
+                let mut original = original.expect("trace steps require original draft");
                 // Trace drafts use the same v57 display blocks, including changes
                 // that a later middleware step removed from the committed input.
                 original.kind.commit_companion(&event.id);
@@ -560,6 +695,14 @@ impl Timeline {
                 return Err(AgentError::Closed(self.0.key.branch_id.clone()));
             }
             data.allocated = last_sequence;
+            if let Some(sequence) = records
+                .iter()
+                .rev()
+                .find(|record| matches!(record.event.kind, EventKind::InputMessage(_)))
+                .map(|record| record.event.sequence)
+            {
+                data.last_input_sequence = sequence;
+            }
             data.hot.extend(records.iter().cloned());
         }
         let weak = Arc::downgrade(&self.0);
@@ -586,6 +729,8 @@ impl Timeline {
         if let Err(error) = result {
             data.failure = Some(error.clone());
             let published = data.published;
+            data.allocated = published;
+            data.last_input_sequence = data.last_input_sequence.min(published);
             let reader_active = data.reader_active;
             data.hot
                 .retain(|r| reader_active && r.event.sequence <= published);
@@ -617,15 +762,57 @@ impl Timeline {
         let data = self.0.data.lock().unwrap();
         data.failure.is_none() && data.allocated > data.published
     }
-    #[service(skip)]
-    pub fn failure(&self) -> Option<AgentError> {
-        self.0
-            .data
-            .lock()
-            .unwrap()
-            .failure
+    fn failure_in(&self, data: &Data) -> Option<AgentError> {
+        data.failure
             .clone()
             .or_else(|| self.0.faults.failure().filter(AgentError::is_storage))
+    }
+    fn scan_hot_submissions(
+        &self,
+        ids: &HashSet<&str>,
+        checked_through: u64,
+        matched: &mut HashMap<String, SubmissionInput>,
+    ) -> Result<bool> {
+        let data = self.0.data.lock().unwrap();
+        if let Some(error) = self.failure_in(&data) {
+            return Err(error);
+        }
+        if data.last_input_sequence <= checked_through {
+            return Ok(true);
+        }
+        let Some(first) = data.hot.front().map(|record| record.event.sequence) else {
+            return Ok(false);
+        };
+        let Some(last) = data.hot.back().map(|record| record.event.sequence) else {
+            return Ok(false);
+        };
+        if first > checked_through + 1 || last != data.allocated {
+            return Ok(false);
+        }
+        let start = (checked_through + 1 - first) as usize;
+        for record in data.hot.iter().skip(start) {
+            if let EventKind::InputMessage(message) = &record.event.kind
+                && let Some(submission_id) = message.submission_id.as_deref()
+                && ids.contains(submission_id)
+                && matched
+                    .insert(
+                        submission_id.to_owned(),
+                        SubmissionInput {
+                            id: record.event.id.clone(),
+                            sequence: record.event.sequence,
+                        },
+                    )
+                    .is_some()
+            {
+                return Err(AgentError::AmbiguousSubmission(submission_id.to_owned()));
+            }
+        }
+        Ok(true)
+    }
+    #[service(skip)]
+    pub fn failure(&self) -> Option<AgentError> {
+        let data = self.0.data.lock().unwrap();
+        self.failure_in(&data)
     }
     fn through(&self, through: Option<u64>) -> Result<u64> {
         through.map_or_else(|| Ok(self.committed()), |through| self.bound(through))
@@ -634,7 +821,11 @@ impl Timeline {
     /// sequence this branch has assigned.
     #[service(skip)]
     pub fn bound(&self, through: u64) -> Result<u64> {
-        if through > self.committed() {
+        let data = self.0.data.lock().unwrap();
+        if through > data.allocated {
+            if let Some(error) = self.failure_in(&data) {
+                return Err(error);
+            }
             return Err(AgentError::InvalidInput(format!(
                 "future timeline sequence {through}"
             )));
@@ -649,11 +840,7 @@ impl Timeline {
     async fn anchor(&self, branch: &str, sequence: u64) -> Result<Option<Arc<AgentEvent>>> {
         if branch == self.0.key.branch_id {
             let hot = self.0.data.lock().unwrap();
-            if let Some(record) = hot
-                .hot
-                .iter()
-                .find(|record| record.event.sequence == sequence)
-            {
+            if let Some(record) = hot.hot_get(sequence) {
                 return Ok(Some(record.event.clone()));
             }
         }
@@ -707,6 +894,14 @@ impl Timeline {
         }
         let mut scope = {
             let data = self.0.data.lock().unwrap();
+            if let Some(error) = self.failure_in(&data)
+                && (query.include_publishing
+                    || query
+                        .through
+                        .is_some_and(|through| through > data.published))
+            {
+                return Err(error);
+            }
             let visible = if query.include_publishing {
                 data.allocated
             } else {
@@ -735,14 +930,7 @@ impl Timeline {
                 from: 1,
                 through,
                 stored_through: data.published.min(through),
-                tail: data
-                    .hot
-                    .iter()
-                    .filter(|record| {
-                        record.event.sequence > data.published && record.event.sequence <= through
-                    })
-                    .map(|record| record.event.clone())
-                    .collect(),
+                tail: data.hot_tail(data.published, through),
             });
             crate::TimelineReadScope {
                 key: self.0.key.clone(),
@@ -796,11 +984,7 @@ impl Timeline {
         }
         {
             let data = self.0.data.lock().unwrap();
-            if let Some(record) = data
-                .hot
-                .iter()
-                .find(|record| record.event.sequence == sequence)
-            {
+            if let Some(record) = data.hot_get(sequence) {
                 return Ok(record.batch_end);
             }
         }
@@ -871,7 +1055,10 @@ impl Timeline {
             let Some(mut checkpoint) = decode(&snapshot, &anchor) else {
                 continue;
             };
-            if let Some(position) = self.resume_position(&checkpoint.resume).await? {
+            if let Some(position) = self
+                .resume_position(&checkpoint.resume, through.min(self.sequence()))
+                .await?
+            {
                 checkpoint.resume.branch_id = position.branch_id;
                 checkpoint.resume.sequence = position.sequence;
             }
@@ -893,13 +1080,17 @@ impl Timeline {
     }
     /// The stored position of the checkpoint's resume event, if it still exists.
     #[service(skip)]
-    async fn resume_position(&self, resume: &ResumePoint) -> Result<Option<TimelinePosition>> {
+    async fn resume_position(
+        &self,
+        resume: &ResumePoint,
+        through: u64,
+    ) -> Result<Option<TimelinePosition>> {
         let reply = self
             .query(TimelineQuery {
                 scope: TimelineQueryScope::Chain,
                 include_publishing: false,
                 from: None,
-                through: None,
+                through: Some(through),
                 query: QuerySpec {
                     filter: Some(QueryFilter::In {
                         value: QueryOperand::Field { path: "id".into() },
@@ -1043,9 +1234,18 @@ impl Timeline {
         keys: &[&str],
         handler: impl Fn(EventDraft) -> Result<EventDraft> + Send + Sync + 'static,
     ) -> Result<Disposer> {
+        struct BeforeGuard(Arc<AtomicUsize>);
+        impl Drop for BeforeGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
         let name = name.into();
         let keys = KeyFilter::new(keys)?;
+        self.0.before_hooks.fetch_add(1, Ordering::AcqRel);
+        let guard = BeforeGuard(self.0.before_hooks.clone());
         let middleware = move |offered: Arc<BeforeCommit>, next: SyncCall<'_, BeforeCommit>| {
+            let _keep = &guard;
             let draft = next.next()?.ok_or_else(|| {
                 rutis::Error::from(ErrorKind::PluginFailed(
                     "the before chain returned no draft".into(),
@@ -1069,13 +1269,8 @@ impl Timeline {
         };
         Ok(ctx
             .listen::<BeforeCommit>()
-            .name(self.before_name())
+            .name(self.0.before_name.clone())
             .on_sync(middleware)?)
-    }
-    /// The branch's private channel: the bus is flat, so the name carries the
-    /// branch instance. Only the Timeline builds it.
-    fn before_name(&self) -> String {
-        format!("dim/timeline/{}/before", self.0.instance)
     }
 }
 
@@ -1102,9 +1297,7 @@ impl EventReader {
                 }
                 if self.next <= data.published {
                     let event = data
-                        .hot
-                        .iter()
-                        .find(|r| r.event.sequence == self.next)
+                        .hot_get(self.next)
                         .expect("dispatcher event remains in hot window")
                         .event
                         .clone();

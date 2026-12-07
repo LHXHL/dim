@@ -110,7 +110,11 @@ and configuration validation.
 
 After process reconciliation releases its loader operation, App Server's existing startup
 readiness waits for the configured runtimes' rows (`SessionRows::key(row)`) as well as their
-process rows. It uses the existing startup deadline and failure cleanup. This orders Session creation
+process rows. It uses the existing startup deadline and failure cleanup. A required runtime
+whose connection is already down fails this wait at once with its row name and stored reason,
+listing every failed required runtime of that check; a runtime still starting, or one whose
+status is not published, keeps the deadline, and the timeout error names each missing runtime
+row's state. This orders Session creation
 after declaration discovery; it does not wait for genuinely Pending optional Session rows.
 
 Rows naming the same module must use the same snapshot; distinct row ids alone do not make

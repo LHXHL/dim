@@ -9,6 +9,7 @@ use crate::protocol::{
     WorkspaceSummariesResult, WorkspaceSummary,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use dim_agent_capabilities::host::{CancelledFn, call_until_cancelled};
 use dim_agent_runtime::{AgentError, Result};
 use dim_agent_types::{
     ContentBlock, EventKind, InputMessageData, ModelId, ROOT_BRANCH_ID, markup::runtime_context,
@@ -313,11 +314,13 @@ pub(super) fn backfill(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
+#[rutis::service(name = "store")]
 impl SessionStore {
     /// The Session's last activity from the catalog projection, when its row
     /// exists. One indexed read; the active picker uses it as the Session's
     /// sort time beside the catalog's Recent rows.
-    pub(crate) async fn catalog_updated_at(&self, session: &str) -> Result<Option<u64>> {
+    #[rutis::service(skip)]
+    pub async fn catalog_updated_at(&self, session: &str) -> Result<Option<u64>> {
         let timeline = match &self.backend {
             SessionBackend::Sqlite(timeline) => timeline,
             SessionBackend::Postgres(timeline) => {
@@ -341,63 +344,72 @@ impl SessionStore {
             .await
     }
 
-    pub(crate) async fn catalog(
+    /// One page of the Session catalog. `cancelled` is called once when the
+    /// read starts; when what it returns settles, or fails, the SQL is
+    /// interrupted and `Cancelled` returns once the SQL has ended (session
+    /// catalog §3.6). A caller that never stops the read returns something
+    /// that never settles. A dropped call stops the read too.
+    pub async fn catalog(
         &self,
         request: Catalog,
         agent: Option<String>,
         version: u32,
         hosts: Vec<String>,
         closed: Vec<String>,
-        cancel: tokio_util::sync::CancellationToken,
+        cancelled: CancelledFn,
     ) -> Result<CatalogResult> {
-        let digest = format!(
-            "{:x}",
-            Sha256::digest(
-                serde_json::to_vec(&(
-                    &request.query,
-                    &request.cwd,
-                    &request.session_ids,
-                    request.with_preview,
-                    request.with_internal,
-                    request.with_acp_sessions,
-                    request.with_acp_history,
-                    request.with_automation_sessions,
-                    request.include_closed,
-                ))
-                .map_err(error)?
-            )
-        );
-        let cursor = request
-            .cursor
-            .as_ref()
-            .map(|cursor| {
-                let invalid = || AgentError::InvalidInput("invalid catalog cursor".into());
-                let bytes = URL_SAFE_NO_PAD.decode(cursor).map_err(|_| invalid())?;
-                let (time, id, filters): (u64, String, String) =
-                    serde_json::from_slice(&bytes).map_err(|_| invalid())?;
-                if filters != digest || time > i64::MAX as u64 {
-                    return Err(invalid());
+        let token = CancellationToken::new();
+        let _cancel_on_drop = token.clone().drop_guard();
+        let cancel = token.clone();
+        call_until_cancelled(cancelled, token, async move {
+            let digest = format!(
+                "{:x}",
+                Sha256::digest(
+                    serde_json::to_vec(&(
+                        &request.query,
+                        &request.cwd,
+                        &request.session_ids,
+                        request.with_preview,
+                        request.with_internal,
+                        request.with_acp_sessions,
+                        request.with_acp_history,
+                        request.with_automation_sessions,
+                        request.include_closed,
+                    ))
+                    .map_err(error)?
+                )
+            );
+            let cursor = request
+                .cursor
+                .as_ref()
+                .map(|cursor| {
+                    let invalid = || AgentError::InvalidInput("invalid catalog cursor".into());
+                    let bytes = URL_SAFE_NO_PAD.decode(cursor).map_err(|_| invalid())?;
+                    let (time, id, filters): (u64, String, String) =
+                        serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+                    if filters != digest || time > i64::MAX as u64 {
+                        return Err(invalid());
+                    }
+                    Ok((time, id))
+                })
+                .transpose()?;
+            let limit = request.limit;
+            let timeline = match &self.backend {
+                SessionBackend::Sqlite(timeline) => timeline,
+                SessionBackend::Postgres(timeline) => {
+                    let visibility = Visibility {
+                        version,
+                        hosts: &hosts,
+                        closed: &closed,
+                    };
+                    let page = timeline
+                        .db
+                        .catalog(request, agent, visibility, cursor, cancel)
+                        .await?;
+                    return page.finish(limit, &digest);
                 }
-                Ok((time, id))
-            })
-            .transpose()?;
-        let limit = request.limit;
-        let timeline = match &self.backend {
-            SessionBackend::Sqlite(timeline) => timeline,
-            SessionBackend::Postgres(timeline) => {
-                let visibility = Visibility {
-                    version,
-                    hosts: &hosts,
-                    closed: &closed,
-                };
-                let page = timeline
-                    .db
-                    .catalog(request, agent, visibility, cursor, cancel)
-                    .await?;
-                return page.finish(limit, &digest);
-            }
-        };
-        let page = timeline.db.run_read_cancellable(cancel, move |connection| {
+            };
+            let page = timeline.db.run_read_cancellable(cancel, move |connection| {
             let acp_history = request.with_acp_sessions && request.with_acp_history;
             // A named set is sought by the catalog's primary key and only its rows are sorted, so the
             // read costs the set and the page rather than the catalog (#2246). Every other read walks
@@ -504,14 +516,17 @@ impl SessionStore {
             }
             Ok(CatalogWindow { sessions, fetched, last })
         }).await?;
-        page.finish(limit, &digest)
+            page.finish(limit, &digest)
+        })
+        .await
     }
 
     /// One page of the workspace aggregate (session catalog §3.7): per
     /// workspace the counted Sessions, their non-ACP split, the earliest
     /// creation and the newest activity time, ordered by activity and then
     /// workspace path.
-    pub(crate) async fn workspace_summaries(
+    #[rutis::service(skip)]
+    pub async fn workspace_summaries(
         &self,
         request: WorkspaceSummaries,
         version: u32,

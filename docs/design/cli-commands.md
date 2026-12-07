@@ -248,6 +248,27 @@ not by rescanning the full thinking text on animation frames. It adds no model
 request, RPC, Timeline fact or persisted setting. See the
 [thinking display design](tui-thinking-excerpts.md) for selection and cost bounds.
 
+A reply that opens with `<thinking>` draws that section as a thought and the
+rest as its answer, for every provider. The tag is the model's own text and
+stays on the Timeline, in `step/text` and in the next request byte for byte;
+only the transcript groups it, and the thought's collapsed excerpt is the
+tag's content. A section groups only when the block's first non-whitespace
+bytes are the tag and the projection can see the block's start: a live
+request's start, a turn or model start or end, or a durable event of another
+kind (thought, tool call) in the loaded history. A page whose first text
+begins inside a block — the initial tail, or an earlier read that still misses
+the start — prints the tag like any other byte, because the block may have
+begun above it, and queued inputs, background commands and delegations in the
+stream do not establish a start. Text before the tag, a tag inside the block,
+a close the reply never sends and a broken open token all stay literal. An
+earlier read that brings the block's start joins the fragments into one block
+and scans it whole: a tag at the block's very start then groups and one after
+other text stays literally where it was. While the tag is open the thought
+stays in the live region under the collapsed or expanded setting and takes no
+row of its own in native history; a close commits it like any other thought,
+and a row that ends without the close returns to its literal answer once,
+with no second copy in scrollback or after a resize.
+
 Fullscreen and the line side panel render the same Markdown body. Their
 expanded and collapsed thought titles share the same gutter and label
 column; the body bar occupies that gutter, not an extra indentation layer.

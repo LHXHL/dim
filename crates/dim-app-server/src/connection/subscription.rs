@@ -304,7 +304,10 @@ impl Forward {
                         branch_id,
                         event.clone(),
                         identities,
-                        connection.mcp_identity(),
+                        ProjectionFeatures {
+                            mcp_identity: connection.mcp_identity(),
+                            web_search: connection.web_search_input(),
+                        },
                     ) {
                         connection.notify(&self.session_id, self.generation, notice);
                     }
@@ -340,6 +343,13 @@ impl Forward {
 /// v1 carries main business events; approvals of every branch keep their
 /// v1 notifications. v2 carries every branch. `identities` is present only
 /// for a `v3+` event whose projection can name a tool.
+/// The feature-gated parts of one connection's projection.
+#[derive(Clone, Copy)]
+struct ProjectionFeatures {
+    mcp_identity: bool,
+    web_search: bool,
+}
+
 fn project(
     version: u32,
     display: bool,
@@ -347,7 +357,7 @@ fn project(
     branch_id: &str,
     event: Arc<AgentEvent>,
     identities: Option<Arc<ToolIdentities>>,
-    mcp_identity: bool,
+    features: ProjectionFeatures,
 ) -> Option<Notification> {
     if display && let Some(item) = wire::CompactionItem::new(&event) {
         return Some(Notification::Display(wire::DisplayNotice {
@@ -397,15 +407,20 @@ fn project(
                     event,
                 })
             }),
-        _ => wire::ProductEvent::with_identities(event, version, identities, mcp_identity).map(
-            |event| {
-                Notification::TreeEvent(wire::EventNotice {
-                    session_id: session_id.to_owned(),
-                    branch_id: branch_id.to_owned(),
-                    event,
-                })
-            },
-        ),
+        _ => wire::ProductEvent::with_identities(
+            event,
+            version,
+            identities,
+            features.mcp_identity,
+            features.web_search,
+        )
+        .map(|event| {
+            Notification::TreeEvent(wire::EventNotice {
+                session_id: session_id.to_owned(),
+                branch_id: branch_id.to_owned(),
+                event,
+            })
+        }),
     }
 }
 
@@ -473,7 +488,16 @@ fn state_notice(
     } else {
         Notification::BranchState(wire::StateNotice {
             session_id: session_id.to_owned(),
-            state: wire::BranchState::new(branch_id.to_owned(), status),
+            state: wire::BranchState {
+                branch_id: branch_id.to_owned(),
+                running: status.running,
+                stopping: status.stopping,
+                turn_id: if version >= 3 {
+                    status.turn_id.clone()
+                } else {
+                    None
+                },
+            },
         })
     }
 }
@@ -626,6 +650,7 @@ impl Connection {
         let SessionRecord {
             info: record_info,
             default_branch: record_default,
+            turn_id,
         } = record;
         let generation = self.next_attachment.fetch_add(1, Ordering::Relaxed);
         let cancel = self.closed.child_token();
@@ -770,6 +795,7 @@ impl Connection {
             let reply = AttachResult {
                 session: record,
                 default_branch: record_default,
+                turn_id,
                 model_preferences,
                 capability_snapshot: capability_snapshot.map(Box::new),
                 catalog_provider_id,

@@ -230,11 +230,12 @@ Withdrawn ([#24](https://github.com/arcships/dim/issues/24)): a caller withdraws
 
 ### A.1 The sessions service
 
-`sessions` is a process service provided by Agents, without an instance key. Shapes are JSON with camelCase fields; a `?` after a field name marks it optional and `|` separates alternatives. Each call except `launch`, `delete` and `exists` acquires the Session (restoring it if needed) and holds it loaded until the reply; `exists` reads whether the Session still exists and never acquires or restores one. The calls carry no caller identity. The [sessions service](../appserver/sessions-service.md) design gives each method's steps, the policy cap and the lifecycle.
+`sessions` is a process service provided by Agents, without an instance key. Shapes are JSON with camelCase fields; a `?` after a field name marks it optional and `|` separates alternatives. Each call except `launch`, `validateLaunchModel`, `delete` and `exists` acquires the Session (restoring it if needed) and holds it loaded until the reply; `exists` reads whether the Session still exists and never acquires or restores one. The calls carry no caller identity. The [sessions service](../appserver/sessions-service.md) design gives each method's steps, the policy cap and the lifecycle.
 
 | Method | Mode | Request | Reply | Errors |
 | --- | --- | --- | --- | --- |
 | `launch` | async | `LaunchRequest` | `{sessionId, policy, worktree?}` | `rejected`, `agent_unknown`, `session_closed`, `branch_missing` (the starter), `branch_ended` (the starter), `reloading`, `failed` |
+| `validateLaunchModel` | async | `{cwd, agent?, model?, reasoningEffort?}` | `null` | `rejected`, `agent_unknown`, `reloading`, `failed` |
 | `exists` | async | `{sessionId}` | `{exists}` | `rejected`, `reloading` |
 | `history` | async | `HistoryRequest` | `HistoryPage` | `rejected`, `future_sequence`, `session_closed`, `branch_missing`, `reloading` |
 | `delete` | async | `{sessionId}` | `{}` | `rejected`, `reloading`, `failed` |
@@ -249,6 +250,7 @@ Input, lookup, stop, idle and withdrawal on a line are that line's own operation
   "agent?": "string",                // Agent profile id; absent: Agents' default profile
   "cwd": "string",
   "model?": { "providerId": "string", "modelId": "string" },  // takes precedence over the profile's model
+  "reasoningEffort?": "string",      // validated against the selected model
   "policy?": { /* PermissionPolicy data */ },  // narrowed request; absent: starter's or read-only default
   "starter?": { "sessionId": "string", "branchId": "string" }, // upper bound; absent: host configuration bound
   "worktree?": { /* managed worktrees §3 request */ } }
@@ -549,6 +551,7 @@ pub struct LaunchRequest {
     pub agent: Option<String>,            // absent: Agents' default profile
     pub cwd: String,
     pub model: Option<ModelId>,           // takes precedence over the profile's model
+    pub reasoning_effort: Option<String>,
     // no source field: callers withdraw by input id (§9.3)
     pub policy: Option<PermissionPolicy>,
     pub starter: Option<SessionRef>,

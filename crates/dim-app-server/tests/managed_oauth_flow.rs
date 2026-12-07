@@ -1830,6 +1830,7 @@ async fn the_managed_grok_route_takes_only_the_native_xai_image_formats() {
                             },
                         },
                     ]),
+                    response_output: None,
                 }],
                 max_output_tokens: None,
             },

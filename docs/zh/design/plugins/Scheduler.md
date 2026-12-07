@@ -150,9 +150,13 @@ classDiagram
 | 目标 | 字段 | 到期窗口 |
 | --- | --- | --- |
 | `session` | `session_id`、`branch_id`(已存行省略时为 `"main"`)、`input_mode?`(`queue` \| `steer` \| `append`；默认 `queue`) | 向该分支写入一条输入。不创建、不配置、不删除任何 Session。 |
-| `launch` | `cwd`、`agent_id?`(新 Session 运行的 Agent profile；缺省为默认 profile)、`policy?`(可选预设)、`max_run_minutes?`(默认 60) | 启动一个非交互 Session，向其 `main` 分支写入一条输入，并在停止时刻停止它(§3.2)。 |
+| `launch` | `cwd`、`agent_id?`(新 Session 运行的 Agent profile；缺省为默认 profile)、`policy?`(可选预设)、`max_run_minutes?`(默认 60)、`model?`(`{providerId, modelId}`)、`reasoning_effort?`(字符串) | 启动一个非交互 Session，向其 `main` 分支写入一条输入，并在停止时刻停止它(§3.2)。 |
 
 `session` 目标是 `loop` 工具保存持久任务的形状，也是工具唯一能保存的形状：调用方的 Session 与分支就是它的目标。管理端的保存省略 `branch_id` 时，在保存时记录该 Session 当前的默认分支(timeline branches §20.22)；此前写入的已存行省略它时仍表示 `main`(§2.3)。`launch` 目标用于必须在没有活动 Session 时运行的工作；只有 `schedule.save` 能设置它(A.2、A.3)，管理端的 create 必须命名目标，因为它没有可作默认的 Session。一个任务只存一个目标，一次保存整体替换它。
+
+运维方可以独立指定模型与推理强度。结果目标包含任一覆盖值时，保存会在 Settings CAS 前调用 `sessions.validateLaunchModel`。不受支持的值返回 `schedule_invalid`，文档和任务修订号保持原值。暂时性故障沿用服务错误码。省略 `target` 时保留覆盖值，替换目标时只保留本次提供的覆盖值。`schedule.save` 与 `schedule.list` 均回读这些显式值。窗口到期时，Scheduler 将其传给 `sessions.launch`，后者在创建 Session 前按当时的模型目录重新解析。拒绝时，投递记录为 `failed` 并附带 Sessions 错误码。
+
+客户端通过 `schedule.list` 回复的 `launch_model_overrides` 判断是否支持覆盖值，`jobs` 为空时也读取该标志。旧 daemon 省略该标志时，客户端禁用覆盖值编辑。连接支持该能力的 daemon 时，旧客户端可省略 `target` 来重命名任务。旧客户端若为修改项目或策略而重建整个目标，会丢弃它无法表示的覆盖值。对于已设覆盖值的任务，这类编辑需等客户端能回传两个字段或拒绝编辑后再开放；服务端收到的替换与主动清除的请求相同。[Desktop 跟踪](https://github.com/arcships/dim-electron/issues/795)
 
 投递永不改变目标的名称、分支或身份。任务的目标在被一次保存替换之前固定；保存绝不改写已经记录的投递。
 
@@ -173,6 +177,8 @@ classDiagram
 ### 2.3 本次变更之前保存的任务与投递
 
 存储形状是增量变化：本次变更之前保存的任务没有 `target`，其旧字段会被读出、映射为目标，并由写入保留。`Job` 把 `mode`、`session_id`、`cwd`、`model`、`agent_id`、`policy`、`policy_cap` 与 `max_run_minutes` 保留为旧字段(A.1)；它们永不被报告，任何保存也不写入其中之一。因此 `policy_cap` 只被读取并由写入保留，没有保存会捕获当时的宿主上限：启动在启动时刻应用当时的上限(§3.3)。
+
+旧的任务级 `model` 不参与启动覆盖。只要任一启动目标包含覆盖值，任务文档根就带有 `format_version: 2`。旧版 Settings 读取器拒绝未知的文档字段，因此无法运行或改写该文档中的任务。清除或删除最后一项覆盖后省略版本字段。读取时拒绝未知版本，也拒绝版本号与覆盖字段存在状态不符的文档。
 
 映射是固定的，取决于保存来源，而不是目标的方便：
 
@@ -215,7 +221,7 @@ sequenceDiagram
   participant ST as 进程存储
   participant AG as Agents
   T->>ST: 保存 delivering，含 deadline_at
-  T->>AG: sessions.launch(cwd, agent?, policy?, origin: "automation", title: job.name)
+  T->>AG: sessions.launch(cwd, agent?, model?, reasoningEffort?, policy?, origin: "automation", title: job.name)
   AG-->>T: {sessionId, policy}
   T->>ST: 保存 sessionId、分支、policy
   T->>AG: timelineContext.input(sessionId, main, queue, 标记, 提示词)
@@ -379,7 +385,7 @@ Scheduler 进程行在其 `apply` 中注册一个来源([Settings §3.1](../apps
 | `source` | `schedule` |
 | `userFile` | `schedule.json`；原生 profile 使用 Settings 既有的 `user/schedule` 行 |
 | `projectFile` | 缺省：仅用户作用域，无项目作用域、无合并 |
-| 文档根 | 含 `jobs`(数组，默认 `[]`)的对象；任务字段与约束见 A.1/A.4 |
+| 文档根 | 含 `jobs`(数组，默认 `[]`)的对象。有启动覆盖时必须带有 `format_version: 2`，其余情况省略版本(§2.3)。任务字段与约束见 A.1/A.4 |
 | 旧字段 | 存储的任务还可以携带 `mode`、`session_id`、`cwd`、`model`、`agent_id`、`policy`、`policy_cap` 与 `max_run_minutes`；它们按 §2.3 读取并映射，并由写入保留，任何保存都不写入其中之一(§2.3)。`max_concurrent_runs`(整数，最小 1，默认 4)保持可读，并仅因存储文档兼容而被任务写入保留；它不影响投递。无需用户可配置的并发字段或 `userOnly` 声明。 |
 
 Settings 在边界处应用这些默认值并校验外部文档一次。非法文档是错误，不是空任务列表。来源只保存任务；A.7 的内层 v1 投递历史留在 `pluginFiles`。读取或修改该文档绝不结构性地重载包。
@@ -556,7 +562,7 @@ loop pass 与 job 窗口在同一个每秒 pass 中运行（§3.1）：读一次
 | --- | --- |
 | Job | `id`、`name`、`schedule`(A.4)、`prompt`(文本 ≤ 32 KiB)、`target`(`session` \| `launch`，A.2/§2.1)、`enabled`、`enabled_at?`(恰在 enabled 时必需)、`revision`、`created_by`(`user` \| `tool{session_id,branch_id}`；创建来源)、`disabled_reason?`(`{code, at}`；`code` 为 `session_closed`、`branch_missing` 或 `branch_ended`) |
 | 任务目标 `session` | `session_id`、`branch_id`(已存行省略时为 `"main"`；新保存省略时记录该 Session 的默认分支)、`input_mode?`(`queue` \| `steer` \| `append`；默认 `queue`) |
-| 任务目标 `launch` | `cwd`、`agent_id?`(一个 Agent profile；缺省为默认 profile)、`policy?`(可选预设)、`max_run_minutes?`(默认 60，A7) |
+| 任务目标 `launch` | `cwd`、`agent_id?`(一个 Agent profile；缺省为默认 profile)、`policy?`(可选预设)、`max_run_minutes?`(默认 60，A7)、`model?`、`reasoning_effort?`(§2.1) |
 | Delivery | `run_id`、`job_id`、`window`(时刻或 `manual`)、`state`(§2.2)、`session_id?`、`branch_id?`、`input_event_id?`、`submission_id`、`deadline_at?`、`created_at`、`ended_at?`、`detail`、`attempts?`、`released?`、`job_revision?`。时间戳使用 UTC `YYYY-MM-DDTHH:mm:ss.sssZ`，恒为三位小数，因此时间顺序与字典顺序一致。 |
 
 所有者报告的每个任务——`schedule.list`、`schedule.save` 与 `schedule.set_enabled` 的回复，以及 `scheduleJobs` 的结构化记录——都在结构化调度旁携带 `schedule_text`：由所有者从该调度派生的一行文本。它既不存储，也不被保存接受，因此无法构造 cron 或 `at` 调度的客户端渲染这段文本，绝不写入替代值。结构化 `schedule` 仍是唯一的写入形状(A.3、A.4)。`schedule.history` 返回投递记录，不带任务记录，因此不带 `schedule_text`。
@@ -615,7 +621,7 @@ cron 字段是存储表达式按空白分隔的词元以单个空格连接，因
 
 | 方法 | 参数 | 结果 |
 | --- | --- | --- |
-| `schedule.list` | `{}` | 带 `next_window` 与最近一次投递的任务，使用规范化记录形状 |
+| `schedule.list` | `{}` | `{jobs, launch_model_overrides: true}`。任务带有 `next_window` 与最近一次投递。空列表也会报告该标志，旧版回复省略它。保存任一覆盖都要求宿主具备模型目录，否则返回 `schedule_invalid`(§2.1) |
 | `schedule.save` | `{job, revision?}` | 规范化记录形状的已保存任务；新任务需要 `name`、`schedule`、`prompt` 与 `target`，更新在省略 `target` 时保留存储的目标；可选 `revision` 检查 `Job.revision`，内部写入同时使用 Settings 文档 CAS；任一冲突 → `schedule_conflict`。保存清除 `disabled_reason`。 |
 | `schedule.delete` | `{job_id}` | 从 Settings 移除任务；按 A.7 退役其终态投递与 launch 自有 Session。已在运行的 launch Session 运行到其停止时刻(A14)；旧 `reuse` 任务启动的 Session 随任务一起删除，任务只是复用的 Session 永不被删除。 |
 | `schedule.set_enabled` | `{job_id, enabled}` | 暂停/恢复。启用会清除 `disabled_reason`。 |

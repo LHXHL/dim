@@ -2,7 +2,7 @@
 //! validation at the document boundary ([design](../../../docs/design/plugins/Scheduler.md),
 //! A.1, A.4, §2.3, §7.1).
 use croner::Cron;
-use dim_agent_types::{DEFAULT_BRANCH_ID, InputMode, PermissionPolicy, PermissionPreset};
+use dim_agent_types::{DEFAULT_BRANCH_ID, InputMode, ModelId, PermissionPolicy, PermissionPreset};
 use dim_app_server::settings::{BusinessDocument, SettingsError};
 use jiff::{
     SignedDuration, Timestamp,
@@ -25,6 +25,8 @@ pub const MAX_TOOL_JOBS_PER_SESSION: usize = 16;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct ScheduleDocument {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    format_version: Option<u32>,
     pub jobs: Vec<Job>,
     /// Retained for document compatibility; it does not control run admission.
     pub max_concurrent_runs: u32,
@@ -33,9 +35,36 @@ pub struct ScheduleDocument {
 impl Default for ScheduleDocument {
     fn default() -> Self {
         Self {
+            format_version: None,
             jobs: Vec::new(),
             max_concurrent_runs: DEFAULT_MAX_CONCURRENT_RUNS,
         }
+    }
+}
+
+impl ScheduleDocument {
+    /// Older readers reject unknown document fields. Fence the entire document
+    /// while any of its jobs would launch differently on those readers.
+    fn required_version(&self) -> Option<u32> {
+        self.jobs
+            .iter()
+            .any(|job| {
+                matches!(
+                    job.target,
+                    Some(
+                        Target::Launch { model: Some(_), .. }
+                            | Target::Launch {
+                                reasoning_effort: Some(_),
+                                ..
+                            }
+                    )
+                )
+            })
+            .then_some(2)
+    }
+
+    pub(crate) fn update_version(&mut self) {
+        self.format_version = self.required_version();
     }
 }
 
@@ -43,6 +72,11 @@ impl BusinessDocument for ScheduleDocument {
     const NAMESPACE: &'static str = "schedule";
     const USER_FILE: &'static str = "schedule.json";
     fn validate(&self) -> Result<(), SettingsError> {
+        if self.format_version != self.required_version() {
+            return Err(SettingsError::Invalid(
+                "unsupported schedule document format_version",
+            ));
+        }
         if self.max_concurrent_runs < 1 {
             return Err(SettingsError::Invalid(
                 "max_concurrent_runs must be at least 1",
@@ -98,6 +132,10 @@ pub enum Target {
         cwd: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<ModelId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning_effort: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         policy: Option<PermissionPreset>,
         #[serde(default = "default_max_run_minutes")]
@@ -263,6 +301,8 @@ impl Job {
                 Some(Target::Launch {
                     cwd: self.cwd.clone()?,
                     agent_id: self.agent_id.clone(),
+                    model: None,
+                    reasoning_effort: None,
                     policy: self.policy,
                     max_run_minutes: self.max_run_minutes.unwrap_or(DEFAULT_MAX_RUN_MINUTES),
                 })

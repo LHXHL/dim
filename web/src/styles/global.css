@@ -540,6 +540,11 @@ code { font-family: var(--font-mono); }
 /* markstream's own rules: bold at 700 (a true bold on the variable face) and inline code at .8125em of the parent. */
 .chat-markdown .strong-node { font-weight: var(--weight-semibold); }
 .chat-markdown .inline-code { font-size: calc(13em / 14); }
+/* A click copies inline code and math, so both read as controls. */
+.chat-markdown code.inline-code { cursor: pointer; }
+.chat-markdown code.inline-code:hover { background-color: var(--hover); }
+.chat-markdown [data-markstream-math][data-markstream-mode="katex"] { cursor: pointer; }
+.chat-markdown [data-markstream-math][data-markstream-mode="katex"]:hover { background-color: var(--hover); }
 .chat-markdown a { color: var(--primary); text-decoration: underline; text-underline-offset: 3px; }
 .chat-markdown--pending { overflow-wrap: anywhere; white-space: pre-wrap; }
 .compaction-divider-line { display: flex; min-height: 28px; align-items: center; gap: var(--space-3); }

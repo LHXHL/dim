@@ -12,6 +12,7 @@ dim-agent-types.workspace = true
 dim-agent-capabilities.workspace = true
 dim-agent-runtime.workspace = true
 dim-app-server.workspace = true
+dim-import.workspace = true
 rutis.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true

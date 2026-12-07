@@ -479,39 +479,17 @@ async fn path_import_is_immutable_bounded_and_session_owned() {
     let source = home.0.join("source.bin");
     let bytes = vec![0x5a; 16 * 1024 * 1024];
     std::fs::write(&source, &bytes).unwrap();
-    use rutis_bridge::session::{HostDispatch, Value, host_key};
-    let face = store
-        .root
-        .get_at::<dyn HostDispatch>(&host_key("sessionFiles"))
-        .unwrap();
-    let call = face
-        .invoke(
-            "import",
-            Value::List(vec![
-                serde_json::json!({"sessionId":"owner", "name":"file.bin", "source":source}).into(),
-            ]),
+    let stored = store
+        .files
+        .0
+        .import(
+            "owner".into(),
+            "file.bin".into(),
+            source.to_string_lossy().into_owned(),
+            CancellationToken::new(),
         )
+        .await
         .unwrap();
-    let Value::Reference(reply) = call else {
-        panic!("Import is asynchronous")
-    };
-    let stored: StoredSessionFile =
-        serde_json::from_value(reply.wait_async().await.unwrap().json().unwrap()).unwrap();
-    let Value::Reference(reply) = face
-        .invoke(
-            "size",
-            Value::List(vec![
-                serde_json::json!({"sessionId":"owner","fileId":stored.file_id}).into(),
-            ]),
-        )
-        .unwrap()
-    else {
-        panic!("Size is asynchronous");
-    };
-    assert_eq!(
-        reply.wait_async().await.unwrap().json().unwrap(),
-        stored.bytes
-    );
     assert_eq!(
         store
             .files
@@ -525,26 +503,18 @@ async fn path_import_is_immutable_bounded_and_session_owned() {
             .unwrap(),
         stored.bytes
     );
-    let call = face
-        .invoke(
-            "read",
-            Value::List(vec![
-                serde_json::json!({"sessionId":"owner", "fileId":stored.file_id, "offset":0})
-                    .into(),
-            ]),
+    let first = store
+        .files
+        .0
+        .read(
+            "owner".into(),
+            stored.file_id.clone(),
+            0,
+            CancellationToken::new(),
         )
+        .await
         .unwrap();
-    let Value::Reference(reply) = call else {
-        panic!("Read is asynchronous")
-    };
-    let chunk = reply.wait_async().await.unwrap().json().unwrap();
-    use base64::Engine;
-    assert_eq!(
-        base64::engine::general_purpose::STANDARD
-            .decode(chunk["data"].as_str().unwrap())
-            .unwrap(),
-        bytes[..64 * 1024]
-    );
+    assert_eq!(first, bytes[..64 * 1024]);
     assert_eq!(stored.bytes, bytes.len() as u64);
     std::fs::write(&source, b"changed source").unwrap();
     let mut received = Vec::new();
@@ -651,6 +621,7 @@ async fn model_materializes_user_and_tool_images_without_mutating_history() {
                     is_error: None,
                 },
             ]),
+            response_output: None,
         }],
     );
     request.metadata = Some(RequestMetadata {
@@ -884,6 +855,7 @@ async fn model_file_budget_rejects_combined_user_and_tool_images() {
                     is_error: None,
                 },
             ]),
+            response_output: None,
         }],
     );
     request.metadata = Some(RequestMetadata {

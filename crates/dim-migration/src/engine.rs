@@ -137,6 +137,7 @@ async fn execute(owner: &Migration, task: &mut TaskState) -> Result<()> {
     let target = Native::open(owner.ledger.files.clone(), &owner.native_directory).await?;
     let source = Source::open(
         owner.ledger.files.clone(),
+        owner.roots.clone(),
         task.source_home.clone(),
         0,
         &owner.stopping,

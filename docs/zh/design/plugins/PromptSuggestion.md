@@ -115,7 +115,7 @@ pub fn suggestion_request(
 | --- | --- |
 | 克隆 | 该轮最后一次 `ModelCall` 的 `request`，`provider_id`、`model_id`、`capability_snapshot`、`system`、`tools`、每一条更早的消息和整个 `config` 都保持不变 |
 | 追加 | `Message { role: Assistant, content: Parts(content.clone()) }`，与 history 构造已完成输出的消息完全一致，然后 `Message::text(User, instruction)` |
-| 身份 | `metadata.turnId` 与 `metadata.extensions.requestId` 加 `/suggestion` 后缀，使模型记录把建议与该轮调用区分开；`metadata` 的其他成员不变 |
+| 身份 | `metadata.turnId` 与 `metadata.extensions.requestId` 加 `/suggestion` 后缀，使模型记录把建议与该轮调用区分开；已结束回合的一轮性 provider web search 开关被清掉，因为它随 `turn/end` 结束、建议不是该回合的请求；`metadata` 的其他成员不变 |
 | 不变 | `max_tokens`、推理、工具选择、service tier 及其他所有配置成员 |
 
 配置保持原样，包括 `max_tokens`：输出由 §6 的读取器（一旦回复不可能再被提供就停止）以及 30 秒截止来限制，而不是按请求上限。每个配置成员至少在一种协议上参与缓存键，或被另一种约束（Anthropic 要求输出上限大于思考预算），改掉任何一个都会使克隆请求失去意义。
@@ -134,7 +134,7 @@ You predict the next message the user will send in this conversation. Reply with
 
 模型看到的对话与它最后一次看到时相同，然后是它自己的助手回答，再是指令：正是下一次真实轮次的形状，只是用指令占住用户真正下一条消息的位置。对话中途的 system 消息在各协议上不可移植，也会破坏这一形状。
 
-流一直读到结束，除非回复按 §6 的规则不可能再被提供；随后丢弃流，即取消请求。工具调用、错误或取消都表示不提供提示。整个请求受 30 秒截止约束。
+流一直读到结束，除非回复按 §6 的规则不可能再被提供；随后丢弃流，即取消请求。工具调用（包括 provider 执行的调用）、错误或取消都表示不提供提示。整个请求受 30 秒截止约束。
 
 回复按下表顺序校验；任一项失败都以 `invalid` 清除，且不重试：
 

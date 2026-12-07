@@ -1,0 +1,29 @@
+[
+  {
+    "id": "chat-1",
+    "title": "Reiskocher",
+    "chat": {
+      "history": {
+        "currentId": "m3",
+        "messages": {
+          "m1": {"id": "m1", "parentId": null, "role": "user", "content": "Welcher Reis?", "timestamp": 1700000000},
+          "m2": {
+            "id": "m2", "parentId": "m1", "role": "assistant", "content": "Display-only aggregate with rendered tool details.", "timestamp": 1700000001,
+            "sources": [{"name": "display-only citation"}],
+            "output": [
+              {"type": "reasoning", "summary": [{"type": "summary_text", "text": "Erst nachsehen."}], "content": [{"type": "output_text", "text": "Raw provider trace."}]},
+              {"type": "function_call", "call_id": "lookup", "name": "lookup", "arguments": "{\"grain\":\"rice\"}", "status": "completed"},
+              {"type": "function_call_output", "call_id": "lookup", "output": [{"type": "input_text", "text": "Gefunden."}], "status": "completed"},
+              {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Noch ein Schritt."}]},
+              {"type": "function_call", "call_id": "measure", "name": "measure", "arguments": {"unit": "g"}, "status": "failed"},
+              {"type": "function_call_output", "call_id": "measure", "output": [{"type": "input_text", "text": "Kein Messwert."}]},
+              {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Kommt "}, {"type": "output_text", "text": "drauf an."}]}
+            ]
+          },
+          "m3": {"id": "m3", "parentId": "m2", "role": "user", "content": "Und jetzt?", "timestamp": 1700000002},
+          "m4": {"id": "m4", "parentId": "m2", "role": "assistant", "content": "Discarded alternative.", "output": [{"type": "unused_extension"}]}
+        }
+      }
+    }
+  }
+]

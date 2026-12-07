@@ -11,19 +11,6 @@ use rutis::{Ctx, Error};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-/// A model write's reply: the full catalog by default, the committed version
-/// alone for a caller that rereads only the rows it needs.
-fn model_catalog_reply(
-    catalog: super::ProviderCatalog,
-    kind: super::UpdateReplyKind,
-) -> Result<serde_json::Value, RpcError> {
-    let version = catalog.version;
-    match kind {
-        super::UpdateReplyKind::Full => reply(catalog),
-        super::UpdateReplyKind::Summary => reply(serde_json::json!({"version":version})),
-    }
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ImportLegacyProviders {
@@ -259,38 +246,49 @@ pub(super) fn provide(
                     }
                     "provider.models.create" => {
                         let p: CreateModel = params(value)?;
-                        let catalog = provider
-                            .create_model(p.provider_id, p.expected_version, p.model, cancel)
-                            .await
-                            .map_err(error)?;
-                        model_catalog_reply(catalog, p.reply)
+                        reply(
+                            provider
+                                .create_model_reply(
+                                    p.provider_id,
+                                    p.expected_version,
+                                    p.model,
+                                    p.reply,
+                                    cancel,
+                                )
+                                .await
+                                .map_err(error)?,
+                        )
                     }
                     "provider.models.delete" => {
                         let p: ResetModel = params(value)?;
-                        let catalog = provider
-                            .delete_model(p.provider_id, p.expected_version, p.model_id, cancel)
-                            .await
-                            .map_err(error)?;
-                        model_catalog_reply(catalog, p.reply)
+                        reply(
+                            provider
+                                .delete_model_reply(
+                                    p.provider_id,
+                                    p.expected_version,
+                                    p.model_id,
+                                    p.reply,
+                                    cancel,
+                                )
+                                .await
+                                .map_err(error)?,
+                        )
                     }
                     "provider.preferences.update" => {
                         let p: UpdatePreferences = params(value)?;
-                        let updated = provider
-                            .update_preferences(
-                                p.provider_id,
-                                p.expected_version,
-                                p.model_id,
-                                p.patch,
-                                cancel,
-                            )
-                            .await
-                            .map_err(error)?;
-                        match p.reply {
-                            super::UpdateReplyKind::Full => reply(updated),
-                            super::UpdateReplyKind::Summary => {
-                                reply(serde_json::json!({"version":updated.info.version}))
-                            }
-                        }
+                        reply(
+                            provider
+                                .update_preferences_reply(
+                                    p.provider_id,
+                                    p.expected_version,
+                                    p.model_id,
+                                    p.patch,
+                                    p.reply,
+                                    cancel,
+                                )
+                                .await
+                                .map_err(error)?,
+                        )
                     }
                     "provider.catalog" => {
                         let p: ManagementScope = params(value)?;
@@ -349,31 +347,35 @@ pub(super) fn provide(
                     }
                     "provider.models.edit" => {
                         let p: EditModel = params(value)?;
-                        let catalog = provider
-                            .update_model_config(
-                                p.provider_id,
-                                p.expected_version,
-                                p.model_id,
-                                Some(p.edit),
-                                cancel,
-                            )
-                            .await
-                            .map_err(error)?;
-                        model_catalog_reply(catalog, p.reply)
+                        reply(
+                            provider
+                                .update_model_config_reply(
+                                    p.provider_id,
+                                    p.expected_version,
+                                    p.model_id,
+                                    Some(p.edit),
+                                    p.reply,
+                                    cancel,
+                                )
+                                .await
+                                .map_err(error)?,
+                        )
                     }
                     "provider.models.reset" => {
                         let p: ResetModel = params(value)?;
-                        let catalog = provider
-                            .update_model_config(
-                                p.provider_id,
-                                p.expected_version,
-                                p.model_id,
-                                None,
-                                cancel,
-                            )
-                            .await
-                            .map_err(error)?;
-                        model_catalog_reply(catalog, p.reply)
+                        reply(
+                            provider
+                                .update_model_config_reply(
+                                    p.provider_id,
+                                    p.expected_version,
+                                    p.model_id,
+                                    None,
+                                    p.reply,
+                                    cancel,
+                                )
+                                .await
+                                .map_err(error)?,
+                        )
                     }
                     "provider.selection" => {
                         let p: SelectionScope = params(value)?;

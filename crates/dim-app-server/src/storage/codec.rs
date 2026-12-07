@@ -37,7 +37,8 @@ struct References {
 /// A request's messages as the list ending at node `list`, `length` nodes
 /// long, `None` exactly when it has no message; `tools` and `system` as in
 /// `References`.
-#[derive(Clone, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct ListReferences {
     pub list: Option<String>,
     pub length: usize,
@@ -48,9 +49,9 @@ pub(super) struct ListReferences {
 /// message before it, `None` for a first message.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Node<P = String, M = Arc<Message>> {
-    parent: Option<P>,
-    message: M,
+pub(super) struct Node<P = String, M = Arc<Message>> {
+    pub parent: Option<P>,
+    pub message: M,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -240,7 +241,7 @@ pub(super) fn request(kind: &EventKind) -> Option<&Arc<ModelRequest>> {
         _ => None,
     }
 }
-fn request_mut(kind: &mut EventKind) -> Option<&mut Arc<ModelRequest>> {
+pub(super) fn request_mut(kind: &mut EventKind) -> Option<&mut Arc<ModelRequest>> {
     match kind {
         EventKind::ContextPrepare(data) => Some(&mut data.request),
         EventKind::ModelCall(data) => Some(&mut data.request),
@@ -423,7 +424,7 @@ pub(super) fn encode_list(
 /// empty `tools` and `system` where the request has them: `strip` removes
 /// those keys from the same places, and `Map::remove` moves the last key
 /// into each, so rows keep the key order they have always had.
-fn bare(kind: &EventKind) -> Option<EventKind> {
+pub(super) fn bare(kind: &EventKind) -> Option<EventKind> {
     let request = request(kind)?;
     let mut kind = kind.clone();
     *request_mut(&mut kind)? = Arc::new(ModelRequest {

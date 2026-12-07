@@ -13,6 +13,11 @@ use std::{num::NonZeroU64, sync::Arc};
 #[serde(deny_unknown_fields)]
 pub(super) struct Summary {
     pub ordinary: Contribution,
+    /// Serialized bytes of provider response records this history hands back on
+    /// the official route, beyond the plain content counted in `ordinary`.
+    /// Absent in statistics written before split accounting.
+    #[serde(default, skip_serializing_if = "zero")]
+    pub replay_bytes: u64,
     #[serde(default)]
     pub message_count: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -29,10 +34,15 @@ pub(super) struct Summary {
     pub growth: Option<f64>,
 }
 
+fn zero(value: &u64) -> bool {
+    *value == 0
+}
+
 impl Default for Summary {
     fn default() -> Self {
         Self {
             ordinary: Contribution::default(),
+            replay_bytes: 0,
             message_count: Some(0),
             configuration: None,
             compression: None,
@@ -59,6 +69,10 @@ impl Summary {
             return Err(fault("invalid numeric history growth"));
         }
         self.ordinary = add(self.ordinary, next.ordinary)?;
+        self.replay_bytes = self
+            .replay_bytes
+            .checked_add(next.replay_bytes)
+            .ok_or_else(|| fault("replay byte overflow"))?;
         self.message_count = self
             .message_count
             .zip(next.message_count)
@@ -152,12 +166,18 @@ impl Numeric {
                 entry.at > current.at || entry.id.as_ref().is_some_and(String::is_empty)
             }) || current
                 .totals
-                .growth
-                .is_some_and(|value| !value.is_finite() || value < 0.)
+                .compression
+                .as_ref()
+                .is_some_and(|value| value.removed_replay_bytes > current.totals.replay_bytes)
+                || current
+                    .totals
+                    .growth
+                    .is_some_and(|value| !value.is_finite() || value < 0.)
             {
                 return Err(fault("invalid numeric result"));
             }
-            super::total(&current.totals)?;
+            super::total(&current.totals, false)?;
+            super::total(&current.totals, true)?;
         }
         Ok(())
     }
@@ -282,6 +302,7 @@ impl Numeric {
         current: Option<&NumericResult>,
         after: Key,
         through: Key,
+        replay_ratio: f64,
     ) -> Result<Option<f64>> {
         if after >= through {
             return Ok(Some(0.));
@@ -295,6 +316,7 @@ impl Numeric {
         let value = |summary: Summary| {
             summary
                 .growth
+                .map(|growth| growth + summary.replay_bytes as f64 * replay_ratio)
                 .or_else(|| (summary.message_count == Some(0)).then_some(0.))
         };
         Ok(value(end)

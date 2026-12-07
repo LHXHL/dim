@@ -1,4 +1,6 @@
 //! Local Docker parity and recovery flow. Supply DIM_TEST_POSTGRES_URL_FILE and run with --ignored.
+#[path = "fixtures/postgres_request.rs"]
+mod request_fixture;
 use dim_agent_runtime::{
     AgentError, QueryComparison, QueryFilter, QueryOperand, QueryOrder, QueryOrderKey, QueryOutput,
     QueryPage, QueryPick, QuerySelect, QuerySpec, SessionConfig, StoredEvent, TimelineKey,
@@ -331,21 +333,430 @@ async fn writer_recovers_when_postgres_commits_but_the_connection_loses_its_repl
     pg.create_session(&key.session_id, &SessionConfig::default())
         .await
         .unwrap();
-    let first = event(1, 1, "old-id".into(), "durable before connection loss");
+    let first = request_fixture::pair(0);
     drop_commit.store(true, Ordering::SeqCst);
-    publish(pg.as_ref(), &key, std::slice::from_ref(&first))
-        .await
-        .unwrap();
+    publish(pg.as_ref(), &key, &first).await.unwrap();
     assert!(!drop_commit.load(Ordering::SeqCst));
-    let second = event(2, 2, Uuid::now_v7().to_string(), "after reconnect");
+    let second = event(3, 3, Uuid::now_v7().to_string(), "after reconnect");
     publish(pg.as_ref(), &key, std::slice::from_ref(&second))
         .await
         .unwrap();
     assert_eq!(
-        json!(pg.read(&key, 1..=2).await.unwrap()),
-        json!([first, second])
+        serde_json::to_vec(&pg.read(&key, 1..=3).await.unwrap()).unwrap(),
+        serde_json::to_vec(&[first[0].clone(), first[1].clone(), second]).unwrap()
     );
+    let mut conflict = first.clone();
+    conflict[0].trace.as_mut().unwrap().steps.reverse();
+    assert!(publish(pg.as_ref(), &key, &conflict).await.is_err());
     pg.rollback_session(&key.session_id).await.unwrap();
     pg.shutdown().await.unwrap();
     proxy.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn previous_formats_convert_payloads_and_traces_atomically() {
+    let url_file = PathBuf::from(
+        std::env::var_os("DIM_TEST_POSTGRES_URL_FILE").expect("DIM_TEST_POSTGRES_URL_FILE"),
+    );
+    let url = std::fs::read_to_string(&url_file)
+        .expect("the PostgreSQL URL file")
+        .trim()
+        .to_owned();
+    let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    for version in [1, 2] {
+        let schema = format!("upgrade_{}", Uuid::new_v4().simple());
+        client
+            .batch_execute(&format!("CREATE SCHEMA {schema}; SET search_path={schema}"))
+            .await
+            .unwrap();
+        let mut scoped = url::Url::parse(&url).unwrap();
+        scoped
+            .query_pairs_mut()
+            .append_pair("options", &format!("-csearch_path={schema}"));
+        let db = PostgresStorage::open(scoped.as_str()).await.unwrap();
+        let id = db.store_id().to_owned();
+        let store = PostgresTimelineStore::new(db);
+        let key = TimelineKey {
+            session_id: "old-session".into(),
+            branch_id: "main".into(),
+        };
+        store
+            .create_session(&key.session_id, &SessionConfig::default())
+            .await
+            .unwrap();
+        let batch = request_fixture::pair(0);
+        publish(store.as_ref(), &key, &batch).await.unwrap();
+        store.shutdown().await.unwrap();
+        drop(store);
+        request_fixture::legacy_rows(&client, version, &batch).await;
+        client
+            .batch_execute("UPDATE timeline_payloads SET body='invalid' WHERE sequence=2")
+            .await
+            .unwrap();
+        assert!(PostgresStorage::open(scoped.as_str()).await.is_err());
+        let rolled_back = client.query_one("SELECT version,to_regclass('timeline_request_content') IS NULL FROM dim_store_format",&[]).await.unwrap();
+        assert_eq!(rolled_back.get::<_, i32>(0), version);
+        assert!(rolled_back.get::<_, bool>(1));
+        client
+            .execute(
+                "UPDATE timeline_payloads SET body=$1 WHERE sequence=2",
+                &[&serde_json::to_vec(&batch[1].event.kind).unwrap()],
+            )
+            .await
+            .unwrap();
+        let reopened = PostgresStorage::open(scoped.as_str()).await.unwrap();
+        assert_eq!(reopened.store_id(), id);
+        let pg = PostgresTimelineStore::new(reopened);
+        assert_eq!(
+            serde_json::to_vec(&pg.read(&key, 1..=2).await.unwrap()).unwrap(),
+            serde_json::to_vec(&batch).unwrap()
+        );
+        let state = client
+            .query_one("SELECT version FROM dim_store_format", &[])
+            .await
+            .unwrap();
+        assert_eq!(state.get::<_, i32>(0), 3);
+        pg.shutdown().await.unwrap();
+        client
+            .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn cli_checks_import_target_and_local_binding_before_upgrading_postgres() {
+    async fn snapshot(client: &tokio_postgres::Client) -> String {
+        client.query_one("SELECT json_build_array(
+            (SELECT row_to_json(m) FROM dim_store_format m),
+            to_regclass('timeline_request_content') IS NOT NULL,
+            EXISTS(SELECT FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='timeline_events' AND column_name='request_refs'),
+            (SELECT json_agg(p ORDER BY sequence) FROM timeline_payloads p),
+            (SELECT json_agg(e ORDER BY sequence) FROM timeline_events e),
+            (SELECT json_agg(r) FROM sqlite_import r))::text", &[]).await.unwrap().get(0)
+    }
+    let url =
+        std::fs::read_to_string(std::env::var_os("DIM_TEST_POSTGRES_URL_FILE").unwrap()).unwrap();
+    let (client, connection) = tokio_postgres::connect(url.trim(), tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    let schema = format!("cli_admission_{}", Uuid::new_v4().simple());
+    client
+        .batch_execute(&format!("CREATE SCHEMA {schema}; SET search_path={schema}"))
+        .await
+        .unwrap();
+    let mut target = url::Url::parse(url.trim()).unwrap();
+    target
+        .query_pairs_mut()
+        .append_pair("options", &format!("-csearch_path={schema}"));
+    let home = tempfile::tempdir().unwrap();
+    let database = home.path().join("dimcode.sqlite");
+    let marker = home.path().join("dimcode.sqlite.session-store");
+    let mut url_file = tempfile::NamedTempFile::new_in(home.path()).unwrap();
+    std::io::Write::write_all(&mut url_file, target.as_str().as_bytes()).unwrap();
+    let run = |args: &[&str]| {
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
+            .args(args)
+            .arg("--database")
+            .arg(&database)
+            .env("DIM_SESSION_POSTGRES_URL_FILE", url_file.path())
+            .env("DIMCODE_HOME", home.path())
+            .kill_on_drop(true)
+            .output()
+    };
+    let import = ["--import-postgres"];
+    let sqlite = SqliteStorage::open(database.clone()).unwrap();
+    let local = SqliteTimelineStore::new(sqlite.clone());
+    local
+        .create_session("source", &SessionConfig::default())
+        .await
+        .unwrap();
+    let rows = request_fixture::pair(0);
+    let key = TimelineKey {
+        session_id: "source".into(),
+        branch_id: "main".into(),
+    };
+    publish(local.as_ref(), &key, &rows).await.unwrap();
+    local.close().await.unwrap();
+    sqlite.close().await.unwrap();
+    drop((local, sqlite));
+    // The empty target accepts an import. Its resulting receipt also exercises retry on v2.
+    assert!(run(&import).await.unwrap().status.success());
+    let receipt = client
+        .query_one(
+            "SELECT source_path,fingerprint,session_count FROM sqlite_import",
+            &[],
+        )
+        .await
+        .unwrap();
+    let source: Vec<u8> = receipt.get(0);
+    let digest: String = receipt.get(1);
+    let count: i64 = receipt.get(2);
+    let bound = std::fs::read(&marker).unwrap();
+    request_fixture::legacy_rows(&client, 2, &rows).await;
+    for unrelated_receipt in [false, true] {
+        client
+            .execute("DELETE FROM sqlite_import", &[])
+            .await
+            .unwrap();
+        if unrelated_receipt {
+            client
+                .execute(
+                    "INSERT INTO sqlite_import VALUES(true,$1,'other',1)",
+                    &[&source],
+                )
+                .await
+                .unwrap();
+        }
+        let before = snapshot(&client).await;
+        let refused = run(&import).await.unwrap();
+        assert!(!refused.status.success());
+        let reason = if unrelated_receipt {
+            "different SQLite snapshot"
+        } else {
+            "empty store"
+        };
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains(reason),
+            "unexpected import refusal"
+        );
+        assert_eq!(snapshot(&client).await, before);
+        assert_eq!(std::fs::read(&marker).unwrap(), bound);
+    }
+    let before = snapshot(&client).await;
+    let wrong = Uuid::new_v4();
+    std::fs::write(&marker, wrong.as_bytes()).unwrap();
+    let denied = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        run(&["--mock-model", "--ws", "127.0.0.1:0"]),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!denied.status.success());
+    assert!(
+        String::from_utf8_lossy(&denied.stderr).contains("originally bound"),
+        "unexpected daemon refusal"
+    );
+    assert_eq!(snapshot(&client).await, before);
+    assert_eq!(std::fs::read(&marker).unwrap(), wrong.as_bytes());
+    std::fs::write(&marker, &bound).unwrap();
+    client
+        .execute(
+            "UPDATE sqlite_import SET source_path=$1,fingerprint=$2,session_count=$3",
+            &[&source, &digest, &count],
+        )
+        .await
+        .unwrap();
+    assert!(run(&import).await.unwrap().status.success());
+    assert_eq!(
+        client
+            .query_one("SELECT version FROM dim_store_format", &[])
+            .await
+            .unwrap()
+            .get::<_, i32>(0),
+        3
+    );
+    assert_eq!(std::fs::read(&marker).unwrap(), bound);
+    client
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn request_queries_observe_content_only_for_referenced_properties() {
+    let config = std::env::var_os("DIM_TEST_POSTGRES_URL_FILE").unwrap();
+    let url = std::fs::read_to_string(config).unwrap();
+    let (mut observer, connection) = tokio_postgres::connect(url.trim(), tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    let schema = format!("query_{}", Uuid::new_v4().simple());
+    observer
+        .batch_execute(&format!("CREATE SCHEMA {schema}; SET search_path={schema}"))
+        .await
+        .unwrap();
+    let mut scoped = url::Url::parse(url.trim()).unwrap();
+    scoped
+        .query_pairs_mut()
+        .append_pair("options", &format!("-csearch_path={schema}"));
+    let pg = PostgresTimelineStore::new(PostgresStorage::open(scoped.as_str()).await.unwrap());
+    let memory = dim_agent_runtime::MemoryTimelineStore::default();
+    let home = tempfile::tempdir().unwrap();
+    let sqlite = SqliteStorage::open(home.path().join("compare.sqlite")).unwrap();
+    let local = SqliteTimelineStore::new(sqlite.clone());
+    let key = TimelineKey {
+        session_id: "parity".into(),
+        branch_id: "main".into(),
+    };
+    let scope = TimelineReadScope {
+        key: key.clone(),
+        through: 8,
+        segments: vec![TimelineReadSegment {
+            branch_id: "main".into(),
+            from: 1,
+            through: 8,
+            stored_through: 8,
+            tail: vec![],
+        }],
+    };
+    for store in [&memory as &dyn TimelineStore, local.as_ref(), pg.as_ref()] {
+        store
+            .create_session(&key.session_id, &SessionConfig::default())
+            .await
+            .unwrap();
+        for i in 0..4 {
+            publish(store, &key, &request_fixture::pair(i))
+                .await
+                .unwrap();
+        }
+    }
+    let field_rows = QuerySelect::Fields {
+        fields: vec!["kind".into(), "data.request_id".into()],
+    };
+    let mut projection = query(Some(eq("kind", json!("model/call"))));
+    projection.select = field_rows.clone();
+    let mut count = projection.clone();
+    count.select = QuerySelect::Count;
+    count.order_by.clear();
+    let same_request = QueryFilter::Compare {
+        left: QueryOperand::Field {
+            path: "data.request_id".into(),
+        },
+        comparison: QueryComparison::Eq,
+        right: QueryOperand::Outer {
+            path: "data.request_id".into(),
+        },
+    };
+    let mut correlated = count.clone();
+    correlated.filter = Some(QueryFilter::Exists {
+        condition: Box::new(same_request.clone()),
+    });
+    // An ACCESS SHARE lock for even a single read would block behind this transaction.
+    let lock = observer.transaction().await.unwrap();
+    lock.batch_execute("LOCK timeline_request_content IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let first_page = QueryPage {
+        limit: NonZeroU64::new(2).unwrap(),
+        after: None,
+    };
+    for (spec, page) in [
+        (&projection, Some(&first_page)),
+        (&count, None),
+        (&correlated, None),
+    ] {
+        let actual = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            pg.query(&scope, spec, page),
+        )
+        .await
+        .expect("header-only query read the content table")
+        .unwrap();
+        assert_eq!(
+            json!(actual),
+            json!(memory.query(&scope, spec, page).await.unwrap())
+        );
+        assert_eq!(
+            json!(actual),
+            json!(local.query(&scope, spec, page).await.unwrap())
+        );
+    }
+    lock.rollback().await.unwrap();
+    let mut related = query(Some(QueryFilter::Exists {
+        condition: Box::new(QueryFilter::And {
+            conditions: vec![
+                eq("data.request.messages[0].role", json!("assistant")),
+                same_request,
+            ],
+        }),
+    }));
+    related.select = field_rows.clone();
+    let mut text = query(Some(QueryFilter::TextCandidate {
+        field: "data".into(),
+        partition_by: vec![],
+        terms: vec!["synthetic".into()],
+    }));
+    text.select = field_rows.clone();
+    let mut partition = query(Some(QueryFilter::TextCandidate {
+        field: "data.request.system".into(),
+        partition_by: vec!["data.request_id".into()],
+        terms: vec!["system".into()],
+    }));
+    partition.select = field_rows.clone();
+    let mut partition_key = query(Some(QueryFilter::TextCandidate {
+        field: "kind".into(),
+        partition_by: vec!["data.request.system".into()],
+        terms: vec!["preparemodel".into()],
+    }));
+    partition_key.select = field_rows;
+    let mut messages = projection.clone();
+    messages.select = QuerySelect::Fields {
+        fields: vec![
+            "data.request.messages[].role".into(),
+            "data.request.tools".into(),
+        ],
+    };
+    for spec in [
+        related,
+        text,
+        partition,
+        partition_key,
+        messages,
+        query(None),
+    ] {
+        let mut page = first_page.clone();
+        loop {
+            let expected = memory.query(&scope, &spec, Some(&page)).await.unwrap();
+            let actual = pg.query(&scope, &spec, Some(&page)).await.unwrap();
+            assert_eq!(json!(actual), json!(expected));
+            assert_eq!(
+                json!(local.query(&scope, &spec, Some(&page)).await.unwrap()),
+                json!(expected)
+            );
+            if expected.next.is_none() {
+                break;
+            }
+            page.after = expected.next;
+        }
+    }
+    let expected = request_fixture::pair(3);
+    assert_eq!(
+        serde_json::to_vec(&pg.trace(&key, 7).await.unwrap()).unwrap(),
+        serde_json::to_vec(&expected[0].trace).unwrap()
+    );
+    // Fail after content insertion and before the second event can commit.
+    let before: i64 = observer
+        .query_one("SELECT count(*) FROM timeline_request_content", &[])
+        .await
+        .unwrap()
+        .get(0);
+    observer
+        .batch_execute("ALTER TABLE timeline_events ADD CHECK(sequence <> 10)")
+        .await
+        .unwrap();
+    assert!(
+        publish(pg.as_ref(), &key, &request_fixture::pair(4))
+            .await
+            .is_err()
+    );
+    let after=observer.query_one("SELECT (SELECT count(*) FROM timeline_request_content),(SELECT count(*) FROM timeline_events)",&[]).await.unwrap();
+    assert_eq!(after.get::<_, i64>(0), before);
+    assert_eq!(after.get::<_, i64>(1), 8);
+    assert_eq!(pg.head(&key).await.unwrap(), 8);
+    pg.shutdown().await.unwrap();
+    local.close().await.unwrap();
+    sqlite.close().await.unwrap();
+    observer
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await
+        .unwrap();
 }

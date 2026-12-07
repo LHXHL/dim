@@ -21,14 +21,19 @@ and provider-usage sources. Contribution reads require `context.render`; configu
 and provider measurements remain separate controls. Child execution facts are excluded
 before their bodies are selected. Handlers notify its own task; it reads source identities
 in pages of 128 and consumes each necessary body immediately. Each source that
-changes numeric state saves one `context-usage/recovered` v5 result containing its
-cumulative contribution. It writes no numeric tree nodes or request-base facts.
+changes numeric state saves one `context-usage/recovered` v6 result containing its
+cumulative contribution. The result keeps plain message content and the provider
+record bytes the history hands back on the official route in separate numbers; a
+read folds the second number in only when its current route replays them. It
+writes no numeric tree nodes or request-base facts.
 A `context-usage/covered` v1 extends a saved result only for an already checked
 no-effect source tail at a fixed read or turn-end handoff.
 
 Recovery reads the latest numeric result, matching covered position and counter
 controls only when a kind/position probe proves there is no uncovered source matching the live render/control filter. An uncovered source invalidates the derived numbers; cold recovery never consumes its body. Old v1-v3 aggregates are read directly; old prefix numbers are read by their
-existing node identities only when requested. v4 numbers remain readable. Unknown
+existing node identities only when requested. v5 and v4 numbers remain readable;
+v5 and earlier lack the replay fields, which read as zero because history saved
+before the feature has no provider response record. Unknown
 schemas or algorithms fail. Without saved statistics, usage
 reports `context_usage_unavailable`; it does not report a model failure. A real model preparation passes its existing projection and resolved counter to
 Usage, which returns initial contributions and the budget estimate from one

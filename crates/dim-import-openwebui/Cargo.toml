@@ -1,0 +1,23 @@
+[package]
+name = "dim-import-openwebui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Reads an OpenWebUI chat export as a SessionImport transcript"
+autotests = false
+
+[[test]]
+name = "export_flow"
+path = "tests/export_flow.rs"
+
+[dependencies]
+base64 = "0.23.1"
+thiserror.workspace = true
+dim-agent-types.workspace = true
+dim-import.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

@@ -201,7 +201,7 @@ txn 2 finding the Session gone or its row no longer pending under G. SessionStor
 unowned and a sweep is scheduled. If that update fails too, the row stays pending under G, and
 the next generation sweeps it.
 
-The put runs as SessionStore's own task: a caller that stops waiting cancels it, and the task
+The put runs as SessionStore's own task: a native caller that stops waiting cancels it; a foreign wire caller is cancelled only by its row ending, and the task
 still ends by committing or abandoning, so no row stays pending under a live generation. Until
 P3 adds `resourceNode`, the put reads no node: it looks up the control node's FileStorage, and
 txn 1 answers `not_found` (D2).
@@ -420,26 +420,28 @@ like `session_file_owners`, so output stays readable after the source is deleted
 | `read` | async | `{sessionId: string, fileId: string, offset: u64}` | `{data: string, eof: bool}`; base64 of at most 64 KiB, `eof` exactly when empty |
 | `register` | async | `{sessionId: string, path: string}` (ADR 013) | `{}`; a missing Session is `not_found` |
 | `owns` | async | `{sessionId: string, path: string}` | `{owned: bool}` |
-| `owned_paths` | async | `{sessionId: string}` | `{paths: string[]}`, a Session file's directory and each output path |
+| `ownedPaths` | async | `{sessionId: string}` | `{paths: string[]}`, a Session file's directory and each output path |
 
-`sessionFiles` is a data face: its catalog entry is shared and SessionStore publishes
-the same `SessionFiles` binding at its Rust type key and `host_key("sessionFiles")`.
-Native calls invoke the owner directly; wire calls decode and invoke the same operations.
+`sessionFiles` is a data face: its catalog entry is shared and SessionStore provides the
+generated `SessionFiles` binding at its Rust type key. Native calls invoke the owner directly;
+wire calls decode and invoke the same operations.
 
 `import` applies the same Session, name, 16 MiB, pending/owned transaction,
 permissions and cancellation rules as `put`. FileStorage pins the source while
 copying with a 64 KiB buffer; source growth or truncation fails before publication.
 The caller authorizes source-path access. `read` resolves only immutable files
 owned by the supplied Session, returning `not_found` for a foreign file ID.
-Offsets at or beyond EOF return an empty chunk. Dropping a wire call cancels it.
+Offsets at or beyond EOF return an empty chunk. Dropping a wire call is row-lifetime cancellation; the native image and tool paths also honor per-call tokens.
 
 - `path` is absolute on the Session's resource node, the way `read` resolves it for the Session.
   `bytes` is the stored length.
-- `register`, `owns` and `owned_paths` are ADR 013's ownership interface. `register` resolves the
+- `register`, `owns` and `ownedPaths` are ADR 013's ownership interface. `register` resolves the
   path and records it before the caller hands it to the model; `owns` answers from both ownership
   tables, and ADR 014 reads it as the session-owned fact for writes.
 - Cancellation is a protocol action: the caller drops the call or sends the bridge's cancel
-  request. It takes effect up to txn 2. After that the file is committed and the reply stands.
+  request. The foreign data face observes the calling row's lifetime token; native image and
+  tool paths pass their per-call token. It takes effect up to txn 2. After that the file is
+  committed and the reply stands.
 - Errors are data, `{code, message}` (§10).
 - SessionStore offers no operation that changes, renames or removes one file. Sharing and
   release happen only inside S5c's fork and delete transactions, which are SessionStore's own

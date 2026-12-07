@@ -2364,3 +2364,106 @@ fn the_chatgpt_effort_offer_survives_responses_serialization() {
         );
     }
 }
+
+/// A provider response record is handed back only on its own endpoint and
+/// model; every other destination silently falls back to the plain content.
+#[test]
+fn a_response_record_replays_only_on_its_endpoint_and_model() {
+    use dim_agent_types::{
+        Message, MessageContent, MessagePart, ProviderResponseOutput, RequestMetadata,
+    };
+    let record = ProviderResponseOutput {
+        model_id: "deepseek-flash".into(),
+        endpoint: "https://api.deepseek.com/responses".into(),
+        items: vec![
+            json!({
+                "type": "reasoning",
+                "id": "r1",
+                "summary": [],
+                "content": [{"type": "reasoning_text", "text": "分析"}],
+                "signature": "sig-中文"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        ],
+    };
+    let assistant = Message {
+        role: Role::Assistant,
+        content: MessageContent::Parts(vec![MessagePart::Text {
+            provider_metadata: None,
+            text: "答案".into(),
+            start_time: None,
+            end_time: None,
+        }]),
+        response_output: Some(record.clone()),
+    };
+    let mut request = ModelRequest::new(
+        "deepseek",
+        "deepseek-flash",
+        vec![Message::text(Role::User, "q"), assistant.clone()],
+    );
+    let last_options = |request: &ModelRequest, kind, official| {
+        let prepared = convert_on_route(
+            request,
+            &kind,
+            None,
+            super::ResponseRoute {
+                official_deepseek: official,
+            },
+        )
+        .unwrap();
+        prepared
+            .options
+            .prompt
+            .last()
+            .and_then(|message| match message {
+                LanguageModelMessage::Assistant {
+                    provider_options, ..
+                } => provider_options.clone(),
+                _ => None,
+            })
+    };
+
+    request.metadata = Some(RequestMetadata {
+        web_search: Some(true),
+        ..Default::default()
+    });
+    let declared = last_options(&request, ProviderKind::OpenaiResponses, true)
+        .expect("the matching assistant message carries the record");
+    assert_eq!(
+        declared["deepseek"]["responseOutput"]["items"][0]["signature"],
+        "sig-中文"
+    );
+
+    request.metadata = Some(RequestMetadata::default());
+    for (kind, official) in [
+        (ProviderKind::OpenaiResponses, false),
+        (ProviderKind::OpenaiChat, false),
+    ] {
+        let options = last_options(&request, kind, official);
+        assert!(
+            options.is_none(),
+            "{kind:?} off the official route must not replay the record"
+        );
+    }
+    let mut elsewhere = assistant.clone();
+    elsewhere.response_output = Some(ProviderResponseOutput {
+        endpoint: "https://other.test/responses".into(),
+        ..record.clone()
+    });
+    let mut other_request = request.clone();
+    other_request.messages = vec![
+        Arc::new(Message::text(Role::User, "q")),
+        Arc::new(elsewhere),
+    ];
+    assert!(
+        last_options(&other_request, ProviderKind::OpenaiResponses, true).is_none(),
+        "a record that names another endpoint is never replayed"
+    );
+    request.model_id = "deepseek-chat".into();
+    assert!(
+        last_options(&request, ProviderKind::OpenaiResponses, true).is_none(),
+        "a different model does not replay the record"
+    );
+}

@@ -37,6 +37,41 @@ impl TimelineReadScope {
         ))
         .map_err(|error| crate::AgentError::InvalidInput(error.to_string()))
     }
+
+    /// Ensures every segment's tail contiguously covers any unpublished range
+    /// `max(from, stored_through + 1)..=through`.
+    pub fn validate_tails(&self) -> Result<()> {
+        for segment in &self.segments {
+            if segment.through == 0
+                || segment.from > segment.through
+                || segment.through <= segment.stored_through
+            {
+                continue;
+            }
+            let start = segment.from.max(segment.stored_through.saturating_add(1));
+            let mut seen = 0u64;
+            for event in &segment.tail {
+                if event.sequence < start {
+                    continue;
+                }
+                if event.sequence > segment.through {
+                    break;
+                }
+                if event.sequence != start + seen {
+                    return Err(crate::AgentError::Storage(
+                        "incomplete Timeline query tail".into(),
+                    ));
+                }
+                seen += 1;
+            }
+            if seen != segment.through - start + 1 {
+                return Err(crate::AgentError::Storage(
+                    "incomplete Timeline query tail".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// One inclusive branch interval. Stored events stop at `stored_through`;
