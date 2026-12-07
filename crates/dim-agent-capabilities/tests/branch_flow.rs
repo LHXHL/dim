@@ -1617,6 +1617,7 @@ async fn a_restore_settles_a_stored_ends_inputs_before_its_result() {
                 source: options("end with input").source,
                 branch: "A".into(),
                 prompt: "end with input".into(),
+                title: None,
             })
             .into(),
         )
