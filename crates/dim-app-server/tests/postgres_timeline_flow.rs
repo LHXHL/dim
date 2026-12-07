@@ -6,7 +6,12 @@ use dim_agent_runtime::{
     QueryPage, QueryPick, QuerySelect, QuerySpec, SessionConfig, StoredEvent, TimelineKey,
     TimelineQueryDirection, TimelineReadScope, TimelineReadSegment, TimelineStore,
 };
-use dim_agent_types::{AgentEvent, DeltaData, EventKind, RecoverySnapshot};
+use dim_agent_types::{
+    AgentEvent, ApprovalCallData, ApprovalDecision, ApprovalRequestData, ApprovalRespondData,
+    BranchSource, DeltaData, EventKind, ExtensionEvent, FinishReason, InputConsumedData,
+    InputMessageData, InputMode, ModelOutputEndData, ModelOutputOutcome, ModelStartData,
+    RecoverySnapshot,
+};
 use dim_app_server::storage::{
     PostgresStorage, PostgresTimelineStore, SqliteStorage, SqliteTimelineStore,
 };
@@ -776,6 +781,847 @@ async fn request_queries_observe_content_only_for_referenced_properties() {
     assert_eq!(after.get::<_, i64>(0), before);
     assert_eq!(after.get::<_, i64>(1), 8);
     assert_eq!(pg.head(&key).await.unwrap(), 8);
+    pg.shutdown().await.unwrap();
+    local.close().await.unwrap();
+    sqlite.close().await.unwrap();
+    observer
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn correlated_and_partitioned_text_queries_match_stores_and_bound_reads() {
+    let config = std::env::var_os("DIM_TEST_POSTGRES_URL_FILE").unwrap();
+    let url = std::fs::read_to_string(config).unwrap();
+    let (mut observer, connection) = tokio_postgres::connect(url.trim(), tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    let schema = format!("pushdown_{}", Uuid::new_v4().simple());
+    observer
+        .batch_execute(&format!("CREATE SCHEMA {schema}; SET search_path={schema}"))
+        .await
+        .unwrap();
+    let mut scoped = url::Url::parse(url.trim()).unwrap();
+    scoped
+        .query_pairs_mut()
+        .append_pair("options", &format!("-csearch_path={schema}"));
+    let pg = PostgresTimelineStore::new(PostgresStorage::open(scoped.as_str()).await.unwrap());
+    let memory = dim_agent_runtime::MemoryTimelineStore::default();
+    let home = tempfile::tempdir().unwrap();
+    let sqlite = SqliteStorage::open(home.path().join("compare.sqlite")).unwrap();
+    let local = SqliteTimelineStore::new(sqlite.clone());
+    let key = TimelineKey {
+        session_id: "pushdown".into(),
+        branch_id: "main".into(),
+    };
+
+    let make =
+        |sequence: u64, id: String, parent_call_id: Option<&str>, kind: EventKind| StoredEvent {
+            event: Arc::new(AgentEvent {
+                id,
+                sequence,
+                create_at: sequence,
+                tags: None,
+                parent_call_id: parent_call_id.map(str::to_owned),
+                kind,
+            }),
+            batch_end: sequence,
+            trace: None,
+        };
+    let shift = |mut rows: Vec<StoredEvent>, offset: u64| {
+        for row in &mut rows {
+            let event = Arc::make_mut(&mut row.event);
+            event.sequence += offset;
+            event.create_at += offset;
+            row.batch_end += offset;
+        }
+        rows
+    };
+
+    let input_open_id = Uuid::now_v7().to_string();
+    let input_consumed_id = Uuid::now_v7().to_string();
+    let input_unmatched_id = Uuid::now_v7().to_string();
+    let req0 = shift(request_fixture::pair(0).to_vec(), 6);
+    let req1 = shift(request_fixture::pair(1).to_vec(), 6);
+    let (turn1, req1_id) = match &req1[1].event.kind {
+        EventKind::ModelCall(data) => (data.turn_id.clone(), data.request_id.clone()),
+        _ => unreachable!(),
+    };
+    let approval_request = |seq: u64, approval_id: &str, op_id: &str| {
+        make(
+            seq,
+            Uuid::now_v7().to_string(),
+            None,
+            EventKind::ApprovalRequest(ApprovalRequestData {
+                approval_id: approval_id.into(),
+                source: BranchSource::Host {
+                    operation_id: op_id.into(),
+                },
+                call: ApprovalCallData {
+                    name: "bash".into(),
+                    input: Default::default(),
+                },
+                reason: "confirm".into(),
+            }),
+        )
+    };
+    let mut batches: Vec<Vec<StoredEvent>> = vec![
+        vec![make(
+            1,
+            input_open_id.clone(),
+            None,
+            EventKind::InputMessage(InputMessageData::text(
+                "alpha-queue",
+                Some(InputMode::Queue),
+            )),
+        )],
+        vec![make(
+            2,
+            input_consumed_id.clone(),
+            None,
+            EventKind::InputMessage(InputMessageData::text(
+                "unicode-\u{212A}elvin-match",
+                Some(InputMode::Steer),
+            )),
+        )],
+        vec![make(
+            3,
+            Uuid::now_v7().to_string(),
+            None,
+            EventKind::InputConsumed(InputConsumedData {
+                input_id: input_consumed_id.clone(),
+            }),
+        )],
+        vec![make(
+            4,
+            input_unmatched_id.clone(),
+            None,
+            EventKind::InputMessage(InputMessageData::text(
+                "beta-unmatched",
+                Some(InputMode::Steer),
+            )),
+        )],
+        vec![make(
+            5,
+            Uuid::now_v7().to_string(),
+            None,
+            EventKind::InputConsumed(InputConsumedData {
+                input_id: input_unmatched_id.clone(),
+            }),
+        )],
+        vec![make(
+            6,
+            "non-uuid-child-input".into(),
+            Some("parent-call"),
+            EventKind::InputMessage(InputMessageData::text(
+                "child-queue",
+                Some(InputMode::Queue),
+            )),
+        )],
+        req0,
+        req1,
+        vec![make(
+            11,
+            Uuid::now_v7().to_string(),
+            None,
+            EventKind::ModelStart(ModelStartData {
+                turn_id: turn1.clone(),
+                request_id: req1_id.clone(),
+            }),
+        )],
+        vec![make(
+            12,
+            Uuid::now_v7().to_string(),
+            None,
+            EventKind::Text(DeltaData {
+                turn_id: turn1.clone(),
+                request_id: req1_id.clone(),
+                delta: "cross-delta-syn".into(),
+            }),
+        )],
+        vec![make(
+            13,
+            Uuid::now_v7().to_string(),
+            None,
+            EventKind::Text(DeltaData {
+                turn_id: turn1.clone(),
+                request_id: req1_id.clone(),
+                delta: "thetic-boundary".into(),
+            }),
+        )],
+        vec![make(
+            14,
+            Uuid::now_v7().to_string(),
+            None,
+            EventKind::ModelOutputEnd(ModelOutputEndData {
+                turn_id: turn1.clone(),
+                request_id: req1_id.clone(),
+                outcome: ModelOutputOutcome::Completed {
+                    finish_reason: FinishReason::EndTurn,
+                },
+            }),
+        )],
+        vec![make(
+            15,
+            Uuid::now_v7().to_string(),
+            None,
+            EventKind::Text(DeltaData {
+                turn_id: "turn-other".into(),
+                request_id: "request-other".into(),
+                delta: "synthetic-other-request".into(),
+            }),
+        )],
+        vec![approval_request(16, "ap-open-1", "op-1")],
+        vec![approval_request(17, "ap-open-2", "op-2")],
+        vec![approval_request(18, "ap-open-3", "op-3")],
+        vec![approval_request(19, "ap-done", "op-4")],
+        vec![make(
+            20,
+            Uuid::now_v7().to_string(),
+            None,
+            EventKind::ApprovalRespond(ApprovalRespondData {
+                approval_id: "ap-done".into(),
+                decision: ApprovalDecision::Allow,
+            }),
+        )],
+        vec![make(
+            21,
+            Uuid::now_v7().to_string(),
+            None,
+            EventKind::Extension(
+                ExtensionEvent::new("custom", "start", json!({"task_id": 42})).unwrap(),
+            ),
+        )],
+        vec![make(
+            22,
+            Uuid::now_v7().to_string(),
+            None,
+            EventKind::Extension(
+                ExtensionEvent::new("custom", "end", json!({"task_id": 42})).unwrap(),
+            ),
+        )],
+    ];
+    let all_rows: Vec<StoredEvent> = batches.iter().flatten().cloned().collect();
+    let total = all_rows.len() as u64;
+    for store in [&memory as &dyn TimelineStore, local.as_ref(), pg.as_ref()] {
+        store
+            .create_session(&key.session_id, &SessionConfig::default())
+            .await
+            .unwrap();
+        for batch in &batches {
+            publish(store, &key, batch).await.unwrap();
+        }
+    }
+    batches.clear();
+
+    let eq_outer = |inner: &str, outer: &str| QueryFilter::Compare {
+        left: QueryOperand::Field { path: inner.into() },
+        comparison: QueryComparison::Eq,
+        right: QueryOperand::Outer { path: outer.into() },
+    };
+    let top_level = QueryFilter::Not {
+        condition: Box::new(QueryFilter::Present {
+            value: QueryOperand::Field {
+                path: "parent_call_id".into(),
+            },
+        }),
+    };
+    let open_model_call = QueryFilter::And {
+        conditions: vec![
+            eq("kind", json!("model/call")),
+            top_level.clone(),
+            QueryFilter::Not {
+                condition: Box::new(QueryFilter::Exists {
+                    condition: Box::new(QueryFilter::And {
+                        conditions: vec![
+                            eq("kind", json!("step/model-output-end")),
+                            eq_outer("data.turn_id", "data.turn_id"),
+                            eq_outer("data.request_id", "data.request_id"),
+                        ],
+                    }),
+                }),
+            },
+        ],
+    };
+    let open_approval = QueryFilter::And {
+        conditions: vec![
+            eq("kind", json!("approval/request")),
+            QueryFilter::Not {
+                condition: Box::new(QueryFilter::Exists {
+                    condition: Box::new(QueryFilter::And {
+                        conditions: vec![
+                            eq("kind", json!("approval/respond")),
+                            eq_outer("data.approval_id", "data.approval_id"),
+                        ],
+                    }),
+                }),
+            },
+        ],
+    };
+    let open_top_level_input = QueryFilter::And {
+        conditions: vec![
+            eq("kind", json!("input/message")),
+            top_level.clone(),
+            QueryFilter::Not {
+                condition: Box::new(QueryFilter::Exists {
+                    condition: Box::new(QueryFilter::And {
+                        conditions: vec![
+                            QueryFilter::In {
+                                value: QueryOperand::Field {
+                                    path: "kind".into(),
+                                },
+                                values: vec![json!("input/consumed"), json!("input/deleted")],
+                            },
+                            eq_outer("data.input_id", "id"),
+                        ],
+                    }),
+                }),
+            },
+        ],
+    };
+    let consumed_with_origin = QueryFilter::And {
+        conditions: vec![
+            eq("kind", json!("input/consumed")),
+            QueryFilter::Exists {
+                condition: Box::new(QueryFilter::And {
+                    conditions: vec![
+                        eq("kind", json!("input/message")),
+                        eq_outer("id", "data.input_id"),
+                    ],
+                }),
+            },
+        ],
+    };
+    let full_scope = TimelineReadScope {
+        key: key.clone(),
+        through: total,
+        segments: vec![TimelineReadSegment {
+            branch_id: "main".into(),
+            from: 1,
+            through: total,
+            stored_through: total,
+            tail: vec![],
+        }],
+    };
+
+    let lock = observer.transaction().await.unwrap();
+    lock.batch_execute("LOCK timeline_payloads, timeline_request_content IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    for filter in [
+        &open_model_call,
+        &open_approval,
+        &open_top_level_input,
+        &consumed_with_origin,
+    ] {
+        for select in [QuerySelect::Exists, QuerySelect::Count] {
+            let spec = QuerySpec {
+                filter: Some(filter.clone()),
+                select,
+                group_by: vec![],
+                pick: None,
+                order_by: vec![],
+            };
+            let actual = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                pg.query(&full_scope, &spec, None),
+            )
+            .await
+            .expect("header-only correlated query read payloads or request content")
+            .unwrap();
+            let expected = memory.query(&full_scope, &spec, None).await.unwrap();
+            assert_eq!(json!(actual), json!(expected));
+            assert_eq!(
+                json!(local.query(&full_scope, &spec, None).await.unwrap()),
+                json!(expected)
+            );
+        }
+    }
+    lock.rollback().await.unwrap();
+
+    let mixed_queue_inputs = QueryFilter::And {
+        conditions: vec![
+            eq("kind", json!("input/message")),
+            top_level,
+            eq("data.mode", json!("queue")),
+            QueryFilter::Not {
+                condition: Box::new(QueryFilter::Exists {
+                    condition: Box::new(QueryFilter::And {
+                        conditions: vec![
+                            QueryFilter::In {
+                                value: QueryOperand::Field {
+                                    path: "kind".into(),
+                                },
+                                values: vec![json!("input/consumed"), json!("input/deleted")],
+                            },
+                            eq_outer("data.input_id", "id"),
+                        ],
+                    }),
+                }),
+            },
+        ],
+    };
+    let recall_cross_delta = QueryFilter::Or {
+        conditions: vec![
+            QueryFilter::And {
+                conditions: vec![
+                    eq("kind", json!("input/consumed")),
+                    QueryFilter::Exists {
+                        condition: Box::new(QueryFilter::And {
+                            conditions: vec![
+                                eq("kind", json!("input/message")),
+                                eq_outer("id", "data.input_id"),
+                                QueryFilter::TextCandidate {
+                                    field: "data".into(),
+                                    partition_by: vec![],
+                                    terms: vec!["kelvin".into()],
+                                },
+                            ],
+                        }),
+                    },
+                ],
+            },
+            QueryFilter::And {
+                conditions: vec![
+                    eq("kind", json!("step/model-start")),
+                    QueryFilter::Exists {
+                        condition: Box::new(QueryFilter::And {
+                            conditions: vec![
+                                eq("kind", json!("step/text")),
+                                eq_outer("data.request_id", "data.request_id"),
+                                QueryFilter::TextCandidate {
+                                    field: "data.delta".into(),
+                                    partition_by: vec!["kind".into(), "data.request_id".into()],
+                                    terms: vec!["synthetic".into()],
+                                },
+                            ],
+                        }),
+                    },
+                ],
+            },
+        ],
+    };
+    let scoped_partition_text = QueryFilter::And {
+        conditions: vec![
+            eq("data.request_id", json!(req1_id)),
+            QueryFilter::TextCandidate {
+                field: "data.delta".into(),
+                partition_by: vec!["kind".into(), "data.request_id".into()],
+                terms: vec!["synthetic".into()],
+            },
+        ],
+    };
+    let numeric_extension = QueryFilter::And {
+        conditions: vec![
+            eq("kind", json!("custom/start")),
+            QueryFilter::Exists {
+                condition: Box::new(QueryFilter::And {
+                    conditions: vec![
+                        eq("kind", json!("custom/end")),
+                        eq_outer("data.task_id", "data.task_id"),
+                    ],
+                }),
+            },
+        ],
+    };
+    let nested_root_exists = QueryFilter::And {
+        conditions: vec![
+            eq("kind", json!("input/consumed")),
+            QueryFilter::Exists {
+                condition: Box::new(QueryFilter::And {
+                    conditions: vec![
+                        eq("kind", json!("approval/request")),
+                        QueryFilter::Exists {
+                            condition: Box::new(QueryFilter::And {
+                                conditions: vec![
+                                    eq("kind", json!("input/message")),
+                                    QueryFilter::Compare {
+                                        left: QueryOperand::Field { path: "id".into() },
+                                        comparison: QueryComparison::Eq,
+                                        right: QueryOperand::Root {
+                                            path: "data.input_id".into(),
+                                        },
+                                    },
+                                ],
+                            }),
+                        },
+                    ],
+                }),
+            },
+        ],
+    };
+    let nested_root_not_exists = QueryFilter::And {
+        conditions: vec![
+            eq("kind", json!("approval/respond")),
+            QueryFilter::Not {
+                condition: Box::new(QueryFilter::Exists {
+                    condition: Box::new(QueryFilter::And {
+                        conditions: vec![
+                            eq("kind", json!("approval/request")),
+                            QueryFilter::Compare {
+                                left: QueryOperand::Field {
+                                    path: "position.sequence".into(),
+                                },
+                                comparison: QueryComparison::Le,
+                                right: QueryOperand::Outer {
+                                    path: "position.sequence".into(),
+                                },
+                            },
+                            QueryFilter::Not {
+                                condition: Box::new(QueryFilter::Exists {
+                                    condition: Box::new(QueryFilter::And {
+                                        conditions: vec![
+                                            eq("kind", json!("approval/request")),
+                                            QueryFilter::Compare {
+                                                left: QueryOperand::Field {
+                                                    path: "position.sequence".into(),
+                                                },
+                                                comparison: QueryComparison::Gt,
+                                                right: QueryOperand::Outer {
+                                                    path: "position.sequence".into(),
+                                                },
+                                            },
+                                            QueryFilter::Compare {
+                                                left: QueryOperand::Field {
+                                                    path: "position.sequence".into(),
+                                                },
+                                                comparison: QueryComparison::Le,
+                                                right: QueryOperand::Root {
+                                                    path: "position.sequence".into(),
+                                                },
+                                            },
+                                        ],
+                                    }),
+                                }),
+                            },
+                        ],
+                    }),
+                }),
+            },
+        ],
+    };
+
+    let id_fields = QuerySelect::Fields {
+        fields: vec!["id".into(), "position.sequence".into()],
+    };
+    let mut positive_pick = QuerySpec {
+        filter: Some(consumed_with_origin.clone()),
+        select: id_fields.clone(),
+        group_by: vec![],
+        pick: Some(QueryPick::Last),
+        order_by: vec![],
+    };
+    let lock = observer.transaction().await.unwrap();
+    lock.batch_execute("LOCK timeline_request_content IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    for filter in [&nested_root_exists, &nested_root_not_exists] {
+        for select in [QuerySelect::Exists, QuerySelect::Count] {
+            let spec = QuerySpec {
+                filter: Some(filter.clone()),
+                select,
+                group_by: vec![],
+                pick: None,
+                order_by: vec![],
+            };
+            let expected = memory.query(&full_scope, &spec, None).await.unwrap();
+            let actual = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                pg.query(&full_scope, &spec, None),
+            )
+            .await
+            .expect("nested Root query unexpectedly read timeline_request_content")
+            .unwrap();
+            assert_eq!(json!(actual), json!(expected));
+            assert_eq!(
+                json!(local.query(&full_scope, &spec, None).await.unwrap()),
+                json!(expected)
+            );
+        }
+    }
+    let nested_root_count = pg
+        .query(
+            &full_scope,
+            &QuerySpec {
+                filter: Some(nested_root_exists.clone()),
+                select: QuerySelect::Count,
+                group_by: vec![],
+                pick: None,
+                order_by: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        nested_root_count.result,
+        QueryOutput::Count { count: 2 }
+    ));
+    for spec in [
+        QuerySpec {
+            filter: Some(open_approval.clone()),
+            select: id_fields.clone(),
+            group_by: vec![],
+            pick: None,
+            order_by: vec![],
+        },
+        QuerySpec {
+            filter: Some(consumed_with_origin.clone()),
+            select: id_fields.clone(),
+            group_by: vec![],
+            pick: None,
+            order_by: vec![],
+        },
+        positive_pick.clone(),
+        QuerySpec {
+            filter: Some(mixed_queue_inputs.clone()),
+            select: id_fields.clone(),
+            group_by: vec![],
+            pick: None,
+            order_by: vec![],
+        },
+        QuerySpec {
+            filter: Some(recall_cross_delta.clone()),
+            select: id_fields.clone(),
+            group_by: vec![],
+            pick: None,
+            order_by: vec![],
+        },
+        QuerySpec {
+            filter: Some(scoped_partition_text),
+            select: id_fields.clone(),
+            group_by: vec![],
+            pick: None,
+            order_by: vec![],
+        },
+        QuerySpec {
+            filter: Some(numeric_extension),
+            select: id_fields.clone(),
+            group_by: vec![],
+            pick: None,
+            order_by: vec![],
+        },
+        QuerySpec {
+            filter: Some(nested_root_exists),
+            select: id_fields.clone(),
+            group_by: vec![],
+            pick: None,
+            order_by: vec![],
+        },
+    ] {
+        let mut page = QueryPage {
+            limit: NonZeroU64::new(1).unwrap(),
+            after: None,
+        };
+        let mut collected = 0usize;
+        loop {
+            let expected = memory.query(&full_scope, &spec, Some(&page)).await.unwrap();
+            let actual = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                pg.query(&full_scope, &spec, Some(&page)),
+            )
+            .await
+            .expect("query unexpectedly read timeline_request_content")
+            .unwrap();
+            assert_eq!(json!(actual), json!(expected));
+            assert_eq!(
+                json!(local.query(&full_scope, &spec, Some(&page)).await.unwrap()),
+                json!(expected)
+            );
+            if let QueryOutput::Rows { rows } = &actual.result {
+                collected += rows.len();
+            }
+            if expected.next.is_none() {
+                break;
+            }
+            page.after = expected.next;
+        }
+        assert!(collected >= 1, "expected at least one row for {spec:?}");
+    }
+    positive_pick.select = QuerySelect::Events;
+    let pick_actual = pg
+        .query(
+            &full_scope,
+            &positive_pick,
+            Some(&QueryPage {
+                limit: NonZeroU64::MIN,
+                after: None,
+            }),
+        )
+        .await
+        .unwrap();
+    let pick_expected = memory
+        .query(
+            &full_scope,
+            &positive_pick,
+            Some(&QueryPage {
+                limit: NonZeroU64::MIN,
+                after: None,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(json!(pick_actual), json!(pick_expected));
+    assert!(matches!(
+        pick_actual.result,
+        QueryOutput::Events { ref events } if events.len() == 1 && events[0].event.sequence == 5
+    ));
+    lock.rollback().await.unwrap();
+
+    let tail_scope = TimelineReadScope {
+        key: key.clone(),
+        through: 14,
+        segments: vec![TimelineReadSegment {
+            branch_id: "main".into(),
+            from: 1,
+            through: 14,
+            stored_through: 12,
+            tail: vec![all_rows[12].event.clone(), all_rows[13].event.clone()],
+        }],
+    };
+    for (spec, page) in [
+        (
+            QuerySpec {
+                filter: Some(open_model_call),
+                select: QuerySelect::Count,
+                group_by: vec![],
+                pick: None,
+                order_by: vec![],
+            },
+            None,
+        ),
+        (
+            QuerySpec {
+                filter: Some(recall_cross_delta.clone()),
+                select: id_fields.clone(),
+                group_by: vec![],
+                pick: None,
+                order_by: vec![],
+            },
+            Some(QueryPage {
+                limit: NonZeroU64::new(10).unwrap(),
+                after: None,
+            }),
+        ),
+    ] {
+        let expected = memory
+            .query(&tail_scope, &spec, page.as_ref())
+            .await
+            .unwrap();
+        let actual = pg.query(&tail_scope, &spec, page.as_ref()).await.unwrap();
+        assert_eq!(json!(actual), json!(expected));
+        assert_eq!(
+            json!(
+                local
+                    .query(&tail_scope, &spec, page.as_ref())
+                    .await
+                    .unwrap()
+            ),
+            json!(expected)
+        );
+    }
+
+    let backup_body =
+        |seq: i64| serde_json::to_vec(&all_rows[(seq - 1) as usize].event.kind).unwrap();
+    observer
+        .batch_execute("UPDATE timeline_payloads SET body='invalid' WHERE sequence NOT IN (16, 17)")
+        .await
+        .unwrap();
+    let approval_page1 = pg
+        .query(
+            &full_scope,
+            &QuerySpec {
+                filter: Some(open_approval),
+                select: id_fields.clone(),
+                group_by: vec![],
+                pick: None,
+                order_by: vec![],
+            },
+            Some(&QueryPage {
+                limit: NonZeroU64::new(1).unwrap(),
+                after: None,
+            }),
+        )
+        .await
+        .expect("correlated exact page 1 read excluded or page-3 payloads");
+    assert!(matches!(
+        approval_page1.result,
+        QueryOutput::Rows { ref rows } if rows.len() == 1
+    ));
+    assert!(approval_page1.next.is_some());
+
+    observer
+        .execute(
+            "UPDATE timeline_payloads SET body=$1 WHERE sequence=1",
+            &[&backup_body(1)],
+        )
+        .await
+        .unwrap();
+    observer
+        .batch_execute("UPDATE timeline_payloads SET body='invalid' WHERE sequence <> 1")
+        .await
+        .unwrap();
+    let queue_actual = pg
+        .query(
+            &full_scope,
+            &QuerySpec {
+                filter: Some(mixed_queue_inputs),
+                select: id_fields.clone(),
+                group_by: vec![],
+                pick: None,
+                order_by: vec![],
+            },
+            Some(&QueryPage {
+                limit: NonZeroU64::new(10).unwrap(),
+                after: None,
+            }),
+        )
+        .await
+        .expect("mixed And anti-join read excluded or inner payloads");
+    assert!(matches!(
+        queue_actual.result,
+        QueryOutput::Rows { ref rows } if rows.len() == 1
+    ));
+
+    for seq in [2_i64, 3, 11, 12, 13, 15] {
+        observer
+            .execute(
+                "UPDATE timeline_payloads SET body=$1 WHERE sequence=$2",
+                &[&backup_body(seq), &seq],
+            )
+            .await
+            .unwrap();
+    }
+    observer
+        .batch_execute(
+            "UPDATE timeline_payloads SET body='invalid' WHERE sequence NOT IN (2, 3, 11, 12, 13, 15)",
+        )
+        .await
+        .unwrap();
+    let recall_spec = QuerySpec {
+        filter: Some(recall_cross_delta),
+        select: id_fields,
+        group_by: vec![],
+        pick: None,
+        order_by: vec![],
+    };
+    let recall_page = QueryPage {
+        limit: NonZeroU64::new(10).unwrap(),
+        after: None,
+    };
+    let recall_actual = pg
+        .query(&full_scope, &recall_spec, Some(&recall_page))
+        .await
+        .expect("Recall query read unrelated or non-matching payloads");
+    let recall_expected = memory
+        .query(&full_scope, &recall_spec, Some(&recall_page))
+        .await
+        .unwrap();
+    assert_eq!(json!(recall_actual), json!(recall_expected));
+
     pg.shutdown().await.unwrap();
     local.close().await.unwrap();
     sqlite.close().await.unwrap();

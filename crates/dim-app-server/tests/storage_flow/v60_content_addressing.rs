@@ -1,5 +1,6 @@
 use super::*;
 use dim_agent_capabilities::history::{context_messages, project_context_history, summary_message};
+use dim_agent_runtime::testing::store_records;
 use dim_agent_runtime::{
     QueryComparison, QueryFilter, QueryOperand, QueryOutput, QueryPage, QuerySelect, QuerySpec,
     TimelineReadScope, TimelineReadSegment,
@@ -323,7 +324,9 @@ async fn capability_snapshot_and_response_output_dedup_round_trip_and_query() {
     );
     drop(connection);
 
-    let read_back = store.read(&key("v60", "main"), 1..=6).await.unwrap();
+    let read_back = store_records(store.as_ref(), &key("v60", "main"), 1..=6)
+        .await
+        .unwrap();
     assert_eq!(read_back.len(), expected_records.len());
     for (actual, expected) in read_back.iter().zip(&expected_records) {
         assert_eq!(actual.event, expected.event);
@@ -628,7 +631,9 @@ async fn unified_reachability_vacuum_fork_delete_and_corruption_refusal() {
     );
 
     store.rollback_session("src").await.unwrap();
-    let forked = store.read(&key("fork", "main"), 1..=3).await.unwrap();
+    let forked = store_records(store.as_ref(), &key("fork", "main"), 1..=3)
+        .await
+        .unwrap();
     for (actual, expected) in forked.iter().zip(&original) {
         assert_eq!(actual.event, expected.event);
         assert_eq!(
@@ -677,7 +682,9 @@ async fn unified_reachability_vacuum_fork_delete_and_corruption_refusal() {
         let db = SqliteStorage::open(database.0.clone()).unwrap();
         let store = SqliteTimelineStore::new(db.clone());
         assert!(
-            store.read(&key("fork", "main"), 1..=3).await.is_err(),
+            store_records(store.as_ref(), &key("fork", "main"), 1..=3)
+                .await
+                .is_err(),
             "read must refuse hash-mismatched {kind}"
         );
         store.close().await.unwrap();
@@ -701,7 +708,9 @@ async fn unified_reachability_vacuum_fork_delete_and_corruption_refusal() {
         let db = SqliteStorage::open(database.0.clone()).unwrap();
         let store = SqliteTimelineStore::new(db.clone());
         assert!(
-            store.read(&key("fork", "main"), 1..=3).await.is_err(),
+            store_records(store.as_ref(), &key("fork", "main"), 1..=3)
+                .await
+                .is_err(),
             "read must refuse missing {kind}"
         );
         store.close().await.unwrap();
@@ -788,7 +797,9 @@ async fn unified_reachability_vacuum_fork_delete_and_corruption_refusal() {
             let db = SqliteStorage::open(database.0.clone()).unwrap();
             let store = SqliteTimelineStore::new(db.clone());
             assert!(
-                store.read(&key("fork", "main"), 2..=2).await.is_err(),
+                store_records(store.as_ref(), &key("fork", "main"), 2..=2)
+                    .await
+                    .is_err(),
                 "read must refuse capability_snapshot pointing to wrong content kind"
             );
             store.close().await.unwrap();
@@ -835,7 +846,9 @@ async fn unified_reachability_vacuum_fork_delete_and_corruption_refusal() {
         let db = SqliteStorage::open(database.0.clone()).unwrap();
         let store = SqliteTimelineStore::new(db.clone());
         assert!(
-            store.read(&key("fork", "main"), 2..=2).await.is_err(),
+            store_records(store.as_ref(), &key("fork", "main"), 2..=2)
+                .await
+                .is_err(),
             "read must refuse Node.response_output pointing to wrong content kind"
         );
         store.close().await.unwrap();
@@ -879,7 +892,9 @@ async fn unified_reachability_vacuum_fork_delete_and_corruption_refusal() {
         let db = SqliteStorage::open(database.0.clone()).unwrap();
         let store = SqliteTimelineStore::new(db.clone());
         assert!(
-            store.read(&key("fork", "main"), 3..=3).await.is_err(),
+            store_records(store.as_ref(), &key("fork", "main"), 3..=3)
+                .await
+                .is_err(),
             "read must refuse array locator pointing to wrong content kind"
         );
         store.close().await.unwrap();
@@ -902,7 +917,9 @@ async fn unified_reachability_vacuum_fork_delete_and_corruption_refusal() {
         assert_eq!(vacuum_store(database.0.clone()).unwrap().reclaimed.rows, 0);
         let db = SqliteStorage::open(database.0.clone()).unwrap();
         let store = SqliteTimelineStore::new(db.clone());
-        let restored = store.read(&key("fork", "main"), 1..=3).await.unwrap();
+        let restored = store_records(store.as_ref(), &key("fork", "main"), 1..=3)
+            .await
+            .unwrap();
         assert_eq!(restored[1].event, original[1].event);
         store.close().await.unwrap();
         db.close().await.unwrap();
@@ -934,10 +951,13 @@ async fn unified_reachability_vacuum_fork_delete_and_corruption_refusal() {
         let db = SqliteStorage::open(database.0.clone()).unwrap();
         let store = SqliteTimelineStore::new(db.clone());
         assert!(
-            store
-                .read(&key("fork", "main"), sequence as u64..=sequence as u64)
-                .await
-                .is_err(),
+            store_records(
+                store.as_ref(),
+                &key("fork", "main"),
+                sequence as u64..=sequence as u64,
+            )
+            .await
+            .is_err(),
             "read must refuse dual inline+ref corruption at seq {sequence}"
         );
         let field = if sequence == 1 {
@@ -1291,7 +1311,9 @@ async fn a_format_59_store_with_inline_capability_snapshot_and_response_output_u
     drop(connection);
 
     // Legacy v59 inline rows must decode and query identically.
-    let read_legacy = store.read(&key("v59", "main"), 1..=2).await.unwrap();
+    let read_legacy = store_records(store.as_ref(), &key("v59", "main"), 1..=2)
+        .await
+        .unwrap();
     assert_eq!(read_legacy[0].event, seq1.event);
     assert_eq!(read_legacy[1].event, seq2.event);
     let legacy_query = store
@@ -1350,7 +1372,9 @@ async fn a_format_59_store_with_inline_capability_snapshot_and_response_output_u
         .await
         .unwrap();
 
-    let all = store.read(&key("v59", "main"), 1..=3).await.unwrap();
+    let all = store_records(store.as_ref(), &key("v59", "main"), 1..=3)
+        .await
+        .unwrap();
     assert_eq!(all[0].event, seq1.event);
     assert_eq!(all[1].event, seq2.event);
     assert_eq!(all[2].event, seq3.event);

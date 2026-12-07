@@ -7,6 +7,8 @@ mod allocation {
 }
 #[path = "timeline_acceptance/durable_vfs.rs"]
 mod durable_vfs;
+#[path = "timeline_acceptance/replay.rs"]
+mod replay;
 #[global_allocator]
 static ALLOCATOR: allocation::MeasuredAllocator = allocation::MeasuredAllocator;
 
@@ -1245,6 +1247,14 @@ async fn main() -> std::result::Result<(), Error> {
             }
             read_load(streams, per_second, events).await
         }
+        Some("replay") if args.next().is_none() => replay::run().await,
+        Some("identity-reads") if args.next().is_none() => replay::identity_reads().await,
+        Some("verify-replay") => {
+            let usage = "usage: verify-replay DATABASE";
+            let path = args.next().ok_or(usage)?;
+            if args.next().is_some() { return Err(usage.into()); }
+            replay::verify_sample(path.into()).await
+        }
         Some("reads") => reads().await,
         Some("paged-reads") => paged_reads().await,
         Some("crash-child") => {
@@ -1265,6 +1275,6 @@ async fn main() -> std::result::Result<(), Error> {
             .await
         }
         Some("powerloss") => power_parent().await,
-        _ => Err("expected memory [steps], rounds [branches [per-second [chains [event]]]], read-load [streams [per-second [events]]], reads, paged-reads, crashes, or powerloss".into()),
+        _ => Err("expected memory [steps], rounds [branches [per-second [chains [event]]]], read-load [streams [per-second [events]]], replay, verify-replay DATABASE, identity-reads, reads, paged-reads, crashes, or powerloss".into()),
     }
 }

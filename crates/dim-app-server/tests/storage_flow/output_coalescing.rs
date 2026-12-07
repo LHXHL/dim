@@ -509,19 +509,21 @@ async fn a_branch_default_round_dates_the_line_from_the_rounded_up_output_row() 
         Some("trace the flush"),
         "a user input behind output deltas still decides the preview"
     );
-    let line = store.read(&key("visibility", "line"), 1..=3).await.unwrap();
+    let line =
+        dim_agent_runtime::testing::store_events(store.as_ref(), &key("visibility", "line"), 1..=3)
+            .await
+            .unwrap();
     assert_eq!(
-        line.iter()
-            .map(|stored| stored.event.sequence)
-            .collect::<Vec<_>>(),
+        line.iter().map(|event| event.sequence).collect::<Vec<_>>(),
         vec![1, 2, 3],
         "both deltas and the move are stored on the line"
     );
-    let root = store.read(&key("visibility", "main"), 1..=3).await.unwrap();
+    let root =
+        dim_agent_runtime::testing::store_events(store.as_ref(), &key("visibility", "main"), 1..=3)
+            .await
+            .unwrap();
     assert_eq!(
-        root.iter()
-            .map(|stored| stored.event.sequence)
-            .collect::<Vec<_>>(),
+        root.iter().map(|event| event.sequence).collect::<Vec<_>>(),
         vec![1, 2, 3],
         "the round's delta is stored before the user input that follows it"
     );

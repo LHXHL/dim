@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 
 mod evaluate;
 mod properties;
-pub use evaluate::evaluate_timeline_query;
+pub use evaluate::{
+    evaluate_timeline_query, evaluate_timeline_query_with_filter, text_candidate_terms,
+};
 pub use properties::*;
 
 /// Which branches a query covers.
