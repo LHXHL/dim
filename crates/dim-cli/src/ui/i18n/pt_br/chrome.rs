@@ -884,12 +884,59 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Esc back · ↑↓ PgUp PgDn scroll · Home/End jump" => {
             "Esc voltar · ↑↓ PgUp PgDn rolar · Home/End saltar"
         }
-        "Evidence · No recent session activity" => "Evidências · Sem atividade recente da sessão",
-        "Evidence · Observed error only" => "Evidências · Apenas o erro observado",
-        "Evidence · Recent session activity" => "Evidências · Atividade recente da sessão",
-        "Evidence · Timeline omitted" => "Evidências · Linha do tempo omitida",
-        "Evidence · Timeline read failed" => "Evidências · Falha ao ler a linha do tempo",
-        "Evidence · Timeline unavailable" => "Evidências · Linha do tempo indisponível",
+        "Email text only · the purpose choice does not change the saved ZIP" => {
+            "Apenas o texto do e-mail · a finalidade não muda o ZIP salvo"
+        }
+        "[x] Sensitive values are redacted" => "[x] Os valores sensíveis estão ocultos",
+        "[ ] Sensitive values are not redacted" => "[ ] Os valores sensíveis não estão ocultos",
+        "[x] Include chat context (redacted)" => "[x] Incluir contexto do chat (ocultado)",
+        "[x] Include chat context (not redacted)" => "[x] Incluir contexto do chat (não ocultado)",
+        "[ ] Include chat context" => "[ ] Incluir contexto do chat",
+        "[x] Omit recent activity" => "[x] Omitir atividade recente",
+        "[ ] Omit recent activity" => "[ ] Omitir atividade recente",
+        "[x] Omit error codes" => "[x] Omitir códigos de erro",
+        "[ ] Omit error codes" => "[ ] Omitir códigos de erro",
+        "[x] Omit correlation IDs" => "[x] Omitir IDs de correlação",
+        "[ ] Omit correlation IDs" => "[ ] Omitir IDs de correlação",
+        "Save the report ZIP locally" => "Salvar o ZIP do relatório localmente",
+        "Open an email draft (saves the ZIP first)" => {
+            "Abrir um rascunho de e-mail (salva o ZIP antes)"
+        }
+        "Includes app version, system info, and session diagnostics; recent activity is included when available." => {
+            "Inclui versão do app, sistema, diagnósticos da sessão e atividade recente quando disponível."
+        }
+        "Includes app version, system info, provider errors, and recent activity when available. No chat text." => {
+            "Inclui versão do app, sistema, detalhes de erro do provedor e atividade recente quando disponível. Sem texto de chat."
+        }
+        "No chat text is included; without it the team may be unable to debug the bug." => {
+            "Nenhum texto de chat é incluído; sem ele a equipe pode não conseguir diagnosticar o erro."
+        }
+        "Built on your computer. Nothing is sent until you choose to share it." => {
+            "Gerado no seu computador. Nada é enviado até você escolher compartilhar."
+        }
+        "Includes recent chat messages. Obvious secrets are removed; review before sharing." => {
+            "Inclui mensagens recentes do chat. Segredos evidentes são ocultados; revise antes de compartilhar."
+        }
+        "Includes recent chat messages. Common credentials are still removed; other sensitive text stays. Review before sharing." => {
+            "Inclui mensagens recentes do chat. Credenciais comuns ainda são removidas; o restante do texto sensível permanece. Revise antes de compartilhar."
+        }
+        "Review the preview before sharing: chat messages may contain sensitive information." => {
+            "Revise a prévia antes de compartilhar: o chat pode conter informações sensíveis."
+        }
+        "Recent activity · no records to include" => {
+            "Atividade recente · sem registros para incluir"
+        }
+        "Recent activity · included in the diagnostics" => {
+            "Atividade recente · incluída nos diagnósticos"
+        }
+        "Recent activity · not included in the report" => {
+            "Atividade recente · não incluída no relatório"
+        }
+        "Recent activity · could not be read" => "Atividade recente · não foi possível ler",
+        "Recent activity · unavailable" => "Atividade recente · indisponível",
+        "Recent activity · no records; only the error is included" => {
+            "Atividade recente · sem registros; apenas o erro é incluído"
+        }
         "Generate report" => "Gerar relatório",
         "Nothing is uploaded. The ZIP stays on this computer until you share it." => {
             "Nada é enviado. O ZIP fica neste computador até você compartilhá-lo."
@@ -907,10 +954,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Opened Discord" => "Discord aberto",
         "Opened GitHub issue draft" => "Rascunho de issue do GitHub aberto",
         "Options" => "Opções",
-        "Options must fit within 1 KiB" => "As opções devem caber em 1 KiB",
-        "Options · for example: omit timeline, keep error codes" => {
-            "Opções · por exemplo: omit timeline, keep error codes"
-        }
         "Prepare report again" => "Preparar o relatório novamente",
         "Preparing report…" => "Preparando relatório…",
         "Prompt saved; applies to new Sessions" => "Prompt salvo; vale para sessões novas",
@@ -965,6 +1008,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "PgUp/PgDn details · ↑↓ move · Enter/Space select · Esc close" => {
             "PgUp/PgDn detalhes · ↑↓ mover · Enter/Espaço selecionar · Esc fechar"
+        }
+        "No plan preview was generated; the email draft needs a matching preview." => {
+            "Não há prévia do plano para comparar; o rascunho de e-mail precisa de uma prévia correspondente."
         }
         "Generated files differ from the plan preview. Email is unavailable." => {
             "Os arquivos gerados diferem da prévia do plano. O e-mail não está disponível."

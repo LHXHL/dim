@@ -788,12 +788,51 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "This report contains error diagnostics only; session text is unavailable." => {
             "報告只含錯誤診斷資訊；無法讀取工作階段內容。"
         }
-        "Evidence · No recent session activity" => "依据 · 近期沒有工作階段活動",
-        "Evidence · Observed error only" => "依据 · 僅觀測到的錯誤",
-        "Evidence · Recent session activity" => "依据 · 最近的工作階段活動",
-        "Evidence · Timeline omitted" => "依据 · 已省略工作階段記錄",
-        "Evidence · Timeline read failed" => "依据 · 無法讀取工作階段記錄",
-        "Evidence · Timeline unavailable" => "依据 · 工作階段記錄不可用",
+        "Email text only · the purpose choice does not change the saved ZIP" => {
+            "只影響郵件正文 · 用途選擇不改變儲存的 ZIP"
+        }
+        "[x] Sensitive values are redacted" => "[x] 資訊已遮蔽",
+        "[ ] Sensitive values are not redacted" => "[ ] 資訊未遮蔽，可能包含敏感內容",
+        "[x] Include chat context (redacted)" => "[x] 包含近期對話（已遮蔽）",
+        "[x] Include chat context (not redacted)" => "[x] 包含近期對話（未遮蔽）",
+        "[ ] Include chat context" => "[ ] 包含近期對話",
+        "[x] Omit recent activity" => "[x] 不包含最近活動記錄",
+        "[ ] Omit recent activity" => "[ ] 不包含最近活動記錄",
+        "[x] Omit error codes" => "[x] 不包含錯誤碼",
+        "[ ] Omit error codes" => "[ ] 不包含錯誤碼",
+        "[x] Omit correlation IDs" => "[x] 不包含關聯 ID",
+        "[ ] Omit correlation IDs" => "[ ] 不包含關聯 ID",
+        "Save the report ZIP locally" => "儲存報告 ZIP 到本機",
+        "Open an email draft (saves the ZIP first)" => "儲存 ZIP 並開啟郵件草稿",
+        "Includes app version, system info, and session diagnostics; recent activity is included when available." => {
+            "包含應用程式版本、系統資訊和工作階段診斷資訊，以及可用的最近活動記錄。"
+        }
+        "Includes app version, system info, provider errors, and recent activity when available. No chat text." => {
+            "包含應用程式版本、系統資訊、介面錯誤詳情，以及可用的最近活動記錄；不包含聊天內容。"
+        }
+        "No chat text is included; without it the team may be unable to debug the bug." => {
+            "不包含聊天內容；未包含近期對話時，團隊可能無法排查問題。"
+        }
+        "Built on your computer. Nothing is sent until you choose to share it." => {
+            "報告在本機產生；在你選擇分享之前，不會傳送任何內容。"
+        }
+        "Includes recent chat messages. Obvious secrets are removed; review before sharing." => {
+            "包含近期對話內容；明顯的敏感資訊會被自動遮蔽，分享前請先檢查。"
+        }
+        "Includes recent chat messages. Common credentials are still removed; other sensitive text stays. Review before sharing." => {
+            "包含近期對話內容；常見憑證仍會移除，其餘敏感內容會保留。分享前請仔細檢查。"
+        }
+        "Review the preview before sharing: chat messages may contain sensitive information." => {
+            "分享前請檢查預覽：對話內容可能包含敏感資訊。"
+        }
+        "Recent activity · no records to include" => "最近活動記錄 · 本次工作階段沒有可包含的記錄",
+        "Recent activity · included in the diagnostics" => "最近活動記錄 · 已包含在診斷資訊中",
+        "Recent activity · not included in the report" => "最近活動記錄 · 未包含在報告中",
+        "Recent activity · could not be read" => "最近活動記錄 · 無法讀取",
+        "Recent activity · unavailable" => "最近活動記錄 · 不可用",
+        "Recent activity · no records; only the error is included" => {
+            "最近活動記錄 · 沒有工作階段記錄，僅包含錯誤資訊"
+        }
         "Generate report" => "產生報告",
         "Nothing is uploaded. The ZIP stays on this computer until you share it." => {
             "不會上傳任何內容。ZIP 只保存在本機，是否分享由你決定。"
@@ -811,10 +850,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Opened Discord" => "已開啟 Discord",
         "Opened GitHub issue draft" => "已開啟 GitHub Issue 草稿",
         "Options" => "補充說明（選填）",
-        "Options must fit within 1 KiB" => "補充說明不得超過 1 KiB",
-        "Options · for example: omit timeline, keep error codes" => {
-            "補充說明（選填）· 例如：不要時間線，保留錯誤碼"
-        }
         "Prepare report again" => "重新準備報告",
         "Preparing report…" => "正在準備報告…",
         "Prompt saved; applies to new Sessions" => "提示詞已儲存；對新工作階段生效",
@@ -863,6 +898,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "PgUp/PgDn details · ↑↓ move · Enter/Space select · Esc close" => {
             "PgUp/PgDn 詳情 · ↑↓ 切換 · Enter/空白鍵 選擇 · Esc 關閉"
+        }
+        "No plan preview was generated; the email draft needs a matching preview." => {
+            "沒有可比對的計畫預覽；開啟郵件草稿需要與產生結果一致的預覽。"
         }
         "Generated files differ from the plan preview. Email is unavailable." => {
             "產生的檔案與預覽不一致，無法起草郵件。"

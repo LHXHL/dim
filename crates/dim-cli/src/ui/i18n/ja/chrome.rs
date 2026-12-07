@@ -850,12 +850,57 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Esc back · ↑↓ PgUp PgDn scroll · Home/End jump" => {
             "Esc 戻る · ↑↓ PgUp PgDn スクロール · Home/End 移動"
         }
-        "Evidence · No recent session activity" => "証拠 · 最近のセッション活動なし",
-        "Evidence · Observed error only" => "証拠 · 観測されたエラーのみ",
-        "Evidence · Recent session activity" => "証拠 · 最近のセッション活動",
-        "Evidence · Timeline omitted" => "証拠 · タイムラインを省略",
-        "Evidence · Timeline read failed" => "証拠 · タイムラインを読み取れません",
-        "Evidence · Timeline unavailable" => "証拠 · タイムラインは利用できません",
+        "Email text only · the purpose choice does not change the saved ZIP" => {
+            "メール文のみ · 用途の選択は保存する ZIP を変更しません"
+        }
+        "[x] Sensitive values are redacted" => "[x] 機密値は秘匿済みです",
+        "[ ] Sensitive values are not redacted" => "[ ] 機密値は秘匿されていません",
+        "[x] Include chat context (redacted)" => "[x] チャットの文脈を含める（秘匿済み）",
+        "[x] Include chat context (not redacted)" => "[x] チャットの文脈を含める（未秘匿）",
+        "[ ] Include chat context" => "[ ] チャットの文脈を含める",
+        "[x] Omit recent activity" => "[x] 最近のアクティビティを省く",
+        "[ ] Omit recent activity" => "[ ] 最近のアクティビティを省く",
+        "[x] Omit error codes" => "[x] エラーコードを省く",
+        "[ ] Omit error codes" => "[ ] エラーコードを省く",
+        "[x] Omit correlation IDs" => "[x] 相関 ID を省く",
+        "[ ] Omit correlation IDs" => "[ ] 相関 ID を省く",
+        "Save the report ZIP locally" => "レポートの ZIP をローカルに保存",
+        "Open an email draft (saves the ZIP first)" => "メール下書きを開く（先に ZIP を保存）",
+        "Includes app version, system info, and session diagnostics; recent activity is included when available." => {
+            "アプリのバージョン、システム情報、セッション診断を含みます。最近のアクティビティは取得できた場合に含まれます。"
+        }
+        "Includes app version, system info, provider errors, and recent activity when available. No chat text." => {
+            "アプリのバージョン、システム情報、プロバイダーのエラー詳細、および取得できた場合の最近のアクティビティを含みます。チャット文は含みません。"
+        }
+        "No chat text is included; without it the team may be unable to debug the bug." => {
+            "チャット文は含みません。含めない場合、チームが原因を特定できない可能性があります。"
+        }
+        "Built on your computer. Nothing is sent until you choose to share it." => {
+            "このコンピューター上で生成されます。共有を選ぶまで、何も送信されません。"
+        }
+        "Includes recent chat messages. Obvious secrets are removed; review before sharing." => {
+            "最近のチャットメッセージを含みます。明らかな機密情報は秘匿されます。共有前に確認してください。"
+        }
+        "Includes recent chat messages. Common credentials are still removed; other sensitive text stays. Review before sharing." => {
+            "最近のチャットメッセージを含みます。一般的な資格情報は引き続き除去されますが、その他の機密情報は残ります。共有前に確認してください。"
+        }
+        "Review the preview before sharing: chat messages may contain sensitive information." => {
+            "共有前にプレビューを確認してください。チャット文に機密情報が含まれる可能性があります。"
+        }
+        "Recent activity · no records to include" => {
+            "最近のアクティビティ · 含められる記録はありません"
+        }
+        "Recent activity · included in the diagnostics" => {
+            "最近のアクティビティ · 診断情報に含まれます"
+        }
+        "Recent activity · not included in the report" => {
+            "最近のアクティビティ · レポートには含まれません"
+        }
+        "Recent activity · could not be read" => "最近のアクティビティ · 読み取れませんでした",
+        "Recent activity · unavailable" => "最近のアクティビティ · 利用できません",
+        "Recent activity · no records; only the error is included" => {
+            "最近のアクティビティ · 記録なし。エラー情報のみ含まれます"
+        }
         "Generate report" => "レポートを生成",
         "Nothing is uploaded. The ZIP stays on this computer until you share it." => {
             "何もアップロードされません。ZIP は共有するまでこのコンピューターに残ります。"
@@ -873,10 +918,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Opened Discord" => "Discord を開きました",
         "Opened GitHub issue draft" => "GitHub Issue の下書きを開きました",
         "Options" => "オプション",
-        "Options must fit within 1 KiB" => "オプションは 1 KiB 以内に収めてください",
-        "Options · for example: omit timeline, keep error codes" => {
-            "オプション · 例：omit timeline, keep error codes"
-        }
         "Prepare report again" => "レポートを再準備",
         "Preparing report…" => "レポートを準備しています…",
         "Prompt saved; applies to new Sessions" => {
@@ -933,6 +974,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "PgUp/PgDn details · ↑↓ move · Enter/Space select · Esc close" => {
             "PgUp/PgDn 詳細 · ↑↓ 移動 · Enter/Space 選択 · Esc 閉じる"
+        }
+        "No plan preview was generated; the email draft needs a matching preview." => {
+            "照合できるプレビューがありません。メール下書きには一致するプレビューが必要です。"
         }
         "Generated files differ from the plan preview. Email is unavailable." => {
             "生成されたファイルがレポート計画のプレビューと一致しません。メールは利用できません。"

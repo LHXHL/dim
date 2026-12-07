@@ -868,12 +868,59 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Esc back · ↑↓ PgUp PgDn scroll · Home/End jump" => {
             "Esc kembali · ↑↓ PgUp PgDn gulir · Home/End lompat"
         }
-        "Evidence · No recent session activity" => "Bukti · Tidak ada aktivitas sesi terbaru",
-        "Evidence · Observed error only" => "Bukti · Hanya galat yang teramati",
-        "Evidence · Recent session activity" => "Bukti · Aktivitas sesi terbaru",
-        "Evidence · Timeline omitted" => "Bukti · Linimasa dihilangkan",
-        "Evidence · Timeline read failed" => "Bukti · Gagal membaca linimasa",
-        "Evidence · Timeline unavailable" => "Bukti · Linimasa tidak tersedia",
+        "Email text only · the purpose choice does not change the saved ZIP" => {
+            "Hanya teks email · pilihan tujuan tidak mengubah ZIP yang disimpan"
+        }
+        "[x] Sensitive values are redacted" => "[x] Nilai sensitif telah disamarkan",
+        "[ ] Sensitive values are not redacted" => "[ ] Nilai sensitif tidak disamarkan",
+        "[x] Include chat context (redacted)" => "[x] Sertakan konteks obrolan (disamarkan)",
+        "[x] Include chat context (not redacted)" => {
+            "[x] Sertakan konteks obrolan (tidak disamarkan)"
+        }
+        "[ ] Include chat context" => "[ ] Sertakan konteks obrolan",
+        "[x] Omit recent activity" => "[x] Tanpa aktivitas terbaru",
+        "[ ] Omit recent activity" => "[ ] Tanpa aktivitas terbaru",
+        "[x] Omit error codes" => "[x] Tanpa kode galat",
+        "[ ] Omit error codes" => "[ ] Tanpa kode galat",
+        "[x] Omit correlation IDs" => "[x] Tanpa ID korelasi",
+        "[ ] Omit correlation IDs" => "[ ] Tanpa ID korelasi",
+        "Save the report ZIP locally" => "Simpan ZIP laporan secara lokal",
+        "Open an email draft (saves the ZIP first)" => "Buka draf email (ZIP disimpan lebih dulu)",
+        "Includes app version, system info, and session diagnostics; recent activity is included when available." => {
+            "Berisi versi aplikasi, info sistem, diagnostik sesi, dan aktivitas terbaru jika tersedia."
+        }
+        "Includes app version, system info, provider errors, and recent activity when available. No chat text." => {
+            "Berisi versi aplikasi, info sistem, detail galat penyedia, dan aktivitas terbaru jika tersedia. Tanpa teks obrolan."
+        }
+        "No chat text is included; without it the team may be unable to debug the bug." => {
+            "Tidak ada teks obrolan; tanpanya tim mungkin tidak bisa menganalisis galatnya."
+        }
+        "Built on your computer. Nothing is sent until you choose to share it." => {
+            "Dibuat di komputer Anda. Tidak ada yang dikirim sampai Anda membagikannya."
+        }
+        "Includes recent chat messages. Obvious secrets are removed; review before sharing." => {
+            "Berisi pesan obrolan terbaru. Rahasia yang jelas disamarkan; periksa sebelum membagikan."
+        }
+        "Includes recent chat messages. Common credentials are still removed; other sensitive text stays. Review before sharing." => {
+            "Berisi pesan obrolan terbaru. Kredensial umum tetap dihapus; teks sensitif lainnya tetap ada. Periksa sebelum membagikan."
+        }
+        "Review the preview before sharing: chat messages may contain sensitive information." => {
+            "Periksa pratinjau sebelum membagikan: obrolan mungkin berisi informasi sensitif."
+        }
+        "Recent activity · no records to include" => {
+            "Aktivitas terbaru · tidak ada catatan untuk disertakan"
+        }
+        "Recent activity · included in the diagnostics" => {
+            "Aktivitas terbaru · disertakan dalam diagnostik"
+        }
+        "Recent activity · not included in the report" => {
+            "Aktivitas terbaru · tidak disertakan dalam laporan"
+        }
+        "Recent activity · could not be read" => "Aktivitas terbaru · tidak dapat dibaca",
+        "Recent activity · unavailable" => "Aktivitas terbaru · tidak tersedia",
+        "Recent activity · no records; only the error is included" => {
+            "Aktivitas terbaru · tidak ada catatan; hanya error yang disertakan"
+        }
         "Generate report" => "Buat laporan",
         "Nothing is uploaded. The ZIP stays on this computer until you share it." => {
             "Tidak ada yang diunggah. ZIP tetap di komputer ini sampai kamu membagikannya."
@@ -891,10 +938,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Opened Discord" => "Discord dibuka",
         "Opened GitHub issue draft" => "Draf issue GitHub dibuka",
         "Options" => "Opsi",
-        "Options must fit within 1 KiB" => "Opsi harus muat dalam 1 KiB",
-        "Options · for example: omit timeline, keep error codes" => {
-            "Opsi · misalnya: omit timeline, keep error codes"
-        }
         "Prepare report again" => "Siapkan laporan lagi",
         "Preparing report…" => "Menyiapkan laporan…",
         "Prompt saved; applies to new Sessions" => "Prompt disimpan; berlaku untuk Sesi baru",
@@ -949,6 +992,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "PgUp/PgDn details · ↑↓ move · Enter/Space select · Esc close" => {
             "PgUp/PgDn detail · ↑↓ pindah · Enter/Spasi pilih · Esc tutup"
+        }
+        "No plan preview was generated; the email draft needs a matching preview." => {
+            "Tidak ada pratinjau rencana untuk dicocokkan; draf email butuh pratinjau yang cocok."
         }
         "Generated files differ from the plan preview. Email is unavailable." => {
             "File yang dihasilkan berbeda dari pratinjau rencana. Email tidak tersedia."

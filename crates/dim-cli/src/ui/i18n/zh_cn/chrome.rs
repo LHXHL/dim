@@ -524,17 +524,52 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Generate report" => "生成报告",
         "Refresh report plan" => "更新报告预览",
         "Prepare report again" => "重新准备报告",
-        "Evidence · Recent session activity" => "依据 · 最近的会话活动",
-        "Evidence · No recent session activity" => "依据 · 近期没有会话活动",
-        "Evidence · Observed error only" => "依据 · 仅观察到的错误",
-        "Evidence · Timeline omitted" => "依据 · 已省略会话记录",
-        "Evidence · Timeline read failed" => "依据 · 无法读取会话记录",
-        "Evidence · Timeline unavailable" => "依据 · 会话记录不可用",
-        "Some options were unsupported." => "部分说明未能应用。",
-        "Options · for example: omit timeline, keep error codes" => {
-            "补充说明（可选）· 例如：不要时间线，保留错误码"
+        "Email text only · the purpose choice does not change the saved ZIP" => {
+            "只影响邮件正文 · 用途选择不改变保存的 ZIP"
         }
-        "Options must fit within 1 KiB" => "补充说明不得超过 1 KiB",
+        "[x] Sensitive values are redacted" => "[x] 信息已脱敏",
+        "[ ] Sensitive values are not redacted" => "[ ] 信息未脱敏，可能包含敏感内容",
+        "[x] Include chat context (redacted)" => "[x] 包含近期对话（已脱敏）",
+        "[x] Include chat context (not redacted)" => "[x] 包含近期对话（未脱敏）",
+        "[ ] Include chat context" => "[ ] 包含近期对话",
+        "[x] Omit recent activity" => "[x] 不包含最近活动记录",
+        "[ ] Omit recent activity" => "[ ] 不包含最近活动记录",
+        "[x] Omit error codes" => "[x] 不包含错误码",
+        "[ ] Omit error codes" => "[ ] 不包含错误码",
+        "[x] Omit correlation IDs" => "[x] 不包含关联 ID",
+        "[ ] Omit correlation IDs" => "[ ] 不包含关联 ID",
+        "Save the report ZIP locally" => "保存报告 ZIP 到本地",
+        "Open an email draft (saves the ZIP first)" => "保存 ZIP 并打开邮件草稿",
+        "Includes app version, system info, and session diagnostics; recent activity is included when available." => {
+            "包含应用版本、系统信息和会话诊断信息，以及可用的最近活动记录。"
+        }
+        "Includes app version, system info, provider errors, and recent activity when available. No chat text." => {
+            "包含应用版本、系统信息、接口错误详情，以及可用的最近活动记录；不包含聊天内容。"
+        }
+        "No chat text is included; without it the team may be unable to debug the bug." => {
+            "不包含聊天内容；未包含近期对话时，团队可能无法排查问题。"
+        }
+        "Built on your computer. Nothing is sent until you choose to share it." => {
+            "报告在本机生成；在你选择分享之前，不会发送任何内容。"
+        }
+        "Includes recent chat messages. Obvious secrets are removed; review before sharing." => {
+            "包含近期聊天内容；明显的敏感信息会被自动遮蔽，分享前请先检查。"
+        }
+        "Includes recent chat messages. Common credentials are still removed; other sensitive text stays. Review before sharing." => {
+            "包含近期聊天内容；常见凭据仍会移除，其余敏感内容会保留。分享前请仔细检查。"
+        }
+        "Review the preview before sharing: chat messages may contain sensitive information." => {
+            "分享前请检查预览：聊天内容可能包含敏感信息。"
+        }
+        "Recent activity · no records to include" => "最近活动记录 · 本次会话没有可包含的记录",
+        "Recent activity · included in the diagnostics" => "最近活动记录 · 已包含在诊断信息中",
+        "Recent activity · not included in the report" => "最近活动记录 · 未包含在报告中",
+        "Recent activity · could not be read" => "最近活动记录 · 读取失败",
+        "Recent activity · unavailable" => "最近活动记录 · 不可用",
+        "Recent activity · no records; only the error is included" => {
+            "最近活动记录 · 没有会话记录，仅包含错误信息"
+        }
+        "Some options were unsupported." => "部分说明未能应用。",
         "Enter apply · Esc back" => "Enter 应用 · Esc 返回",
         "Save ZIP" => "保存 ZIP",
         "Saved ZIP" => "ZIP 已保存至",
@@ -547,6 +582,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "PgUp/PgDn details · ↑↓ move · Enter/Space select · Esc close" => {
             "PgUp/PgDn 详情 · ↑↓ 切换 · Enter/空格 选择 · Esc 关闭"
+        }
+        "No plan preview was generated; the email draft needs a matching preview." => {
+            "没有可核对的计划预览；打开邮件草稿需要与生成结果一致的预览。"
         }
         "Generated files differ from the plan preview. Email is unavailable." => {
             "生成的文件与预览不一致，无法起草邮件。"

@@ -828,12 +828,51 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Esc back · ↑↓ PgUp PgDn scroll · Home/End jump" => {
             "Esc 뒤로 · ↑↓ PgUp PgDn 스크롤 · Home/End 이동"
         }
-        "Evidence · No recent session activity" => "증거 · 최근 세션 활동 없음",
-        "Evidence · Observed error only" => "증거 · 관찰된 오류만",
-        "Evidence · Recent session activity" => "증거 · 최근 세션 활동",
-        "Evidence · Timeline omitted" => "증거 · 타임라인 생략됨",
-        "Evidence · Timeline read failed" => "증거 · 타임라인을 읽지 못함",
-        "Evidence · Timeline unavailable" => "증거 · 타임라인 사용 불가",
+        "Email text only · the purpose choice does not change the saved ZIP" => {
+            "메일 본문만 · 용도 선택은 저장된 ZIP를 변경하지 않습니다"
+        }
+        "[x] Sensitive values are redacted" => "[x] 민감한 값이 가려져 있습니다",
+        "[ ] Sensitive values are not redacted" => "[ ] 민감한 값이 가려져 있지 않습니다",
+        "[x] Include chat context (redacted)" => "[x] 채팅 맥락 포함 (가려짐)",
+        "[x] Include chat context (not redacted)" => "[x] 채팅 맥락 포함 (가려지지 않음)",
+        "[ ] Include chat context" => "[ ] 채팅 맥락 포함",
+        "[x] Omit recent activity" => "[x] 최근 활동 생략",
+        "[ ] Omit recent activity" => "[ ] 최근 활동 생략",
+        "[x] Omit error codes" => "[x] 오류 코드 생략",
+        "[ ] Omit error codes" => "[ ] 오류 코드 생략",
+        "[x] Omit correlation IDs" => "[x] 상관 ID 생략",
+        "[ ] Omit correlation IDs" => "[ ] 상관 ID 생략",
+        "Save the report ZIP locally" => "보고서 ZIP을 로컬에 저장",
+        "Open an email draft (saves the ZIP first)" => "메일 초안 열기 (먼저 ZIP 저장)",
+        "Includes app version, system info, and session diagnostics; recent activity is included when available." => {
+            "앱 버전, 시스템 정보, 세션 진단 정보를 포함합니다. 최근 활동은 캡처된 경우에 포함됩니다."
+        }
+        "Includes app version, system info, provider errors, and recent activity when available. No chat text." => {
+            "앱 버전, 시스템 정보, 공급자 오류 세부 정보, 그리고 캡처된 경우 최근 활동을 포함합니다. 채팅 내용은 없습니다."
+        }
+        "No chat text is included; without it the team may be unable to debug the bug." => {
+            "채팅 내용은 포함되지 않습니다. 포함하지 않으면 팀이 원인을 파악하기 어려울 수 있습니다."
+        }
+        "Built on your computer. Nothing is sent until you choose to share it." => {
+            "이 컴퓨터에서 생성됩니다. 공유를 선택하기 전까지는 아무것도 전송되지 않습니다."
+        }
+        "Includes recent chat messages. Obvious secrets are removed; review before sharing." => {
+            "최근 채팅 메시지를 포함합니다. 뚜렷한 비밀 정보는 가립니다. 공유 전에 확인하세요."
+        }
+        "Includes recent chat messages. Common credentials are still removed; other sensitive text stays. Review before sharing." => {
+            "최근 채팅 메시지를 포함합니다. 일반 자격 증명은 계속 제거되며, 그 외 민감한 내용은 그대로 남습니다. 공유 전에 확인하세요."
+        }
+        "Review the preview before sharing: chat messages may contain sensitive information." => {
+            "공유 전에 미리 보기를 확인하세요. 채팅 내용에 민감한 정보가 있을 수 있습니다."
+        }
+        "Recent activity · no records to include" => "최근 활동 · 포함할 기록 없음",
+        "Recent activity · included in the diagnostics" => "최근 활동 · 진단 정보에 포함됨",
+        "Recent activity · not included in the report" => "최근 활동 · 보고서에 포함되지 않음",
+        "Recent activity · could not be read" => "최근 활동 · 읽지 못함",
+        "Recent activity · unavailable" => "최근 활동 · 사용 불가",
+        "Recent activity · no records; only the error is included" => {
+            "최근 활동 · 기록 없음, 오류 정보만 포함됨"
+        }
         "Generate report" => "보고서 생성",
         "Nothing is uploaded. The ZIP stays on this computer until you share it." => {
             "아무것도 업로드되지 않습니다. ZIP은 공유하기 전까지 이 컴퓨터에 남습니다."
@@ -851,10 +890,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Opened Discord" => "Discord를 열었습니다",
         "Opened GitHub issue draft" => "GitHub 이슈 초안을 열었습니다",
         "Options" => "옵션",
-        "Options must fit within 1 KiB" => "옵션은 1 KiB를 넘을 수 없습니다",
-        "Options · for example: omit timeline, keep error codes" => {
-            "옵션 · 예: omit timeline, keep error codes"
-        }
         "Prepare report again" => "보고서 다시 준비",
         "Preparing report…" => "보고서를 준비하는 중…",
         "Prompt saved; applies to new Sessions" => "프롬프트를 저장했습니다. 새 세션에 적용됩니다",
@@ -909,6 +944,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "PgUp/PgDn details · ↑↓ move · Enter/Space select · Esc close" => {
             "PgUp/PgDn 세부 정보 · ↑↓ 이동 · Enter/Space 선택 · Esc 닫기"
+        }
+        "No plan preview was generated; the email draft needs a matching preview." => {
+            "대조할 미리 보기가 없습니다. 메일 초안에는 일치하는 미리 보기가 필요합니다."
         }
         "Generated files differ from the plan preview. Email is unavailable." => {
             "생성된 파일이 보고서 계획 미리보기와 다릅니다. 이메일을 사용할 수 없습니다."

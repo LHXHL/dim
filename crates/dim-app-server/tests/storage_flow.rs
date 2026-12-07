@@ -14,6 +14,9 @@ mod member_queries;
 #[path = "storage_flow/property_queries.rs"]
 mod property_queries;
 
+#[path = "storage_flow/output_coalescing.rs"]
+mod output_coalescing;
+
 use dim_agent_capabilities::file_storage::FileStoragePlugin;
 use dim_agent_capabilities::history::HistoryRenderer;
 use dim_agent_runtime::SessionLines;
