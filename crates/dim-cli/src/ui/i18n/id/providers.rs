@@ -13,6 +13,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "Dim menyimpan koneksi ChatGPT Anda di komputer ini."
         }
         "Switch account" => "Ganti akun",
+        "Google AI Ultra uses your plan quota. Google may use prompts, code and tool results to improve its products, including through human review." => {
+            "Google AI Ultra menggunakan kuota paket Anda. Google dapat menggunakan perintah, kode, dan hasil alat untuk meningkatkan produknya, termasuk melalui peninjauan oleh manusia."
+        }
         "Continue with ChatGPT" => "Lanjutkan dengan ChatGPT",
         "Add ChatGPT account" => "Tambahkan akun ChatGPT",
         "Waiting for authorization in your browser" => "Menunggu otorisasi di browser Anda",

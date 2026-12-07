@@ -1146,7 +1146,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             };
             let owner = managed_provider::ManagedProvidersPlugin::new(account);
             let owner = match product_root {
-                Some(root) => owner.with_chatgpt(names.key()?, root),
+                Some(root) => owner.with_native_accounts(names.key()?, root),
                 None => owner,
             };
             Ok(Box::new(owner))

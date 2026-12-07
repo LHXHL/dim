@@ -13,6 +13,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "O Dim guarda a sua ligação ao ChatGPT neste computador."
         }
         "Switch account" => "Mudar de conta",
+        "Google AI Ultra uses your plan quota. Google may use prompts, code and tool results to improve its products, including through human review." => {
+            "O Google AI Ultra usa a quota do seu plano. A Google pode utilizar instruções, código e resultados de ferramentas para melhorar os seus produtos, incluindo através de revisão humana."
+        }
         "Continue with ChatGPT" => "Continuar com o ChatGPT",
         "Add ChatGPT account" => "Adicionar conta do ChatGPT",
         "Waiting for authorization in your browser" => "A aguardar autorização no navegador",

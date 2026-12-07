@@ -7,6 +7,8 @@ use serde_json::{Value, json};
 use std::{io::IsTerminal, time::Duration};
 
 pub(crate) const LEGACY_CODEX_ID: &str = "openai-codex";
+pub(crate) const GOOGLE_NAMESPACE: &str = "account.google";
+pub(crate) const GOOGLE_DISCLOSURE: &str = "Google AI Ultra uses your plan quota. Google may use prompts, code and tool results to improve its products, including through human review.";
 pub(crate) const CHATGPT_PROVIDER_ID: &str = "openai-chatgpt";
 pub(crate) const CHATGPT_NAMESPACE: &str = "account.chatgpt";
 pub(crate) const CHATGPT_USAGE: &str = "https://chatgpt.com/settings/usage";
@@ -270,8 +272,11 @@ pub async fn login(
     if !client.supports(&[&begin]) {
         return Err(format!("This daemon does not offer {begin}").into());
     }
-    if provider.namespace == CHATGPT_NAMESPACE {
-        return chatgpt_login(client, &provider, &begin, params).await;
+    if matches!(
+        provider.namespace.as_str(),
+        CHATGPT_NAMESPACE | GOOGLE_NAMESPACE
+    ) {
+        return loopback_login(client, &provider, &begin, params).await;
     }
     if !std::io::stdin().is_terminal() {
         return Err("Browser login requires a terminal to enter the callback URL; use --device if supported".into());
@@ -322,7 +327,7 @@ pub async fn login(
     Ok(finish_sign_in(client, &provider).await)
 }
 
-async fn chatgpt_login(
+async fn loopback_login(
     client: &mut Client,
     provider: &Described,
     begin: &str,
@@ -332,19 +337,30 @@ async fn chatgpt_login(
         || std::env::var_os("SSH_CONNECTION").is_some()
         || std::env::var_os("SSH_TTY").is_some()
     {
-        return Err("Continue with ChatGPT from a terminal on this computer".into());
+        return Err(format!(
+            "Continue with {} from a terminal on this computer",
+            provider.display_name
+        )
+        .into());
     }
-    println!("Continue with ChatGPT");
-    println!(
-        "OpenAI processes prompts, selected files and tool results to run Dim. Dim stores the connection on this computer. Manage access at {CHATGPT_USAGE}."
-    );
+    let chatgpt = provider.namespace == CHATGPT_NAMESPACE;
+    println!("Continue with {}", safe(&provider.display_name));
+    if chatgpt {
+        println!(
+            "OpenAI processes prompts, selected files and tool results to run Dim. Dim stores the connection on this computer. Manage access at {CHATGPT_USAGE}."
+        );
+    } else {
+        println!("{GOOGLE_DISCLOSURE}");
+    }
     let capture = crate::mcp::Capture::bind_ipv4("/auth/callback").await?;
     params["redirectUri"] = json!(capture.redirect_uri());
-    let profile = client
-        .typed::<Vec<ChatGptProfile>>("account.chatgpt.profiles", json!({}))
-        .await?;
-    if let Some(active) = profile.iter().find(|item| item.active) {
-        params["profileId"] = json!(active.id);
+    if chatgpt {
+        let profile = client
+            .typed::<Vec<ChatGptProfile>>("account.chatgpt.profiles", json!({}))
+            .await?;
+        if let Some(active) = profile.iter().find(|item| item.active) {
+            params["profileId"] = json!(active.id);
+        }
     }
     let browser: Browser = client.typed(begin, params).await?;
     println!("Open: {}", safe(&browser.authorization_url));
@@ -362,7 +378,7 @@ async fn chatgpt_login(
         return if outcome.is_none() {
             Ok(130)
         } else {
-            Err("ChatGPT callback timed out or was unavailable".into())
+            Err("Browser callback timed out or was unavailable".into())
         };
     };
     let mut complete = attempt(
@@ -372,7 +388,10 @@ async fn chatgpt_login(
     );
     complete["callbackUrl"] = json!(callback);
     let result = client
-        .rpc("account.chatgpt.login.browser.complete", complete)
+        .rpc(
+            &format!("{}.login.browser.complete", provider.namespace),
+            complete,
+        )
         .await;
     crate::session_host::answer_browser(stream, result.is_ok()).await;
     result?;
@@ -397,7 +416,7 @@ pub async fn account(client: &mut Client, provider_id: &str) -> Result<i32> {
     }
     if matches!(
         provider.namespace.as_str(),
-        ACCOUNT_NAMESPACE | CHATGPT_NAMESPACE
+        ACCOUNT_NAMESPACE | CHATGPT_NAMESPACE | GOOGLE_NAMESPACE
     ) {
         #[derive(Deserialize)]
         struct Snapshot {
@@ -443,6 +462,23 @@ pub async fn account(client: &mut Client, provider_id: &str) -> Result<i32> {
     Ok(0)
 }
 
+pub(crate) fn logout_guidance(namespace: &str, reply: &Value) -> Option<String> {
+    match namespace {
+        GOOGLE_NAMESPACE => Some(
+            "To revoke Dim's access at Google, remove Dim from your Google Account connections."
+                .into(),
+        ),
+        CHATGPT_NAMESPACE
+            if reply.get("revocationConfirmed").and_then(Value::as_bool) == Some(false) =>
+        {
+            Some(format!(
+                "OpenAI did not confirm revocation. Disconnect Dim at {CHATGPT_USAGE}."
+            ))
+        }
+        _ => None,
+    }
+}
+
 /// `dimcode logout PROVIDER`: sign the described account out.
 pub async fn logout(client: &mut Client, provider_id: &str) -> Result<i32> {
     let provider = described_account(client, provider_id).await?;
@@ -454,10 +490,8 @@ pub async fn logout(client: &mut Client, provider_id: &str) -> Result<i32> {
         .rpc(&method, target(&provider.namespace, provider_id))
         .await?;
     println!("Signed out.");
-    if provider.namespace == CHATGPT_NAMESPACE
-        && response.get("revocationConfirmed").and_then(Value::as_bool) == Some(false)
-    {
-        eprintln!("OpenAI did not confirm revocation. Disconnect Dim at {CHATGPT_USAGE}.");
+    if let Some(guidance) = logout_guidance(&provider.namespace, &response) {
+        eprintln!("{guidance}");
     }
     Ok(0)
 }
@@ -493,7 +527,7 @@ async fn finish_sign_in(client: &mut Client, provider: &Described) -> i32 {
     println!("Signed in.");
     if matches!(
         provider.namespace.as_str(),
-        ACCOUNT_NAMESPACE | CHATGPT_NAMESPACE
+        ACCOUNT_NAMESPACE | CHATGPT_NAMESPACE | GOOGLE_NAMESPACE
     ) && let Err(error) = refresh_models(client, &provider.provider_id).await
     {
         eprintln!(

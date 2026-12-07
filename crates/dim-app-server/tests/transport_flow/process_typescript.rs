@@ -2023,3 +2023,260 @@ async fn node_hooks_registration_uses_the_native_content_owner() {
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// A TypeScript process part submits through `modalityTasks` (#1878): the one
+// 100 MiB raw-byte budget holds across the bridge, which chunks a large frame.
+// ---------------------------------------------------------------------------
+
+use dim_agent_capabilities::host::ModalityConnection;
+use dim_agent_types::{ModelId, ModelProtocol};
+use dim_modality::{
+    AdapterError, AdapterFuture, AdapterOperation, AdapterOutput, Job, ModalityAdapter,
+    ModalityAdapterService, ProgressSink, RealtimeEvent, RealtimeFrame, RealtimeOpened,
+    RemoteCancel, Submitted,
+};
+use rutis::Ctx;
+
+const MODALITY_PROVIDER: &str = "018ec73f-0000-7000-8000-0000000000dd";
+
+/// Serves `image.generate` for the fixture model and settles every job with no
+/// result file: the flow only reads the stored input and the terminal state.
+struct BudgetAdapter;
+
+impl ModalityAdapter for BudgetAdapter {
+    fn available(&self) -> bool {
+        true
+    }
+    fn categories(&self) -> Vec<String> {
+        vec!["image".to_owned()]
+    }
+    fn operations(
+        &self,
+        _model: &ModelId,
+        _protocol: Option<ModelProtocol>,
+    ) -> Vec<AdapterOperation> {
+        vec![AdapterOperation {
+            params_schema: json!({}),
+            category: "image".to_owned(),
+            operation: "generate".to_owned(),
+        }]
+    }
+    fn submit(
+        &self,
+        _job: Job,
+        _connection: ModalityConnection,
+        _cancel: CancellationToken,
+    ) -> AdapterFuture<'_, Submitted> {
+        Box::pin(async {
+            Ok(Submitted {
+                remote_handle: None,
+            })
+        })
+    }
+    fn wait(
+        &self,
+        _task_id: &str,
+        _handle: Option<&str>,
+        _connection: ModalityConnection,
+        _progress: ProgressSink,
+        _cancel: CancellationToken,
+    ) -> AdapterFuture<'_, AdapterOutput> {
+        Box::pin(async { Ok(AdapterOutput::default()) })
+    }
+    fn cancel_remote(
+        &self,
+        _handle: &str,
+        _connection: ModalityConnection,
+    ) -> AdapterFuture<'_, RemoteCancel> {
+        Box::pin(async { Ok(RemoteCancel::Unsupported) })
+    }
+    fn realtime_open(
+        &self,
+        _connection: ModalityConnection,
+        _params: Value,
+        _events: tokio::sync::mpsc::Sender<RealtimeEvent>,
+        _cancel: CancellationToken,
+    ) -> AdapterFuture<'_, RealtimeOpened> {
+        Box::pin(async {
+            Err(AdapterError::unavailable(
+                "this fixture serves no realtime session",
+            ))
+        })
+    }
+    fn realtime_send(
+        &self,
+        _channel_id: &str,
+        _frame: RealtimeFrame,
+        _cancel: CancellationToken,
+    ) -> AdapterFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn realtime_close(&self, _channel_id: &str) -> AdapterFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+struct BudgetAdapterPlugin;
+
+impl Plugin for BudgetAdapterPlugin {
+    type Deps = ();
+    fn name(&self) -> &str {
+        "ModalityBudgetAdapterFixture"
+    }
+    async fn apply(&self, ctx: &Ctx, (): ()) -> rutis::Result {
+        std::mem::forget(ctx.provide(ModalityAdapterService(Arc::new(BudgetAdapter)))?);
+        Ok(())
+    }
+}
+
+fn budget_dirs(home: &std::path::Path) -> usize {
+    std::fs::read_dir(home.join("modality/tasks"))
+        .map(|entries| entries.count())
+        .unwrap_or(0)
+}
+
+fn budget_digest(path: &std::path::Path) -> (u64, String) {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path).unwrap();
+    let digest = dim_modality::task::Digest::default();
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer).unwrap();
+        if count == 0 {
+            break;
+        }
+        digest.update(&buffer[..count]);
+    }
+    (digest.bytes(), digest.sha256())
+}
+
+fn zeros_digest(bytes: u64) -> String {
+    let digest = dim_modality::task::Digest::default();
+    let zeros = vec![0u8; 64 * 1024];
+    let mut left = bytes;
+    while left > 0 {
+        let take = left.min(zeros.len() as u64) as usize;
+        digest.update(&zeros[..take]);
+        left -= take as u64;
+    }
+    digest.sha256()
+}
+
+const MODALITY_FIXTURE_TIMEOUT: Duration = Duration::from_secs(300);
+
+async fn modality_fixture(client: &mut Client, server: &RunningServer, params: Value) -> Value {
+    tokio::time::timeout(MODALITY_FIXTURE_TIMEOUT, async {
+        loop {
+            let id = client.send("modalityfixture.submit", params.clone()).await;
+            let reply = client
+                .response_with_timeout(id, MODALITY_FIXTURE_TIMEOUT)
+                .await;
+            if let Some(result) = reply.get("result") {
+                return result.clone();
+            }
+            assert!(session_typescript::waiting(&reply), "{reply}");
+            let failed: Vec<_> = server
+                .diagnostics()
+                .plugins
+                .into_iter()
+                .filter(|plugin| plugin.error.is_some())
+                .collect();
+            assert!(failed.is_empty(), "{failed:?}");
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{}", server.diagnostics()))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
+async fn node_modality_submits_share_the_one_submission_budget() {
+    let home = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("dm-ts-modality-budget-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&home).unwrap();
+    let mut parts = session_typescript::fixture();
+    parts.rows = vec![json!({
+        "id": "modality-submit",
+        "name": parts.anchor.parent().unwrap().join("fixtures/modality-submit.ts"),
+        "provides": {},
+        "config": {"providerId": MODALITY_PROVIDER, "modelId": "alpha"},
+    })];
+    let (server, _, _) = session_typescript::start_with(config(&home, parts), |builder| {
+        dim_modality::install(builder);
+        builder.plugin(|_| Ok(Box::new(BudgetAdapterPlugin)));
+    })
+    .await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    assert_ok(
+        &client
+            .rpc(
+                "provider.create",
+                json!({
+                    "providerId": MODALITY_PROVIDER,
+                    "displayName": "Modality fixture",
+                    "connection": {"driverKind": "openai-compatible", "baseUrl": "http://127.0.0.1:1/v1", "auth": {"type": "anonymous"}},
+                    "models": [{
+                        "modelId": "alpha",
+                        "displayName": "alpha",
+                        "status": "active",
+                        "capabilities": dim_agent_types::CatalogCapabilities::with_limits(128_000, 16_384),
+                        "metadata": {"raw": {"modalityCapabilities": ["image.generate"]}}
+                    }],
+                    "enabled": true
+                }),
+            )
+            .await,
+    );
+
+    let accepted = 8 * 1024 * 1024 + 1u64;
+    let submitted = modality_fixture(&mut client, &server, json!({"bytes": accepted})).await;
+    assert_eq!(submitted["ok"], true, "{submitted}");
+    let record = &submitted["task"];
+    assert_eq!(record["state"], "succeeded", "{record}");
+    assert_eq!(record["params"]["files"][0]["bytes"], accepted);
+    assert_eq!(
+        record["params"]["files"][0]["sha256"],
+        zeros_digest(accepted)
+    );
+    let stored = home.join(format!(
+        "modality/tasks/{}/input/in.png",
+        record["task_id"].as_str().unwrap()
+    ));
+    assert_eq!(budget_digest(&stored).0, accepted);
+
+    let budget = 100 * 1024 * 1024u64;
+    let submitted = modality_fixture(&mut client, &server, json!({"bytes": budget})).await;
+    assert_eq!(submitted["ok"], true, "{submitted}");
+    let record = &submitted["task"];
+    assert_eq!(record["state"], "succeeded", "{record}");
+    assert_eq!(record["params"]["files"][0]["bytes"], budget);
+    assert_eq!(record["params"]["files"][0]["sha256"], zeros_digest(budget));
+    let stored = home.join(format!(
+        "modality/tasks/{}/input/in.png",
+        record["task_id"].as_str().unwrap()
+    ));
+    let expected = zeros_digest(budget);
+    assert_eq!(budget_digest(&stored), (budget, expected));
+
+    let before = budget_dirs(&home);
+    for request in [
+        json!({"bytes": budget + 1}),
+        json!({"invalid": "head"}),
+        json!({"invalid": "middle"}),
+    ] {
+        let refused = modality_fixture(&mut client, &server, request).await;
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert_eq!(refused["code"], "invalid_input", "{refused}");
+        assert_eq!(
+            budget_dirs(&home),
+            before,
+            "a failed import leaves no task directory"
+        );
+    }
+
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}

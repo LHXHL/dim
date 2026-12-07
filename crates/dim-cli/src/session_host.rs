@@ -2932,17 +2932,10 @@ impl Worker {
                     self.clear_account_expiration();
                 }
                 self.send(Update::Notice(match result {
-                    Ok(reply)
-                        if target.namespace == crate::login::CHATGPT_NAMESPACE
-                            && reply.get("revocationConfirmed").and_then(Value::as_bool)
-                                == Some(false) =>
-                    {
-                        format!(
-                            "Signed out. OpenAI did not confirm revocation. Disconnect Dim at {}.",
-                            crate::login::CHATGPT_USAGE
-                        )
-                    }
-                    Ok(_) => "Signed out.".into(),
+                    Ok(reply) => match crate::login::logout_guidance(&target.namespace, &reply) {
+                        Some(guidance) => format!("Signed out. {guidance}"),
+                        None => "Signed out.".into(),
+                    },
                     Err(error) => format!("Sign-out failed: {error}"),
                 }));
                 if target.namespace == ACCOUNT_NAMESPACE {
@@ -4364,10 +4357,12 @@ impl Worker {
         entries
             .into_iter()
             .filter_map(|entry| {
-                let chatgpt = entry
-                    .account
-                    .as_ref()
-                    .is_some_and(|account| account.namespace == crate::login::CHATGPT_NAMESPACE);
+                let plan_account = entry.account.as_ref().is_some_and(|account| {
+                    matches!(
+                        account.namespace.as_str(),
+                        crate::login::CHATGPT_NAMESPACE | crate::login::GOOGLE_NAMESPACE
+                    )
+                });
                 let ready = entry
                     .account
                     .as_ref()
@@ -4403,7 +4398,7 @@ impl Worker {
                             connection.glued_prefix,
                         )
                     }
-                    None if chatgpt => (
+                    None if plan_account => (
                         if ready { "connected" } else { "disconnected" },
                         true,
                         entry.provider_id.clone(),
@@ -5321,17 +5316,18 @@ impl Worker {
             let chatgpt = start.namespace == crate::login::CHATGPT_NAMESPACE;
             let local = std::env::var_os("SSH_CONNECTION").is_none()
                 && std::env::var_os("SSH_TTY").is_none();
-            let capture = if chatgpt && local {
+            let loopback = chatgpt || start.namespace == crate::login::GOOGLE_NAMESPACE;
+            let capture = if loopback && local {
                 crate::mcp::Capture::bind_ipv4("/auth/callback").await.ok()
             } else {
                 None
             };
-            if chatgpt {
+            if loopback {
                 let Some(capture) = &capture else {
                     self.login_event(
                         start.attempt,
                         OauthEvent::Done(Err(Some(
-                            "Continue with ChatGPT from a terminal on this computer.".into(),
+                            "Sign in from a terminal on this computer.".into(),
                         ))),
                     );
                     return;
@@ -5529,7 +5525,7 @@ impl Worker {
         }
         if matches!(
             login.namespace.as_str(),
-            ACCOUNT_NAMESPACE | crate::login::CHATGPT_NAMESPACE
+            ACCOUNT_NAMESPACE | crate::login::CHATGPT_NAMESPACE | crate::login::GOOGLE_NAMESPACE
         ) {
             if login.poll_at.is_some() {
                 self.login_event(login.tag, OauthEvent::Exchanging);

@@ -116,8 +116,9 @@ pub enum Executor {
     },
 }
 
-/// One input file of a record (A.4): an inline file under `input/`, or the
-/// caller's `node_path`, which Modality reads once and never copies.
+/// One input file of a record (A.4): an input stored under `input/`. Both an
+/// inline file and a caller's `node_path` are copied there before the task
+/// runs, and the record names the stored copy.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InputFile {
@@ -391,36 +392,108 @@ pub async fn write(
     }
 }
 
-/// Writes an inline input file of `task_id`.
+/// Why streaming one input failed: its base64 bytes were not valid, its
+/// source did not end at the admitted length, or the store refused the write.
+#[derive(Debug)]
+pub enum InputWriteError {
+    Decode,
+    Length,
+    Store(StoreError),
+}
+
+/// What the source itself reported, kept apart from a store failure so the
+/// caller can answer the three kinds differently.
+#[derive(Clone, Copy)]
+enum SourceFailure {
+    Decode,
+    Length,
+}
+
+/// Classifies one source read failure: `InvalidData` is the source's own
+/// bytes being invalid, and is recorded so the caller answers `Decode`; any
+/// other source error is reported as a `Store` failure, as before.
+fn source_error(error: io::Error, failed: &Mutex<Option<SourceFailure>>) -> PluginFileError {
+    if error.kind() == io::ErrorKind::InvalidData {
+        *failed.lock().unwrap() = Some(SourceFailure::Decode);
+        PluginFileError::InvalidData
+    } else {
+        PluginFileError::Io(error.to_string())
+    }
+}
+
+/// Streams exactly `admitted` bytes of `source` into `input/<name>` of
+/// `task_id` and returns those bytes and their SHA-256. The copy stops at
+/// `admitted`: a source that ends earlier, or yields one more byte, is
+/// `Length`, and the extra byte is read to detect it without being handed to
+/// the store. A source that fails with `InvalidData` is `Decode`; any other
+/// failure is `Store`.
 pub async fn write_input(
     files: &PluginFiles,
     caller: &Ctx,
     task_id: &str,
     name: &str,
-    bytes: Vec<u8>,
-) -> Result<(), StoreError> {
-    write_chunks(files, caller, input_name(task_id, name), bytes).await?;
-    Ok(())
-}
-
-/// Replaces `name` with `bytes` through the async chunk source.
-pub async fn write_chunks(
-    files: &PluginFiles,
-    caller: &Ctx,
-    name: String,
-    bytes: Vec<u8>,
-) -> Result<(), StoreError> {
-    let bytes = Arc::new(Mutex::new(Some(bytes)));
-    files
-        .write(caller, NameRequest { name }, move || {
-            let bytes = bytes.clone();
-            Box::pin(async move {
-                let next = bytes.lock().unwrap().take();
-                Ok(next.map(Bytes::new))
-            })
-        })
-        .await?;
-    Ok(())
+    admitted: u64,
+    source: impl Read + Send + 'static,
+) -> Result<(u64, String), InputWriteError> {
+    let digest = Digest::default();
+    let source = Arc::new(Mutex::new(source));
+    let counted = digest.clone();
+    let failed = Arc::new(Mutex::new(None::<SourceFailure>));
+    let source_failed = failed.clone();
+    let result = files
+        .write(
+            caller,
+            NameRequest {
+                name: input_name(task_id, name),
+            },
+            move || {
+                let source = source.clone();
+                let digest = counted.clone();
+                let failed = source_failed.clone();
+                Box::pin(async move {
+                    let mut buffer = vec![0; 64 * 1024];
+                    let remaining = admitted.saturating_sub(digest.bytes());
+                    if remaining == 0 {
+                        let mut probe = [0u8; 1];
+                        let count = source
+                            .lock()
+                            .unwrap()
+                            .read(&mut probe)
+                            .map_err(|error| source_error(error, &failed))?;
+                        if count == 0 {
+                            return Ok(None);
+                        }
+                        *failed.lock().unwrap() = Some(SourceFailure::Length);
+                        return Err(PluginFileError::Io(
+                            "the input is longer than its admitted length".into(),
+                        ));
+                    }
+                    let wanted = buffer.len().min(remaining as usize);
+                    let count = source
+                        .lock()
+                        .unwrap()
+                        .read(&mut buffer[..wanted])
+                        .map_err(|error| source_error(error, &failed))?;
+                    if count == 0 {
+                        *failed.lock().unwrap() = Some(SourceFailure::Length);
+                        return Err(PluginFileError::Io(
+                            "the input is shorter than its admitted length".into(),
+                        ));
+                    }
+                    digest.update(&buffer[..count]);
+                    Ok(Some(Bytes::new(&buffer[..count])))
+                })
+            },
+        )
+        .await;
+    match result {
+        Ok(()) => Ok((digest.bytes(), digest.sha256())),
+        Err(error) => match *failed.lock().unwrap() {
+            Some(SourceFailure::Decode) => Err(InputWriteError::Decode),
+            Some(SourceFailure::Length) => Err(InputWriteError::Length),
+            None => Err(InputWriteError::Store(error.into())),
+        },
+    }
 }
 
 /// The byte count and SHA-256 of what a streamed write read.

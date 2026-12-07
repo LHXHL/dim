@@ -585,6 +585,11 @@ fn build_model(
                 fetch: Some(fetch),
                 ..GoogleProviderSettings::default()
             })?;
+            if preset == Some("google-ai-ultra") {
+                return Ok(Arc::new(
+                    provider.per_user_quota(model_id, &identity.user_agent()),
+                ));
+            }
             Ok(Arc::new(provider.chat(model_id)))
         }
         ModelProtocol::Bedrock => {

@@ -184,7 +184,10 @@ impl OauthView {
             Focus::SwitchToChatGpt
         } else if namespace == crate::login::CHATGPT_NAMESPACE && signed_in {
             Focus::Models
-        } else if dim || namespace == crate::login::CHATGPT_NAMESPACE {
+        } else if dim
+            || namespace == crate::login::CHATGPT_NAMESPACE
+            || (namespace == crate::login::GOOGLE_NAMESPACE && !signed_in)
+        {
             Focus::Submit
         } else if signed_in {
             Focus::Logout
@@ -252,10 +255,13 @@ impl OauthView {
         Effect::None
     }
 
-    /// A described account that is not signed in begins its sign-in on
-    /// open. The Dim panel keeps its menu.
+    /// Opens automatic sign-in for accounts without an introductory screen.
     pub fn auto_start(&mut self) -> Effect {
-        if self.dim || self.signed_in || self.provider_id == crate::login::LEGACY_CODEX_ID {
+        if self.dim
+            || self.signed_in
+            || self.namespace == crate::login::GOOGLE_NAMESPACE
+            || self.provider_id == crate::login::LEGACY_CODEX_ID
+        {
             Effect::None
         } else {
             self.start(self.device, None)
@@ -368,6 +374,18 @@ impl OauthView {
             if self.signed_in {
                 rows.push((Row::Action(Focus::Logout), t("Sign out").into()));
             }
+            return rows;
+        }
+        if self.namespace == crate::login::GOOGLE_NAMESPACE
+            && self.phase == Phase::Idle
+            && !self.signed_in
+        {
+            rows.extend(
+                wrap_cells(t(crate::login::GOOGLE_DISCLOSURE), width.max(1))
+                    .into_iter()
+                    .map(|line| (Row::Section, line)),
+            );
+            rows.push((Row::Action(Focus::Submit), t("Browser login").into()));
             return rows;
         }
         if self.chatgpt_panel() && matches!(self.phase, Phase::Idle | Phase::RefreshingModels) {
@@ -484,7 +502,7 @@ impl OauthView {
             if let Some(url) = &self.auth_url {
                 rows.push((Row::Action(Focus::Link), url.clone()));
             }
-            if self.chatgpt_panel() {
+            if self.chatgpt_panel() || self.namespace == crate::login::GOOGLE_NAMESPACE {
                 rows.push((
                     Row::Section,
                     t("Waiting for authorization in your browser").into(),
@@ -1344,6 +1362,17 @@ mod tests {
         assert!(!start.device);
         assert!(start.migrate_legacy);
         assert_eq!(start.namespace, crate::login::CHATGPT_NAMESPACE);
+        let mut google = described(
+            "google-ai-ultra",
+            crate::login::GOOGLE_NAMESPACE,
+            &["browser"],
+            "Google AI Ultra",
+        );
+        assert!(matches!(google.auto_start(), Effect::None));
+        assert!(labels(&google).join(" ").contains("human review"));
+        let start = started(&mut google);
+        assert!(!start.device);
+        assert_eq!(start.namespace, crate::login::GOOGLE_NAMESPACE);
         let mut grok = described("xai-grok-build", "account.grok", &["device"], "Grok Build");
         assert!(matches!(
             grok.auto_start(),

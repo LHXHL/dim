@@ -465,3 +465,97 @@ fn the_first_interrupt_stops_a_result_transfer() {
     );
     fs::remove_dir_all(&out).unwrap();
 }
+
+/// The real CLI submits its inputs by `node_path` whatever their size: one
+/// byte over 8 MiB and 100 MiB are accepted by the owner, and one byte over
+/// 100 MiB comes back as the owner's refusal unchanged (A.5).
+#[test]
+fn large_inputs_go_by_node_path_and_an_over_budget_one_is_refused() {
+    let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("modality-cli-budget-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&directory).unwrap();
+    for (index, size) in [8 * 1024 * 1024 + 1u64, 100 * 1024 * 1024u64]
+        .into_iter()
+        .enumerate()
+    {
+        let home = Home::new();
+        let path = directory.join(format!("input-{index}.png"));
+        fs::File::create(&path).unwrap().set_len(size).unwrap();
+        let id = format!("task-{index}");
+        let expected = id.clone();
+        let daemon = home.daemon(move |wire| {
+            wire.hello(&["modality.capabilities", "modality.task.submit"]);
+            let submit = wire.read("modality.task.submit");
+            let file = &submit["params"]["files"][0];
+            assert!(
+                file["data_base64"].is_null(),
+                "the CLI never inlines an input"
+            );
+            let node_path = file["node_path"].as_str().unwrap();
+            assert!(node_path.starts_with('/'), "{node_path} is not absolute");
+            assert_eq!(fs::metadata(node_path).unwrap().len(), size);
+            wire.reply(&submit, json!({"task": record(&id, "queued")}));
+        });
+        let output = home
+            .command()
+            .args([
+                "image",
+                "generate",
+                "a cat",
+                path.to_str().unwrap(),
+                "--no-wait",
+            ])
+            .output()
+            .unwrap();
+        daemon.join().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("{expected}\n")
+        );
+    }
+
+    let home = Home::new();
+    let over = directory.join("over.png");
+    fs::File::create(&over)
+        .unwrap()
+        .set_len(100 * 1024 * 1024 + 1)
+        .unwrap();
+    let daemon = home.daemon(|wire| {
+        wire.hello(&["modality.capabilities", "modality.task.submit"]);
+        let submit = wire.read("modality.task.submit");
+        let node_path = submit["params"]["files"][0]["node_path"].as_str().unwrap();
+        assert_eq!(
+            fs::metadata(node_path).unwrap().len(),
+            100 * 1024 * 1024 + 1
+        );
+        wire.send(json!({"jsonrpc":"2.0","id":submit["id"],"error":{
+            "code":-32602,
+            "message":"Files are at most 104857600 bytes per submission",
+            "data":{"appError":"invalid_input"}}}));
+    });
+    let output = home
+        .command()
+        .args([
+            "image",
+            "generate",
+            "a cat",
+            over.to_str().unwrap(),
+            "--no-wait",
+        ])
+        .output()
+        .unwrap();
+    daemon.join().unwrap();
+    fs::remove_dir_all(&directory).unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Files are at most 104857600 bytes per submission"),
+        "{stderr}"
+    );
+}

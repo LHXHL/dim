@@ -429,6 +429,50 @@ fn account_and_logout_follow_the_described_namespace() {
     );
 }
 
+#[test]
+fn logout_reports_the_grant_owners_revocation_instructions() {
+    for (provider, namespace, method, reply, expected) in [
+        (
+            "google-ai-ultra",
+            "account.google",
+            "account.google.logout",
+            json!({"credentialEpoch":"00000000-0000-0000-0000-000000000000","generation":0}),
+            "Google Account connections",
+        ),
+        (
+            "openai-chatgpt",
+            "account.chatgpt",
+            "account.chatgpt.logout",
+            json!({"revocationConfirmed":false}),
+            "OpenAI did not confirm revocation",
+        ),
+    ] {
+        let home = Home::new();
+        let daemon = home.daemon(move |wire| {
+            hello(wire, &["provider.management.list", method]);
+            let listed = wire.read("provider.management.list");
+            wire.reply(
+                &listed,
+                management(json!([described(
+                    provider,
+                    provider,
+                    namespace,
+                    &["browser"],
+                    true
+                )])),
+            );
+            let logout = wire.read(method);
+            assert_eq!(logout["params"], json!({}));
+            wire.reply(&logout, reply);
+        });
+        let output = home.command().args(["logout", provider]).output().unwrap();
+        daemon.join().unwrap();
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("Signed out."));
+        assert!(String::from_utf8_lossy(&output.stderr).contains(expected));
+    }
+}
+
 /// #825: a build without the Dim account provider says so and names the
 /// API-key alternative, from every account command.
 #[test]

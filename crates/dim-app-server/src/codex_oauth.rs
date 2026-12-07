@@ -118,6 +118,7 @@ impl DynPlugin for OpenAICodexOAuthPlugin {
                 "openaiCodex",
                 self.config.clone(),
                 &production(),
+                None,
             )
             .map_err(|e| rutis::Error::from(ErrorKind::PluginFailed(e.into())))?;
             let closing = service.clone();

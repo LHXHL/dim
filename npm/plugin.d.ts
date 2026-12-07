@@ -193,10 +193,11 @@ export interface ModalityTasksError extends Error {
     'service_reloading' | 'modality_failed';
 }
 /** Process service `modalityTasks`: the task operations, owned by Modality, and the
- * availability snapshot. A submission takes input files as their absolute paths and
- * never copies a result; `wait` reaches a terminal record or its timeout. A task
- * belongs to the Session that submitted it; `list` may omit its request, and a
- * method that can wait takes the caller's cancellation function. */
+ * availability snapshot. A submission takes each input as inline `data_base64` or an
+ * absolute `node_path`, recommends `node_path` for large files, and never copies a
+ * result; `wait` reaches a terminal record or its timeout. A task belongs to the
+ * Session that submitted it; `list` may omit its request, and a method that can wait
+ * takes the caller's cancellation function. */
 export interface ModalityTasks {
   capabilities(cancelled: () => Promise<void>): Promise<ModalitySnapshot>;
   submit(request: {

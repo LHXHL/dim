@@ -13,6 +13,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "Dim は ChatGPT との接続情報をこのコンピューターに保存します。"
         }
         "Switch account" => "アカウントを切り替え",
+        "Google AI Ultra uses your plan quota. Google may use prompts, code and tool results to improve its products, including through human review." => {
+            "Google AI Ultra はプランの割り当てを使用します。Google は製品の改善のため、プロンプト、コード、ツールの結果を使用する場合があります。人による確認が行われる場合もあります。"
+        }
         "Continue with ChatGPT" => "ChatGPT で続行",
         "Add ChatGPT account" => "ChatGPT アカウントを追加",
         "Waiting for authorization in your browser" => "ブラウザーでの認証を待っています",

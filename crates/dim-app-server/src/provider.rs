@@ -3670,7 +3670,11 @@ impl ProviderService {
         let recovered = plugin_connection(
             self.clone(),
             lease,
-            provider_id == crate::managed_provider::chatgpt::ID,
+            match provider_id {
+                crate::managed_provider::chatgpt::ID => Some(crate::managed_provider::chatgpt::ID),
+                crate::managed_oauth::google::ID => Some(crate::managed_oauth::google::ID),
+                _ => None,
+            },
         );
         Ok(Resolution {
             connection: ResolvedModelConnection {
@@ -4034,12 +4038,12 @@ impl RecoverModelConnection for ManagedRecovery {
 struct PluginRecovery {
     owner: Arc<ProviderService>,
     lease: CredentialLease,
-    chatgpt: bool,
+    preset: Option<&'static str>,
 }
 fn plugin_connection(
     owner: Arc<ProviderService>,
     lease: CredentialLease,
-    chatgpt: bool,
+    preset: Option<&'static str>,
 ) -> RecoveredModelConnection {
     RecoveredModelConnection {
         connection: ModelConnection::Http(HttpModelConnection {
@@ -4049,18 +4053,20 @@ fn plugin_connection(
             network: ModelNetwork::default(),
             bearer: Some(lease.bearer.clone()),
             api_key: None,
-            preset: chatgpt.then(|| crate::managed_provider::chatgpt::ID.into()),
+            preset: preset.map(str::to_owned),
         }),
         recovery: Arc::new(PluginRecovery {
             owner,
             lease,
-            chatgpt,
+            preset,
         }),
     }
 }
 impl RecoverModelConnection for PluginRecovery {
     fn rejection(&self, error: &HostError, phase: CredentialRecoveryPhase) -> CredentialRejection {
-        if self.chatgpt && matches!(phase, CredentialRecoveryPhase::Recovered) {
+        if self.preset == Some(crate::managed_provider::chatgpt::ID)
+            && matches!(phase, CredentialRecoveryPhase::Recovered)
+        {
             CredentialRejection::Unrelated
         } else {
             oauth_rejection(error, phase)
@@ -4076,7 +4082,7 @@ impl RecoverModelConnection for PluginRecovery {
                 .await
                 .map_err(failure)?;
             self.owner.check(&cancel)?;
-            Ok(plugin_connection(self.owner.clone(), lease, self.chatgpt))
+            Ok(plugin_connection(self.owner.clone(), lease, self.preset))
         })
     }
     fn finish_rejected(&self, cancel: CancellationToken) -> HostFuture<'_, ()> {

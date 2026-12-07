@@ -1,6 +1,7 @@
 //! Process-owned access to the managed-provider service and its typed contract.
 pub(crate) mod chatgpt;
 pub mod management;
+use crate::managed_oauth::{self, google};
 use crate::model_catalog::{MAX_MODEL_TOKENS, ModelEntry, ModelStatus};
 use dim_agent_capabilities::host::ModelProtocol;
 use management::{
@@ -214,11 +215,19 @@ pub struct CredentialLease {
     pub base_url: String,
     pub headers: HashMap<String, String>,
     pub bearer: String,
-    handle: LeaseHandle,
+    handle: LeaseKind,
     /// The binding that issued the lease, stamped by `ManagedProviders`:
     /// recovery and final rejection go to that binding only.
     binding: u64,
 }
+enum LeaseKind {
+    Managed(LeaseHandle),
+    Google {
+        id: String,
+        lease: managed_oauth::CredentialLease,
+    },
+}
+
 impl CredentialLease {
     pub fn new(
         account: AccountSnapshot,
@@ -235,12 +244,15 @@ impl CredentialLease {
             base_url,
             headers,
             bearer,
-            handle: LeaseHandle { id, owner },
+            handle: LeaseKind::Managed(LeaseHandle { id, owner }),
             binding: 0,
         }
     }
     pub fn id(&self) -> &str {
-        &self.handle.id
+        match &self.handle {
+            LeaseKind::Managed(h) => &h.id,
+            LeaseKind::Google { id, .. } => id,
+        }
     }
 }
 
@@ -407,6 +419,7 @@ impl From<ManagedError> for ManagedProviderError {
 pub struct ManagedProviders {
     provider: Mutex<Option<Bound>>,
     chatgpt: Option<(u64, Arc<chatgpt::ChatGpt>)>,
+    google: Option<Arc<managed_oauth::Service>>,
     stop: CancellationToken,
     /// Whether the bound provider's watch last reported a signed-in account.
     /// The owner publishes it from that watch and reads it in-process for
@@ -433,6 +446,24 @@ fn retired() -> ManagedProviderError {
     }
 }
 impl ManagedProviders {
+    #[cfg(test)]
+    pub(crate) fn for_google_account(google: Arc<managed_oauth::Service>) -> Self {
+        Self::new(None, Some(google))
+    }
+
+    fn new(
+        chatgpt: Option<(u64, Arc<chatgpt::ChatGpt>)>,
+        google: Option<Arc<managed_oauth::Service>>,
+    ) -> Self {
+        Self {
+            provider: Mutex::new(None),
+            chatgpt,
+            google,
+            stop: CancellationToken::new(),
+            usable: watch::Sender::new(false),
+        }
+    }
+
     /// The account availability the bound provider's watch last reported.
     /// Without a binding it is `false`.
     pub fn usable(&self) -> bool {
@@ -491,6 +522,9 @@ impl ManagedProviders {
     /// Called before Agent/RPC settlement, not only during plugin disposal.
     pub async fn quiesce(&self) {
         self.stop.cancel();
+        if let Some(google) = &self.google {
+            google.close().await;
+        }
         if let Some((_, chatgpt)) = &self.chatgpt {
             chatgpt.close().await;
         }
@@ -535,6 +569,9 @@ impl ManagedProviders {
         if self.chatgpt.is_some() {
             providers.push(chatgpt::descriptor());
         }
+        if self.google.is_some() {
+            providers.push(google::descriptor());
+        }
         Ok(providers)
     }
     pub(crate) async fn legacy_codex_hidden(
@@ -561,7 +598,7 @@ impl ManagedProviders {
         if !valid_descriptors(&providers)
             || providers
                 .iter()
-                .any(|provider| provider.provider_id == chatgpt::ID)
+                .any(|provider| matches!(provider.provider_id.as_str(), chatgpt::ID | google::ID))
         {
             return Err(invalid());
         }
@@ -583,6 +620,15 @@ impl ManagedProviders {
         id: &str,
         cancel: &CancellationToken,
     ) -> Result<AccountSnapshot, ManagedProviderError> {
+        if id == google::ID {
+            return self
+                .google
+                .as_ref()
+                .ok_or_else(unavailable)?
+                .google_status(cancel)
+                .await
+                .map_err(google_error);
+        }
         if id == chatgpt::ID {
             return checked_account(
                 self.chatgpt
@@ -694,7 +740,16 @@ impl ManagedProviders {
         id: &str,
         cancel: &CancellationToken,
     ) -> Result<ManagedCatalog, ManagedProviderError> {
-        let catalog = if id == chatgpt::ID {
+        let catalog = if id == google::ID {
+            let account = self.status(id, cancel).await?;
+            if account.account.is_none() {
+                return Err(ManagedError::TokenMissing.into());
+            }
+            ManagedCatalog {
+                account,
+                models: google::models(),
+            }
+        } else if id == chatgpt::ID {
             self.chatgpt
                 .as_ref()
                 .ok_or_else(unavailable)?
@@ -704,7 +759,7 @@ impl ManagedProviders {
         } else {
             self.provider(cancel)?.catalog(id, cancel.clone()).await?
         };
-        if !valid_catalog(&catalog) {
+        if !valid_catalog(&catalog, id == google::ID) {
             return Err(invalid());
         }
         Ok(catalog)
@@ -715,6 +770,9 @@ impl ManagedProviders {
         model: &str,
         cancel: &CancellationToken,
     ) -> Result<CredentialLease, ManagedProviderError> {
+        if id == google::ID {
+            return self.google_credential(None, cancel).await;
+        }
         let (binding, lease) = if id == chatgpt::ID {
             let (binding, chatgpt) = self.chatgpt.as_ref().ok_or_else(unavailable)?;
             (*binding, chatgpt.credential(None, cancel).await?)
@@ -731,6 +789,9 @@ impl ManagedProviders {
         lease: &CredentialLease,
         cancel: &CancellationToken,
     ) -> Result<CredentialLease, ManagedProviderError> {
+        if let LeaseKind::Google { lease, .. } = &lease.handle {
+            return self.google_credential(Some(lease), cancel).await;
+        }
         let (binding, next) = if let Some((binding, chatgpt)) = &self.chatgpt
             && *binding == lease.binding
         {
@@ -754,17 +815,67 @@ impl ManagedProviders {
         }
         Ok(next)
     }
+    async fn google_credential(
+        &self,
+        rejected: Option<&managed_oauth::CredentialLease>,
+        cancel: &CancellationToken,
+    ) -> Result<CredentialLease, ManagedProviderError> {
+        let lease = self
+            .google
+            .as_ref()
+            .ok_or_else(unavailable)?
+            .credential(rejected, cancel)
+            .await
+            .map_err(google_error)?;
+        Ok(CredentialLease {
+            account: lease.google_account(),
+            protocol: ModelProtocol::Gemini,
+            base_url: lease.relay_base_url.clone(),
+            headers: HashMap::new(),
+            bearer: lease.bearer().into(),
+            handle: LeaseKind::Google {
+                id: uuid::Uuid::new_v4().to_string(),
+                lease,
+            },
+            binding: 0,
+        })
+    }
     pub async fn finish_rejected(
         &self,
         lease: &CredentialLease,
         cancel: &CancellationToken,
     ) -> Result<(), ManagedProviderError> {
+        if let LeaseKind::Google { lease, .. } = &lease.handle {
+            return self
+                .google
+                .as_ref()
+                .ok_or_else(unavailable)?
+                .finish_rejected(lease, cancel)
+                .await
+                .map_err(google_error);
+        }
         Ok(self
             .issuer(lease, cancel)?
             .provider
             .finish_rejected(lease)
             .await?)
     }
+}
+
+fn google_error(e: managed_oauth::OAuthError) -> ManagedProviderError {
+    use managed_oauth::OAuthError as E;
+    match e {
+        E::Missing | E::Rejected => ManagedError::TokenMissing,
+        E::AccountChanged => ManagedError::AccountChanged,
+        E::Closed => ManagedError::Cancelled,
+        E::Storage(_) => ManagedError::StorageError,
+        E::InvalidStore(_) | E::RecoveryRequired | E::UnsupportedSchema => {
+            ManagedError::InvalidStore
+        }
+        E::Transient(_) => ManagedError::Transient,
+        _ => ManagedError::InvalidResponse,
+    }
+    .into()
 }
 
 fn invalid() -> ManagedProviderError {
@@ -811,7 +922,7 @@ fn valid_descriptors(providers: &[ProviderDescriptor]) -> bool {
             })
     })
 }
-fn valid_catalog(catalog: &ManagedCatalog) -> bool {
+fn valid_catalog(catalog: &ManagedCatalog, google: bool) -> bool {
     let mut ids = std::collections::HashSet::new();
     valid_account(&catalog.account)
         && catalog.account.account.is_some()
@@ -819,7 +930,7 @@ fn valid_catalog(catalog: &ManagedCatalog) -> bool {
             !m.entry.model_id.is_empty()
                 && ids.insert(&m.entry.model_id)
                 && !m.entry.display_name.trim().is_empty()
-                && supported(m.protocol)
+                && (supported(m.protocol) || (google && m.protocol == ModelProtocol::Gemini))
                 && crate::model_catalog::limits_valid(&m.entry.capabilities)
                 && (m.entry.capabilities.missing_limits().is_empty()
                     || m.unavailable_reason.is_some())
@@ -863,7 +974,7 @@ pub fn owner_key() -> Key<ManagedProviders> {
 /// the `account` namespace where the profile hosts it.
 pub struct ManagedProvidersPlugin {
     account: Option<Key<crate::methods::ManagementMethods>>,
-    chatgpt: Option<(
+    native_accounts: Option<(
         Key<dim_agent_capabilities::file_storage::FileStorage>,
         usize,
     )>,
@@ -874,15 +985,15 @@ impl ManagedProvidersPlugin {
     pub fn new(account: Option<Key<crate::methods::ManagementMethods>>) -> Self {
         Self {
             account,
-            chatgpt: None,
+            native_accounts: None,
         }
     }
-    pub(crate) fn with_chatgpt(
+    pub(crate) fn with_native_accounts(
         mut self,
         files: Key<dim_agent_capabilities::file_storage::FileStorage>,
         root: usize,
     ) -> Self {
-        self.chatgpt = Some((files, root));
+        self.native_accounts = Some((files, root));
         self
     }
 }
@@ -894,12 +1005,12 @@ impl DynPlugin for ManagedProvidersPlugin {
         self.account
             .iter()
             .map(Key::erase)
-            .chain(self.chatgpt.iter().map(|(files, _)| files.erase()))
+            .chain(self.native_accounts.iter().map(|(files, _)| files.erase()))
             .collect()
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
-            let chatgpt = match &self.chatgpt {
+            let chatgpt = match &self.native_accounts {
                 Some((files, root)) => {
                     let owner = chatgpt::ChatGpt::new(ctx.require_at(files)?, ctx.clone(), *root)
                         .map_err(|error| {
@@ -914,15 +1025,31 @@ impl DynPlugin for ManagedProvidersPlugin {
                 }
                 None => None,
             };
-            let service = Arc::new(ManagedProviders {
-                provider: Mutex::new(None),
-                chatgpt,
-                stop: CancellationToken::new(),
-                usable: watch::Sender::new(false),
-            });
+            let google = match (&self.native_accounts, google::CLIENT) {
+                (Some((files, root)), Some((id, secret))) => {
+                    let config = google::config(id);
+                    Some(
+                        managed_oauth::Service::new(
+                            ctx.require_at(files)?,
+                            ctx.clone(),
+                            *root,
+                            "googleAiUltra",
+                            config.clone(),
+                            &config,
+                            Some(secret.into()),
+                        )
+                        .map_err(|e| rutis::Error::from(ErrorKind::PluginFailed(e.into())))?,
+                    )
+                }
+                _ => None,
+            };
+            let service = Arc::new(ManagedProviders::new(chatgpt, google));
             let owner = service.clone();
             ctx.effect(move || async move {
                 owner.stop.cancel();
+                if let Some(google) = &owner.google {
+                    google.close().await;
+                }
                 if let Some((_, chatgpt)) = &owner.chatgpt {
                     chatgpt.close().await;
                 }
@@ -931,6 +1058,9 @@ impl DynPlugin for ManagedProvidersPlugin {
             if let Some(methods) = &self.account {
                 let methods = ctx.require_at(methods)?;
                 management::provide(ctx, &methods, service.clone())?;
+                if let Some(google) = &service.google {
+                    google::provide(ctx, &methods, google.clone())?;
+                }
                 if let Some((_, chatgpt)) = &service.chatgpt {
                     chatgpt::provide(ctx, &methods, chatgpt.clone())?;
                 }
@@ -1031,9 +1161,9 @@ impl DynPlugin for ManagedProviderBinding {
             let provider = ctx.require::<dyn ManagedProvider>()?;
             let descriptors = provider.providers();
             if !valid_descriptors(&descriptors)
-                || descriptors
-                    .iter()
-                    .any(|provider| provider.provider_id == chatgpt::ID)
+                || descriptors.iter().any(|provider| {
+                    matches!(provider.provider_id.as_str(), chatgpt::ID | google::ID)
+                })
             {
                 return Err(rutis::Error::from(ErrorKind::PluginFailed(
                     "Invalid managed provider description".into(),

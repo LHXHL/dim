@@ -1,7 +1,7 @@
 //! Modality image slice through the management methods: the owner's snapshot,
 //! resolution order and CAS, with a fixture adapter in the process.
 use dim_agent_capabilities::file_storage::{FileStorage, FileStoragePlugin};
-use dim_agent_capabilities::host::ModalityConnection;
+use dim_agent_capabilities::host::{CancelledFn, ModalityConnection};
 use dim_agent_capabilities::{adapters::MockTools, defaults, host::ToolDriver};
 use dim_agent_runtime::{AgentBuilder, AgentConfig};
 use dim_agent_types::{CatalogCapabilities, ModelId};
@@ -9,8 +9,9 @@ use dim_app_server::{RunningServer, ServerConfig, serve};
 use dim_modality::{
     AdapterError, AdapterFuture, AdapterOperation, AdapterOutput, AdapterProgress, ArtifactHook,
     Clock, InstallOptions, Job, JobFile, ModalityAdapter, ModalityAdapterService, ModalityTargets,
-    ProgressSink, RealtimeConnection, RealtimeEnd, RealtimeEvent, RealtimeFrame, RealtimeLimits,
-    RealtimeOpened, RealtimeTransport, RemoteCancel, Submitted, TargetRequest, adapter_key,
+    ModalityTasks, ProgressSink, RealtimeConnection, RealtimeEnd, RealtimeEvent, RealtimeFrame,
+    RealtimeLimits, RealtimeOpened, RealtimeTransport, RemoteCancel, Submitted, TargetRequest,
+    TaskInput, TaskSubmit, adapter_key,
 };
 use futures_util::{
     SinkExt, StreamExt,
@@ -174,6 +175,43 @@ impl Client {
     async fn rpc(&mut self, method: &str, params: Value) -> Value {
         let id = self.send(method, params).await;
         self.response(id).await
+    }
+    async fn raw_text(&mut self, text: String) {
+        match &mut self.transport {
+            Transport::Unix(stream) => {
+                let _ = stream.get_mut().write_all(text.as_bytes()).await;
+                let _ = stream.get_mut().write_all(b"\n").await;
+            }
+            Transport::Ws(stream) => {
+                let _ = stream.send(Message::Text(text.into())).await;
+            }
+        }
+    }
+    /// The next message, or `None` when the transport closed.
+    async fn next_message(&mut self) -> Option<Value> {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            match &mut self.transport {
+                Transport::Unix(stream) => {
+                    let mut line = String::new();
+                    match stream.read_line(&mut line).await {
+                        Ok(0) | Err(_) => None,
+                        Ok(_) => Some(serde_json::from_str(&line).unwrap()),
+                    }
+                }
+                Transport::Ws(stream) => loop {
+                    match stream.next().await {
+                        None | Some(Err(_)) => return None,
+                        Some(Ok(Message::Text(text))) => {
+                            return Some(serde_json::from_str(&text).unwrap());
+                        }
+                        Some(Ok(Message::Close(_))) => return None,
+                        Some(Ok(_)) => {}
+                    }
+                },
+            }
+        })
+        .await
+        .unwrap_or(None)
     }
 }
 
@@ -3411,18 +3449,21 @@ async fn submission_boundaries_refuse_invalid_inputs() {
     .await;
     wait_terminal(&mut client, task["task_id"].as_str().unwrap()).await;
     let over = vec![0u8; 8 * 1024 * 1024 + 1];
-    let refused = client
-        .rpc(
-            "modality.task.submit",
-            json!({"category": "image", "operation": "generate", "params": {"prompt": "big"},
-                "files": [inline_file("big.png", "image/png", &over)]}),
-        )
-        .await;
-    assert_eq!(
-        app_error(&refused),
-        "invalid_input",
-        "one byte over the inline limit is refused: {refused}"
-    );
+    let task = submit_task(
+        &mut client,
+        json!({"category": "image", "operation": "generate", "params": {"prompt": "big"},
+            "files": [inline_file("big.png", "image/png", &over)]}),
+    )
+    .await;
+    assert_eq!(task["params"]["files"][0]["bytes"], over.len());
+    assert_eq!(task["params"]["files"][0]["sha256"], sha256(&over));
+    let done = wait_terminal(&mut client, task["task_id"].as_str().unwrap()).await;
+    assert_eq!(state_of(&done), "succeeded", "{done}");
+    let stored = home.join(format!(
+        "modality/tasks/{}/input/big.png",
+        task["task_id"].as_str().unwrap()
+    ));
+    assert_eq!(std::fs::read(&stored).unwrap(), over);
 
     let wrong_type = client
         .rpc(
@@ -7981,4 +8022,523 @@ async fn a_result_read_of_a_missing_file_at_the_record_end_is_not_found() {
         "not_found",
         "offset {end}, length 1: {reply}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// The submission budget (#1878): every input shares one 100 MiB of raw bytes.
+// ---------------------------------------------------------------------------
+
+fn budget_home(prefix: &str) -> std::path::PathBuf {
+    let home = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&home).unwrap();
+    home
+}
+
+fn never_cancelled() -> CancelledFn {
+    Arc::new(|| Box::pin(std::future::pending::<Result<(), rutis::Error>>()))
+}
+
+fn task_submission(files: Vec<TaskInput>) -> TaskSubmit {
+    TaskSubmit {
+        category: "image".to_owned(),
+        operation: "generate".to_owned(),
+        params: json!({"prompt": "budget"}),
+        files,
+        model: None,
+        node: None,
+        client_task_id: None,
+    }
+}
+
+fn inline_input(name: &str, media_type: &str, data_base64: String) -> TaskInput {
+    TaskInput {
+        name: name.to_owned(),
+        media_type: media_type.to_owned(),
+        data_base64: Some(data_base64),
+        node_path: None,
+    }
+}
+
+fn path_input(name: &str, media_type: &str, path: &std::path::Path) -> TaskInput {
+    TaskInput {
+        name: name.to_owned(),
+        media_type: media_type.to_owned(),
+        data_base64: None,
+        node_path: Some(path.to_string_lossy().into_owned()),
+    }
+}
+
+fn file_digest(path: &std::path::Path) -> (u64, String) {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path).unwrap();
+    let digest = dim_modality::task::Digest::default();
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer).unwrap();
+        if count == 0 {
+            break;
+        }
+        digest.update(&buffer[..count]);
+    }
+    (digest.bytes(), digest.sha256())
+}
+
+fn repeat_digest(byte: u8, bytes: u64) -> String {
+    let digest = dim_modality::task::Digest::default();
+    let chunk = vec![byte; 64 * 1024];
+    let mut left = bytes;
+    while left > 0 {
+        let take = left.min(chunk.len() as u64) as usize;
+        digest.update(&chunk[..take]);
+        left -= take as u64;
+    }
+    digest.sha256()
+}
+
+fn task_dirs(tasks: &std::path::Path) -> usize {
+    std::fs::read_dir(tasks)
+        .map(|entries| entries.count())
+        .unwrap_or(0)
+}
+
+fn padded_request(request: String, size: usize) -> String {
+    assert!(request.len() <= size, "{} exceeds {size}", request.len());
+    let mut text = request;
+    text.extend(std::iter::repeat_n(' ', size - text.len()));
+    text
+}
+
+async fn task_count(client: &mut Client) -> usize {
+    let reply = client.rpc("modality.task.list", json!({})).await;
+    assert_ok(&reply);
+    reply["result"]["tasks"].as_array().unwrap().len()
+}
+
+async fn frame_submit(id: u64) -> String {
+    json!({"jsonrpc":"2.0","id":id,"method":"modality.task.submit","params":{
+        "category":"image","operation":"generate","params":{"prompt":"frame"},
+        "files":[{"name":"tiny.png","media_type":"image/png","data_base64":STANDARD.encode(b"frame")}]}})
+    .to_string()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_in_process_submission_shares_the_one_hundred_mib_budget() {
+    let fixture = Arc::new(FixtureAdapter::default());
+    let home = budget_home("dm-inline-budget");
+    let server = start_in(home.clone(), Some(fixture.clone())).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    create_task_provider(&mut client).await;
+    let tasks = server
+        .service::<ModalityTasks>()
+        .expect("the modalityTasks service");
+    let ctx = Ctx::root().unwrap();
+
+    let accepted = 8 * 1024 * 1024 + 1;
+    let reply = tasks
+        .submit(
+            &ctx,
+            task_submission(vec![inline_input(
+                "big.png",
+                "image/png",
+                STANDARD.encode(vec![0u8; accepted]),
+            )]),
+            never_cancelled(),
+        )
+        .await
+        .expect("8 MiB + 1 inline bytes are accepted");
+    assert_eq!(reply.task.params["files"][0]["bytes"], accepted as u64);
+    assert_eq!(
+        reply.task.params["files"][0]["sha256"],
+        repeat_digest(0, accepted as u64)
+    );
+    let done = wait_terminal(&mut client, &reply.task.task_id).await;
+    assert_eq!(state_of(&done), "succeeded", "{done}");
+    let stored = home.join(format!(
+        "modality/tasks/{}/input/big.png",
+        reply.task.task_id
+    ));
+    assert_eq!(file_digest(&stored).0, accepted as u64);
+
+    let budget = 100 * 1024 * 1024usize;
+    let expected = repeat_digest(0, budget as u64);
+    let reply = tasks
+        .submit(
+            &ctx,
+            task_submission(vec![inline_input(
+                "full.png",
+                "image/png",
+                STANDARD.encode(vec![0u8; budget]),
+            )]),
+            never_cancelled(),
+        )
+        .await
+        .expect("exactly 100 MiB inline bytes are accepted");
+    assert_eq!(reply.task.params["files"][0]["bytes"], budget as u64);
+    assert_eq!(reply.task.params["files"][0]["sha256"], expected);
+    let done = wait_terminal(&mut client, &reply.task.task_id).await;
+    assert_eq!(state_of(&done), "succeeded", "{done}");
+    let stored = home.join(format!(
+        "modality/tasks/{}/input/full.png",
+        reply.task.task_id
+    ));
+    assert_eq!(file_digest(&stored), (budget as u64, expected));
+
+    let tasks_dir = home.join("modality/tasks");
+    let before = task_dirs(&tasks_dir);
+    let refused = tasks
+        .submit(
+            &ctx,
+            task_submission(vec![inline_input(
+                "over.png",
+                "image/png",
+                STANDARD.encode(vec![0u8; budget + 1]),
+            )]),
+            never_cancelled(),
+        )
+        .await
+        .expect_err("100 MiB + 1 is refused");
+    assert_eq!(refused.code(), "invalid_input", "{refused}");
+    assert_eq!(
+        task_dirs(&tasks_dir),
+        before,
+        "an over-budget inline input creates no task directory"
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mixed_and_invalid_inputs_share_the_one_submission_budget() {
+    let fixture = Arc::new(FixtureAdapter::default());
+    let home = budget_home("dm-mixed-budget");
+    let server = start_in(home.clone(), Some(fixture.clone())).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    create_task_provider(&mut client).await;
+    let tasks = server
+        .service::<ModalityTasks>()
+        .expect("the modalityTasks service");
+    let ctx = Ctx::root().unwrap();
+
+    let half = 50 * 1024 * 1024usize;
+    let node = home.join("half.bin");
+    std::fs::File::create(&node)
+        .unwrap()
+        .set_len(half as u64)
+        .unwrap();
+    let inline = || inline_input("half.png", "image/png", STANDARD.encode(vec![0u8; half]));
+    let by_path = || path_input("half.bin", "image/png", &node);
+
+    for files in [vec![inline(), by_path()], vec![by_path(), inline()]] {
+        let reply = tasks
+            .submit(&ctx, task_submission(files), never_cancelled())
+            .await
+            .expect("100 MiB across inline and node_path is accepted");
+        let done = wait_terminal(&mut client, &reply.task.task_id).await;
+        assert_eq!(state_of(&done), "succeeded", "{done}");
+    }
+
+    let over = home.join("half-over.bin");
+    std::fs::File::create(&over)
+        .unwrap()
+        .set_len(half as u64 + 1)
+        .unwrap();
+    let tasks_dir = home.join("modality/tasks");
+    let before = task_dirs(&tasks_dir);
+    for files in [
+        vec![inline(), path_input("half-over.bin", "image/png", &over)],
+        vec![path_input("half-over.bin", "image/png", &over), inline()],
+    ] {
+        let refused = tasks
+            .submit(&ctx, task_submission(files), never_cancelled())
+            .await
+            .expect_err("100 MiB + 1 is refused");
+        assert_eq!(refused.code(), "invalid_input", "{refused}");
+        assert_eq!(
+            task_dirs(&tasks_dir),
+            before,
+            "the refused file differs with the order, the category and the leftovers do not"
+        );
+    }
+
+    let middle = format!("{}!{}", "A".repeat(90_000), "AAA");
+    assert!(
+        middle.len().is_multiple_of(4),
+        "a mid-stream invalid symbol keeps the length aligned"
+    );
+    for files in [
+        vec![inline_input("bad.png", "image/png", "AAA!".into())],
+        vec![
+            inline_input("good.png", "image/png", STANDARD.encode(b"good")),
+            inline_input("bad.png", "image/png", "AAA!".into()),
+        ],
+        vec![
+            inline_input("good.png", "image/png", STANDARD.encode(b"good")),
+            inline_input("bad.png", "image/png", middle),
+        ],
+    ] {
+        let refused = tasks
+            .submit(&ctx, task_submission(files), never_cancelled())
+            .await
+            .expect_err("invalid base64 is refused");
+        assert_eq!(refused.code(), "invalid_input", "{refused}");
+        assert_eq!(
+            task_dirs(&tasks_dir),
+            before,
+            "a failed import leaves no task directory"
+        );
+    }
+
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn management_submissions_at_the_message_frame_boundary() {
+    let fixture = Arc::new(FixtureAdapter::default());
+    let home = budget_home("dm-frame-ndjson");
+    let server = start_in(home.clone(), Some(fixture.clone())).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    create_task_provider(&mut client).await;
+
+    let accepted = 8 * 1024 * 1024 + 1;
+    let big = vec![0u8; accepted];
+    let task = submit_task(
+        &mut client,
+        json!({"category":"image","operation":"generate","params":{"prompt":"frame"},
+            "files":[inline_file("big.png","image/png",&big)]}),
+    )
+    .await;
+    assert_eq!(task["params"]["files"][0]["bytes"], accepted);
+    assert_eq!(task["params"]["files"][0]["sha256"], sha256(&big));
+    let task_id = task["task_id"].as_str().unwrap().to_owned();
+    let done = wait_terminal(&mut client, &task_id).await;
+    assert_eq!(state_of(&done), "succeeded", "{done}");
+    let stored = home.join(format!("modality/tasks/{task_id}/input/big.png"));
+    assert_eq!(file_digest(&stored).0, accepted as u64);
+
+    let submits = fixture.submits();
+    let limit = 16 * 1024 * 1024;
+    let at = padded_request(frame_submit(9001).await, limit);
+    assert_eq!(at.len(), limit);
+    client.raw_text(at).await;
+    let reply = client.response(9001).await;
+    let task_id = reply["result"]["task"]["task_id"]
+        .as_str()
+        .expect("the request at the frame limit is dispatched")
+        .to_owned();
+    assert_eq!(
+        state_of(&wait_terminal(&mut client, &task_id).await),
+        "succeeded"
+    );
+    assert_eq!(
+        fixture.submits(),
+        submits + 1,
+        "the request at the frame limit reaches the adapter"
+    );
+
+    let tasks_before = task_count(&mut client).await;
+    let over = padded_request(frame_submit(9002).await, limit + 1);
+    client.raw_text(over).await;
+    assert!(
+        client.next_message().await.is_none(),
+        "one byte over the frame closes the transport without a reply"
+    );
+    let mut observer = Client::new_version(&server, false, 3).await;
+    assert_eq!(
+        task_count(&mut observer).await,
+        tasks_before,
+        "the request over the frame creates no task"
+    );
+    assert_eq!(
+        fixture.submits(),
+        submits + 1,
+        "the request over the frame calls no adapter"
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// A bare WebSocket is not a protected local transport, so the management
+/// surface refuses a submission there; its frame boundary is
+/// `transport_limits::boundary_frames_and_oversized_frames_on_both_transports`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bare_websocket_refuses_a_management_submission() {
+    let fixture = Arc::new(FixtureAdapter::default());
+    let home = budget_home("dm-frame-ws");
+    let server = start_in(home.clone(), Some(fixture.clone())).await;
+    let mut client = Client::new_version(&server, true, 3).await;
+    let tasks = home.join("modality/tasks");
+    let before = task_dirs(&tasks);
+
+    let big = vec![0u8; 8 * 1024 * 1024 + 1];
+    let refused = client
+        .rpc(
+            "modality.task.submit",
+            json!({"category":"image","operation":"generate","params":{"prompt":"frame"},
+                "files":[inline_file("big.png","image/png",&big)]}),
+        )
+        .await;
+    assert_eq!(
+        refused["error"]["data"]["appError"], "local_transport_required",
+        "the bare WebSocket is refused at the entry: {refused}"
+    );
+    assert_eq!(task_dirs(&tasks), before, "the refusal creates no task");
+    assert_eq!(fixture.submits(), 0, "the refusal calls no adapter");
+
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn web_uploads_use_the_one_submission_budget() {
+    async fn http(
+        address: &str,
+        path: &str,
+        content_type: &str,
+        cookie: &str,
+        body: &str,
+    ) -> (u16, String, String) {
+        use tokio::io::AsyncReadExt;
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        let request = format!(
+            "POST {path} HTTP/1.1\r\nHost: {address}\r\nOrigin: http://{address}\r\nCookie: {cookie}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut bytes = Vec::new();
+        stream.read_to_end(&mut bytes).await.unwrap();
+        let response = String::from_utf8(bytes).unwrap();
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        (
+            head.split(' ').nth(1).unwrap().parse().unwrap(),
+            head.into(),
+            body.into(),
+        )
+    }
+    fn multipart(size: usize) -> String {
+        let request = json!({"category":"image","operation":"generate","params":{"prompt":"web"}})
+            .to_string();
+        let mut body = String::with_capacity(size + 512);
+        body.push_str("--files\r\nContent-Disposition: form-data; name=\"request\"\r\n\r\n");
+        body.push_str(&request);
+        body.push_str("\r\n--files\r\nContent-Disposition: form-data; name=\"file\"; filename=\"input.png\"\r\nContent-Type: image/png\r\n\r\n");
+        let chunk = "x".repeat(64 * 1024);
+        let mut left = size;
+        while left >= chunk.len() {
+            body.push_str(&chunk);
+            left -= chunk.len();
+        }
+        body.push_str(&"x".repeat(left));
+        body.push_str("\r\n--files--\r\n");
+        body
+    }
+
+    let home = budget_home("dm-web-budget");
+    let assets = home.join("web");
+    std::fs::create_dir_all(&assets).unwrap();
+    std::fs::write(
+        assets.join("index.html"),
+        "<!doctype html><title>Dim</title>",
+    )
+    .unwrap();
+    std::fs::write(
+        assets.join("dimcode-web.json"),
+        r#"{"version":"0.0.1","protocolVersion":4,"sourceCommit":"fixture"}"#,
+    )
+    .unwrap();
+    let fixture = Arc::new(FixtureAdapter::default());
+    let server = launch_with(
+        Arc::new(MockTools),
+        ServerConfig {
+            product_home: Some(home.clone()),
+            target_home: Some(home.join("native")),
+            web_assets: Some(assets),
+            ..Default::default()
+        },
+        None,
+        |builder| {
+            let fixture = fixture.clone();
+            builder.plugin(move |_| Ok(Box::new(FixturePlugin(fixture.clone()))));
+        },
+    )
+    .await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    create_task_provider(&mut client).await;
+    let opened = client.rpc("web.open", json!({"port":0})).await;
+    assert_ok(&opened);
+    let address = opened["result"]["address"].as_str().unwrap().to_owned();
+    let token = opened["result"]["url"]
+        .as_str()
+        .unwrap()
+        .split_once("#bootstrap=")
+        .unwrap()
+        .1
+        .to_owned();
+    let (status, head, _) = http(
+        &address,
+        "/api/auth/exchange",
+        "application/json",
+        "",
+        &json!({"token":token}).to_string(),
+    )
+    .await;
+    assert_eq!(status, 204);
+    let cookie = head
+        .lines()
+        .find_map(|line| line.strip_prefix("set-cookie: "))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    for size in [8 * 1024 * 1024 + 1usize, 100 * 1024 * 1024] {
+        let (status, _, body) = http(
+            &address,
+            "/api/modality/tasks",
+            "multipart/form-data; boundary=files",
+            &cookie,
+            &multipart(size),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let submitted: Value = serde_json::from_str(&body).unwrap();
+        let task_id = submitted["task"]["task_id"].as_str().unwrap().to_owned();
+        let done = wait_terminal(&mut client, &task_id).await;
+        assert_eq!(state_of(&done), "succeeded", "{done}");
+        let expected = repeat_digest(b'x', size as u64);
+        assert_eq!(done["params"]["files"][0]["bytes"], size);
+        assert_eq!(done["params"]["files"][0]["sha256"], expected);
+        let stored = home.join(format!("modality/tasks/{task_id}/input/input.png"));
+        assert_eq!(file_digest(&stored), (size as u64, expected));
+    }
+
+    let before = task_count(&mut client).await;
+    let over = 100 * 1024 * 1024 + 1;
+    let (status, _, body) = http(
+        &address,
+        "/api/modality/tasks",
+        "multipart/form-data; boundary=files",
+        &cookie,
+        &multipart(over),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("Task inputs exceed 100 MiB"), "{body}");
+    assert_eq!(
+        task_count(&mut client).await,
+        before,
+        "an over-budget upload creates no task"
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
 }

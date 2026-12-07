@@ -6962,3 +6962,70 @@ async fn responses_a_service_tier_outside_the_schema_fails_before_sending() {
         "the request must not be sent"
     );
 }
+
+#[tokio::test]
+async fn google_ultra_turn_uses_the_plan_route_and_bearer() {
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{header, method, path},
+    };
+    let server = MockServer::start().await;
+    let frames = [
+        json!({"event_type":"step.start","index":0,"step":{"type":"model_output"}}),
+        json!({"event_type":"step.delta","index":0,"delta":{"type":"text","text":"plan answer"}}),
+        json!({"event_type":"step.stop","index":0}),
+        json!({"event_type":"interaction.completed","interaction":{"status":"completed"}}),
+    ];
+    let body = frames
+        .iter()
+        .map(|event| format!("data: {event}\n\n"))
+        .collect::<String>();
+    Mock::given(method("POST"))
+        .and(path("/v1beta/interactions:createPerUserQuota"))
+        .and(header("authorization", "Bearer plan-fixture"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(body),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let root = rutis::Ctx::root().unwrap();
+    root.plugin(AimuxPlugin::default()).await.unwrap();
+    let host = root.get::<ModelHost>().unwrap();
+    let connection = ModelConnection::Http(HttpModelConnection {
+        protocol: ModelProtocol::Gemini,
+        base_url: format!("{}/v1beta", server.uri()),
+        headers: Default::default(),
+        network: Default::default(),
+        bearer: Some("plan-fixture".into()),
+        api_key: None,
+        preset: Some("google-ai-ultra".into()),
+    });
+    let request = ModelRequest::new(
+        "google-ai-ultra",
+        "gemini-fixture",
+        vec![Message::text(Role::User, "hi")],
+    );
+    let mut stream = host
+        .0
+        .invoke(Arc::new(request), connection, CancellationToken::new())
+        .await
+        .unwrap();
+    let mut stop = None;
+    let mut output = String::new();
+    while let Some(chunk) = stream.next().await {
+        match chunk.unwrap() {
+            ModelChunk::Text(text) => output.push_str(&text),
+            ModelChunk::MessageStop { reason, .. } => stop = Some(reason),
+            _ => {}
+        }
+    }
+    assert_eq!(output, "plan answer");
+    assert_eq!(stop, Some(ModelStopReason::EndTurn));
+    let requests = server.received_requests().await.unwrap();
+    let sent = &requests[0];
+    assert!(!sent.headers.contains_key("x-goog-api-key"));
+    assert_eq!(sent.body_json::<Value>().unwrap()["store"], false);
+}

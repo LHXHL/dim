@@ -334,3 +334,82 @@ async fn a_hello_with_features_falls_back_once_for_an_older_daemon() {
     assert!(client.offers("session.approval.tool"));
     server.await.unwrap();
 }
+
+/// The local frame check is what a management request over 16 MiB meets: the
+/// request at the limit goes out, and the one byte over it fails with
+/// `RequestTooLarge` without reaching the socket.
+#[tokio::test]
+async fn a_request_at_the_frame_limit_is_sent_and_one_byte_over_is_refused_locally() {
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let endpoint = home.path().join("daemon.sock");
+    let listener = UnixListener::bind(&endpoint).unwrap();
+    std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let limit = 16 * 1024 * 1024;
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut lines = BufReader::new(read).lines();
+        let hello: Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        write
+            .write_all(
+                format!(
+                    "{}\n",
+                    json!({"jsonrpc":"2.0","id":hello["id"],"result":{
+                        "instanceId":"fixture","serverVersion":"test","protocolVersion":4,
+                        "features":["session.create","session.history"],
+                        "daemonProfile":{"kind":"product"}}})
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let at = lines
+            .next_line()
+            .await
+            .unwrap()
+            .expect("the request at the frame limit is sent");
+        assert_eq!(at.len(), limit);
+        let request: Value = serde_json::from_str(&at).unwrap();
+        assert_eq!(request["method"], "modality.task.submit");
+        assert!(
+            lines.next_line().await.unwrap().is_none(),
+            "the request over the frame limit is never sent"
+        );
+    });
+    let config = ConnectionConfig {
+        endpoint,
+        server: Server {
+            program: "unused-on-unix".into(),
+            embedded: false,
+        },
+        profile: Some(DaemonProfile::Product),
+        client_kind: "other",
+        client_name: "Acme",
+        protocol_version: 4,
+    };
+    let mut client = Client::connect(&config).await.unwrap();
+    let base = serde_json::to_vec(
+        &json!({"jsonrpc":"2.0","id":2,"method":"modality.task.submit","params":{"pad":""}}),
+    )
+    .unwrap()
+    .len();
+    let at = json!({"pad": "x".repeat(limit - base)});
+    assert_eq!(
+        serde_json::to_vec(
+            &json!({"jsonrpc":"2.0","id":2,"method":"modality.task.submit","params":at})
+        )
+        .unwrap()
+        .len(),
+        limit
+    );
+    client.send("modality.task.submit", at).await.unwrap();
+    let over = json!({"pad": "x".repeat(limit - base + 1)});
+    let refused = client.send("modality.task.submit", over).await.unwrap_err();
+    assert!(
+        refused.is::<dim_client::RequestTooLarge>(),
+        "the local frame check refuses it: {refused}"
+    );
+    drop(client);
+    server.await.unwrap();
+}

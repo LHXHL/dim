@@ -30,7 +30,7 @@ Each process owner registers its namespaces with `managementMethods` during
 the owner's ordinary rutis lifetime owns the calls it accepts. Rpc depends on the
 table, not on any owner ([methods contract §3.2](../contracts/session-boundary.md#32-management-method)).
 The table has no dependencies, so it reloads neither with Rpc nor with an owner.
-The owners register `account`, `account.codex`, `account.grok` and `provider`
+The owners register `account`, `account.codex`, `account.grok`, `account.google` and `provider`
 with a product home; `settings` (SettingsMethods) wherever Settings is assembled;
 `storage` (StorageMethods) with native storage; `worktree`
 (ManagedWorktrees), whose `worktree.list` reads the managed root and whose
@@ -52,7 +52,8 @@ implementation.
 
 Codex, Grok, Provider and Mcp register their namespaces directly, without
 adapter rows; the ManagedProviders plugin registers `account` directly where
-the profile enables account methods. Settings supplies generic
+the profile enables account methods, and `account.google` when the Google plan
+provider is built. Settings supplies generic
 BusinessDocument persistence and the declared sources of
 [the settings service](settings-service.md), not approvals, a method contribution or a configuration
 namespace; SettingsMethods, which depends on it, owns

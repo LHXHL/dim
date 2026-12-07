@@ -578,6 +578,7 @@ struct Session {
     face: Arc<Mutex<Option<Ctx>>>,
     home: PathBuf,
     workspace: PathBuf,
+    socket_dir: Option<PathBuf>,
     id: String,
 }
 impl Session {
@@ -598,11 +599,28 @@ impl Session {
         web: bool,
     ) -> Self {
         let home = PathBuf::from("/tmp").join(format!("dm-session-{}", uuid::Uuid::new_v4()));
+        Self::start_in_home(home, None, preset, allowed, install, web).await
+    }
+
+    async fn start_in_home(
+        home: PathBuf,
+        socket_dir: Option<PathBuf>,
+        preset: PermissionPreset,
+        allowed: &[&str],
+        install: bool,
+        web: bool,
+    ) -> Self {
         std::fs::create_dir_all(home.join("work")).unwrap();
         let home = home.canonicalize().unwrap();
         let workspace = home.join("work").canonicalize().unwrap();
         let model = Arc::new(Script::default());
         let adapter = Arc::new(FixtureAdapter::default());
+        // A home under the worktree's target directory is deeper than
+        // `SUN_LEN` allows; that test passes a short private socket directory.
+        if let Some(dir) = &socket_dir {
+            use std::os::unix::fs::DirBuilderExt as _;
+            std::fs::DirBuilder::new().mode(0o700).create(dir).unwrap();
+        }
         let config = ServerConfig {
             product_home: Some(home.clone()),
             target_home: Some(home.join("native")),
@@ -618,6 +636,13 @@ impl Session {
                 ..Default::default()
             },
             ..Default::default()
+        };
+        let config = match &socket_dir {
+            Some(dir) => ServerConfig {
+                unix_path: Some(dir.join("daemon.sock")),
+                ..config
+            },
+            None => config,
         };
         let facts = WorkspaceFacts::new(workspace.clone());
         let fixture = adapter.clone();
@@ -668,6 +693,7 @@ impl Session {
             face,
             home,
             workspace,
+            socket_dir,
             id,
         }
     }
@@ -777,6 +803,9 @@ impl Session {
         self.server.shutdown();
         self.server.join().await.unwrap();
         std::fs::remove_dir_all(&self.home).unwrap();
+        if let Some(dir) = &self.socket_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }
 
@@ -1938,5 +1967,165 @@ async fn a_task_action_without_a_task_id_is_invalid_input() {
             "a missing task id is invalid input, not an unknown task: {text}"
         );
     }
+    session.cleanup().await;
+}
+
+// ---------------------------------------------------------------------------
+// The Session tool shares the one submission budget (#1878).
+// ---------------------------------------------------------------------------
+
+fn session_budget_home(prefix: &str) -> PathBuf {
+    let home = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&home).unwrap();
+    home
+}
+
+fn stored_digest(path: &Path) -> (u64, String) {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path).unwrap();
+    let digest = dim_modality::task::Digest::default();
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer).unwrap();
+        if count == 0 {
+            break;
+        }
+        digest.update(&buffer[..count]);
+    }
+    (digest.bytes(), digest.sha256())
+}
+
+fn repeated_digest(byte: u8, bytes: u64) -> String {
+    let digest = dim_modality::task::Digest::default();
+    let chunk = vec![byte; 64 * 1024];
+    let mut left = bytes;
+    while left > 0 {
+        let take = left.min(chunk.len() as u64) as usize;
+        digest.update(&chunk[..take]);
+        left -= take as u64;
+    }
+    digest.sha256()
+}
+
+fn task_entries(home: &Path) -> usize {
+    std::fs::read_dir(home.join("modality/tasks"))
+        .map(|entries| entries.count())
+        .unwrap_or(0)
+}
+
+fn sparse(path: &Path, bytes: u64) {
+    std::fs::File::create(path).unwrap().set_len(bytes).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_modality_tool_imports_files_up_to_the_submission_budget() {
+    let home = session_budget_home("dm-session-budget");
+    let socket_dir = PathBuf::from("/tmp").join(format!("dm-session-{}", uuid::Uuid::new_v4()));
+    let mut session = Session::start_in_home(
+        home,
+        Some(socket_dir),
+        PermissionPreset::FullAccess,
+        &[],
+        true,
+        false,
+    )
+    .await;
+
+    let accepted = 8 * 1024 * 1024 + 1u64;
+    sparse(&session.workspace.join("small.png"), accepted);
+    session
+        .turn(vec![call(
+            "c1",
+            json!({"action":"submit","category":"image","operation":"generate","params":{},
+                "files":[{"name":"small.png","mediaType":"image/png","path":"small.png"}]}),
+        )])
+        .await;
+    assert!(
+        tool_text(&session).contains("task_id: "),
+        "submit: {}",
+        tool_text(&session)
+    );
+    session
+        .turn(vec![call(
+            "c2",
+            json!({"action":"wait","taskId":tool_task(&session)}),
+        )])
+        .await;
+    assert!(
+        tool_text(&session).contains("state: succeeded"),
+        "8 MiB + 1: {}",
+        tool_text(&session)
+    );
+    let stored = session.home.join(format!(
+        "modality/tasks/{}/input/small.png",
+        tool_task(&session)
+    ));
+    assert_eq!(stored_digest(&stored).0, accepted);
+
+    let budget = 100 * 1024 * 1024u64;
+    let expected = repeated_digest(0, budget);
+    sparse(&session.workspace.join("full.png"), budget);
+    session
+        .turn(vec![call(
+            "c3",
+            json!({"action":"submit","category":"image","operation":"generate","params":{},
+                "files":[{"name":"full.png","mediaType":"image/png","path":"full.png"}]}),
+        )])
+        .await;
+    session
+        .turn(vec![call(
+            "c4",
+            json!({"action":"wait","taskId":tool_task(&session)}),
+        )])
+        .await;
+    assert!(
+        tool_text(&session).contains("state: succeeded"),
+        "100 MiB: {}",
+        tool_text(&session)
+    );
+    let stored = session.home.join(format!(
+        "modality/tasks/{}/input/full.png",
+        tool_task(&session)
+    ));
+    assert_eq!(stored_digest(&stored), (budget, expected));
+
+    let before = task_entries(&session.home);
+    sparse(&session.workspace.join("over.png"), budget + 1);
+    session
+        .turn(vec![call(
+            "c5",
+            json!({"action":"submit","category":"image","operation":"generate","params":{},
+                "files":[{"name":"over.png","mediaType":"image/png","path":"over.png"}]}),
+        )])
+        .await;
+    assert!(
+        tool_text(&session).starts_with("invalid_input:"),
+        "100 MiB + 1: {}",
+        tool_text(&session)
+    );
+    assert_eq!(task_entries(&session.home), before);
+
+    let jobs = session.adapter.jobs().len();
+    session
+        .turn(vec![call(
+            "c6",
+            json!({"action":"submit","category":"image","operation":"generate","params":{},
+                "files":[{"name":"inline.png","mediaType":"image/png","path":"small.png",
+                    "data_base64":"AAAA"}]}),
+        )])
+        .await;
+    assert!(
+        tool_text(&session).starts_with("invalid input:"),
+        "data_base64 at the tool boundary: {}",
+        tool_text(&session)
+    );
+    assert_eq!(
+        session.adapter.jobs().len(),
+        jobs,
+        "the tool boundary refuses before submission"
+    );
+    assert_eq!(task_entries(&session.home), before);
+
     session.cleanup().await;
 }

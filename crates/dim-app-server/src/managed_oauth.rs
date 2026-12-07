@@ -1,3 +1,5 @@
+pub(crate) mod google;
+
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use dim_agent_capabilities::file_storage::{
     Bytes, FileError, FileStorage, ReadRequest, RootRef, UpdateRequest,
@@ -145,6 +147,8 @@ struct Tokens {
     client_id: String,
     scope: String,
     relay_base_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dpop: Option<google::ProofKey>,
     #[serde(flatten)]
     extra: Map<String, Value>,
 }
@@ -230,7 +234,12 @@ struct Attempt {
     kind: AttemptKind,
 }
 enum AttemptKind {
-    Browser { state: String, verifier: String },
+    Browser {
+        state: String,
+        verifier: String,
+        redirect: Url,
+        nonce: Option<String>,
+    },
     Device,
 }
 
@@ -240,6 +249,7 @@ pub struct Service {
     key: &'static str,
     state_key: &'static str,
     config: Config,
+    google_secret: Option<String>,
     client: OnceCell<Client>,
     #[cfg(feature = "testing")]
     fail_client_build: std::sync::atomic::AtomicBool,
@@ -288,8 +298,11 @@ impl Service {
         self: &Arc<Self>,
         c: &CancellationToken,
     ) -> Result<BrowserBegin> {
-        self.owned(c, |s, c| async move { s.begin_browser_inner(&c).await })
-            .await
+        self.owned(
+            c,
+            |s, c| async move { s.begin_browser_inner(None, &c).await },
+        )
+        .await
     }
     pub(crate) async fn complete_browser(
         self: &Arc<Self>,
@@ -370,10 +383,12 @@ impl Service {
         key: &'static str,
         config: Config,
         production: &Config,
+        google_secret: Option<String>,
     ) -> Result<Arc<Self>> {
         config.validate(production)?;
         let state_key = match key {
             "openaiCodex" => "openaiCodexAccountState",
+            "googleAiUltra" if google_secret.is_some() => "googleAiUltraAccountState",
             "xaiGrokBuild" => "xaiGrokBuildAccountState",
             _ => return Err(OAuthError::Config("credential authority")),
         };
@@ -383,6 +398,7 @@ impl Service {
             key,
             state_key,
             config,
+            google_secret,
             client: OnceCell::new(),
             #[cfg(feature = "testing")]
             fail_client_build: std::sync::atomic::AtomicBool::new(false),
@@ -539,6 +555,12 @@ impl Service {
             .transpose()?;
         if let Some(tokens) = &tokens
             && (tokens.kind != "oauth"
+                || (self.google_secret.is_some()
+                    && (tokens.dpop.is_none()
+                        || !tokens
+                            .scope
+                            .split_ascii_whitespace()
+                            .any(|s| s == google::SCOPE)))
                 || tokens.access.trim().is_empty()
                 || tokens.access.chars().any(char::is_control)
                 || tokens.refresh.trim().is_empty()
@@ -672,6 +694,7 @@ impl Service {
     }
     async fn begin_browser_inner(
         self: &Arc<Self>,
+        redirect: Option<Url>,
         cancel: &CancellationToken,
     ) -> Result<BrowserBegin> {
         let authorization = self
@@ -679,10 +702,8 @@ impl Service {
             .authorization
             .clone()
             .ok_or(OAuthError::Config("browser flow unavailable"))?;
-        let redirect = self
-            .config
-            .redirect
-            .clone()
+        let redirect = redirect
+            .or_else(|| self.config.redirect.clone())
             .ok_or(OAuthError::Config("redirect URI"))?;
         let (verifier, challenge) = pkce();
         let state = random();
@@ -697,10 +718,21 @@ impl Service {
             .append_pair("scope", &self.config.scope)
             .append_pair("code_challenge", &challenge)
             .append_pair("code_challenge_method", "S256")
-            .append_pair("state", &state)
-            .append_pair("id_token_add_organizations", "true")
-            .append_pair("codex_cli_simplified_flow", "true")
-            .append_pair("originator", "codex_cli_rs");
+            .append_pair("state", &state);
+        let nonce = if self.google_secret.is_some() {
+            let nonce = random();
+            url.query_pairs_mut()
+                .append_pair("nonce", &nonce)
+                .append_pair("access_type", "offline")
+                .append_pair("prompt", "consent");
+            Some(nonce)
+        } else {
+            url.query_pairs_mut()
+                .append_pair("id_token_add_organizations", "true")
+                .append_pair("codex_cli_simplified_flow", "true")
+                .append_pair("originator", "codex_cli_rs");
+            None
+        };
         self.insert_attempt(
             id,
             Attempt {
@@ -709,7 +741,12 @@ impl Service {
                 cancel: CancellationToken::new(),
                 expires_at,
                 exchanging: false,
-                kind: AttemptKind::Browser { state, verifier },
+                kind: AttemptKind::Browser {
+                    state,
+                    verifier,
+                    redirect,
+                    nonce,
+                },
             },
         )
         .await?;
@@ -725,7 +762,7 @@ impl Service {
         callback: Url,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        let (revision, state, verifier, attempt_cancel, expires_at) = {
+        let (revision, state, verifier, redirect, nonce, attempt_cancel, expires_at) = {
             let mut attempts = self.attempts.lock().await;
             let a = attempts.get_mut(&id).ok_or(OAuthError::AttemptNotFound)?;
             if a.status != AttemptStatus::Pending {
@@ -739,20 +776,25 @@ impl Service {
                 return Err(OAuthError::AttemptClosed);
             }
             match &a.kind {
-                AttemptKind::Browser { state, verifier } => (
+                AttemptKind::Browser {
+                    state,
+                    verifier,
+                    redirect,
+                    nonce,
+                } => (
                     a.revision.clone(),
                     state.clone(),
                     verifier.clone(),
+                    redirect.clone(),
+                    nonce.clone(),
                     a.cancel.clone(),
                     a.expires_at,
                 ),
                 _ => return Err(OAuthError::AttemptClosed),
             }
         };
-        if callback.scheme() != "http"
-            || callback.host_str() != Some("localhost")
-            || callback.port() != Some(1455)
-            || callback.path() != "/auth/callback"
+        if callback.origin() != redirect.origin()
+            || callback.path() != redirect.path()
             || !safe_url(&callback)
         {
             return Err(OAuthError::InvalidCallback("redirect URI"));
@@ -766,10 +808,11 @@ impl Service {
         if q.get("state") != Some(&state) {
             return Err(OAuthError::InvalidCallback("state"));
         }
-        let code = q
-            .get("code")
-            .filter(|x| !x.trim().is_empty() && !q.contains_key("error"))
-            .ok_or(OAuthError::InvalidCallback("authorization code"))?;
+        let code = match (q.get("error"), q.get("code")) {
+            (Some(reason), _) if nonce.is_some() => Err(google::authorization_error(reason)),
+            (None, Some(code)) if !code.trim().is_empty() => Ok(code),
+            _ => return Err(OAuthError::InvalidCallback("authorization code")),
+        };
         {
             let mut attempts = self.attempts.lock().await;
             let attempt = attempts.get_mut(&id).ok_or(OAuthError::AttemptNotFound)?;
@@ -779,7 +822,35 @@ impl Service {
             attempt.exchanging = true;
         }
         let exchange = async {
-            let redirect = self.config.redirect.as_ref().unwrap().as_str();
+            let code = code?;
+            let redirect = redirect.as_str();
+            if let Some(nonce) = &nonce {
+                let mut key = google::ProofKey::generate()?;
+                let (status, value) = self
+                    .google_token(
+                        vec![
+                            ("grant_type", "authorization_code"),
+                            ("code", code),
+                            ("code_verifier", &verifier),
+                            ("redirect_uri", redirect),
+                        ],
+                        &mut key,
+                        Some(code),
+                    )
+                    .await?;
+                if !status.is_success() {
+                    return Err(match value["error"].as_str() {
+                        Some(
+                            reason @ ("unauthorized_client" | "invalid_client" | "invalid_scope"),
+                        ) => google::authorization_error(reason),
+                        _ => classify(status, &value),
+                    });
+                }
+                google::check_grant(&value, &self.config.client_id, nonce)?;
+                let mut tokens = self.tokens_from_value(value, None)?;
+                tokens.dpop = Some(key);
+                return Ok(tokens);
+            }
             let response = self
                 .token_request()
                 .await?
@@ -1130,25 +1201,53 @@ impl Service {
         {
             return Err(OAuthError::InvalidStore("credential revision exhausted"));
         }
-        let tokens = record.tokens.take().ok_or(OAuthError::Missing)?;
-        let response = self
-            .token_request()
+        let mut tokens = record.tokens.take().ok_or(OAuthError::Missing)?;
+        let (status, value) = if self.google_secret.is_some() {
+            let key = tokens
+                .dpop
+                .as_mut()
+                .ok_or(OAuthError::InvalidStore("DPoP key"))?;
+            self.google_token(
+                vec![
+                    ("grant_type", "refresh_token"),
+                    ("refresh_token", &tokens.refresh),
+                ],
+                key,
+                None,
+            )
             .await?
-            .form(&[
-                ("grant_type", "refresh_token"),
-                ("refresh_token", tokens.refresh.as_str()),
-                ("client_id", tokens.client_id.as_str()),
-            ])
-            .send()
-            .await
-            .map_err(|_| OAuthError::Transient(None))?;
-        let (status, value) = response_json(response).await?;
+        } else {
+            let response = self
+                .token_request()
+                .await?
+                .form(&[
+                    ("grant_type", "refresh_token"),
+                    ("refresh_token", tokens.refresh.as_str()),
+                    ("client_id", tokens.client_id.as_str()),
+                ])
+                .send()
+                .await
+                .map_err(|_| OAuthError::Transient(None))?;
+            response_json(response).await?
+        };
         if !status.is_success() {
-            let error = classify(status, &value);
+            let error = if self.google_secret.is_some() && value["error"] == "unauthorized_client" {
+                OAuthError::Rejected
+            } else {
+                classify(status, &value)
+            };
             if matches!(error, OAuthError::Rejected) {
                 self.persist(record, None, true).await?;
             }
             return Err(error);
+        }
+        if self.google_secret.is_some()
+            && value
+                .get("scope")
+                .is_some_and(|scope| !google::has_quota(scope))
+        {
+            self.persist(record, None, true).await?;
+            return Err(OAuthError::Rejected);
         }
         let account_id = tokens.account_id.clone();
         let tokens = self.tokens_from_value(value, Some(tokens))?;
@@ -1286,7 +1385,12 @@ impl Service {
                 claim(&access_claims, plan_keys).or_else(|| claim(&id_claims, plan_keys)),
             )
         };
-        let account_id = if self.key == "openaiCodex" {
+        let account_id = if self.google_secret.is_some() {
+            previous
+                .as_ref()
+                .and_then(|t| t.account_id.clone())
+                .or_else(|| claim(&id_claims, &["sub"]))
+        } else if self.key == "openaiCodex" {
             codex_account_id(&access_claims)
                 .or_else(|| codex_account_id(&id_claims))
                 .or_else(|| previous.as_ref().and_then(|x| x.account_id.clone()))
@@ -1334,6 +1438,7 @@ impl Service {
                     .map_or_else(|| self.config.scope.clone(), |t| t.scope.clone())
             }),
             relay_base_url: self.config.relay.to_string().trim_end_matches('/').into(),
+            dpop: previous.and_then(|t| t.dpop),
             extra,
         })
     }

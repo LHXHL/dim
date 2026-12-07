@@ -13,6 +13,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "Dim 會將你的 ChatGPT 連線儲存在這台電腦上。"
         }
         "Switch account" => "切換帳號",
+        "Google AI Ultra uses your plan quota. Google may use prompts, code and tool results to improve its products, including through human review." => {
+            "Google AI Ultra 使用你的訂閱額度。Google 可能使用提示詞、程式碼及工具結果來改善產品，其中可能包括人工審查。"
+        }
         "Continue with ChatGPT" => "使用 ChatGPT 繼續",
         "Add ChatGPT account" => "新增 ChatGPT 帳號",
         "Waiting for authorization in your browser" => "正在等待你在瀏覽器中授權",

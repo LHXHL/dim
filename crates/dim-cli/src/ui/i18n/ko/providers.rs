@@ -13,6 +13,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "Dim은 ChatGPT 연결 정보를 이 컴퓨터에 저장합니다."
         }
         "Switch account" => "계정 전환",
+        "Google AI Ultra uses your plan quota. Google may use prompts, code and tool results to improve its products, including through human review." => {
+            "Google AI Ultra는 요금제 할당량을 사용합니다. Google은 제품 개선을 위해 프롬프트, 코드, 도구 결과를 사용할 수 있으며 사람이 검토할 수 있습니다."
+        }
         "Continue with ChatGPT" => "ChatGPT로 계속",
         "Add ChatGPT account" => "ChatGPT 계정 추가",
         "Waiting for authorization in your browser" => "브라우저에서 승인을 기다리는 중",

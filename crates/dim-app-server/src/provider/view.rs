@@ -340,7 +340,12 @@ impl ProviderService {
             ]);
         }
         let version = record.as_ref().map(|record| record.version);
-        let namespace = if descriptor.provider_id == crate::managed_provider::chatgpt::ID {
+        if descriptor.provider_id == crate::managed_oauth::google::ID {
+            actions.retain(|action| *action != "usage");
+        }
+        let namespace = if descriptor.provider_id == crate::managed_oauth::google::ID {
+            crate::managed_oauth::google::NAMESPACE
+        } else if descriptor.provider_id == crate::managed_provider::chatgpt::ID {
             crate::managed_provider::chatgpt::NAMESPACE
         } else {
             "account"

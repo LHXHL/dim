@@ -75,8 +75,7 @@ dependencies = [
 [[package]]
 name = "aimux-core"
 version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0460e414dd98abf5a4f6883e313d907d8c8bb4cd36826ce0565a392b1cd62cdc"
+source = "git+https://github.com/arcships/aimux?rev=62760572bf55610d331fc8d692a9c3725a2eddde#62760572bf55610d331fc8d692a9c3725a2eddde"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -102,8 +101,7 @@ dependencies = [
 [[package]]
 name = "aimux-provider-utils"
 version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3dfc9f79e7792a011b7fdf8e273089c685a48f3eeee7f8a29152668bc9323817"
+source = "git+https://github.com/arcships/aimux?rev=62760572bf55610d331fc8d692a9c3725a2eddde#62760572bf55610d331fc8d692a9c3725a2eddde"
 dependencies = [
  "aimux-core",
  "aimux-stream",
@@ -135,8 +133,7 @@ dependencies = [
 [[package]]
 name = "aimux-providers"
 version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f7fcb84629b94c6c035297a6e163f85d1bad46cdf6bed2a7f481f8418437fbc"
+source = "git+https://github.com/arcships/aimux?rev=62760572bf55610d331fc8d692a9c3725a2eddde#62760572bf55610d331fc8d692a9c3725a2eddde"
 dependencies = [
  "aimux-core",
  "aimux-provider-utils",
@@ -163,8 +160,7 @@ dependencies = [
 [[package]]
 name = "aimux-stream"
 version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7949cba0110ac681c285658a1e1648550b9cc1db75fc249e7f4586a492f4a4d4"
+source = "git+https://github.com/arcships/aimux?rev=62760572bf55610d331fc8d692a9c3725a2eddde#62760572bf55610d331fc8d692a9c3725a2eddde"
 dependencies = [
  "bytes",
  "futures",
@@ -1304,6 +1300,7 @@ dependencies = [
  "html-escape",
  "http",
  "http-body-util",
+ "httpdate",
  "hyper",
  "hyper-util",
  "jsonschema",
@@ -4723,10 +4720,11 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.151"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash 0.2.0",
  "indexmap 2.14.1",
  "itoa",
  "memchr",
