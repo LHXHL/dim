@@ -2509,7 +2509,15 @@ fn tui_workflow_read_failures_block_stop_all_until_reopen_and_stops_follow_other
         wire.reply(&providers, json!([]));
         workflow_facts(wire);
         let read = wire.read("workflow.status");
+        assert_eq!(read["params"], json!({"run_id":"run-a"}));
         wire.send(json!({"jsonrpc":"2.0","id":read["id"],"error":{"code":-32000,"message":"store busy","data":{"appError":"service_unavailable"}}}));
+        wire.notice(
+            "session.notice",
+            json!({
+                "sessionId":"session","source":"SessionStore","kind":"title",
+                "data":{"title":"store retry wake","titleSource":"generated","titleRevision":1},
+            }),
+        );
         let command = answer_status(wire, &|_| {
             workflow_status("run-a", "nightly-check", "running", 4)
         });
@@ -2573,6 +2581,7 @@ fn tui_workflow_read_failures_block_stop_all_until_reopen_and_stops_follow_other
     let mut terminal = Terminal::resume_tui(home.command());
     terminal.resize(160, 32);
     terminal.until("◐ 1 task");
+    terminal.until_anywhere("DIM | store retry wake");
     terminal.write(b"/tasks\r");
     terminal.until("Workflow runs unavailable; reopen to retry");
     terminal.until("store busy");
@@ -4043,7 +4052,7 @@ fn branch_creation_failure_settles_the_line(fullscreen: bool) {
     terminal.until_gone("↻ 1 loop");
     proceed.send(()).unwrap();
     terminal.until("Branch b-7c: creation refused");
-    terminal.until("↻ 1 loop");
+    terminal.until_visible("↻ 1 loop");
     terminal.until_visible("main transcript");
     terminal.write(b"/loop\r\r");
     terminal.until_visible("Check the parent");
