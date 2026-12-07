@@ -3,7 +3,7 @@ use crate::{
     StoredEvent, TimelineKey, TimelineStore, TimelineTrace,
 };
 use dim_agent_types::{BranchCreateAt, EventKind, ROOT_BRANCH_ID, RecoverySnapshot};
-use std::{collections::BTreeMap, ops::RangeInclusive, sync::RwLock};
+use std::{collections::BTreeMap, sync::RwLock};
 
 /// In-memory storage for standalone Agents, tests and development profiles.
 #[derive(Default)]
@@ -228,45 +228,6 @@ impl TimelineStore for MemoryTimelineStore {
         publish(Ok(()));
         Ok(())
     }
-    fn read_segments<'a>(
-        &'a self,
-        session_id: &'a str,
-        segments: Vec<(String, RangeInclusive<u64>)>,
-    ) -> BoxFuture<'a, Result<Vec<Vec<StoredEvent>>>> {
-        Box::pin(async move {
-            let sessions = self.0.read().unwrap();
-            segments
-                .into_iter()
-                .map(|(branch, range)| {
-                    let session = sessions.get(session_id).ok_or_else(|| {
-                        AgentError::Storage(format!("unknown session {session_id}"))
-                    })?;
-                    let events = &session
-                        .branches
-                        .get(&branch)
-                        .ok_or_else(|| AgentError::Storage(format!("unknown branch {branch}")))?
-                        .events;
-                    let end = *range.end();
-                    if end == 0 {
-                        return Ok(vec![]);
-                    }
-                    if events
-                        .get((end - 1) as usize)
-                        .is_some_and(|r| r.batch_end > end)
-                    {
-                        return Err(AgentError::InvalidInput(format!(
-                            "sequence {end} is inside an atomic batch"
-                        )));
-                    }
-                    Ok(events
-                        .iter()
-                        .filter(|r| range.contains(&r.event.sequence))
-                        .cloned()
-                        .collect())
-                })
-                .collect()
-        })
-    }
 
     fn trace<'a>(
         &'a self,
@@ -385,6 +346,50 @@ mod tests {
             .unwrap();
     }
 
+    async fn read_events(
+        store: &MemoryTimelineStore,
+        range: std::ops::RangeInclusive<u64>,
+    ) -> Vec<Arc<AgentEvent>> {
+        let key = key();
+        let through = *range.end();
+        let scope = crate::TimelineReadScope {
+            key: key.clone(),
+            through,
+            segments: vec![crate::TimelineReadSegment {
+                branch_id: key.branch_id,
+                from: *range.start(),
+                through,
+                stored_through: through,
+                tail: vec![],
+            }],
+        };
+        let limit = std::num::NonZeroU64::new(
+            through
+                .saturating_sub(*range.start())
+                .saturating_add(1)
+                .max(1),
+        )
+        .unwrap();
+        let reply = store
+            .query(
+                &scope,
+                &crate::QuerySpec {
+                    filter: None,
+                    select: crate::QuerySelect::Events,
+                    group_by: vec![],
+                    pick: None,
+                    order_by: vec![],
+                },
+                Some(&crate::QueryPage { limit, after: None }),
+            )
+            .await
+            .unwrap();
+        let crate::QueryOutput::Events { events } = reply.result else {
+            unreachable!()
+        };
+        events.into_iter().map(|row| row.event).collect()
+    }
+
     #[tokio::test]
     async fn contiguous_appends_store_events_in_sequence_order() {
         let store = MemoryTimelineStore::default();
@@ -395,11 +400,11 @@ mod tests {
             .unwrap();
         assert!(published.try_recv().expect("the append publishes").is_ok());
         assert_eq!(store.head(&key()).await.unwrap(), 2);
-        let events = store.read(&key(), 1..=2).await.unwrap();
+        let events = read_events(&store, 1..=2).await;
         assert_eq!(
             events
                 .iter()
-                .map(|record| record.event.sequence)
+                .map(|event| event.sequence)
                 .collect::<Vec<_>>(),
             [1, 2]
         );
@@ -429,9 +434,9 @@ mod tests {
             "a rejected batch publishes no completion"
         );
         assert_eq!(store.head(&key()).await.unwrap(), 1);
-        let events = store.read(&key(), 1..=1).await.unwrap();
+        let events = read_events(&store, 1..=1).await;
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0].event.sequence, 1);
+        assert_eq!(events[0].sequence, 1);
     }
 
     #[tokio::test]
@@ -458,7 +463,7 @@ mod tests {
             "a rejected batch publishes no completion"
         );
         assert_eq!(store.head(&key()).await.unwrap(), 1);
-        assert_eq!(store.read(&key(), 1..=1).await.unwrap().len(), 1);
+        assert_eq!(read_events(&store, 1..=1).await.len(), 1);
     }
 
     #[tokio::test]

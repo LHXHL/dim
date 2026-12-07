@@ -1,6 +1,6 @@
 use dim_agent_runtime::*;
 use dim_agent_types::*;
-use std::{collections::BTreeMap, ops::RangeInclusive, sync::Mutex};
+use std::{collections::BTreeMap, sync::Mutex};
 use tokio::sync::{Notify, oneshot};
 
 #[derive(Default)]
@@ -108,13 +108,6 @@ impl TimelineStore for TaskStore {
             }
         }
         self.memory.append(key, events, publish)
-    }
-    fn read_segments<'a>(
-        &'a self,
-        id: &'a str,
-        segments: Vec<(String, RangeInclusive<u64>)>,
-    ) -> BoxFuture<'a, Result<Vec<Vec<StoredEvent>>>> {
-        self.memory.read_segments(id, segments)
     }
     fn trace<'a>(
         &'a self,

@@ -1281,15 +1281,17 @@ async fn a_closing_branch_does_not_adopt_its_withdrawn_guide() {
         branch_id: child.clone(),
     };
     let head = store.head(&key).await.unwrap();
-    let events = store.read(&key, 1..=head).await.unwrap();
+    let events = dim_agent_runtime::testing::store_events(store.as_ref(), &key, 1..=head)
+        .await
+        .unwrap();
     let stopped = events
         .iter()
-        .rposition(|record| matches!(record.event.kind, EventKind::StopInterrupt(_)))
+        .rposition(|event| matches!(event.kind, EventKind::StopInterrupt(_)))
         .expect("the close records its stop");
     assert_eq!(
         events[stopped + 1..]
             .iter()
-            .filter(|record| matches!(record.event.kind, EventKind::ContextConfigured(_)))
+            .filter(|event| matches!(event.kind, EventKind::ContextConfigured(_)))
             .count(),
         0,
         "a closing branch records no guide adoption"
@@ -1297,7 +1299,7 @@ async fn a_closing_branch_does_not_adopt_its_withdrawn_guide() {
     let adopted = events
         .iter()
         .rev()
-        .find_map(|record| match &record.event.kind {
+        .find_map(|event| match &event.kind {
             EventKind::ContextConfigured(data) => Some(data),
             _ => None,
         })
@@ -1370,11 +1372,13 @@ async fn an_entry_withdrawing_as_the_session_unloads_is_not_recorded() {
         branch_id: "main".into(),
     };
     let head = store.head(&key).await.unwrap();
-    let events = store.read(&key, 1..=head).await.unwrap();
+    let events = dim_agent_runtime::testing::store_events(store.as_ref(), &key, 1..=head)
+        .await
+        .unwrap();
     assert_eq!(
         events
             .iter()
-            .filter(|record| matches!(record.event.kind, EventKind::ContextConfigured(_)))
+            .filter(|event| matches!(event.kind, EventKind::ContextConfigured(_)))
             .count(),
         recorded,
         "the unload records no guide adoption"

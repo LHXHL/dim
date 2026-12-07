@@ -1374,10 +1374,10 @@ async fn node_timeline_store_observes_native_commits_without_blocking_other_sess
             session_id: id.clone(),
             branch_id: "main".into(),
         };
-        let end = read["result"]["events"].as_array().unwrap().last().unwrap()["batchEnd"]
-            .as_u64()
+        let end = read["result"]["batchEnd"].as_u64().unwrap();
+        let expected = dim_agent_runtime::testing::store_events(native.as_ref(), &key, 1..=end)
+            .await
             .unwrap();
-        let expected = native.read(&key, 1..=end).await.unwrap();
         assert_eq!(
             read["result"]["events"],
             serde_json::to_value(expected).unwrap()

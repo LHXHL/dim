@@ -893,8 +893,14 @@ async fn notifications_preserve_original_close_boundaries_tails_and_task_identit
         }
         drop(connection);
         if source == 43 && !resume {
-            let restored = store.read(&key("steer", "main"), 1..=1).await.unwrap();
-            let EventKind::InputWithdraw(withdrawal) = &restored[0].event.kind else {
+            let restored = dim_agent_runtime::testing::store_events(
+                store.as_ref(),
+                &key("steer", "main"),
+                1..=1,
+            )
+            .await
+            .unwrap();
+            let EventKind::InputWithdraw(withdrawal) = &restored[0].kind else {
                 panic!("withdrawal survives the format upgrade");
             };
             assert_eq!(

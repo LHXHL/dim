@@ -160,16 +160,19 @@ async fn assert_every_fact_reads(database: &Database, session: &str) -> usize {
         if head == 0 {
             continue;
         }
-        events += store
-            .read(&key(session, &branch.info.id), 1..=head)
-            .await
-            .unwrap_or_else(|failure| {
-                panic!(
-                    "{} {session}: a fact names content the store lost: {failure}",
-                    branch.info.id
-                )
-            })
-            .len();
+        events += dim_agent_runtime::testing::store_events(
+            store.as_ref(),
+            &key(session, &branch.info.id),
+            1..=head,
+        )
+        .await
+        .unwrap_or_else(|failure| {
+            panic!(
+                "{} {session}: a fact names content the store lost: {failure}",
+                branch.info.id
+            )
+        })
+        .len();
     }
     store.close().await.unwrap();
     db.close().await.unwrap();
@@ -708,8 +711,7 @@ async fn the_offline_entry_repairs_a_store_that_already_committed_v50() {
         .await
         .unwrap();
     assert_eq!(
-        store
-            .read(&key("converted", "main"), 1..=4)
+        dim_agent_runtime::testing::store_records(store.as_ref(), &key("converted", "main"), 1..=4)
             .await
             .unwrap()
             .iter()
@@ -718,8 +720,7 @@ async fn the_offline_entry_repairs_a_store_that_already_committed_v50() {
                 serde_json::to_value(&record.trace).unwrap()
             ))
             .collect::<Vec<_>>(),
-        store
-            .read(&key("fork", "main"), 1..=4)
+        dim_agent_runtime::testing::store_records(store.as_ref(), &key("fork", "main"), 1..=4)
             .await
             .unwrap()
             .iter()

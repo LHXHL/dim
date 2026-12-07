@@ -42,26 +42,37 @@ export const part = definePlugin({
             await assert.rejects(() => Reflect.apply(store.head, store, [[p.target, 'main']]), /request must be an object/)
             await assert.rejects(() => Reflect.apply(store.commits, store, [[p.target], () => {}]), /request must be an object/)
             const { sequence: through } = await store.head(key)
-            const { events } = await store.readPage({ ...key, after: 0, limit: 1, through })
+            assert.ok(through > 0)
+            const boundary = await store.batchEndAt({ ...key, sequence: 1 })
+            await store.batchEnd({ ...key, sequence: boundary.sequence })
+            const page = await store.query({
+              scope: {
+                key,
+                through: boundary.sequence,
+                segments: [{ branchId: 'main', from: 1, through: boundary.sequence, storedThrough: boundary.sequence, tail: [] }],
+              },
+              query: { select: { kind: 'events' } },
+              page: { limit: boundary.sequence, after: null },
+            })
+            assert.equal(page.result.kind, 'events')
+            const events = page.result.events.map(row => row.event)
             assert.ok(events.length > 0)
-            assert.throws(() => store.append({ ...key, batchId: 'foreign-refusal', events }),
+            const first = events[0]
+            assert.throws(() => store.append({
+              ...key,
+              batchId: 'foreign-refusal',
+              events: [{ event: first, trace: null, batchEnd: boundary.sequence }],
+            }),
               (error: unknown) => error instanceof Error && 'code' in error && error.code === 'invalid'
                 && error.message === 'invalid input: Timeline append must run beside its state owner')
-            assert.equal(events.at(-1)?.event.sequence, events.at(-1)?.batchEnd)
-            const first = events[0]
-            const boundary = await store.batchEndAt({ ...key, sequence: first.event.sequence })
-            assert.equal(boundary.sequence, first.batchEnd)
-            await store.batchEnd({ ...key, sequence: boundary.sequence })
-            const segments = await store.readSegments({ sessionId: p.target, segments: [{ branchId: 'main', from: 1, through: boundary.sequence }] })
-            assert.deepEqual(segments.segments[0], events)
-            const trace = await store.trace({ ...key, sequence: first.event.sequence })
-            assert.deepEqual(trace.trace, first.trace)
+            const trace = await store.trace({ ...key, sequence: first.sequence })
+            assert.equal(trace.trace, null)
             const query = await store.query({ scope: {
               key, through, segments: [{ branchId: 'main', from: 1, through, storedThrough: through, tail: [] }],
             }, query: { select: { kind: 'count' } } })
             assert.deepEqual(query, { result: { kind: 'count', count: through }, next: null })
             const last = events[events.length - 1]
-            const snapshot = { sequence: last.event.sequence, event_id: last.event.id, interpreter: 'store-fixture', state: '{}' }
+            const snapshot = { sequence: last.sequence, event_id: last.id, interpreter: 'store-fixture', state: '{}' }
             await store.saveSnapshot({ ...key, snapshot })
             assert.deepEqual(await store.latestSnapshot({ ...key, through, interpreter: 'store-fixture' }), { snapshot })
             assert.equal((await store.latestSnapshot({ ...key, through, interpreter: 'other-fixture' })).snapshot, null)
@@ -71,7 +82,7 @@ export const part = definePlugin({
             }
             const branchTitle: string | undefined = branches.branches[0]?.info.title
             void branchTitle
-            value = { through, events, branches }
+            value = { through, batchEnd: boundary.sequence, events, branches }
             break
           }
           default: throw new Error('unknown fixture method')

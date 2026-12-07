@@ -3936,10 +3936,13 @@ async fn coalesced_same_round_output_deltas_preserve_splits_identities_tails_and
     };
     assert_eq!(rows.len(), 60);
 
-    let all = store.read(&key("coalesce", "main"), 1..=60).await.unwrap();
+    let all =
+        dim_agent_runtime::testing::store_events(store.as_ref(), &key("coalesce", "main"), 1..=60)
+            .await
+            .unwrap();
     assert_eq!(all.len(), 60);
-    for (idx, stored) in all.iter().enumerate() {
-        assert_eq!(stored.event.sequence, (idx + 1) as u64);
+    for (idx, event) in all.iter().enumerate() {
+        assert_eq!(event.sequence, (idx + 1) as u64);
     }
 
     store.close().await.unwrap();

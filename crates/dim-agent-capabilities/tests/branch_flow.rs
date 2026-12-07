@@ -1697,11 +1697,9 @@ async fn a_restore_settles_a_stored_ends_inputs_before_its_result() {
 }
 
 /// A memory store for tests that records every `query`, and can fail reads on
-/// purpose. [`refusing_ranges`](TestStore::refusing_ranges) refuses a restore's
-/// range reads (`read`, `read_page`, `read_segments`), so a test can assert
-/// that a restored line is read by selections alone; an [armed](TestStore::arm)
-/// store fails one line's opening query, so a creation can be made to fail at
-/// that read
+/// purpose. [`for_memory`](TestStore::for_memory) wraps an existing store; an
+/// [armed](TestStore::arm) store fails one line's opening query, so a creation
+/// can be made to fail at that read
 /// ([§7.1.1](../../../docs/design/timeline-branches.md#711-the-parent-block-branchparent)).
 /// Every other read, like the boundary checks a creation makes of a line,
 /// keeps working, so a refusal lands on the read it was aimed at.
@@ -1709,12 +1707,11 @@ async fn a_restore_settles_a_stored_ends_inputs_before_its_result() {
 struct TestStore {
     memory: Arc<MemoryTimelineStore>,
     queries: Mutex<Vec<(String, Vec<String>)>>,
-    reads: AtomicUsize,
+    event_queries: Mutex<Vec<String>>,
     armed: Mutex<Option<String>>,
     /// The branch whose opening reads stall for the duration, the shape slow
     /// storage takes on a cold path.
     slow: Mutex<Option<(String, Duration)>>,
-    refuse_ranges: bool,
     /// The branch whose next final-message delivery answers its publish
     /// callback with an error, the failure shape a store reports after
     /// accepting a batch.
@@ -1761,11 +1758,9 @@ struct Seam {
     behind: Vec<QueuedBatch>,
 }
 impl TestStore {
-    /// A store over `memory` that refuses every range read.
-    fn refusing_ranges(memory: Arc<MemoryTimelineStore>) -> Self {
+    fn for_memory(memory: Arc<MemoryTimelineStore>) -> Self {
         Self {
             memory,
-            refuse_ranges: true,
             ..Self::default()
         }
     }
@@ -1870,12 +1865,16 @@ impl TestStore {
             })
             .count()
     }
-    fn range_reads(&self) -> usize {
-        self.reads.load(Ordering::SeqCst)
+    fn event_queries_for(&self, branch: &str) -> usize {
+        self.event_queries
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line.as_str() == branch)
+            .count()
     }
-    fn refused<T>(&self) -> Result<T> {
-        self.reads.fetch_add(1, Ordering::SeqCst);
-        Err(AgentError::Storage("a restore read a stored range".into()))
+    fn clear_event_queries(&self) {
+        self.event_queries.lock().unwrap().clear();
     }
 }
 impl TimelineStore for TestStore {
@@ -1943,6 +1942,12 @@ impl TimelineStore for TestStore {
                     *armed = None;
                     return Err(AgentError::Storage("injected source lookup failure".into()));
                 }
+            }
+            if matches!(query.select, dim_agent_runtime::QuerySelect::Events) {
+                self.event_queries
+                    .lock()
+                    .unwrap()
+                    .push(scope.key.branch_id.clone());
             }
             self.queries
                 .lock()
@@ -2053,28 +2058,6 @@ impl TimelineStore for TestStore {
         sequence: u64,
     ) -> dim_agent_runtime::BoxFuture<'a, Result<()>> {
         self.memory.batch_end(key, sequence)
-    }
-    fn read_page<'a>(
-        &'a self,
-        key: &'a TimelineKey,
-        after: u64,
-        limit: usize,
-        through: u64,
-    ) -> dim_agent_runtime::BoxFuture<'a, Result<Vec<StoredEvent>>> {
-        if self.refuse_ranges {
-            return Box::pin(async move { self.refused() });
-        }
-        self.memory.read_page(key, after, limit, through)
-    }
-    fn read_segments<'a>(
-        &'a self,
-        session_id: &'a str,
-        segments: Vec<(String, std::ops::RangeInclusive<u64>)>,
-    ) -> dim_agent_runtime::BoxFuture<'a, Result<Vec<Vec<StoredEvent>>>> {
-        if self.refuse_ranges {
-            return Box::pin(async move { self.refused() });
-        }
-        self.memory.read_segments(session_id, segments)
     }
     fn trace<'a>(
         &'a self,
@@ -2211,7 +2194,7 @@ async fn a_restore_reads_a_line_end_in_one_page_and_no_range() {
             .unwrap();
     }
 
-    let counting = Arc::new(TestStore::refusing_ranges(store));
+    let counting = Arc::new(TestStore::for_memory(store));
     let builder = builder_with_store(&Arc::new(Probe::default()), counting.clone());
     let agent = MinimalHost::start(&builder).await.unwrap();
     let session = soon(agent.restore_session("saved".into(), Default::default()))
@@ -2219,7 +2202,11 @@ async fn a_restore_reads_a_line_end_in_one_page_and_no_range() {
         .unwrap();
     soon(session.idle("main")).await.unwrap();
 
-    assert_eq!(counting.range_reads(), 0, "a restore reads no stored range");
+    assert_eq!(
+        counting.event_queries_for("A"),
+        0,
+        "an ended line restore decodes no whole stored events"
+    );
     assert_eq!(
         session.ended_head("A"),
         Some(a_end.sequence + 1),
@@ -2592,12 +2579,11 @@ async fn a_line_that_is_ending_opens_no_more_lines() {
     soon(async {
         loop {
             let head = store.head(&key).await.unwrap();
-            let ended = store
-                .read(&key, 1..=head)
+            let ended = dim_agent_runtime::testing::store_events(store.as_ref(), &key, 1..=head)
                 .await
                 .unwrap()
                 .iter()
-                .any(|event| matches!(&event.event.kind, EventKind::BranchEnd(_)));
+                .any(|event| matches!(&event.kind, EventKind::BranchEnd(_)));
             if ended {
                 return;
             }
@@ -6707,7 +6693,7 @@ impl ToolDriver for EffectTools {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_parent_read_carries_the_effects_its_tool_results_declared() {
     let probe = Arc::new(Probe::default());
-    let store = Arc::new(TestStore::refusing_ranges(Arc::new(
+    let store = Arc::new(TestStore::for_memory(Arc::new(
         MemoryTimelineStore::default(),
     )));
     let mut builder = builder_with_tools(&probe, Arc::new(EffectTools));
@@ -6731,7 +6717,15 @@ async fn a_parent_read_carries_the_effects_its_tool_results_declared() {
         .await
         .unwrap();
     soon(session.idle("main")).await.unwrap();
-    let child = open_line(&session, "check the parser").await;
+    let before = line_ids(&session);
+    let created = tool_call(
+        &session,
+        "main",
+        r#"{"action":"create","prompt":"check the parser","idleNotice":"none"}"#,
+    )
+    .await;
+    assert_eq!(created.is_error, None, "{:?}", created.content);
+    let child = wait_new_line(&session, &before).await;
     let path = "/work/src/parse.py";
     let command = format!("cargo test --locked {}", "x".repeat(200));
     for call in [
@@ -6744,12 +6738,52 @@ async fn a_parent_read_carries_the_effects_its_tool_results_declared() {
             .unwrap();
         soon(session.idle("main")).await.unwrap();
     }
-    let page = page_of(&tool_call(&session, &child, r#"{"action":"read","branch":"main"}"#).await);
+    store.queries.lock().unwrap().clear();
+    store.clear_event_queries();
+    let registry = probe
+        .tool_registry
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the Session registers its tools");
+    registry.definitions();
+    let result = registry
+        .contributed("branch")
+        .expect("the branch tool")
+        .handler
+        .execute(
+            ToolCall {
+                id: "parent-read".into(),
+                name: "branch".into(),
+                input: serde_json::json!({"action": "read", "branch": "main"})
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default(),
+            },
+            ToolExecutionContext {
+                turn_id: "parent-read".into(),
+                request_id: "parent-read".into(),
+                branch_id: child.clone(),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        store
+            .queries
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(branch, _)| branch == "main"),
+        "branch read must query main"
+    );
     assert_eq!(
-        store.range_reads(),
+        store.event_queries_for("main"),
         0,
         "branch reads must not decode whole stored events"
     );
+    let page = page_of(&result);
     let items = page["items"].as_array().expect("page items");
     let results: Vec<&serde_json::Value> = items
         .iter()
@@ -10478,7 +10512,9 @@ async fn copy_session(
             session_id: session.into(),
             branch_id: branch.info.id.clone(),
         };
-        let records = from.read(&key, 1..=branch.sequence).await.unwrap();
+        let records = dim_agent_runtime::testing::store_records(from, &key, 1..=branch.sequence)
+            .await
+            .unwrap();
         let records = rewrite(&branch.info.id, records);
         if records.is_empty() {
             continue;
@@ -11229,11 +11265,35 @@ async fn timeline_store_binding_preserves_memory_batch_publication_and_wire_read
         2,
         "Memory native publication remains synchronous"
     );
+    let methods = wire.methods().unwrap();
+    assert!(methods.get("readPage").is_none());
+    assert!(methods.get("readSegments").is_none());
+    let scope = dim_agent_runtime::TimelineReadScope {
+        key: key.clone(),
+        through: 2,
+        segments: vec![dim_agent_runtime::TimelineReadSegment {
+            branch_id: "main".into(),
+            from: 1,
+            through: 2,
+            stored_through: 2,
+            tail: vec![],
+        }],
+    };
+    let spec = dim_agent_runtime::QuerySpec {
+        filter: None,
+        select: dim_agent_runtime::QuerySelect::Events,
+        group_by: vec![],
+        pick: None,
+        order_by: vec![],
+    };
+    let page = dim_agent_runtime::QueryPage {
+        limit: std::num::NonZeroU64::new(2).unwrap(),
+        after: None,
+    };
     let reply = wire
         .invoke(
-            "readPage",
-            json!([{"sessionId":"parity","branchId":"main","after":0,"limit":1,"through":2}])
-                .into(),
+            "query",
+            json!([{"scope": scope, "query": spec, "page": page}]).into(),
         )
         .unwrap()
         .reference()
@@ -11243,41 +11303,10 @@ async fn timeline_store_binding_preserves_memory_batch_publication_and_wire_read
         .unwrap()
         .json()
         .unwrap();
-    let native_records = native.read_page(&key, 0, 1, 2).await.unwrap();
-    assert_eq!(
-        reply["events"],
-        serde_json::to_value(&native_records).unwrap()
-    );
-    assert_eq!(
-        reply["events"].as_array().unwrap().len(),
-        2,
-        "the event target cannot split an atomic batch"
-    );
-    assert_eq!(reply["events"][1]["event"]["id"], batch[1].id);
-    let segments = wire
-        .invoke(
-            "readSegments",
-            json!([{"sessionId":"parity","segments":[
-                {"branchId":"main","from":1,"through":2},
-                {"branchId":"main","from":2,"through":2}
-            ]}])
-            .into(),
-        )
-        .unwrap()
-        .reference()
-        .unwrap()
-        .wait_async()
-        .await
-        .unwrap()
-        .json()
-        .unwrap();
-    assert_eq!(
-        segments["segments"],
-        json!([
-            native.read(&key, 1..=2).await.unwrap(),
-            native.read(&key, 2..=2).await.unwrap(),
-        ])
-    );
+    let native_reply = native.query(&scope, &spec, Some(&page)).await.unwrap();
+    assert_eq!(reply, serde_json::to_value(&native_reply).unwrap());
+    assert_eq!(reply["result"]["events"].as_array().unwrap().len(), 2);
+    assert_eq!(reply["result"]["events"][1]["event"]["id"], batch[1].id);
     let boundary = wire
         .invoke(
             "batchEndAt",
@@ -11315,11 +11344,14 @@ async fn timeline_store_binding_preserves_memory_batch_publication_and_wire_read
         wire.invoke("head", json!([["parity", "main"]]).into())
             .is_err()
     );
-    let mut local = native_records[1].clone();
+    let mut local = StoredEvent {
+        event: batch[1].clone(),
+        trace: None,
+        batch_end: 3,
+    };
     let event = Arc::make_mut(&mut local.event);
     event.id = "local-wire-append".into();
     event.sequence = 3;
-    local.batch_end = 3;
     let admitted = wire
         .invoke(
             "append",

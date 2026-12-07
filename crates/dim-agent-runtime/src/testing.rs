@@ -646,6 +646,67 @@ pub async fn timeline_events<R: std::ops::RangeBounds<u64> + Send>(
     read(Log::Timeline(timeline), scope, range, EVENTS_PAGE).await
 }
 
+/// Reads the stored events in `range` on `key` through [`TimelineStore::query`].
+pub async fn store_events(
+    store: &dyn TimelineStore,
+    key: &TimelineKey,
+    range: std::ops::RangeInclusive<u64>,
+) -> Result<Vec<Arc<dim_agent_types::AgentEvent>>> {
+    let from = *range.start();
+    let through = *range.end();
+    let limit = std::num::NonZeroU64::new(through.saturating_sub(from).saturating_add(1).max(1))
+        .expect("page limit is non-zero");
+    let scope = TimelineReadScope {
+        key: key.clone(),
+        through,
+        segments: vec![TimelineReadSegment {
+            branch_id: key.branch_id.clone(),
+            from,
+            through,
+            stored_through: through,
+            tail: vec![],
+        }],
+    };
+    let reply = store
+        .query(
+            &scope,
+            &QuerySpec {
+                filter: None,
+                select: QuerySelect::Events,
+                group_by: vec![],
+                pick: None,
+                order_by: vec![],
+            },
+            Some(&QueryPage { limit, after: None }),
+        )
+        .await?;
+    let QueryOutput::Events { events } = reply.result else {
+        unreachable!("event selection returns events")
+    };
+    Ok(events.into_iter().map(|row| row.event).collect())
+}
+
+/// Reconstructs stored event records in `range` on `key` from `query`, `trace`,
+/// and `batch_end_at`.
+pub async fn store_records(
+    store: &dyn TimelineStore,
+    key: &TimelineKey,
+    range: std::ops::RangeInclusive<u64>,
+) -> Result<Vec<StoredEvent>> {
+    let events = store_events(store, key, range).await?;
+    let mut records = Vec::with_capacity(events.len());
+    for event in events {
+        let trace = store.trace(key, event.sequence).await?;
+        let batch_end = store.batch_end_at(key, event.sequence).await?;
+        records.push(StoredEvent {
+            event,
+            trace,
+            batch_end,
+        });
+    }
+    Ok(records)
+}
+
 async fn read<R: std::ops::RangeBounds<u64> + Send>(
     log: Log<'_>,
     scope: TimelineQueryScope,

@@ -373,15 +373,18 @@ async fn session_close_and_idle_unload_persist_finalizers_and_release_branch_par
                 })
                 .expect("branch part drop signalled");
             let head = store.head(&key).await.unwrap();
-            let records = store.read(&key, 1..=head).await.unwrap();
+            let events =
+                dim_agent_runtime::testing::store_events(store.as_ref(), &key, 1..=head)
+                    .await
+                    .unwrap();
             assert_eq!(
-                records
+                events
                     .iter()
-                    .filter(|r| r.event.tags.as_deref() == Some(&["finalizer".into()]))
+                    .filter(|event| event.tags.as_deref() == Some(&["finalizer".into()]))
                     .count(),
                 1
             );
-            let terminal = records.last().unwrap().event.clone();
+            let terminal = events.last().unwrap().clone();
             assert_eq!(terminal.tags, Some(vec!["finalizer".into()]));
             agent.close().await.unwrap();
             store.close().await.unwrap();
@@ -393,7 +396,9 @@ async fn session_close_and_idle_unload_persist_finalizers_and_release_branch_par
             let store = SqliteTimelineStore::new(reopened.clone());
             assert_eq!(store.head(&key).await.unwrap(), head);
             assert_eq!(
-                store.read(&key, head..=head).await.unwrap()[0].event,
+                dim_agent_runtime::testing::store_events(store.as_ref(), &key, head..=head)
+                    .await
+                    .unwrap()[0],
                 terminal
             );
             store.close().await.unwrap();

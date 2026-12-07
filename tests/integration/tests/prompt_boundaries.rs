@@ -515,16 +515,19 @@ async fn scope_retirement_rejects_inconsistent_before_batches_and_retries_after_
             session_id: id.clone(),
             branch_id: "main".into(),
         };
-        let stored = store
-            .read(&key, ended.sequence..=timeline.committed())
-            .await
-            .unwrap();
+        let stored = dim_agent_runtime::testing::store_events(
+            store.as_ref(),
+            &key,
+            ended.sequence..=timeline.committed(),
+        )
+        .await
+        .unwrap();
         assert!(
             stored
                 .iter()
-                .all(|record| record.event.kind.key() != "prompt-state/recovered")
+                .all(|event| event.kind.key() != "prompt-state/recovered")
         );
-        assert!(stored.iter().all(|record| !matches!(&record.event.kind, EventKind::InputMessage(data) if data.blocks.iter().any(|InputBlock::Raw {retire,..}| *retire))));
+        assert!(stored.iter().all(|event| !matches!(&event.kind, EventKind::InputMessage(data) if data.blocks.iter().any(|InputBlock::Raw {retire,..}| *retire))));
         let _ = agent.close().await;
         active.store(false, std::sync::atomic::Ordering::SeqCst);
         let agent = MinimalHost::start(&builder).await.unwrap();

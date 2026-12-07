@@ -68,7 +68,6 @@ use dim_app_server::storage::{SqliteStorage, SqliteTimelineStore};
 use std::{
     collections::BTreeMap,
     future::Future,
-    ops::RangeInclusive,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -210,36 +209,6 @@ impl TimelineStore for Probe {
                 });
                 publish(result)
             }),
-        )
-    }
-    fn read_page<'a>(
-        &'a self,
-        key: &'a TimelineKey,
-        after: u64,
-        limit: usize,
-        through: u64,
-    ) -> BoxFuture<'a, Result<Vec<StoredEvent>>> {
-        self.timed(
-            Op::Read,
-            self.inner.read_page(key, after, limit, through),
-            Vec::len,
-        )
-    }
-    fn read_segments<'a>(
-        &'a self,
-        id: &'a str,
-        segments: Vec<(String, RangeInclusive<u64>)>,
-    ) -> BoxFuture<'a, Result<Vec<Vec<StoredEvent>>>> {
-        let detail = segments
-            .iter()
-            .map(|(branch, range)| format!("{branch}:{}..={}", range.start(), range.end()))
-            .collect::<Vec<_>>()
-            .join(",");
-        self.timed_detail(
-            Op::Read,
-            self.inner.read_segments(id, segments),
-            |read| read.iter().map(Vec::len).sum(),
-            detail,
         )
     }
     fn trace<'a>(
@@ -526,9 +495,11 @@ async fn single(
         let mut messages = 0;
         for _ in 0..reps {
             let start = Instant::now();
-            let read = store.read(&key, sequence..=sequence).await?;
+            let read =
+                dim_agent_runtime::testing::store_events(store.as_ref(), &key, sequence..=sequence)
+                    .await?;
             reads.push(ms(start, Instant::now()));
-            if let EventKind::ModelCall(data) = &read[0].event.kind {
+            if let EventKind::ModelCall(data) = &read[0].kind {
                 messages = data.request.messages.len();
             }
         }

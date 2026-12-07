@@ -1329,6 +1329,14 @@ async fn a_second_session_reads_waits_and_cancels_only_its_own_tasks() {
         text.contains(&format!("task_id: {task_id}")),
         "a branch of the same Session reads it: {text}"
     );
+    let idle = session
+        .client
+        .rpc(
+            "session.idle",
+            json!({"sessionId":session.id,"branchId":branch["result"]["branch"]["branchId"]}),
+        )
+        .await;
+    assert!(idle.get("error").is_none(), "{idle}");
     // Reconnecting changes nothing: the caller is the Session, not the client.
     session.client = Client::connect(&session.server).await;
     let attached = session
@@ -1342,7 +1350,11 @@ async fn a_second_session_reads_waits_and_cancels_only_its_own_tasks() {
             vec![call("s2", json!({"action":"status","taskId":task_id}))],
         )
         .await;
-    assert!(tool_text(&session).starts_with("not_found: "));
+    let text = tool_text(&session);
+    assert!(
+        text.starts_with("not_found: "),
+        "another Session still reads nothing after reconnecting: {text}"
+    );
     session.adapter.release();
     session.cleanup().await;
 }

@@ -695,3 +695,46 @@ async fn two_sessions_with_main_branches_keep_their_own_runners() {
     assert_eq!(text(&second_result), "\"second\"");
     fixture.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_declaration_makes_the_title_optional_and_the_program_accepts_it() {
+    let fixture = Fixture::new().await;
+    let session = fixture.session().await;
+    fixture.model.push(&[(
+        "codemode",
+        "c1",
+        json!({ "title": "Return done", "code": r#"return "done";"# }),
+    )]);
+    session
+        .submit("run".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    let result = result(&session, "c1").await;
+    assert_eq!(text(&result), "\"done\"");
+
+    {
+        let requests = fixture.model.requests.lock().unwrap();
+        let tools = requests[0]
+            .tools
+            .as_ref()
+            .expect("the request declares tools");
+        let declaration = tools
+            .iter()
+            .find(|tool| tool.name == "codemode")
+            .expect("codemode is declared");
+        assert!(
+            declaration
+                .input_schema
+                .properties
+                .as_ref()
+                .is_some_and(|properties| properties.contains_key("title")),
+            "the declaration offers a title"
+        );
+        assert_eq!(
+            declaration.input_schema.required.as_deref(),
+            Some(&["code".to_owned()][..]),
+            "the title stays optional"
+        );
+    }
+    fixture.shutdown().await;
+}

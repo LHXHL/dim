@@ -7,7 +7,6 @@ use rutis_bridge::session::{Error, HostDispatch, Reply, Value};
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashMap;
-use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Shared native and data binding for one Timeline backend.
@@ -178,29 +177,6 @@ impl TimelineStore for TimelineStoreBinding {
     ) -> BoxFuture<'a, crate::Result<u64>> {
         self.0.backend.batch_end_at(key, sequence)
     }
-    fn read<'a>(
-        &'a self,
-        key: &'a TimelineKey,
-        range: RangeInclusive<u64>,
-    ) -> BoxFuture<'a, crate::Result<Vec<StoredEvent>>> {
-        self.0.backend.read(key, range)
-    }
-    fn read_page<'a>(
-        &'a self,
-        key: &'a TimelineKey,
-        after: u64,
-        limit: usize,
-        through: u64,
-    ) -> BoxFuture<'a, crate::Result<Vec<StoredEvent>>> {
-        self.0.backend.read_page(key, after, limit, through)
-    }
-    fn read_segments<'a>(
-        &'a self,
-        session_id: &'a str,
-        segments: Vec<(String, RangeInclusive<u64>)>,
-    ) -> BoxFuture<'a, crate::Result<Vec<Vec<StoredEvent>>>> {
-        self.0.backend.read_segments(session_id, segments)
-    }
     fn trace<'a>(
         &'a self,
         key: &'a TimelineKey,
@@ -235,8 +211,6 @@ enum Request {
     SaveSnapshot(SaveSnapshot),
     Branches(TimelineSessionRequest),
     Head(TimelineKey),
-    ReadPage(Page),
-    ReadSegments(Segments),
     Query(Box<Query>),
     Trace(TimelinePositionRequest),
     BatchEnd(TimelinePositionRequest),
@@ -276,28 +250,6 @@ struct Close {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Page {
-    session_id: String,
-    branch_id: String,
-    after: u64,
-    limit: usize,
-    through: u64,
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Segments {
-    session_id: String,
-    segments: Vec<Segment>,
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Segment {
-    branch_id: String,
-    from: u64,
-    through: u64,
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Query {
     scope: TimelineReadScope,
     query: QuerySpec,
@@ -325,7 +277,7 @@ impl HostDispatch for TimelineStoreBinding {
             "append":"sync", "commits":"async", "closeCommits":"async",
             "createSession":"async", "releaseSession":"async", "rollbackSession":"async", "saveSnapshot":"async",
             "sessionConfig":"async", "branches":"async", "head":"async",
-            "readPage":"async", "readSegments":"async", "query":"async",
+            "query":"async",
             "trace":"async", "batchEnd":"async", "batchEndAt":"async",
             "latestSnapshot":"async"
         }))
@@ -489,15 +441,6 @@ impl HostDispatch for TimelineStoreBinding {
                         json!({"branches":store.branches(&p.session_id).await?})
                     }
                     Request::Head(key) => json!({"sequence":store.head(&key).await?}),
-                    Request::ReadPage(p) => json!({"events":store.read_page(&TimelineKey {
-                        session_id:p.session_id, branch_id:p.branch_id
-                    }, p.after, p.limit, p.through).await?}),
-                    Request::ReadSegments(p) => json!({"segments":store.read_segments(
-                        &p.session_id,
-                        p.segments.into_iter().map(|segment| {
-                            (segment.branch_id, segment.from..=segment.through)
-                        }).collect()
-                    ).await?}),
                     Request::Query(p) => serde_json::to_value(
                         store.query(&p.scope, &p.query, p.page.as_ref()).await?,
                     )

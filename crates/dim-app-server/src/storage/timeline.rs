@@ -544,16 +544,14 @@ impl SqliteTimelineStore {
             RequestBodies::Unused => Reader::without_request_bodies(self.content_budget),
         }
     }
-    /// One page of complete batches, with `request_bodies` deciding whether the
-    /// records it returns carry their rebuilt requests (§7.5 of the request
-    /// storage design).
-    async fn page(
+    /// One page of complete batches with rebuilt requests, retaining each stored
+    /// record's `trace` and `batch_end` for SQLite-to-PostgreSQL import.
+    pub(super) async fn read_stored_page(
         &self,
         key: &TimelineKey,
         after: u64,
         limit: usize,
         through: u64,
-        request_bodies: RequestBodies,
     ) -> Result<Vec<StoredEvent>> {
         if after > through {
             return Err(AgentError::InvalidInput("future Timeline cursor".into()));
@@ -571,7 +569,7 @@ impl SqliteTimelineStore {
         }
         let mut next = after + 1;
         let mut events = vec![];
-        let mut reader = self.reader(request_bodies);
+        let mut reader = self.reader(RequestBodies::Rebuild);
         while next <= end {
             let last = end.min(next.saturating_add(255));
             let page = read_range(&self.db, &mut reader, key, next..=last, false).await?;
@@ -589,55 +587,6 @@ impl SqliteTimelineStore {
         }
         self.finish(reader);
         Ok(events)
-    }
-    /// The records of `segments`, decoded with one reader of `request_bodies`.
-    async fn segments(
-        &self,
-        session_id: &str,
-        segments: Vec<(String, RangeInclusive<u64>)>,
-        request_bodies: RequestBodies,
-    ) -> Result<Vec<Vec<StoredEvent>>> {
-        let session = session_id.to_owned();
-        let mut result = Vec::with_capacity(segments.len());
-        let mut reader = self.reader(request_bodies);
-        for (branch_id, range) in segments {
-            let key = TimelineKey {
-                session_id: session.clone(),
-                branch_id,
-            };
-            let through = self.head(&key).await?;
-            if *range.end() > through {
-                return Err(AgentError::InvalidInput("future Timeline sequence".into()));
-            }
-            let mut records = vec![];
-            let mut next = *range.start();
-            while next <= *range.end() {
-                let end = next.saturating_add(255).min(*range.end());
-                let page = read_range(&self.db, &mut reader, &key, next..=end, false).await?;
-                let expected = if end >= next.max(1) {
-                    end - next.max(1) + 1
-                } else {
-                    0
-                };
-                if page.len() as u64 != expected {
-                    return Err(error("Timeline read contains a sequence gap"));
-                }
-                records.extend(page);
-                next = end + 1;
-            }
-            if records
-                .last()
-                .is_some_and(|record| record.batch_end > *range.end())
-            {
-                return Err(AgentError::InvalidInput(format!(
-                    "sequence {} is inside an atomic batch",
-                    range.end()
-                )));
-            }
-            result.push(records);
-        }
-        self.finish(reader);
-        Ok(result)
     }
     /// Ends `reader`'s read call; feature `testing` counts its node loads.
     fn finish(&self, reader: Reader) {
@@ -4979,29 +4928,6 @@ impl TimelineStore for SqliteTimelineStore {
             error("Timeline writer stopped")
         })
     }
-    fn read_page<'a>(
-        &'a self,
-        key: &'a TimelineKey,
-        after: u64,
-        limit: usize,
-        through: u64,
-    ) -> BoxFuture<'a, Result<Vec<StoredEvent>>> {
-        Box::pin(async move {
-            self.page(key, after, limit, through, RequestBodies::Rebuild)
-                .await
-        })
-    }
-
-    fn read_segments<'a>(
-        &'a self,
-        session_id: &'a str,
-        segments: Vec<(String, RangeInclusive<u64>)>,
-    ) -> BoxFuture<'a, Result<Vec<Vec<StoredEvent>>>> {
-        Box::pin(async move {
-            self.segments(session_id, segments, RequestBodies::Rebuild)
-                .await
-        })
-    }
     fn trace<'a>(
         &'a self,
         key: &'a TimelineKey,
@@ -5530,9 +5456,107 @@ async fn release_flow_preserves_history_and_tolerates_a_stopped_writer() {
     pending.await.unwrap().unwrap();
     store.release_session("session").await.unwrap();
     assert_eq!(store.head(&key).await.unwrap(), 2);
-    assert_eq!(store.read(&key, 1..=2).await.unwrap().len(), 2);
+    assert_eq!(
+        store.read_stored_page(&key, 0, 2, 2).await.unwrap().len(),
+        2
+    );
     assert!(store.close().await.is_err());
     store.release_session("session").await.unwrap();
+    db.close().await.unwrap();
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn read_stored_page_preserves_trace_id_and_batch_end_across_128_event_boundary() {
+    use dim_agent_runtime::TraceStep;
+    use dim_agent_types::{EventDraft, InputMessageData};
+
+    let directory =
+        std::env::temp_dir().join(format!("dim-read-stored-page-{}", uuid::Uuid::new_v4()));
+    let db = SqliteStorage::open(directory.join("dimcode.sqlite")).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    store
+        .create_session("session", &SessionConfig::default())
+        .await
+        .unwrap();
+    let key = TimelineKey {
+        session_id: "session".into(),
+        branch_id: ROOT_BRANCH_ID.into(),
+    };
+    let trace_for = |id: &str, step: &str| TimelineTrace {
+        event_id: id.into(),
+        original: EventDraft::new(EventKind::InputMessage(InputMessageData::text(
+            "before", None,
+        ))),
+        steps: vec![TraceStep {
+            handler: step.into(),
+            result: Some(EventDraft::new(EventKind::InputMessage(
+                InputMessageData::text("after", None),
+            ))),
+        }],
+    };
+    let batch: Vec<StoredEvent> = (1..=130)
+        .map(|sequence| {
+            let id = format!("main-{sequence}");
+            StoredEvent {
+                event: Arc::new(AgentEvent {
+                    id: id.clone(),
+                    sequence,
+                    create_at: sequence,
+                    tags: None,
+                    parent_call_id: None,
+                    kind: EventKind::InputMessage(InputMessageData::text("after", None)),
+                }),
+                trace: (sequence == 129).then(|| trace_for(&id, "cross-page")),
+                batch_end: 130,
+            }
+        })
+        .collect();
+    let tail = StoredEvent {
+        event: Arc::new(AgentEvent {
+            id: "main-131".into(),
+            sequence: 131,
+            create_at: 131,
+            tags: None,
+            parent_call_id: None,
+            kind: EventKind::InputMessage(InputMessageData::text("after", None)),
+        }),
+        trace: Some(trace_for("main-131", "second-page")),
+        batch_end: 131,
+    };
+    for records in [batch, vec![tail]] {
+        let (done, wait) = tokio::sync::oneshot::channel();
+        store
+            .append(
+                key.clone(),
+                records,
+                Box::new(move |result| {
+                    let _ = done.send(result);
+                }),
+            )
+            .unwrap();
+        wait.await.unwrap().unwrap();
+    }
+
+    let first_page = store.read_stored_page(&key, 0, 128, 131).await.unwrap();
+    assert_eq!(first_page.len(), 130);
+    assert_eq!(first_page[128].event.id, "main-129");
+    assert_eq!(first_page[128].batch_end, 130);
+    assert_eq!(
+        serde_json::to_value(&first_page[128].trace).unwrap(),
+        serde_json::to_value(Some(trace_for("main-129", "cross-page"))).unwrap()
+    );
+    let second_page = store.read_stored_page(&key, 130, 128, 131).await.unwrap();
+    assert_eq!(second_page.len(), 1);
+    assert_eq!(second_page[0].event.id, "main-131");
+    assert_eq!(second_page[0].batch_end, 131);
+    assert_eq!(
+        serde_json::to_value(&second_page[0].trace).unwrap(),
+        serde_json::to_value(Some(trace_for("main-131", "second-page"))).unwrap()
+    );
+
+    store.close().await.unwrap();
     db.close().await.unwrap();
     std::fs::remove_dir_all(directory).unwrap();
 }

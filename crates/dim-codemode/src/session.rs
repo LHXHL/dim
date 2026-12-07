@@ -14,6 +14,8 @@ use tokio_util::sync::CancellationToken;
 
 const DESCRIPTION: &str = "Run a raw JavaScript async function body in a fresh context. Top-level await and return are supported.
 
+Give every program a title: one short line, at most 20 characters, saying what it does. The transcript shows it instead of `Ran code`, so write it for the person watching.
+
 tools.list() -> [{name, description}]
 tools.describe(name) -> full declaration | undefined
 tools.call(name, args) -> the whole tool result
@@ -80,6 +82,10 @@ fn codemode_definition() -> dim_agent_types::ToolDefinition {
         json!({
             "type": "object",
             "properties": {
+                "title": {
+                    "type": "string",
+                    "description": "One short line, at most 20 characters, saying what the program does; the transcript shows it instead of `Ran code`."
+                },
                 "code": {
                     "type": "string",
                     "minLength": 1,
@@ -99,6 +105,11 @@ fn codemode_definition() -> dim_agent_types::ToolDefinition {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CodeModeInput {
     code: String,
+    #[allow(
+        dead_code,
+        reason = "the call's Timeline input carries the label to clients; the handler never reads it"
+    )]
+    title: Option<String>,
 }
 
 struct CodeModeTool {

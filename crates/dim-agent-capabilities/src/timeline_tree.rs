@@ -756,6 +756,24 @@ impl TimelineTree {
         read::adopted_configuration(self, id, through).await
     }
 }
+fn contiguous_page(
+    events: Vec<dim_agent_runtime::QueryEvent>,
+    after: u64,
+    end: u64,
+) -> Result<Vec<Arc<AgentEvent>>> {
+    let expected = end - after;
+    if events.len() as u64 != expected
+        || events.iter().zip(after + 1..=end).any(|(row, sequence)| {
+            row.position.sequence != sequence || row.event.sequence != sequence
+        })
+    {
+        return Err(AgentError::Storage(
+            "Timeline read contains a sequence gap".into(),
+        ));
+    }
+    Ok(events.into_iter().map(|row| row.event).collect())
+}
+
 /// One page of an open line's own facts after `after`, at most `limit`, never
 /// past `through`, ending on an atomic batch: a page that reaches its limit
 /// inside one runs to that batch's end, so an open and an ended line's pages
@@ -807,7 +825,7 @@ async fn open_page(
     let QueryOutput::Events { events } = reply.result else {
         unreachable!("event selection returns events")
     };
-    Ok(events.into_iter().map(|row| row.event).collect())
+    contiguous_page(events, after, end)
 }
 
 impl TimelineTree {
@@ -1593,13 +1611,48 @@ impl TimelineTree {
             session_id: self.session_id.clone(),
             branch_id: id.into(),
         };
-        Ok(self
+        if after > 0 {
+            self.store.batch_end(&key, after).await?;
+        }
+        self.store.batch_end(&key, through).await?;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let target = after
+            .saturating_add(u64::try_from(limit).unwrap_or(u64::MAX))
+            .min(through);
+        let end = self.store.batch_end_at(&key, target).await?;
+        if end < target || end > through {
+            return Err(AgentError::Storage(
+                "invalid Timeline batch boundary".into(),
+            ));
+        }
+        let count = end
+            .checked_sub(after)
+            .and_then(NonZeroU64::new)
+            .expect("a page keeps one fact");
+        let scope = self.stored_scope(id, after + 1, end);
+        let reply = self
             .store
-            .read_page(&key, after, limit, through)
-            .await?
-            .into_iter()
-            .map(|record| record.event)
-            .collect())
+            .query(
+                &scope,
+                &QuerySpec {
+                    filter: None,
+                    select: QuerySelect::Events,
+                    group_by: vec![],
+                    pick: None,
+                    order_by: vec![],
+                },
+                Some(&QueryPage {
+                    limit: count,
+                    after: None,
+                }),
+            )
+            .await?;
+        let QueryOutput::Events { events } = reply.result else {
+            unreachable!("event selection returns events")
+        };
+        contiguous_page(events, after, end)
     }
     async fn query(
         &self,

@@ -10,7 +10,7 @@ use dim_agent_types::{
     SessionForkedData,
 };
 use serde::{Serialize, de::DeserializeOwned};
-use std::{ops::RangeInclusive, sync::Arc};
+use std::sync::Arc;
 use tokio_postgres::{GenericClient, Row, Transaction};
 
 pub struct PostgresTimelineStore {
@@ -877,44 +877,6 @@ impl TimelineStore for PostgresTimelineStore {
         Box::pin(async move {
             let client = self.db.client().await?;
             batch_end_at(&**client, key, sequence).await
-        })
-    }
-    fn read_segments<'a>(
-        &'a self,
-        session: &'a str,
-        segments: Vec<(String, RangeInclusive<u64>)>,
-    ) -> BoxFuture<'a, Result<Vec<Vec<StoredEvent>>>> {
-        Box::pin(async move {
-            let mut client = self.db.client().await?;
-            let tx = client
-                .build_transaction()
-                .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
-                .read_only(true)
-                .start()
-                .await
-                .map_err(db_error)?;
-            let mut result = Vec::with_capacity(segments.len());
-            for (branch, interval) in segments {
-                let key = TimelineKey {
-                    session_id: session.into(),
-                    branch_id: branch,
-                };
-                let head:i64=tx.query_one("SELECT sequence FROM timeline_branches WHERE session_id=$1 AND branch_id=$2",&[&session,&key.branch_id]).await.map_err(db_error)?.get(0);
-                let end = (*interval.end()).min(head as u64);
-                check_end(&*tx, &key, end).await?;
-                result.push(
-                    range(
-                        &*tx,
-                        &key,
-                        integer((*interval.start()).min(i64::MAX as u64))?,
-                        integer(end)?,
-                    )
-                    .await?,
-                );
-            }
-            let events = records(&*tx, session, &result, true, true).await?;
-            tx.commit().await.map_err(db_error)?;
-            Ok(events)
         })
     }
     fn trace<'a>(

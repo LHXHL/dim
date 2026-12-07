@@ -14,7 +14,6 @@ use dim_agent_types::{
 use futures_util::FutureExt;
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
-use std::ops::RangeInclusive;
 use std::sync::OnceLock;
 
 /// The `dim-agent-report` and `dim-agent-message` entries
@@ -71,7 +70,16 @@ impl dim_agent_runtime::TimelineStore for CountingTimelineStore {
         page: Option<&'a dim_agent_runtime::QueryPage>,
     ) -> dim_agent_runtime::BoxFuture<'a, dim_agent_runtime::Result<dim_agent_runtime::QueryResult>>
     {
-        self.memory.query(scope, query, page)
+        Box::pin(async move {
+            let result = self.memory.query(scope, query, page).await?;
+            let count = match &result.result {
+                dim_agent_runtime::QueryOutput::Events { events } => events.len(),
+                dim_agent_runtime::QueryOutput::Rows { rows } => rows.len(),
+                _ => 0,
+            };
+            self.largest_read.fetch_max(count, Ordering::SeqCst);
+            Ok(result)
+        })
     }
 
     fn create_session<'a>(
@@ -131,20 +139,6 @@ impl dim_agent_runtime::TimelineStore for CountingTimelineStore {
         publish: dim_agent_runtime::PublishCallback,
     ) -> dim_agent_runtime::Result<()> {
         self.memory.append(key, events, publish)
-    }
-    fn read_segments<'a>(
-        &'a self,
-        session_id: &'a str,
-        segments: Vec<(String, RangeInclusive<u64>)>,
-    ) -> dim_agent_runtime::BoxFuture<
-        'a,
-        dim_agent_runtime::Result<Vec<Vec<dim_agent_runtime::StoredEvent>>>,
-    > {
-        for (_, range) in &segments {
-            let width = range.end().saturating_sub(*range.start()).saturating_add(1) as usize;
-            self.largest_read.fetch_max(width, Ordering::SeqCst);
-        }
-        self.memory.read_segments(session_id, segments)
     }
     fn trace<'a>(
         &'a self,
@@ -432,16 +426,6 @@ impl dim_agent_runtime::TimelineStore for InputHoldStore {
             self.hold();
         }
         self.memory.append(key, events, publish)
-    }
-    fn read_segments<'a>(
-        &'a self,
-        session_id: &'a str,
-        segments: Vec<(String, RangeInclusive<u64>)>,
-    ) -> dim_agent_runtime::BoxFuture<
-        'a,
-        dim_agent_runtime::Result<Vec<Vec<dim_agent_runtime::StoredEvent>>>,
-    > {
-        self.memory.read_segments(session_id, segments)
     }
     fn trace<'a>(
         &'a self,

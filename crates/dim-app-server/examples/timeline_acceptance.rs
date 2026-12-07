@@ -525,7 +525,14 @@ async fn paged_reads() -> std::result::Result<(), Error> {
     let reading = tokio::spawn(async move {
         let start = Instant::now();
         for _ in 0..20 {
-            drop(reader.read(&key("history"), 1..=4096).await?);
+            drop(
+                dim_agent_runtime::testing::store_events(
+                    reader.as_ref(),
+                    &key("history"),
+                    1..=4096,
+                )
+                .await?,
+            );
             reader.branches("history").await?;
         }
         Ok::<_, AgentError>(start.elapsed().as_secs_f64() * 1000.)
@@ -638,7 +645,15 @@ async fn read_load(
                 let start = Instant::now();
                 let head = store.head(&source).await?;
                 let after = head.saturating_sub(63).max(1);
-                drop(store.read_page(&source, after, 64, head).await?);
+                let end = store.batch_end_at(&source, head).await?;
+                drop(
+                    dim_agent_runtime::testing::store_events(
+                        store.as_ref(),
+                        &source,
+                        after + 1..=end,
+                    )
+                    .await?,
+                );
                 reads.lock().unwrap().push((
                     start,
                     Instant::now(),
@@ -932,13 +947,6 @@ impl TimelineStore for BarrierStore {
     fn batch_end<'a>(&'a self, k: &'a TimelineKey, sequence: u64) -> BoxFuture<'a, Result<()>> {
         self.inner.batch_end(k, sequence)
     }
-    fn read_segments<'a>(
-        &'a self,
-        id: &'a str,
-        s: Vec<(String, std::ops::RangeInclusive<u64>)>,
-    ) -> BoxFuture<'a, Result<Vec<Vec<StoredEvent>>>> {
-        self.inner.read_segments(id, s)
-    }
     fn trace<'a>(
         &'a self,
         k: &'a TimelineKey,
@@ -1141,7 +1149,8 @@ async fn continue_after_recovery(path: &Path, label: &str) -> std::result::Resul
     let sequence = store.head(&key("interrupted")).await?;
     store.branches("interrupted").await?;
     let recovered = if sequence > 0 {
-        store.read(&key("interrupted"), 1..=sequence).await?
+        dim_agent_runtime::testing::store_records(store.as_ref(), &key("interrupted"), 1..=sequence)
+            .await?
     } else {
         vec![]
     };

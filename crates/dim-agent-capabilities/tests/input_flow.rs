@@ -3,7 +3,6 @@
 use crate::support;
 
 use std::{
-    ops::RangeInclusive,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -590,13 +589,6 @@ impl TimelineStore for GatedStore {
             }
             result
         })
-    }
-    fn read_segments<'a>(
-        &'a self,
-        session_id: &'a str,
-        segments: Vec<(String, RangeInclusive<u64>)>,
-    ) -> BoxFuture<'a, Result<Vec<Vec<StoredEvent>>>> {
-        self.memory.read_segments(session_id, segments)
     }
     fn trace<'a>(
         &'a self,

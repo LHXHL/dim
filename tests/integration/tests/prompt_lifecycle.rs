@@ -2005,15 +2005,17 @@ async fn startup_opening_dispatch_is_free_and_close_or_deadline_joins_the_host()
                         session_id: "startup".into(),
                         branch_id: "main".into(),
                     };
-                    let records = store
-                        .read(&key, 1..=store.head(&key).await.unwrap())
-                        .await
-                        .unwrap();
+                    let events = dim_agent_runtime::testing::store_events(
+                        store.as_ref(),
+                        &key,
+                        1..=store.head(&key).await.unwrap(),
+                    )
+                    .await
+                    .unwrap();
                     assert!(
-                        !records.iter().any(|record| matches!(
-                            record.event.kind,
-                            EventKind::ContextConfigured(_)
-                        )),
+                        !events
+                            .iter()
+                            .any(|event| matches!(event.kind, EventKind::ContextConfigured(_))),
                         "cancelled initial result published"
                     );
                 }
@@ -2115,21 +2117,24 @@ async fn child_opening_deadline_or_close_joins_before_recording_failure() {
             session_id: session.id().into(),
             branch_id: "main".into(),
         };
-        let records = store
-            .read(&key, 1..=store.head(&key).await.unwrap())
-            .await
-            .unwrap();
-        let child = records
+        let events = dim_agent_runtime::testing::store_events(
+            store.as_ref(),
+            &key,
+            1..=store.head(&key).await.unwrap(),
+        )
+        .await
+        .unwrap();
+        let child = events
             .iter()
-            .find_map(|record| match &record.event.kind {
+            .find_map(|event| match &event.kind {
                 EventKind::BranchCreate(data) => Some(data.branch.clone()),
                 _ => None,
             })
             .unwrap();
         assert_eq!(
-            records
+            events
                 .iter()
-                .filter(|record| matches!(record.event.kind, EventKind::BranchCreateFailed(_)))
+                .filter(|event| matches!(event.kind, EventKind::BranchCreateFailed(_)))
                 .count(),
             1
         );
@@ -2137,17 +2142,20 @@ async fn child_opening_deadline_or_close_joins_before_recording_failure() {
             branch_id: child,
             ..key
         };
-        let child = store
-            .read(&key, 1..=store.head(&key).await.unwrap())
-            .await
-            .unwrap();
+        let child = dim_agent_runtime::testing::store_events(
+            store.as_ref(),
+            &key,
+            1..=store.head(&key).await.unwrap(),
+        )
+        .await
+        .unwrap();
         assert!(
             child
                 .iter()
-                .any(|record| matches!(record.event.kind, EventKind::BranchStart(_)))
+                .any(|event| matches!(event.kind, EventKind::BranchStart(_)))
         );
-        assert!(!child.iter().any(|record| matches!(
-            record.event.kind,
+        assert!(!child.iter().any(|event| matches!(
+            event.kind,
             EventKind::InputMessage(_) | EventKind::ContextConfigured(_)
         )));
         agent.close().await.unwrap();

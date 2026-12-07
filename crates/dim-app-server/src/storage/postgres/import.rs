@@ -183,7 +183,7 @@ async fn copy_timeline(
         let mut after = 0;
         while after < branch.sequence {
             let records = timeline
-                .read_page(&key, after, 128, branch.sequence)
+                .read_stored_page(&key, after, 128, branch.sequence)
                 .await?;
             after = records
                 .last()

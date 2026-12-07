@@ -61,7 +61,7 @@ Session 创建时由 SessionScope 以 Session 名字 `timelineStore` 同时提�
 | 事件 | 一行一事件：分支、sequence、事件 ID、kind、正文、before 轨迹、原子批次终点 |
 | 请求内容 | `context/prepare`、`model/call` 的 `request.messages` 存为 Session 内容表中按内容寻址的列表节点，每个节点是一条消息和前一条消息节点的地址，相邻请求共用相同前缀的节点；`tools`、`system` 按内容哈希存入，每种内容一份；事件正文只保存最后一个节点的地址、列表长度与 `tools`、`system` 的编号 |
 | 模型输出 | 同一分支同一请求连续的 `step/thinking` 或 `step/text` 合并为一个输出行：行内按顺序保存各事件的 ID、sequence、`create_at`、`tags`、`delta`，共享 `turn_id`、`request_id`。追加条件与 1 秒/4 KB 阈值以[物理编码](../../design/appserver/native-storage-format.md#持久化-json-类型)为准；合并不改变逻辑事件与批次 |
-| 读取 | 还原为原事件；一次读取（`read_segments`、`read_page`）的各页共用一个解码内容缓存，相同内容只解码一次，共享引用。缓存按内容正文计不超过 64 MiB，将超出时先清空，调用结束即释放。恢复只读取目录；导出在实际事件遍历中读取并复核所需请求正文 |
+| 读取 | 还原为原事件；一次读取（`query`、内部 `read_stored_page` 与导出 `read_range`）的各页共用一个解码内容缓存，相同内容只解码一次，共享引用。缓存按内容正文计不超过 64 MiB，将超出时先清空，调用结束即释放。恢复只读取目录；导出在实际事件遍历中读取并复核所需请求正文 |
 
 `ModelRequest` 的 `messages` 元素、`tools`、`system` 在内存中以 `Arc` 持有，序列化结果不变。
 
@@ -119,7 +119,7 @@ v36 的文本候选索引由写事务维护：`timeline_text` 记录属性与事
 | --- | --- | --- |
 | `HistoryRenderer::context(through)` | 最近有效快照的 `resume` 起的祖先链和本分支后缀；没有快照时是完整前缀 | 分页读取，页按事件计数、不与原子批次对齐，每页释放读连接；不扫描快照恢复位置之前的请求正文 |
 | `trace(sequence)` | 命中事件的物理行 | 合并行完整解码后按逻辑序号过滤；trace 只返回指定事件的轨迹 |
-| 分段读取 | 固定水位，按键 seek；内部读段可切开原子批次，`TimelineStore::read/read_segments` 的最终区间终点须为批次边界 | 每段结束释放读连接；合并行完整解码后截取，不在锁内解码无限历史 |
+| 分段读取 | 固定水位，按键 seek；导入分页（`SqliteTimelineStore::read_stored_page`）与导出内部读段按页推进，公开页读通过 `batch_end` / `batch_end_at` 与 `query` 保持批次边界 | 每段结束释放读连接；合并行完整解码后截取，不在锁内解码无限历史 |
 | 恢复 | 读取Session配置和分支目录，检查目录关系；不遍历历史事件或内容做准入校验 | 无校验缓存或释放时刷新；实际owner读取所需对象，错误由该读取返回，见[恢复读取边界](../../design/appserver/restore-validation.md) |
 
 存储服务的所有业务读取（历史、目录、校验、设置、Provider 与 Session 文件）走按需创建的只读连接，至多四个：空闲连接先被复用，全部繁忙时再创建一个，到达上限后在该连接池上休眠等待一个连接返回。连续读取复用同一连接的 SQLite 页缓存，不为每个读取片段轮换并重复填满多份缓存；目录扫描这类长读只占其中一个连接。执行中及排队的读取全部结束后关闭多出来的连接，空闲只保留一个。读取在语句开始时的最后提交上运行，不进入写连接的互斥锁。

@@ -3228,6 +3228,17 @@ async fn a_piped_stdout_keeps_reading_past_the_capture_budget() {
     let output = read_pipe(&platform, &task_id).await;
     assert_eq!(output.len(), 65 * 1024 * 1024 + 3);
     assert!(output.ends_with(b"END"));
+    let terminal = platform
+        .wait(
+            WaitRequest {
+                task_id: task_id.clone(),
+                timeout_ms: None,
+            },
+            never_cancelled(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(terminal.status, WaitStatus::Exited);
     platform.settle(TaskRequest { task_id }).await.unwrap();
     std::fs::remove_dir_all(base).unwrap();
 }
@@ -3682,6 +3693,17 @@ async fn a_slow_reader_frees_space_and_the_pipe_resumes() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     let output = read_pipe(&platform, &task_id).await;
     assert_eq!(output.len(), 2 * 1024 * 1024);
+    let terminal = platform
+        .wait(
+            WaitRequest {
+                task_id: task_id.clone(),
+                timeout_ms: None,
+            },
+            never_cancelled(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(terminal.status, WaitStatus::Exited);
     platform.settle(TaskRequest { task_id }).await.unwrap();
     std::fs::remove_dir_all(base).unwrap();
 }

@@ -37,7 +37,6 @@ use rutis_loader::resolve::Build;
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    ops::RangeInclusive,
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -573,13 +572,6 @@ impl TimelineStore for RefusingStore {
         self.memory.batch_end(key, sequence)
     }
 
-    fn read_segments<'a>(
-        &'a self,
-        session_id: &'a str,
-        segments: Vec<(String, RangeInclusive<u64>)>,
-    ) -> BoxFuture<'a, dim_agent_runtime::Result<Vec<Vec<StoredEvent>>>> {
-        self.memory.read_segments(session_id, segments)
-    }
     fn trace<'a>(
         &'a self,
         key: &'a TimelineKey,
@@ -961,13 +953,6 @@ impl TimelineStore for GatedStore {
         self.memory.batch_end(key, sequence)
     }
 
-    fn read_segments<'a>(
-        &'a self,
-        session_id: &'a str,
-        segments: Vec<(String, RangeInclusive<u64>)>,
-    ) -> BoxFuture<'a, dim_agent_runtime::Result<Vec<Vec<StoredEvent>>>> {
-        self.memory.read_segments(session_id, segments)
-    }
     fn trace<'a>(
         &'a self,
         key: &'a TimelineKey,
@@ -1622,7 +1607,14 @@ impl Env {
 
     /// Every stored fact on `branch`, oldest first, with the batch each ended.
     pub async fn stored(&self, branch: &str) -> Vec<StoredEvent> {
-        let store = self.probe.store();
+        let backing = self.probe.store();
+        let store: &dyn TimelineStore = if let Some(refusing) = &self.refusing {
+            &refusing.memory
+        } else if let Some(gated) = &self.gated {
+            &gated.memory
+        } else {
+            backing.as_ref()
+        };
         let key = TimelineKey {
             session_id: self.session.id().to_owned(),
             branch_id: branch.to_owned(),
@@ -1631,8 +1623,7 @@ impl Env {
         if head == 0 {
             return Vec::new();
         }
-        store
-            .read(&key, 1..=head)
+        dim_agent_runtime::testing::store_records(store, &key, 1..=head)
             .await
             .expect("the branch's facts")
     }
@@ -1640,7 +1631,14 @@ impl Env {
     /// Every fact on `branch`, oldest first, read from the store so an ended
     /// line stays readable at its fixed head.
     pub async fn all_events(&self, branch: &str) -> Vec<Arc<AgentEvent>> {
-        let store = self.probe.store();
+        let backing = self.probe.store();
+        let store: &dyn TimelineStore = if let Some(refusing) = &self.refusing {
+            &refusing.memory
+        } else if let Some(gated) = &self.gated {
+            &gated.memory
+        } else {
+            backing.as_ref()
+        };
         let key = TimelineKey {
             session_id: self.session.id().to_owned(),
             branch_id: branch.to_owned(),
@@ -1649,13 +1647,9 @@ impl Env {
         if head == 0 {
             return Vec::new();
         }
-        store
-            .read(&key, 1..=head)
+        dim_agent_runtime::testing::store_events(store, &key, 1..=head)
             .await
             .expect("the branch's facts")
-            .into_iter()
-            .map(|record| record.event)
-            .collect()
     }
 
     /// The Goal writes after the branch has been quiet for a while: the way a
@@ -2119,14 +2113,6 @@ impl TimelineStore for FailingStore {
         sequence: u64,
     ) -> BoxFuture<'a, dim_agent_runtime::Result<()>> {
         self.memory.batch_end(key, sequence)
-    }
-
-    fn read_segments<'a>(
-        &'a self,
-        session_id: &'a str,
-        segments: Vec<(String, RangeInclusive<u64>)>,
-    ) -> BoxFuture<'a, dim_agent_runtime::Result<Vec<Vec<StoredEvent>>>> {
-        self.memory.read_segments(session_id, segments)
     }
 
     fn trace<'a>(

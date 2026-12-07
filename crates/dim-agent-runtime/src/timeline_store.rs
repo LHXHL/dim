@@ -1,7 +1,7 @@
 use crate::{BoxFuture, BranchRecord, Result, SessionConfig, TimelineTrace};
 use dim_agent_types::{AgentEvent, RecoverySnapshot};
 use serde::{Deserialize, Serialize};
-use std::{ops::RangeInclusive, sync::Arc};
+use std::sync::Arc;
 
 /// Storage address of one Timeline inside an Agent's shared store.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -108,11 +108,10 @@ pub type PublishCallback = Box<dyn FnOnce(Result<()>) + Send + 'static>;
 /// waiting for I/O; an accepted batch's callback runs once after durable commit
 /// or failure.
 /// Callbacks for one branch run in sequence order. A failed Session rejects
-/// subsequent batches, while other Sessions continue. `head`, `read`, and
-/// each `read_segments` segment require an existing Session and branch, even
-/// for an empty range; missing keys return a storage error. `append` rejects
-/// missing keys immediately or through its publish callback and never creates
-/// a directory.
+/// subsequent batches, while other Sessions continue. `head` and each `query`
+/// segment require an existing Session and branch, even for an empty range;
+/// missing keys return a storage error. `append` rejects missing keys
+/// immediately or through its publish callback and never creates a directory.
 /// Each Session id has at most one live load per store; callers serialize
 /// closing and restoring that id, including when Agents share a store.
 pub trait TimelineStore: Send + Sync + 'static {
@@ -185,54 +184,6 @@ pub trait TimelineStore: Send + Sync + 'static {
             }
         })
     }
-    /// Reads one `read_segments` interval and returns that segment directly.
-    /// Range starts may be inside a batch; the end must be a batch boundary.
-    fn read<'a>(
-        &'a self,
-        key: &'a TimelineKey,
-        range: RangeInclusive<u64>,
-    ) -> BoxFuture<'a, Result<Vec<StoredEvent>>> {
-        Box::pin(async move {
-            let mut result = self
-                .read_segments(&key.session_id, vec![(key.branch_id.clone(), range)])
-                .await?;
-            Ok(result.pop().expect("one range returns one segment"))
-        })
-    }
-    /// Reads complete batches after a batch-boundary cursor at a fixed head.
-    /// The event limit is a target: the final batch may exceed it.
-    fn read_page<'a>(
-        &'a self,
-        key: &'a TimelineKey,
-        after: u64,
-        limit: usize,
-        through: u64,
-    ) -> BoxFuture<'a, Result<Vec<StoredEvent>>> {
-        Box::pin(async move {
-            if after > through {
-                return Err(crate::AgentError::InvalidInput(
-                    "future Timeline cursor".into(),
-                ));
-            }
-            self.batch_end(key, after).await?;
-            self.batch_end(key, through).await?;
-            if limit == 0 || after == through {
-                return Ok(vec![]);
-            }
-            let target = after
-                .saturating_add(u64::try_from(limit).unwrap_or(u64::MAX))
-                .min(through);
-            let end = self.batch_end_at(key, target).await?;
-            let records = self.read(key, after + 1..=end).await?;
-            Ok(records)
-        })
-    }
-    /// Decodes all segments in one read scope, sharing content across branches.
-    fn read_segments<'a>(
-        &'a self,
-        session_id: &'a str,
-        segments: Vec<(String, RangeInclusive<u64>)>,
-    ) -> BoxFuture<'a, Result<Vec<Vec<StoredEvent>>>>;
     fn trace<'a>(
         &'a self,
         key: &'a TimelineKey,

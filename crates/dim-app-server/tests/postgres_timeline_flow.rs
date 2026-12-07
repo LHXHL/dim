@@ -127,7 +127,13 @@ async fn timeline_round_trip_fixed_tail_query_and_reopen_match_sqlite() {
             Err(AgentError::InvalidInput(_))
         ));
         assert_eq!(store.batch_end_at(&key, 1).await.unwrap(), 2);
-        assert_eq!(store.read_page(&key, 0, 1, 3).await.unwrap().len(), 2);
+        assert_eq!(
+            dim_agent_runtime::testing::store_events(store, &key, 1..=2)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
         store.save_snapshot(&key, snapshot.clone()).await.unwrap();
     }
     let filter = QueryFilter::And {
@@ -211,8 +217,16 @@ async fn timeline_round_trip_fixed_tail_query_and_reopen_match_sqlite() {
     assert_eq!(reopened.store_id(), store_id);
     let pg = PostgresTimelineStore::new(reopened);
     assert_eq!(
-        json!(pg.read(&key, 1..=5).await.unwrap()),
-        json!(local.read(&key, 1..=5).await.unwrap())
+        json!(
+            dim_agent_runtime::testing::store_records(pg.as_ref(), &key, 1..=5)
+                .await
+                .unwrap()
+        ),
+        json!(
+            dim_agent_runtime::testing::store_records(local.as_ref(), &key, 1..=5)
+                .await
+                .unwrap()
+        )
     );
     assert_eq!(
         json!(pg.latest_snapshot(&key, 2, "test").await.unwrap().unwrap()),
@@ -342,7 +356,12 @@ async fn writer_recovers_when_postgres_commits_but_the_connection_loses_its_repl
         .await
         .unwrap();
     assert_eq!(
-        serde_json::to_vec(&pg.read(&key, 1..=3).await.unwrap()).unwrap(),
+        serde_json::to_vec(
+            &dim_agent_runtime::testing::store_records(pg.as_ref(), &key, 1..=3)
+                .await
+                .unwrap()
+        )
+        .unwrap(),
         serde_json::to_vec(&[first[0].clone(), first[1].clone(), second]).unwrap()
     );
     let mut conflict = first.clone();
@@ -412,7 +431,12 @@ async fn previous_formats_convert_payloads_and_traces_atomically() {
         assert_eq!(reopened.store_id(), id);
         let pg = PostgresTimelineStore::new(reopened);
         assert_eq!(
-            serde_json::to_vec(&pg.read(&key, 1..=2).await.unwrap()).unwrap(),
+            serde_json::to_vec(
+                &dim_agent_runtime::testing::store_records(pg.as_ref(), &key, 1..=2)
+                    .await
+                    .unwrap()
+            )
+            .unwrap(),
             serde_json::to_vec(&batch).unwrap()
         );
         let state = client

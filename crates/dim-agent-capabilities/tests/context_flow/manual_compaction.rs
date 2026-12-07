@@ -1289,8 +1289,6 @@ async fn a_replaced_strategy_is_replayed_by_the_same_rule_and_checked_by_the_pol
         failed.err()
     );
     let main_head = head("main").await;
-    store.ranges.lock().unwrap().clear();
-    store.pages.lock().unwrap().clear();
     store.queries.lock().unwrap().clear();
     // The tree reads the root's `branch/default` fact first (design §20.20), so
     // the part's own read of this range is the second one.
@@ -1303,7 +1301,6 @@ async fn a_replaced_strategy_is_replayed_by_the_same_rule_and_checked_by_the_pol
     .await
     .expect("a read of a part does not wait for the held read")
     .unwrap();
-    store.ranges.lock().unwrap().clear();
     let queries = std::mem::take(&mut *store.queries.lock().unwrap());
     // The opening part reads `main` from its start and the child from its own.
     assert!(
@@ -1370,7 +1367,6 @@ async fn a_replaced_strategy_is_replayed_by_the_same_rule_and_checked_by_the_pol
             .map(|plugin| (plugin.generation, plugin.state))
     };
     let before = [generation("main"), generation(&child)].map(|loop_| loop_.unwrap().0);
-    store.ranges.lock().unwrap().clear();
     store.queries.lock().unwrap().clear();
     let view = reload.0.lock().unwrap().last().cloned().unwrap();
     view.restart().await.unwrap();

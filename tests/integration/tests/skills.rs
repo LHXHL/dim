@@ -144,20 +144,29 @@ async fn wait_skill(session: &Session, name: &str, body: &str) {
         }),
         mode: InputMode::Queue,
     };
-    for _ in 0..200 {
-        let decision = checks.check(&request, &Default::default()).await.unwrap();
-        if let SubmitDecision::Proceed { blocks, warnings } = decision {
-            assert!(warnings.is_empty());
-            if blocks
-                .iter()
-                .any(|block| block.lines().any(|line| line == body))
-            {
-                return;
+    let mut last = None;
+    let observed = tokio::time::timeout(FLOW_GUARD, async {
+        loop {
+            let decision = checks.check(&request, &Default::default()).await.unwrap();
+            if let SubmitDecision::Proceed { blocks, warnings } = &decision {
+                assert!(warnings.is_empty());
+                if blocks
+                    .iter()
+                    .any(|block| block.lines().any(|line| line == body))
+                {
+                    return;
+                }
             }
+            last = Some(decision);
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
-    panic!("the current Skill submission did not contain {body}");
+    })
+    .await;
+    assert!(
+        observed.is_ok(),
+        "the current Skill submission did not contain {body}; last decision: {last:?}; list: {:?}",
+        session.service::<SkillsBranch>("main").unwrap().list(),
+    );
 }
 
 async fn entered(env: &Env) {

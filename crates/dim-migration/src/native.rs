@@ -903,7 +903,9 @@ mod discard_tests {
     async fn discard_files_uses_the_configured_target_directory() {
         let directory = tempfile::tempdir().unwrap();
         let root = Ctx::root().unwrap();
-        let plugin = root.plugin(FileStoragePlugin::new(vec![directory.path().to_path_buf()]));
+        let plugin = root.plugin(FileStoragePlugin::new(vec![
+            directory.path().canonicalize().unwrap(),
+        ]));
         (&plugin).await.unwrap();
         let files = root.get::<FileStorage>().unwrap();
         let native = Native::open(files, Path::new("rust")).await.unwrap();

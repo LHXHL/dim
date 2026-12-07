@@ -189,14 +189,14 @@ async fn stored(database: &Path, session: &str) -> Vec<Value> {
             session_id: session.into(),
             branch_id: branch.info.id.clone(),
         };
-        let events = store
-            .read_segments(session, vec![(key.branch_id.clone(), 1..=branch.sequence)])
-            .await
-            .unwrap()
-            .remove(0);
+        let events = if branch.sequence == 0 {
+            vec![]
+        } else {
+            dim_agent_runtime::testing::store_records(store.as_ref(), &key, 1..=branch.sequence)
+                .await
+                .unwrap()
+        };
         for record in events {
-            let trace = store.trace(&key, record.event.sequence).await.unwrap();
-            assert_eq!(json!(trace), json!(record.trace));
             lines.push(
                 json!({"kind":"event","branch_id":key.branch_id,"event":record.event,
                 "trace":record.trace,"batch_end":record.batch_end}),

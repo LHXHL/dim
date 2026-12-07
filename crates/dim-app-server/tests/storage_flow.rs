@@ -1093,13 +1093,16 @@ async fn committed_history_round_trips_requests_outputs_traces_and_branch_direct
     .unwrap();
     expected.extend([fourth, fifth]);
     assert!(matches!(
-        store.read(&key("session", "main"), 3..=4).await,
+        store.batch_end(&key("session", "main"), 4).await,
         Err(AgentError::InvalidInput(_))
     ));
-    assert!(store.read(&key("session", "main"), 1..=1).await.is_err());
+    assert!(matches!(
+        store.batch_end(&key("session", "main"), 1).await,
+        Err(AgentError::InvalidInput(_))
+    ));
+    store.batch_end(&key("session", "main"), 2).await.unwrap();
     assert_eq!(
-        store
-            .read(&key("session", "main"), 2..=2)
+        dim_agent_runtime::testing::store_events(store.as_ref(), &key("session", "main"), 2..=2)
             .await
             .unwrap()
             .len(),
@@ -1207,7 +1210,10 @@ async fn committed_history_round_trips_requests_outputs_traces_and_branch_direct
     assert_eq!(child_info.parent.as_deref(), Some("main"));
     assert_eq!(child_info.branch_point, Some(2));
     assert_eq!(child_info.create_anchor, Some(6));
-    let restored = store.read(&key("session", "main"), 1..=10).await.unwrap();
+    let restored =
+        dim_agent_runtime::testing::store_records(store.as_ref(), &key("session", "main"), 1..=10)
+            .await
+            .unwrap();
     for (actual, expected) in restored.iter().zip(&expected) {
         assert_eq!(actual.event, expected.event);
         assert_eq!(actual.batch_end, expected.batch_end);
@@ -1223,16 +1229,48 @@ async fn committed_history_round_trips_requests_outputs_traces_and_branch_direct
         panic!()
     };
     let segments = store
-        .read_segments(
-            "session",
-            vec![("main".into(), 1..=2), ("child".into(), 2..=2)],
+        .query(
+            &dim_agent_runtime::TimelineReadScope {
+                key: key("session", "child"),
+                through: 2,
+                segments: vec![
+                    dim_agent_runtime::TimelineReadSegment {
+                        branch_id: "main".into(),
+                        from: 1,
+                        through: 2,
+                        stored_through: 2,
+                        tail: vec![],
+                    },
+                    dim_agent_runtime::TimelineReadSegment {
+                        branch_id: "child".into(),
+                        from: 2,
+                        through: 2,
+                        stored_through: 2,
+                        tail: vec![],
+                    },
+                ],
+            },
+            &dim_agent_runtime::QuerySpec {
+                filter: None,
+                select: dim_agent_runtime::QuerySelect::Events,
+                group_by: vec![],
+                pick: None,
+                order_by: vec![],
+            },
+            Some(&dim_agent_runtime::QueryPage {
+                limit: std::num::NonZeroU64::new(3).unwrap(),
+                after: None,
+            }),
         )
         .await
         .unwrap();
-    let EventKind::ContextPrepare(ancestor_request) = &segments[0][0].event.kind else {
+    let dim_agent_runtime::QueryOutput::Events { events: segments } = segments.result else {
         panic!()
     };
-    let EventKind::ModelCall(child_request) = &segments[1][0].event.kind else {
+    let EventKind::ContextPrepare(ancestor_request) = &segments[0].event.kind else {
+        panic!()
+    };
+    let EventKind::ModelCall(child_request) = &segments[2].event.kind else {
         panic!()
     };
     assert!(Arc::ptr_eq(
@@ -1252,7 +1290,9 @@ async fn committed_history_round_trips_requests_outputs_traces_and_branch_direct
         call.request.system.as_ref().unwrap()
     ));
     assert_eq!(
-        store.read(&key("session", "child"), 1..=1).await.unwrap()[0].event,
+        dim_agent_runtime::testing::store_events(store.as_ref(), &key("session", "child"), 1..=1)
+            .await
+            .unwrap()[0],
         child.event
     );
     let timeline = Timeline::restore(
@@ -2350,13 +2390,13 @@ async fn conditional_steer_recovers_checked_candidates_once_and_preserves_old_in
                 ));
             }
             assert_eq!(replacement.sequence + 1, deleted[0].sequence);
-            let stored = store
-                .read(
-                    &key("session", "main"),
-                    replacement.sequence - 1..=deleted[0].sequence,
-                )
-                .await
-                .unwrap();
+            let stored = dim_agent_runtime::testing::store_records(
+                store.as_ref(),
+                &key("session", "main"),
+                replacement.sequence - 1..=deleted[0].sequence,
+            )
+            .await
+            .unwrap();
             assert_eq!(stored.len(), 3);
             let EventKind::Extension(reference) = &stored[0].event.kind else {
                 panic!("missing replacement attachment")
@@ -2546,13 +2586,9 @@ async fn branch_end_events_restore_unchanged_and_the_line_stays_ended() {
     );
     assert!(!session.branches().iter().any(|line| line.id == "child"));
     assert_eq!(session.sequence("child").unwrap(), 2);
-    let line = store
-        .read_page(&key("session", "child"), 0, 8, 2)
+    let line = try_page(store.as_ref(), &key("session", "child"), 0, 8, 2)
         .await
-        .unwrap()
-        .into_iter()
-        .map(|record| record.event)
-        .collect::<Vec<_>>();
+        .unwrap();
     assert_eq!(line.len(), 2);
     assert_eq!(line[1].kind, end);
     assert!(matches!(
@@ -2561,6 +2597,216 @@ async fn branch_end_events_restore_unchanged_and_the_line_stays_ended() {
             .await,
         Err(AgentError::BranchEnded(_))
     ));
+    agent.close().await.unwrap();
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tree_read_keeps_batch_cutoff_and_rejects_sqlite_sequence_gaps() {
+    use dim_agent_capabilities::timeline_tree::TimelineTree;
+    use dim_agent_runtime::{
+        QueryCursor, QueryOutput, QueryPage, QuerySelect, QuerySpec, TimelineQuery,
+    };
+
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    store
+        .create_session("session", &SessionConfig::default())
+        .await
+        .unwrap();
+    let source = BranchSource::Tool {
+        turn_id: "turn".into(),
+        request_id: "request".into(),
+        call_id: "call".into(),
+    };
+    let ended = EventKind::BranchEnded(BranchEndedData {
+        branch: "child".into(),
+        end_event: 5,
+        source: source.clone(),
+        ancestor: None,
+    });
+    let end = EventKind::BranchEnd(BranchEndData {
+        source: source.clone(),
+        ancestor: None,
+        final_message: None,
+    });
+    append(
+        &store,
+        key("session", "main"),
+        vec![
+            record(
+                1,
+                EventKind::InputMessage(InputMessageData::text("m1", Some(InputMode::Append))),
+            ),
+            record(
+                2,
+                EventKind::InputMessage(InputMessageData::text("m2", Some(InputMode::Append))),
+            ),
+            record(
+                3,
+                EventKind::BranchCreate(BranchCreateData {
+                    at: BranchCreateAt::Sequence { sequence: 1 },
+                    source,
+                    branch: "child".into(),
+                    prompt: "work".into(),
+                    title: None,
+                }),
+            ),
+            record(4, ended),
+            record(
+                5,
+                EventKind::InputMessage(InputMessageData::text("m5", Some(InputMode::Append))),
+            ),
+        ],
+    )
+    .await
+    .unwrap();
+    let mut batch_first = record(
+        2,
+        EventKind::InputMessage(InputMessageData::text("c2", Some(InputMode::Append))),
+    );
+    batch_first.batch_end = 3;
+    let mut batch_second = record(
+        3,
+        EventKind::InputMessage(InputMessageData::text("c3", Some(InputMode::Append))),
+    );
+    batch_second.batch_end = 3;
+    append(
+        &store,
+        key("session", "child"),
+        vec![
+            record(
+                1,
+                EventKind::BranchStart(BranchStartData {
+                    parent: Some("main".into()),
+                    create_event: Some(3),
+                }),
+            ),
+            batch_first,
+            batch_second,
+            record(
+                4,
+                EventKind::InputMessage(InputMessageData::text("c4", Some(InputMode::Append))),
+            ),
+            record(5, end),
+        ]
+        .into_iter()
+        .map(|stored| StoredEvent {
+            event: Arc::new(AgentEvent {
+                id: format!("child-{}", stored.event.id),
+                ..(*stored.event).clone()
+            }),
+            ..stored
+        })
+        .collect(),
+    )
+    .await
+    .unwrap();
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    dim_agent_capabilities::defaults::mock_hosts(&mut builder);
+    dim_agent_capabilities::defaults::install(&mut builder);
+    builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
+    let agent = MinimalHost::start(&builder).await.unwrap();
+    let session = agent
+        .restore_session("session".into(), Default::default())
+        .await
+        .unwrap();
+    let tree = session.session_service::<TimelineTree>().unwrap();
+
+    let plain = |through: Option<u64>, limit: u64, after: Option<QueryCursor>| TimelineQuery {
+        scope: TimelineQueryScope::Branch,
+        from: None,
+        through,
+        include_publishing: false,
+        query: QuerySpec {
+            filter: None,
+            select: QuerySelect::Events,
+            group_by: vec![],
+            pick: None,
+            order_by: vec![],
+        },
+        page: Some(QueryPage {
+            limit: std::num::NonZeroU64::new(limit).unwrap(),
+            after,
+        }),
+    };
+
+    let first = tree
+        .read("child".into(), plain(Some(4), 2, None))
+        .await
+        .unwrap();
+    assert_eq!(first.through, 4);
+    let QueryOutput::Events { events } = first.result else {
+        panic!("expected events")
+    };
+    assert_eq!(
+        events
+            .iter()
+            .map(|row| row.event.sequence)
+            .collect::<Vec<_>>(),
+        vec![1, 2, 3],
+        "page limit landing inside an atomic batch returns the whole batch"
+    );
+    let next = first.next.expect("continuation carries frozen cutoff");
+    let second = tree
+        .read("child".into(), plain(None, 2, Some(next)))
+        .await
+        .unwrap();
+    assert_eq!(second.through, 4);
+    assert!(second.next.is_none());
+    let QueryOutput::Events { events } = second.result else {
+        panic!("expected events")
+    };
+    assert_eq!(
+        events
+            .iter()
+            .map(|row| row.event.sequence)
+            .collect::<Vec<_>>(),
+        vec![4]
+    );
+    let full = tree
+        .read("child".into(), plain(Some(5), 10, None))
+        .await
+        .unwrap();
+    let QueryOutput::Events { events } = full.result else {
+        panic!("expected events")
+    };
+    assert_eq!(events.len(), 5);
+    assert!(full.next.is_none());
+
+    let connection = Connection::open(&database.0).unwrap();
+    for branch in ["child", "main"] {
+        assert_eq!(
+            connection
+                .execute(
+                    "DELETE FROM timeline_events \
+                     WHERE session_id = 'session' AND branch_id = ?1 AND sequence = 2",
+                    [branch],
+                )
+                .unwrap(),
+            1
+        );
+    }
+    drop(connection);
+
+    for branch in ["child", "main"] {
+        let error = tree
+            .read(branch.into(), plain(Some(5), 10, None))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, AgentError::Storage(message) if message.contains("sequence gap")),
+            "branch {branch}: expected sequence gap storage error, got {error:?}"
+        );
+    }
+
     agent.close().await.unwrap();
     store.close().await.unwrap();
     db.close().await.unwrap();
@@ -3231,10 +3477,13 @@ async fn request_lists_round_trip_with_the_same_bytes_however_writes_meet_rounds
                 .filter(|(owner, _)| *owner == branch)
                 .map(|(_, record)| record)
                 .collect();
-            let read = store
-                .read(&key("session", branch), 1..=expected.len() as u64)
-                .await
-                .unwrap();
+            let read = dim_agent_runtime::testing::store_records(
+                store.as_ref(),
+                &key("session", branch),
+                1..=expected.len() as u64,
+            )
+            .await
+            .unwrap();
             assert_eq!(read.len(), expected.len());
             for (actual, expected) in read.iter().zip(expected) {
                 assert_eq!(actual.event, expected.event);
@@ -3390,7 +3639,13 @@ async fn only_output_deltas_wait_for_a_round_until_another_batch_or_close() {
                 .filter(|(owner, _)| *owner == session)
                 .flat_map(|(_, records)| records)
                 .collect();
-            let read = store.read(&key(session, "main"), 1..=last).await.unwrap();
+            let read = dim_agent_runtime::testing::store_records(
+                store.as_ref(),
+                &key(session, "main"),
+                1..=last,
+            )
+            .await
+            .unwrap();
             assert_eq!(read.len(), expected.len());
             for (actual, expected) in read.iter().zip(expected) {
                 assert_eq!(actual.event, expected.event);
@@ -3524,7 +3779,10 @@ async fn reads_rebuild_lists_from_where_they_start_in_bounded_holds() {
             Some(bytes) => SqliteTimelineStore::with_content_budget(db.clone(), bytes),
         };
         assert_eq!(
-            store.read(&main, 1..=head).await.unwrap().len() as u64,
+            dim_agent_runtime::testing::store_events(store.as_ref(), &main, 1..=head)
+                .await
+                .unwrap()
+                .len() as u64,
             head
         );
         let loads = store.take_node_loads();
@@ -3533,15 +3791,11 @@ async fn reads_rebuild_lists_from_where_they_start_in_bounded_holds() {
         store.branches("long").await.unwrap();
         let validation = store.take_node_loads();
         assert_eq!(validation.loads, 0, "validation decodes no request body");
-        let page = store
-            .read_page(&main, 3 * 280 - 1, 30, 3 * 295 - 1)
+        let page = try_page(store.as_ref(), &main, 3 * 280 - 1, 30, 3 * 295 - 1)
             .await
             .unwrap();
         assert_eq!(page.len(), 30);
-        assert_eq!(
-            page[0].event,
-            model_call(3 * 280, messages[..280].to_vec()).event
-        );
+        assert_eq!(page[0], model_call(3 * 280, messages[..280].to_vec()).event);
         assert_eq!(
             store.take_node_loads(),
             NodeLoads {
@@ -3553,7 +3807,10 @@ async fn reads_rebuild_lists_from_where_they_start_in_bounded_holds() {
             },
             "budget {budget:?}"
         );
-        let from_resume = store.read(&main, resume..=head).await.unwrap();
+        let from_resume =
+            dim_agent_runtime::testing::store_events(store.as_ref(), &main, resume..=head)
+                .await
+                .unwrap();
         assert_eq!(from_resume.len() as u64, head - resume + 1);
         let loads = store.take_node_loads();
         assert_eq!(loads.loads, nodes, "budget {budget:?}");
@@ -3629,8 +3886,8 @@ async fn paged_reads_decode_requested_events_and_check_request_content() {
     .unwrap();
     store.take_node_loads();
 
-    let rebuilt = store.read_page(&main, 0, 8, 3).await.unwrap();
-    assert_eq!(rebuilt[1].event, model_call(2, messages).event);
+    let rebuilt = try_page(store.as_ref(), &main, 0, 8, 3).await.unwrap();
+    assert_eq!(rebuilt[1], model_call(2, messages).event);
     assert_eq!(store.take_node_loads().loads, 6);
 
     let connection = Connection::open(&database.0).unwrap();
@@ -3644,7 +3901,7 @@ async fn paged_reads_decode_requested_events_and_check_request_content() {
     assert!(damaged > 0, "the request's nodes are stored");
     assert!(
         matches!(
-            store.read_page(&main, 0, 8, 3).await,
+            try_page(store.as_ref(), &main, 0, 8, 3).await,
             Err(AgentError::Storage(message)) if message.contains("request content hash mismatch")
         ),
         "a read that uses the requests checks their content"
@@ -3652,6 +3909,37 @@ async fn paged_reads_decode_requested_events_and_check_request_content() {
     drop(connection);
     store.close().await.unwrap();
     db.close().await.unwrap();
+}
+
+/// One page of `key`'s complete batches through `batch_end`, `batch_end_at`,
+/// and `query`.
+async fn try_page(
+    store: &dyn TimelineStore,
+    key: &TimelineKey,
+    after: u64,
+    limit: usize,
+    through: u64,
+) -> dim_agent_runtime::Result<Vec<Arc<dim_agent_types::AgentEvent>>> {
+    if after > through || through > store.head(key).await? {
+        return Err(AgentError::InvalidInput("future Timeline cursor".into()));
+    }
+    store.batch_end(key, through).await?;
+    if after > 0 && after != through {
+        store.batch_end(key, after).await?;
+    }
+    if limit == 0 || after == through {
+        return Ok(vec![]);
+    }
+    let target = after
+        .saturating_add(u64::try_from(limit).unwrap_or(u64::MAX))
+        .min(through);
+    let end = store.batch_end_at(key, target).await?;
+    if end < target || end > through {
+        return Err(AgentError::Storage(
+            "invalid Timeline batch boundary".into(),
+        ));
+    }
+    dim_agent_runtime::testing::store_events(store, key, after + 1..=end).await
 }
 
 /// One page of `branch`'s events through the timeline store.
@@ -3663,13 +3951,9 @@ async fn page(
     limit: usize,
     through: u64,
 ) -> Vec<Arc<dim_agent_types::AgentEvent>> {
-    store
-        .read_page(&key(id, branch), after, limit, through)
+    try_page(store.as_ref(), &key(id, branch), after, limit, through)
         .await
         .unwrap()
-        .into_iter()
-        .map(|record| record.event)
-        .collect()
 }
 
 #[tokio::test]
@@ -3716,8 +4000,10 @@ async fn a_long_request_is_read_and_extended_in_bounded_holds() {
 
         let db = SqliteStorage::open(database.0.clone()).unwrap();
         let store = SqliteTimelineStore::new(db.clone());
-        let read = store.read(&main, 2..=2).await.unwrap();
-        assert_eq!(read[0].event, call(2).event);
+        let read = dim_agent_runtime::testing::store_events(store.as_ref(), &main, 2..=2)
+            .await
+            .unwrap();
+        assert_eq!(read[0], call(2).event);
         assert_eq!(store.take_node_loads(), holds(2, 0), "rewrite: {rewrite}");
         let third = call(3);
         append(&store, main.clone(), vec![third.clone()])
@@ -3771,9 +4057,11 @@ async fn a_long_request_is_read_and_extended_in_bounded_holds() {
             },
             "rewrite: {rewrite}"
         );
-        let read = store.read(&main, 1..=6).await.unwrap();
-        for (turn, record) in (1..=6).zip(&read) {
-            assert_eq!(record.event, call(turn).event);
+        let read = dim_agent_runtime::testing::store_events(store.as_ref(), &main, 1..=6)
+            .await
+            .unwrap();
+        for (turn, event) in (1..=6).zip(&read) {
+            assert_eq!(*event, call(turn).event);
         }
         store.close().await.unwrap();
         db.close().await.unwrap();
@@ -3834,9 +4122,15 @@ async fn cold_request_writes_keep_equal_values_with_different_json_order() {
             usize::from(!memo),
             "unequal addresses still need the old value comparison"
         );
-        let actual = store.read(&key("ordered", "main"), 1..=2).await.unwrap();
+        let actual = dim_agent_runtime::testing::store_events(
+            store.as_ref(),
+            &key("ordered", "main"),
+            1..=2,
+        )
+        .await
+        .unwrap();
         assert_eq!(
-            actual.iter().map(|row| &row.event).collect::<Vec<_>>(),
+            actual.iter().collect::<Vec<_>>(),
             records.iter().map(|row| &row.event).collect::<Vec<_>>()
         );
         let connection = Connection::open(&database.0).unwrap();
@@ -4117,8 +4411,7 @@ async fn selected_reads_reject_corrupt_records_and_preserve_them() {
     let store = SqliteTimelineStore::new(db.clone());
     store.branches("session").await.unwrap();
     assert!(
-        store
-            .read_page(&key("session", "main"), 0, 1, 1)
+        try_page(store.as_ref(), &key("session", "main"), 0, 1, 1)
             .await
             .is_err()
     );
@@ -4357,13 +4650,18 @@ async fn selected_reads_reject_corrupt_records_and_preserve_them() {
         assert_eq!(connection.execute(&set, [&damaged, &intact]).unwrap(), 1);
         assert!(
             matches!(
-                store.read(&key("lists", "main"), 1..=2).await,
+                dim_agent_runtime::testing::store_events(
+                    store.as_ref(),
+                    &key("lists", "main"),
+                    1..=2
+                )
+                .await,
                 Err(AgentError::Storage(message)) if message.contains(failure)
             ),
             "{failure}"
         );
         assert!(matches!(
-            store.read_page(&key("lists", "main"), 0, 2, 2).await,
+            try_page(store.as_ref(), &key("lists", "main"), 0, 2, 2).await,
             Err(AgentError::Storage(message)) if message.contains(failure)
         ));
         let checking = SqliteTimelineStore::new(db.clone());
@@ -4386,16 +4684,19 @@ async fn selected_reads_reject_corrupt_records_and_preserve_them() {
     assert_eq!(connection.execute(set, [&damaged, &node]).unwrap(), 1);
     for range in [1..=1, 2..=2, 1..=5] {
         assert!(matches!(
-            store.read(&key("long", "main"), range).await,
+            dim_agent_runtime::testing::store_events(store.as_ref(), &key("long", "main"), range)
+                .await,
             Err(AgentError::Storage(message)) if message.contains("request content hash mismatch")
         ));
     }
     store.branches("long").await.unwrap();
-    let later = store.read(&key("long", "main"), 3..=5).await.unwrap();
-    assert_eq!(later[2].event.kind, call(5, &after).event.kind);
+    let later =
+        dim_agent_runtime::testing::store_events(store.as_ref(), &key("long", "main"), 3..=5)
+            .await
+            .unwrap();
+    assert_eq!(later[2].kind, call(5, &after).event.kind);
     assert_eq!(
-        store
-            .read_page(&key("long", "main"), 3, 2, 5)
+        try_page(store.as_ref(), &key("long", "main"), 3, 2, 5)
             .await
             .unwrap()
             .len(),
@@ -4479,7 +4780,8 @@ async fn directory_reads_do_not_load_request_content() {
     );
     store.branches("corrupt").await.unwrap();
     assert!(matches!(
-        store.read(&key("corrupt", "main"), 1..=2).await,
+        dim_agent_runtime::testing::store_events(store.as_ref(), &key("corrupt", "main"), 1..=2)
+            .await,
         Err(AgentError::Storage(message)) if message.contains("request content hash mismatch")
     ));
     let missing = system("missing");
@@ -4493,8 +4795,11 @@ async fn directory_reads_do_not_load_request_content() {
         1
     );
     store.branches("missing").await.unwrap();
-    assert!(matches!(store.read(&key("missing","main"),1..=2).await,
-        Err(AgentError::Storage(message)) if message == format!("missing request content {missing}")));
+    assert!(matches!(
+        dim_agent_runtime::testing::store_events(store.as_ref(), &key("missing", "main"), 1..=2)
+            .await,
+        Err(AgentError::Storage(message)) if message == format!("missing request content {missing}")
+    ));
 
     drop(connection);
     store.close().await.unwrap();
@@ -5330,9 +5635,11 @@ async fn upgrades_in_place_once(database: &Database, connection: Connection, fro
     append(&store, key("s1", "main"), vec![continued.clone()])
         .await
         .unwrap();
-    let main = store.read(&key("s1", "main"), 1..=9).await.unwrap();
-    assert_eq!(main[8].event, continued.event);
-    let EventKind::ModelCall(legacy) = &main[3].event.kind else {
+    let main = dim_agent_runtime::testing::store_events(store.as_ref(), &key("s1", "main"), 1..=9)
+        .await
+        .unwrap();
+    assert_eq!(main[8], continued.event);
+    let EventKind::ModelCall(legacy) = &main[3].kind else {
         panic!("the v16 row reads back")
     };
     assert_eq!(
@@ -6749,7 +7056,9 @@ async fn recovery_ignores_disposable_snapshots_but_preserves_and_validates_facts
     let store = SqliteTimelineStore::new(db.clone());
     store.branches("session").await.unwrap();
     assert_eq!(
-        store.read(&key("session", "main"), 3..=3).await.unwrap()[0].event,
+        dim_agent_runtime::testing::store_events(store.as_ref(), &key("session", "main"), 3..=3)
+            .await
+            .unwrap()[0],
         original.event
     );
     connection
@@ -7117,9 +7426,12 @@ async fn failed_branch_cuts_remain_readable_as_original_durable_facts() {
             .unwrap();
         assert_eq!(child.info.branch_point, Some(bad_cut));
         assert_eq!(child.sequence, 0);
-        let events = store.read(&key(session, "main"), 3..=4).await.unwrap();
-        assert_eq!(events[0].event, *original);
-        assert_eq!(events[1].event, *failed);
+        let events =
+            dim_agent_runtime::testing::store_events(store.as_ref(), &key(session, "main"), 3..=4)
+                .await
+                .unwrap();
+        assert_eq!(events[0], *original);
+        assert_eq!(events[1], *failed);
         let trace = store
             .trace(&key(session, "main"), 3)
             .await
@@ -7211,28 +7523,24 @@ async fn reads_share_bounded_content_across_pages_and_still_check_every_load() {
     }
     let connection = Connection::open(&database.0).unwrap();
     as_v16_rows(&connection, "legacy");
-    let message = |record: &StoredEvent| match &record.event.kind {
+    let message = |event: &Arc<dim_agent_types::AgentEvent>| match &event.kind {
         EventKind::ModelCall(data) => data.request.messages[0].clone(),
         _ => panic!("not a model call"),
     };
     for (session, budget_shares) in [("lists", true), ("legacy", false)] {
         for (reader, shares) in [(&store, true), (&fitting, true), (&small, budget_shares)] {
-            let page = reader
-                .read_page(&key(session, "main"), 0, 300, 300)
+            let page = try_page(reader.as_ref(), &key(session, "main"), 0, 300, 300)
                 .await
                 .unwrap();
-            let segment = reader
-                .read_segments(session, vec![("main".into(), 1..=300)])
-                .await
-                .unwrap()
-                .pop()
-                .unwrap();
+            let segment = dim_agent_runtime::testing::store_events(
+                reader.as_ref(),
+                &key(session, "main"),
+                1..=300,
+            )
+            .await
+            .unwrap();
             for read in [&page, &segment] {
-                assert!(
-                    read.iter()
-                        .map(|record| &record.event)
-                        .eq(records.iter().map(|record| &record.event))
-                );
+                assert!(read.iter().eq(records.iter().map(|record| &record.event)));
                 assert_eq!(
                     Arc::ptr_eq(&message(&read[0]), &message(&read[299])),
                     shares
@@ -7295,11 +7603,16 @@ async fn reads_share_bounded_content_across_pages_and_still_check_every_load() {
             );
             for reader in [&store, &fitting, &small] {
                 assert!(matches!(
-                    reader.read_page(&key(session, "main"), 0, 300, 300).await,
+                    try_page(reader.as_ref(), &key(session, "main"), 0, 300, 300).await,
                     Err(AgentError::Storage(message)) if message.contains(failure)
                 ));
                 assert!(matches!(
-                    reader.read(&key(session, "main"), 1..=300).await,
+                    dim_agent_runtime::testing::store_events(
+                        reader.as_ref(),
+                        &key(session, "main"),
+                        1..=300
+                    )
+                    .await,
                     Err(AgentError::Storage(message)) if message.contains(failure)
                 ));
             }
@@ -7382,12 +7695,11 @@ async fn directory_history_pages_keep_a_fixed_head() {
     for range in [0..=0, 0..=1, 2..=2, 199..=201, 600..=601] {
         let expected: Vec<_> = range.clone().filter(|sequence| *sequence > 0).collect();
         assert_eq!(
-            store
-                .read(&key("paged", "main"), range)
+            dim_agent_runtime::testing::store_events(store.as_ref(), &key("paged", "main"), range)
                 .await
                 .unwrap()
                 .iter()
-                .map(|record| record.event.sequence)
+                .map(|event| event.sequence)
                 .collect::<Vec<_>>(),
             expected
         );
@@ -7458,27 +7770,40 @@ async fn history_pages_preserve_batches_in_memory_and_sqlite() {
             )
             .unwrap();
         wait.await.unwrap().unwrap();
-        let first = store.read_page(&key, 0, 2, 303).await.unwrap();
+        let first = try_page(store.as_ref(), &key, 0, 2, 303).await.unwrap();
         assert_eq!(
             first.len(),
             300,
             "one batch may cross rows and internal read segments"
         );
-        let second = store.read_page(&key, 300, 1, 303).await.unwrap();
+        let second = try_page(store.as_ref(), &key, 300, 1, 303).await.unwrap();
         assert_eq!(
-            second.iter().map(|r| r.event.sequence).collect::<Vec<_>>(),
+            second
+                .iter()
+                .map(|event| event.sequence)
+                .collect::<Vec<_>>(),
             vec![301, 302, 303]
         );
         assert!(matches!(
-            store.read_page(&key, 1, 2, 303).await,
+            try_page(store.as_ref(), &key, 1, 2, 303).await,
             Err(AgentError::InvalidInput(_))
         ));
         assert!(matches!(
-            store.read_page(&key, 0, 2, 299).await,
+            try_page(store.as_ref(), &key, 0, 2, 299).await,
             Err(AgentError::InvalidInput(_))
         ));
-        assert!(store.read_page(&key, 0, 0, 303).await.unwrap().is_empty());
-        assert!(store.read_page(&key, 303, 2, 303).await.unwrap().is_empty());
+        assert!(
+            try_page(store.as_ref(), &key, 0, 0, 303)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            try_page(store.as_ref(), &key, 303, 2, 303)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
     sqlite.close().await.unwrap();
     db.close().await.unwrap();
@@ -7510,7 +7835,10 @@ async fn creation_rollback_drains_accepted_writes_and_deletes_atomically() {
     wait.await.unwrap().unwrap();
     assert!(store.session_config("new").await.unwrap().is_some());
     assert_eq!(
-        store.read(&key("new", "main"), 1..=1).await.unwrap().len(),
+        dim_agent_runtime::testing::store_events(store.as_ref(), &key("new", "main"), 1..=1)
+            .await
+            .unwrap()
+            .len(),
         1,
         "failed deletion must roll back the preceding event deletion"
     );
@@ -7550,9 +7878,11 @@ async fn creation_rollback_drains_accepted_writes_and_deletes_atomically() {
             .await
             .unwrap();
     }
-    let read = store.read(&key("new", "main"), 1..=3).await.unwrap();
+    let read = dim_agent_runtime::testing::store_events(store.as_ref(), &key("new", "main"), 1..=3)
+        .await
+        .unwrap();
     assert_eq!(
-        read.iter().map(|record| &record.event).collect::<Vec<_>>(),
+        read.iter().collect::<Vec<_>>(),
         written
             .iter()
             .map(|record| &record.event)
@@ -7962,8 +8292,7 @@ async fn a_fork_copies_main_through_the_cut_with_its_content_and_snapshots() {
         ["4"]
     );
     assert_eq!(
-        store
-            .read(&key("fork", "main"), 1..=4)
+        dim_agent_runtime::testing::store_records(store.as_ref(), &key("fork", "main"), 1..=4)
             .await
             .unwrap()
             .iter()
@@ -7972,8 +8301,7 @@ async fn a_fork_copies_main_through_the_cut_with_its_content_and_snapshots() {
                 serde_json::to_value(&record.trace).unwrap()
             ))
             .collect::<Vec<_>>(),
-        store
-            .read(&key("source", "main"), 1..=4)
+        dim_agent_runtime::testing::store_records(store.as_ref(), &key("source", "main"), 1..=4)
             .await
             .unwrap()
             .iter()
@@ -8051,18 +8379,24 @@ async fn a_thinking_blocks_start_survives_a_reload_and_a_fork() {
     store.close().await.unwrap();
 
     let store = SqliteTimelineStore::new(db.clone());
-    let read = store.read(&key("source", "main"), 1..=2).await.unwrap();
-    assert_eq!(read[0].event.create_at, 1_000);
-    assert_eq!(read[1].event.create_at, 6_000);
+    let read =
+        dim_agent_runtime::testing::store_events(store.as_ref(), &key("source", "main"), 1..=2)
+            .await
+            .unwrap();
+    assert_eq!(read[0].create_at, 1_000);
+    assert_eq!(read[1].create_at, 6_000);
 
     let config = store.session_config_text("source").await.unwrap().unwrap();
     store
         .fork_session("source", "fork", 2, &config)
         .await
         .unwrap();
-    let forked = store.read(&key("fork", "main"), 1..=2).await.unwrap();
-    assert_eq!(forked[0].event.create_at, 1_000);
-    assert_eq!(forked[1].event.create_at, 6_000);
+    let forked =
+        dim_agent_runtime::testing::store_events(store.as_ref(), &key("fork", "main"), 1..=2)
+            .await
+            .unwrap();
+    assert_eq!(forked[0].create_at, 1_000);
+    assert_eq!(forked[1].create_at, 6_000);
 }
 
 #[tokio::test]
@@ -8507,14 +8841,11 @@ async fn a_history_page_that_would_end_inside_a_batch_reads_it_whole() {
     }
     append(&store, key("session", "main"), batch).await.unwrap();
     for limit in 1..=3 {
-        let page = store
-            .read_page(&key("session", "main"), 254, limit, 257)
+        let page = try_page(store.as_ref(), &key("session", "main"), 254, limit, 257)
             .await
             .unwrap();
         assert_eq!(
-            page.iter()
-                .map(|record| record.event.sequence)
-                .collect::<Vec<_>>(),
+            page.iter().map(|event| event.sequence).collect::<Vec<_>>(),
             vec![255, 256, 257],
             "a page whose limit would end inside the atomic batch reads it whole: {limit}"
         );
@@ -9748,7 +10079,10 @@ async fn main_and_branch_formats_upgrade_without_reinterpreting_their_markers() 
         let store = SqliteTimelineStore::new(db.clone());
         assert_eq!(store.branches("s1").await.unwrap().len(), 2);
         assert_eq!(
-            store.read(&key("s1", "main"), 1..=7).await.unwrap().len(),
+            dim_agent_runtime::testing::store_events(store.as_ref(), &key("s1", "main"), 1..=7)
+                .await
+                .unwrap()
+                .len(),
             7
         );
         let connection = Connection::open(&database.0).unwrap();
@@ -10618,7 +10952,10 @@ async fn a_format_58_store_written_before_the_title_step_upgrades_in_place() {
 
     let db = SqliteStorage::open(database.0.clone()).unwrap();
     let store = SqliteTimelineStore::new(db.clone());
-    let main = store.read(&key("v58", "main"), 1..=3).await.unwrap();
+    let main =
+        dim_agent_runtime::testing::store_records(store.as_ref(), &key("v58", "main"), 1..=3)
+            .await
+            .unwrap();
     assert_eq!(main[2].event.kind, provider_tool);
     let EventKind::BranchCreate(create) = &main[1].event.kind else {
         panic!("the creation reads back");

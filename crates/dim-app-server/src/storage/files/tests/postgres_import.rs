@@ -7,21 +7,25 @@ use crate::storage::{
 };
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_runtime::{
-    AgentBuilder, AgentConfig, BranchDirectoryState, TimelineStoreBinding, testing::MinimalHost,
+    AgentBuilder, AgentConfig, BranchDirectoryState, StoredEvent, TimelineKey,
+    TimelineStoreBinding, TimelineTrace, TraceStep,
+    testing::{MinimalHost, store_records},
 };
-use dim_agent_runtime::{StoredEvent, TimelineKey};
-use dim_agent_types::BranchEndedData;
 use dim_agent_types::{
-    AgentEvent, BranchCreateAt, BranchCreateData, BranchSource, EventKind, InputMessageData,
-    RecoverySnapshot,
+    AgentEvent, BranchCreateAt, BranchCreateData, BranchEndedData, BranchSource, EventDraft,
+    EventKind, InputMessageData, RecoverySnapshot,
 };
 
-async fn publish(store: &SqliteTimelineStore, key: &TimelineKey, kinds: Vec<EventKind>) {
+async fn publish_records(
+    store: &SqliteTimelineStore,
+    key: &TimelineKey,
+    kinds: Vec<(EventKind, Option<TimelineTrace>)>,
+) {
     let head = store.head(key).await.unwrap();
     let end = head + kinds.len() as u64;
     let rows = (head + 1..)
         .zip(kinds)
-        .map(|(sequence, kind)| StoredEvent {
+        .map(|(sequence, (kind, trace))| StoredEvent {
             event: Arc::new(AgentEvent {
                 id: format!("{}-{sequence}", key.branch_id),
                 sequence,
@@ -30,7 +34,7 @@ async fn publish(store: &SqliteTimelineStore, key: &TimelineKey, kinds: Vec<Even
                 parent_call_id: None,
                 kind,
             }),
-            trace: None,
+            trace,
             batch_end: end,
         })
         .collect();
@@ -39,6 +43,15 @@ async fn publish(store: &SqliteTimelineStore, key: &TimelineKey, kinds: Vec<Even
         .append(key.clone(), rows, Box::new(move |r| sent.send(r).unwrap()))
         .unwrap();
     done.await.unwrap().unwrap();
+}
+
+async fn publish(store: &SqliteTimelineStore, key: &TimelineKey, kinds: Vec<EventKind>) {
+    publish_records(
+        store,
+        key,
+        kinds.into_iter().map(|kind| (kind, None)).collect(),
+    )
+    .await;
 }
 
 async fn isolated_schema() -> (Arc<PostgresStorage>, String, url::Url) {
@@ -100,24 +113,42 @@ async fn sqlite_import_rolls_back_retries_and_keeps_history_and_shared_files() {
         ..main.clone()
     };
     let input = || EventKind::InputMessage(InputMessageData::text("content\0保留", None));
-    publish(
+    let trace_for = |id: &str, handler: &str| TimelineTrace {
+        event_id: id.into(),
+        original: EventDraft::new(EventKind::InputMessage(InputMessageData::text(
+            "before\0原始",
+            None,
+        ))),
+        steps: vec![TraceStep {
+            handler: handler.into(),
+            result: Some(EventDraft::new(input())),
+        }],
+    };
+    let batch_trace = trace_for("main-129", "cross-128-boundary");
+    let page_two_trace = trace_for("main-131", "second-page");
+    publish_records(
         &fixture.timeline,
         &main,
-        (0..130).map(|_| input()).collect(),
+        (1..=130)
+            .map(|sequence| (input(), (sequence == 129).then(|| batch_trace.clone())))
+            .collect(),
     )
     .await;
-    publish(
+    publish_records(
         &fixture.timeline,
         &main,
-        vec![EventKind::BranchCreate(BranchCreateData {
-            at: BranchCreateAt::Sequence { sequence: 130 },
-            source: BranchSource::Host {
-                operation_id: "fork".into(),
-            },
-            branch: "child".into(),
-            prompt: "fork here".into(),
-            title: None,
-        })],
+        vec![(
+            EventKind::BranchCreate(BranchCreateData {
+                at: BranchCreateAt::Sequence { sequence: 130 },
+                source: BranchSource::Host {
+                    operation_id: "fork".into(),
+                },
+                branch: "child".into(),
+                prompt: "fork here".into(),
+                title: None,
+            }),
+            Some(page_two_trace.clone()),
+        )],
     )
     .await;
     publish(&fixture.timeline, &child, vec![input()]).await;
@@ -134,10 +165,14 @@ async fn sqlite_import_rolls_back_retries_and_keeps_history_and_shared_files() {
         .unwrap();
     let history = fixture
         .timeline
-        .read_page(&main, 0, 1000, 131)
+        .read_stored_page(&main, 0, 1000, 131)
         .await
         .unwrap();
-    let child_history = fixture.timeline.read_page(&child, 0, 1, 1).await.unwrap();
+    let child_history = fixture
+        .timeline
+        .read_stored_page(&child, 0, 1, 1)
+        .await
+        .unwrap();
     publish(
         &fixture.timeline,
         &main,
@@ -154,7 +189,7 @@ async fn sqlite_import_rolls_back_retries_and_keeps_history_and_shared_files() {
     .await;
     let titled_history = fixture
         .timeline
-        .read_page(&main, 0, 1000, 132)
+        .read_stored_page(&main, 0, 1000, 132)
         .await
         .unwrap();
     let log = fixture.home.join("command-output/origin/tools.log");
@@ -292,15 +327,28 @@ async fn sqlite_import_rolls_back_retries_and_keeps_history_and_shared_files() {
     );
     let round_trip = PostgresTimelineStore::new(pg.clone());
     for (key, expected) in [(&main, &history), (&child, &child_history)] {
-        let actual = round_trip
-            .read_page(key, 0, 1000, expected.len() as u64)
-            .await
-            .unwrap();
+        let actual = dim_agent_runtime::testing::store_records(
+            round_trip.as_ref(),
+            key,
+            1..=expected.len() as u64,
+        )
+        .await
+        .unwrap();
         assert_eq!(
-            serde_json::to_value(actual).unwrap(),
+            serde_json::to_value(&actual).unwrap(),
             serde_json::to_value(expected).unwrap()
         );
     }
+    assert_eq!(
+        serde_json::to_value(round_trip.trace(&main, 129).await.unwrap()).unwrap(),
+        serde_json::to_value(Some(&batch_trace)).unwrap()
+    );
+    assert_eq!(
+        serde_json::to_value(round_trip.trace(&main, 131).await.unwrap()).unwrap(),
+        serde_json::to_value(Some(&page_two_trace)).unwrap()
+    );
+    assert_eq!(round_trip.batch_end_at(&main, 129).await.unwrap(), 130);
+    assert_eq!(round_trip.batch_end_at(&main, 131).await.unwrap(), 131);
     assert_eq!(
         round_trip
             .latest_snapshot(&child, 1, "test")
@@ -319,7 +367,9 @@ async fn sqlite_import_rolls_back_retries_and_keeps_history_and_shared_files() {
             .get::<_, i32>(0),
         4
     );
-    let titled = round_trip.read_page(&main, 0, 1000, 132).await.unwrap();
+    let titled = store_records(round_trip.as_ref(), &main, 1..=132)
+        .await
+        .unwrap();
     assert_eq!(
         serde_json::to_value(&titled).unwrap(),
         serde_json::to_value(&titled_history).unwrap()
@@ -572,7 +622,9 @@ async fn postgres_upgrades_a_format_one_store_and_keeps_titled_lines() {
     append_postgres(&pg, &old_line, vec![input_event()]).await;
     let store_id = pg.store_id().to_owned();
     let timeline = PostgresTimelineStore::new(pg.clone());
-    let old_history = timeline.read_page(&main, 0, 100, 2).await.unwrap();
+    let old_history = store_records(timeline.as_ref(), &main, 1..=2)
+        .await
+        .unwrap();
     timeline.shutdown().await.unwrap();
     drop(timeline);
     pg.client()
@@ -600,8 +652,7 @@ async fn postgres_upgrades_a_format_one_store_and_keeps_titled_lines() {
         4
     );
     let timeline = PostgresTimelineStore::new(upgraded.clone());
-    let history = timeline
-        .read_page(&main, 0, 100, old_history.len() as u64)
+    let history = store_records(timeline.as_ref(), &main, 1..=old_history.len() as u64)
         .await
         .unwrap();
     assert_eq!(
@@ -643,7 +694,9 @@ async fn postgres_upgrades_a_format_one_store_and_keeps_titled_lines() {
     let reopened = PostgresStorage::open(&url).await.unwrap();
     assert_eq!(reopened.store_id(), store_id);
     let timeline = PostgresTimelineStore::new(reopened.clone());
-    let main_history = timeline.read_page(&main, 0, 100, head + 1).await.unwrap();
+    let main_history = store_records(timeline.as_ref(), &main, 1..=head + 1)
+        .await
+        .unwrap();
     let titled_event = main_history
         .iter()
         .find(|record| matches!(&record.event.kind, EventKind::BranchCreate(data) if data.branch == "titled"))
@@ -666,7 +719,10 @@ async fn postgres_upgrades_a_format_one_store_and_keeps_titled_lines() {
     assert_eq!(titled_branch.info.branch_point, Some(head));
     assert_eq!(titled_branch.info.create_anchor, Some(head + 1));
     assert_eq!(
-        timeline.read_page(&titled, 0, 10, 1).await.unwrap().len(),
+        store_records(timeline.as_ref(), &titled, 1..=1)
+            .await
+            .unwrap()
+            .len(),
         1
     );
     timeline.shutdown().await.unwrap();
@@ -740,7 +796,9 @@ async fn postgres_upgrades_a_format_two_store_written_before_the_title_step() {
     .await;
     let store_id = pg.store_id().to_owned();
     let timeline = PostgresTimelineStore::new(pg.clone());
-    let old_history = timeline.read_page(&main, 0, 100, 5).await.unwrap();
+    let old_history = store_records(timeline.as_ref(), &main, 1..=5)
+        .await
+        .unwrap();
     timeline.shutdown().await.unwrap();
     drop(timeline);
     pg.client()
@@ -838,7 +896,9 @@ async fn postgres_upgrades_a_format_two_store_written_before_the_title_step() {
         .get(0);
     assert!(check.contains("branch_id"), "{check}");
     assert!(check.contains("title IS NULL"), "{check}");
-    let history = timeline.read_page(&main, 0, 100, 5).await.unwrap();
+    let history = store_records(timeline.as_ref(), &main, 1..=5)
+        .await
+        .unwrap();
     assert_eq!(
         serde_json::to_value(&history).unwrap(),
         serde_json::to_value(&old_history).unwrap(),
@@ -933,7 +993,9 @@ async fn postgres_upgrades_a_format_three_store_written_by_main_and_keeps_reques
     )
     .await;
     let store_id = pg.store_id().to_owned();
-    let old_history = timeline.read_page(&main, 0, 100, 4).await.unwrap();
+    let old_history = store_records(timeline.as_ref(), &main, 1..=4)
+        .await
+        .unwrap();
     timeline.shutdown().await.unwrap();
     drop(timeline);
     let client = pg.client().await.unwrap();
@@ -1057,7 +1119,9 @@ async fn postgres_upgrades_a_format_three_store_written_by_main_and_keeps_reques
         .get(0);
     assert!(check.contains("branch_id"), "{check}");
     assert!(check.contains("title IS NULL"), "{check}");
-    let history = timeline.read_page(&main, 0, 100, 4).await.unwrap();
+    let history = store_records(timeline.as_ref(), &main, 1..=4)
+        .await
+        .unwrap();
     assert_eq!(
         serde_json::to_value(&history).unwrap(),
         serde_json::to_value(&old_history).unwrap(),
@@ -1626,10 +1690,14 @@ async fn sqlite_v57_source_imports_directly() {
     let head = fixture.timeline.head(&main).await.unwrap();
     let history = fixture
         .timeline
-        .read_page(&main, 0, 1000, head)
+        .read_stored_page(&main, 0, 1000, head)
         .await
         .unwrap();
-    let child_history = fixture.timeline.read_page(&child, 0, 1, 1).await.unwrap();
+    let child_history = fixture
+        .timeline
+        .read_stored_page(&child, 0, 1, 1)
+        .await
+        .unwrap();
     fixture.timeline.close().await.unwrap();
     fixture.db.close().await.unwrap();
     let database = fixture.home.join("dimcode.sqlite");
@@ -1660,8 +1728,7 @@ async fn sqlite_v57_source_imports_directly() {
     );
     let round_trip = PostgresTimelineStore::new(pg.clone());
     for (key, expected) in [(&main, &history), (&child, &child_history)] {
-        let actual = round_trip
-            .read_page(key, 0, 1000, expected.len() as u64)
+        let actual = store_records(round_trip.as_ref(), key, 1..=expected.len() as u64)
             .await
             .unwrap();
         assert_eq!(
@@ -1707,7 +1774,7 @@ async fn sqlite_v58_source_imports_directly() {
     let head = fixture.timeline.head(&main).await.unwrap();
     let history = fixture
         .timeline
-        .read_page(&main, 0, 1000, head)
+        .read_stored_page(&main, 0, 1000, head)
         .await
         .unwrap();
     fixture.timeline.close().await.unwrap();
@@ -1723,8 +1790,7 @@ async fn sqlite_v58_source_imports_directly() {
         58
     );
     let round_trip = PostgresTimelineStore::new(pg.clone());
-    let actual = round_trip
-        .read_page(&main, 0, 1000, history.len() as u64)
+    let actual = store_records(round_trip.as_ref(), &main, 1..=history.len() as u64)
         .await
         .unwrap();
     assert_eq!(
@@ -1776,10 +1842,14 @@ async fn sqlite_v57_pending_import_completes_the_local_binding() {
     let head = fixture.timeline.head(&main).await.unwrap();
     let history = fixture
         .timeline
-        .read_page(&main, 0, 1000, head)
+        .read_stored_page(&main, 0, 1000, head)
         .await
         .unwrap();
-    let child_history = fixture.timeline.read_page(&child, 0, 1, 1).await.unwrap();
+    let child_history = fixture
+        .timeline
+        .read_stored_page(&child, 0, 1, 1)
+        .await
+        .unwrap();
     fixture.timeline.close().await.unwrap();
     fixture.db.close().await.unwrap();
     let database = fixture.home.join("dimcode.sqlite");
@@ -1892,7 +1962,11 @@ async fn historical_sqlite_request_import_matches_direct_and_forks_own_their_cut
             append_requests(fixture.timeline.as_ref(), &key, &batch).await;
             append_requests(direct_store.as_ref(), &key, &batch).await;
         }
-        let history = fixture.timeline.read(&key, 1..=8).await.unwrap();
+        let history = fixture
+            .timeline
+            .read_stored_page(&key, 0, 8, 8)
+            .await
+            .unwrap();
         fixture.timeline.close().await.unwrap();
         fixture.db.close().await.unwrap();
         if format == 57 {
@@ -1985,7 +2059,12 @@ async fn historical_sqlite_request_import_matches_direct_and_forks_own_their_cut
             .unwrap();
         assert_eq!(remaining.get::<_, i64>(0), 0);
         assert_eq!(
-            serde_json::to_vec(&store.read(keep, 1..=end).await.unwrap()).unwrap(),
+            serde_json::to_vec(
+                &dim_agent_runtime::testing::store_records(store.as_ref(), keep, 1..=end)
+                    .await
+                    .unwrap()
+            )
+            .unwrap(),
             serde_json::to_vec(&history[..end as usize]).unwrap()
         );
         assert_eq!(

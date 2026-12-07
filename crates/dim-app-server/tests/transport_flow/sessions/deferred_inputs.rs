@@ -160,16 +160,6 @@ impl dim_agent_runtime::TimelineStore for DeferredInputs {
             dim_agent_runtime::AgentError::Storage("deferred input worker is closed".into())
         })
     }
-    fn read_segments<'a>(
-        &'a self,
-        id: &'a str,
-        segments: Vec<(String, std::ops::RangeInclusive<u64>)>,
-    ) -> dim_agent_runtime::BoxFuture<
-        'a,
-        dim_agent_runtime::Result<Vec<Vec<dim_agent_runtime::StoredEvent>>>,
-    > {
-        self.inner.read_segments(id, segments)
-    }
     fn trace<'a>(
         &'a self,
         key: &'a dim_agent_runtime::TimelineKey,

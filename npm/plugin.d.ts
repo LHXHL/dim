@@ -848,8 +848,6 @@ export interface TimelineStore {
   rollbackSession(request: { sessionId: string }): Promise<{}>;
   branches(request: { sessionId: string }): Promise<{ branches: StoredTimelineBranch[] }>;
   head(request: { sessionId: string; branchId: string }): Promise<{ sequence: number }>;
-  readPage(request: { sessionId: string; branchId: string; after: number; limit: number; through: number }): Promise<{ events: StoredTimelineEvent[] }>;
-  readSegments(request: { sessionId: string; segments: { branchId: string; from: number; through: number }[] }): Promise<{ segments: StoredTimelineEvent[][] }>;
   query(request: { scope: TimelineReadScope; query: import('./branch-services.js').QuerySpec; page?: import('./branch-services.js').QueryPage | null }): Promise<{ result: import('./branch-services.js').QueryOutput; next: import('./branch-services.js').QueryCursor | null }>;
   trace(request: { sessionId: string; branchId: string; sequence: number }): Promise<{ trace: TimelineTrace | null }>;
   batchEnd(request: { sessionId: string; branchId: string; sequence: number }): Promise<{}>;

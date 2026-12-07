@@ -1007,21 +1007,13 @@ async fn a_stop_during_output_keeps_its_text_and_closes_every_started_call() {
         session_id: session.id().to_owned(),
         branch_id: "main".into(),
     };
-    let stored: Vec<_> = store
-        .read_segments(
-            &key.session_id,
-            vec![(key.branch_id.clone(), 1..=events.last().unwrap().sequence)],
-        )
-        .await
-        .unwrap()
-        .into_iter()
-        .flatten()
-        .collect();
-    let record = stored
-        .iter()
-        .find(|record| record.event.sequence == events[closure].sequence)
-        .unwrap();
-    assert_eq!(record.batch_end, events[closure + 1].sequence);
+    assert_eq!(
+        store
+            .batch_end_at(&key, events[closure].sequence)
+            .await
+            .unwrap(),
+        events[closure + 1].sequence
+    );
     assert!(
         !events
             .iter()

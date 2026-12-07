@@ -78,12 +78,14 @@ error and writes no child Timeline fact.
 
 ```json
 {
+  "title": "List the tools",
   "code": "const listed = await tools.list(); return listed"
 }
 ```
 
 | Field | Meaning |
 | --- | --- |
+| `title` | Optional. One short line, about 20 characters, saying what the program does. When the program is the request's only top-level call, the CLI draws it in place of `Ran code`; a blank or missing title leaves that phrase. |
 | `code` | Raw JavaScript async function body. It is rejected when absent, not a string or larger than `max_code_bytes`. |
 
 The tool has no model-facing timeout, call budget or concurrency parameter. Those are host
@@ -113,7 +115,8 @@ admission path under the Session's permission preset. Approving the outer call d
 child calls: each child uses the invoked tool's own risk.
 
 The model-visible description states only the contract the model must act on: the raw JavaScript
-function body, top-level `await`/`return`, the `tools.list`/`tools.describe`/`tools.call` shapes,
+function body, the one-line title the CLI draws, top-level `await`/`return`, the
+`tools.list`/`tools.describe`/`tools.call` shapes,
 `args` as an object, the whole child `ToolResult` (`content` and `structuredContent` together,
 with the guidance to return `content` unless a program needs the structured fields),
 `ToolCallError`, the exclusion of `codemode`, the absent host APIs, the JSON return value, and that
@@ -456,7 +459,7 @@ CodeModeSession::apply(ctx):
   tools.register(declaration = {
     name: "codemode",
     risk: "session",
-    inputSchema: { code }
+    inputSchema: { title?, code }
   }, handler = |call, context, cancel|:
     runner = runs.get(session_id, context.branch_id) or error
     runner.run(call.id, call.code, context, cancel))

@@ -94,6 +94,8 @@ The local Mac route differs: `publish-alpha.mjs` selects a version and temporari
 
 The Timeline property-query change in [#1286](https://github.com/arcships/dim/pull/1286) breaks the plugin `timeline.query` request and reply shapes. Plugins using it require a host build containing #1286 and the matching `dimcode/plugin` declarations. Older released hosts do not implement this contract; a build's version label is the `vX.Y.Z-alpha.N` release it follows, and a build the release flow did not produce also names its commit, as `X.Y.Z-alpha.N-source+0123abcd`. Migrate requests to `query`/`page` and replies to `result`/`next` using the [query contract](../design/timeline-property-query.md#2-查询接口). There is no legacy-shape fallback or independently negotiated query version. Upgrade the host and plugins together. The same change upgrades native storage to v36; older binaries refuse the upgraded store.
 
+[#2622](https://github.com/arcships/dim/pull/2622) removes the legacy `timelineStore.readPage` and `timelineStore.readSegments` methods that shipped in `dimcode-alpha@0.1.0-alpha.32`; see [Timeline store read compatibility](#timeline-store-read-compatibility) for affected clients, paired host/SDK upgrade versions and migration steps.
+
 Before replacing an older CLI and daemon, stop that daemon with `dimcode daemon stop` from the new build. A client of another build replaces the daemon on its own only while the daemon is idle; while other clients use it, the client keeps a daemon of its own protocol and says so, while a daemon of an older protocol (v3 and above) is left for that explicit stop: the client starts no Session on it and says so. The replacement `dimcode daemon stop` refuses daemons without `daemon.shutdown.completed` and leaves them running. Forced shutdown does not certify storage or plugin cleanup.
 
 Account-enabled distributions use an executable built with the Dim account provider (`crates/dim-oauth`) through `ManagedProviderRow`. The public executable supports API-key providers and does not load the former TypeScript account package. Existing launchers must remove the old `dimcode --plugin-dir`, `--node` and `--js-runtime` arguments and use the account build when managed login is required; those arguments are rejected rather than falling back to a package. Embedding applications replace `ManagedPluginConfig` with the [typed provider hook](../../crates/dim-app-server/README.md#managed-provider-plugins).
@@ -146,6 +148,179 @@ after the branch is published, too late to delay or refuse the opening.
 Pre-publication opening receipts are Rust-only: an in-process Rust part
 injects the branch-private `BranchOpening` key. The client protocol, events
 and persistence format are unchanged.
+
+## Timeline store read compatibility
+
+`timelineStore.readPage` and `timelineStore.readSegments` — along with the
+native Rust `TimelineStore::read`, `TimelineStore::read_page` and
+`TimelineStore::read_segments` methods — are removed from `dimcode/plugin`
+(`npm/plugin.d.ts`) and the `timelineStore` data face without a compatibility
+alias ([#2622](https://github.com/arcships/dim/pull/2622),
+[#2542](https://github.com/arcships/dim/issues/2542)). Both methods shipped in
+`dimcode-alpha@0.1.0-alpha.32`.
+
+**Affected clients and version pairing.** Only plugins built against
+`dimcode-alpha@0.1.0-alpha.32` (or earlier `dimcode/plugin` declarations) that
+call `timelineStore.readPage` or `timelineStore.readSegments`, and native Rust
+callers of the removed trait methods, are affected. All in-repo callers,
+fixtures and examples are migrated, `dim-electron` does not use
+`timelineStore`, and no external downstream consumer is known. Because plugin
+data faces carry no wire-version negotiation and the unified `query` / `trace`
+/ `batchEnd` / `batchEndAt` surface already covers every read shape, the alpha
+channel removes the superseded methods directly instead of keeping duplicate
+read paths and wire handlers. Upgrade the host (`dimcode-alpha` releases after
+`0.1.0-alpha.32`, or a source build containing #2622) and any plugin using
+`timelineStore` (rebuilt against the matching `dimcode/plugin` declarations)
+together. An `0.1.0-alpha.32` plugin calling either removed method on an
+upgraded host fails at runtime because the method is absent from
+`timelineStore` (and fails TypeScript compilation with TS2339 against the
+updated declarations). There is no App Server client protocol, event or
+persistence-format change.
+
+**Migrating `readPage({ sessionId, branchId, after, limit, through })`.**
+Validate `after` (when `after > 0`) and the frozen cutoff `through` with
+`batchEnd`, extend the candidate endpoint `Math.min(after + limit, through)` to
+its complete atomic batch with `batchEndAt`, query `[after + 1, end]` with
+`select: { kind: 'events' }` (row queries require `page`), and verify
+contiguous coverage of `after + 1..=end` before returning `end` as the next
+cursor:
+
+```ts
+import type { BranchEvent, TimelineStore } from 'dimcode/plugin'
+
+async function readPage(
+  store: TimelineStore,
+  sessionId: string,
+  branchId: string,
+  after: number,
+  limit: number,
+  through: number,
+): Promise<{ events: BranchEvent[]; nextAfter: number }> {
+  const key = { sessionId, branchId }
+  const { sequence: head } = await store.head(key)
+  if (after > through || through > head) throw new Error('future Timeline cursor')
+  if (after > 0) await store.batchEnd({ ...key, sequence: after })
+  await store.batchEnd({ ...key, sequence: through })
+  if (through <= after || limit === 0) return { events: [], nextAfter: after }
+
+  const target = Math.min(after + limit, through)
+  const { sequence: end } = await store.batchEndAt({ ...key, sequence: target })
+  if (end < target || end > through) throw new Error('invalid Timeline batch boundary')
+
+  const reply = await store.query({
+    scope: {
+      key,
+      through: end,
+      segments: [{ branchId, from: after + 1, through: end, storedThrough: end, tail: [] }],
+    },
+    query: { select: { kind: 'events' } },
+    page: { limit: end - after, after: null },
+  })
+  if (reply.result.kind !== 'events') throw new Error('expected events result')
+  const rows = reply.result.events
+  const expectedCount = end - after
+  if (
+    rows.length !== expectedCount
+    || reply.next != null
+    || rows.some((row, index) => {
+      const expected = after + 1 + index
+      return (
+        row.position.branch_id !== branchId
+        || Number(row.position.sequence) !== expected
+        || Number(row.event.sequence) !== expected
+      )
+    })
+  ) {
+    throw new Error('Timeline read contains a sequence gap')
+  }
+  // Keep the same frozen `through` on subsequent pages, passing `after = nextAfter`.
+  return { events: rows.map(row => row.event), nextAfter: end }
+}
+```
+
+**Migrating `readSegments({ sessionId, segments })`.** To preserve the legacy
+contract — branch and head validation (including for empty intervals), batch-end
+validation on every nonempty segment endpoint, contiguous sequence coverage as
+pages are assembled, and caller request order (including empty intervals or
+repeated `branchId` entries) — validate and page each requested segment in
+order:
+
+```ts
+import type { BranchEvent, TimelineStore } from 'dimcode/plugin'
+import type { QueryCursor } from 'dimcode/branch-services.js'
+
+async function readSegments(
+  store: TimelineStore,
+  sessionId: string,
+  segments: { branchId: string; from: number; through: number }[],
+  pageLimit = 256,
+): Promise<BranchEvent[][]> {
+  const out: BranchEvent[][] = []
+  for (const seg of segments) {
+    const key = { sessionId, branchId: seg.branchId }
+    const { sequence: head } = await store.head(key)
+    if (seg.through > head) throw new Error('future Timeline sequence')
+    const start = Math.max(seg.from, 1)
+    if (start > seg.through) {
+      out.push([])
+      continue
+    }
+    await store.batchEnd({ ...key, sequence: seg.through })
+
+    const scope = {
+      key,
+      through: seg.through,
+      segments: [{ branchId: seg.branchId, from: start, through: seg.through, storedThrough: seg.through, tail: [] }],
+    }
+    const events: BranchEvent[] = []
+    let expected = start
+    let cursor: QueryCursor | null = null
+    do {
+      const reply = await store.query({
+        scope,
+        query: { select: { kind: 'events' } },
+        page: { limit: pageLimit, after: cursor },
+      })
+      if (reply.result.kind !== 'events') throw new Error('expected events result')
+      for (const row of reply.result.events) {
+        if (
+          row.position.branch_id !== seg.branchId
+          || Number(row.position.sequence) !== expected
+          || Number(row.event.sequence) !== expected
+        ) {
+          throw new Error('Timeline read contains a sequence gap')
+        }
+        events.push(row.event)
+        expected += 1
+      }
+      cursor = reply.next ?? null
+    } while (cursor !== null)
+    if (expected !== seg.through + 1) {
+      throw new Error('Timeline read contains a sequence gap')
+    }
+    out.push(events)
+  }
+  return out
+}
+```
+
+When reading one ordered chain of distinct ancestor-to-child segments as a
+single event stream, callers may instead pass all segments together in
+`TimelineReadScope.segments` in chain order and page across them with
+`page: { limit, after: cursor }` (applying the same `head`, `batchEnd` and
+contiguous-coverage checks when strict legacy parity is required); each
+`QueryEvent` identifies its branch and sequence via
+`position: { branch_id, sequence }`.
+
+**Stored-record metadata (`trace` and `batchEnd`).** `query` returns
+`BranchEvent` rows rather than `StoredTimelineEvent`. Callers that also need
+the before-pipeline trace or atomic batch boundary fetch them on demand with
+`store.trace({ sessionId, branchId, sequence: Number(event.sequence) })` and
+`store.batchEndAt({ sessionId, branchId, sequence: Number(event.sequence) })`
+(when scanning contiguous sequences, one `batchEndAt` reply applies to every
+sequence up to that `batchEnd`). In-process Rust callers use the same
+`TimelineStore` operations: `batch_end`, `batch_end_at`, `query` with
+`QuerySelect::Events` and `QueryPage`, and `trace`.
 
 ## File access
 

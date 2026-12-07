@@ -122,7 +122,9 @@ a second group. These sketches use fullscreen disclosures:
 If the same request also calls an ordinary tool, the header says `Ran code, ran 1 command` and the
 ordinary tool keeps its existing section. The code body is not rendered: there is no `Program` or
 `Code` block in the transcript and no second `▸`/`▾` target. The outer call is the group header;
-expanded shows only the child calls and their details.
+expanded shows only the child calls and their details. When a program is the request's only
+top-level call, its one-line `title` takes the place of the phrase, as in
+`✓ Check the docs · 4 tool calls`; otherwise the header keeps `Ran code`.
 
 This reuses the existing header, summary rows, section indent and outcome marks. It does not add a
 new card style or a second transcript. A pending `ask_user` uses the running mark; the question
@@ -131,7 +133,7 @@ names `child <call> of codemode <parent>`.
 
 Implementation consequence: `ViewRow` carries the parent call id and the projection folds child
 rows into the outer request group; changing only the renderer would still leave the child as a
-separate group. The `codemode` input is omitted from the drawn group.
+separate group. The `codemode` input is omitted from the drawn group except its one-line `title`.
 
 ### 2.4 TUI and CLI
 

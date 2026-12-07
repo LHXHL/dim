@@ -323,7 +323,7 @@ async fn a_route_change_keeps_the_epoch_and_reads_no_history() {
     let record_tokens = record_tokens(&session, OFFICIAL_MODEL).await;
     let epoch = usage_epoch(&session).await;
 
-    store.pages.lock().unwrap().clear();
+    store.event_queries.lock().unwrap().clear();
     store.context_pages.lock().unwrap().clear();
     session
         .configure(
@@ -336,18 +336,18 @@ async fn a_route_change_keeps_the_epoch_and_reads_no_history() {
         .await
         .unwrap();
     let switched = usage(&session).await;
-    assert_eq!(
-        usage_epoch(&session).await,
-        epoch,
-        "a route change keeps the accumulated epoch instead of recounting history"
-    );
     assert!(
-        store.pages.lock().unwrap().is_empty(),
-        "a route change reads no history pages"
+        store.event_queries.lock().unwrap().is_empty(),
+        "a route change reads no history events"
     );
     assert!(
         store.context_pages.lock().unwrap().is_empty(),
         "a route change folds no history"
+    );
+    assert_eq!(
+        usage_epoch(&session).await,
+        epoch,
+        "a route change keeps the accumulated epoch instead of recounting history"
     );
     assert_eq!(
         switched.estimated_input_tokens,
@@ -433,7 +433,7 @@ async fn a_non_replaying_model_switch_reads_no_history() {
     let before = usage(&session).await;
     let epoch = usage_epoch(&session).await;
 
-    store.pages.lock().unwrap().clear();
+    store.event_queries.lock().unwrap().clear();
     store.context_pages.lock().unwrap().clear();
     session
         .configure(
@@ -446,6 +446,14 @@ async fn a_non_replaying_model_switch_reads_no_history() {
         .await
         .unwrap();
     let after = usage(&session).await;
+    assert!(
+        store.event_queries.lock().unwrap().is_empty(),
+        "a non-replaying model change reads no history events"
+    );
+    assert!(
+        store.context_pages.lock().unwrap().is_empty(),
+        "a non-replaying model change folds no history"
+    );
     assert_eq!(
         after.estimated_input_tokens, before.estimated_input_tokens,
         "a model change with no replayable record keeps the same count"
@@ -454,10 +462,6 @@ async fn a_non_replaying_model_switch_reads_no_history() {
         usage_epoch(&session).await,
         epoch,
         "a model change is not a reason to recount or replace the epoch"
-    );
-    assert!(
-        store.pages.lock().unwrap().is_empty(),
-        "a non-replaying model change reads no history pages"
     );
     session
         .submit("again".into(), InputMode::Queue, "main")
@@ -625,7 +629,7 @@ async fn restore_folds_replay_bytes_by_the_current_route() {
     })
     .await
     .unwrap();
-    store.pages.lock().unwrap().clear();
+    store.event_queries.lock().unwrap().clear();
     store.context_pages.lock().unwrap().clear();
     let restored = agent
         .restore_session(id.clone(), Default::default())
@@ -643,8 +647,8 @@ async fn restore_folds_replay_bytes_by_the_current_route() {
         "the restored count folds replay bytes by the route resolved now"
     );
     assert!(
-        store.pages.lock().unwrap().is_empty(),
-        "restoring saved usage reads no history pages"
+        store.event_queries.lock().unwrap().is_empty(),
+        "restoring saved usage reads no history events"
     );
     assert!(
         store.context_pages.lock().unwrap().is_empty(),

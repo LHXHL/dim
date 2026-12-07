@@ -122,11 +122,14 @@ async fn v38_array_upgrade_is_atomic_reuses_versions_and_rejects_missing_locator
     let db = SqliteStorage::open(database.0.clone()).unwrap();
     assert_eq!(db.upgraded_from(), Some(38));
     let store = SqliteTimelineStore::new(db.clone());
-    let events = store.read(&key("rows", "main"), 1..=2).await.unwrap();
+    let events =
+        dim_agent_runtime::testing::store_events(store.as_ref(), &key("rows", "main"), 1..=2)
+            .await
+            .unwrap();
     assert_eq!(
         events
             .iter()
-            .map(|record| serde_json::to_value(&record.event).unwrap())
+            .map(|event| serde_json::to_value(event).unwrap())
             .collect::<Vec<_>>(),
         originals
     );
@@ -286,10 +289,13 @@ async fn large_prompt_arrays_seek_paired_elements_and_preserve_trace_search_and_
             .collect::<Vec<_>>();
         records.extend([first.clone(), second.clone()]);
         append(&store, key("rows", "main"), records).await.unwrap();
-        let read = store
-            .read(&key("rows", "main"), size + 1..=size + 2)
-            .await
-            .unwrap();
+        let read = dim_agent_runtime::testing::store_records(
+            store.as_ref(),
+            &key("rows", "main"),
+            size + 1..=size + 2,
+        )
+        .await
+        .unwrap();
         assert_eq!(read[0].event, first.event);
         assert_eq!(
             serde_json::to_value(&read[0].trace).unwrap(),
@@ -316,10 +322,13 @@ async fn large_prompt_arrays_seek_paired_elements_and_preserve_trace_search_and_
             .fork_session("rows", "copy", size + 2, &config)
             .await
             .unwrap();
-        let copied = store
-            .read(&key("copy", "main"), size + 1..=size + 2)
-            .await
-            .unwrap();
+        let copied = dim_agent_runtime::testing::store_records(
+            store.as_ref(),
+            &key("copy", "main"),
+            size + 1..=size + 2,
+        )
+        .await
+        .unwrap();
         assert_eq!(copied[0].event, first.event);
         assert_eq!(
             serde_json::to_value(&copied[0].trace).unwrap(),

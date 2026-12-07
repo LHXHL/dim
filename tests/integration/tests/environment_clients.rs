@@ -482,13 +482,6 @@ impl TimelineStore for SnapshotHoldStore {
         self.entered.notify_one();
         Ok(())
     }
-    fn read_segments<'a>(
-        &'a self,
-        id: &'a str,
-        segments: Vec<(String, std::ops::RangeInclusive<u64>)>,
-    ) -> dim_agent_runtime::BoxFuture<'a, dim_agent_runtime::Result<Vec<Vec<StoredEvent>>>> {
-        self.memory.read_segments(id, segments)
-    }
     fn trace<'a>(
         &'a self,
         key: &'a TimelineKey,
@@ -753,13 +746,6 @@ impl TimelineStore for OpeningFactHoldStore {
         publish: PublishCallback,
     ) -> dim_agent_runtime::Result<()> {
         self.memory.append(key, events, publish)
-    }
-    fn read_segments<'a>(
-        &'a self,
-        id: &'a str,
-        segments: Vec<(String, std::ops::RangeInclusive<u64>)>,
-    ) -> dim_agent_runtime::BoxFuture<'a, dim_agent_runtime::Result<Vec<Vec<StoredEvent>>>> {
-        self.memory.read_segments(id, segments)
     }
     fn trace<'a>(
         &'a self,

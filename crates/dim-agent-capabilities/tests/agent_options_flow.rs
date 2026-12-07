@@ -10,7 +10,6 @@ use rutis::host::DynPlugin;
 use rutis::{Ctx, Plugin};
 use std::{
     collections::BTreeMap,
-    ops::RangeInclusive,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, Ordering},
@@ -113,13 +112,6 @@ impl TimelineStore for Shared {
         publish: PublishCallback,
     ) -> Result<()> {
         self.memory.append(key, events, publish)
-    }
-    fn read_segments<'a>(
-        &'a self,
-        session_id: &'a str,
-        segments: Vec<(String, RangeInclusive<u64>)>,
-    ) -> BoxFuture<'a, Result<Vec<Vec<StoredEvent>>>> {
-        self.memory.read_segments(session_id, segments)
     }
     fn trace<'a>(
         &'a self,

@@ -1189,22 +1189,6 @@ impl TimelineStore for HoldingStore {
         self.entered.notify_one();
         Ok(())
     }
-    fn read_segments<'a>(
-        &'a self,
-        id: &'a str,
-        segments: Vec<(String, std::ops::RangeInclusive<u64>)>,
-    ) -> BoxFuture<'a, Result<Vec<Vec<StoredEvent>>>> {
-        let hold = segments
-            .iter()
-            .fold(false, |held, (branch, _)| self.held(branch) || held);
-        self.reads.lock().unwrap().extend(segments.iter().cloned());
-        Box::pin(async move {
-            if hold {
-                self.enter_held_read().await;
-            }
-            self.memory.read_segments(id, segments).await
-        })
-    }
     fn trace<'a>(
         &'a self,
         key: &'a TimelineKey,

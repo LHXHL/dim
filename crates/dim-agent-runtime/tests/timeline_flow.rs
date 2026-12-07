@@ -7,10 +7,7 @@ use dim_agent_runtime::{
 use dim_agent_types::*;
 use rutis::Ctx;
 use rutis::host::CtxHost;
-use std::{
-    ops::RangeInclusive,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 #[path = "timeline/property_queries.rs"]
 mod property_queries;
@@ -18,11 +15,10 @@ fn input(text: &str) -> EventDraft {
     EventKind::InputMessage(InputMessageData::text(text, None)).into()
 }
 
-/// Counts every segment read and every query from the store, in call order.
+/// Counts every query from the store, in call order.
 #[derive(Default)]
 struct Reads {
     memory: MemoryTimelineStore,
-    segments: Mutex<Vec<(String, RangeInclusive<u64>)>>,
     queries: Mutex<Vec<(String, u64, u64)>>,
 }
 impl TimelineStore for Reads {
@@ -75,21 +71,6 @@ impl TimelineStore for Reads {
     ) -> Result<()> {
         self.memory.append(key, events, publish)
     }
-    fn read_segments<'a>(
-        &'a self,
-        session_id: &'a str,
-        segments: Vec<(String, RangeInclusive<u64>)>,
-    ) -> BoxFuture<'a, Result<Vec<Vec<StoredEvent>>>> {
-        Box::pin(async move {
-            for (branch, range) in &segments {
-                self.segments
-                    .lock()
-                    .unwrap()
-                    .push((branch.clone(), range.clone()));
-            }
-            self.memory.read_segments(session_id, segments).await
-        })
-    }
     fn trace<'a>(
         &'a self,
         key: &'a TimelineKey,
@@ -134,15 +115,31 @@ async fn store_pages_read_only_the_requested_complete_batches() {
     }
     assert_eq!(store.batch_end_at(&key, 1).await.unwrap(), 3);
     assert_eq!(store.batch_end_at(&key, 0).await.unwrap(), 0);
-    assert_eq!(store.read_page(&key, 0, 2, 1024).await.unwrap().len(), 3);
-    assert_eq!(store.read_page(&key, 3, 2, 1024).await.unwrap().len(), 2);
+    assert!(store.batch_end(&key, 1).await.is_err());
+    store.batch_end(&key, 3).await.unwrap();
+    let first_end = store.batch_end_at(&key, 2).await.unwrap();
+    assert_eq!(first_end, 3);
     assert_eq!(
-        *store.segments.lock().unwrap(),
-        [("main".into(), 1..=3), ("main".into(), 4..=5)],
+        dim_agent_runtime::testing::store_events(store.as_ref(), &key, 1..=first_end)
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
+    let second_end = store.batch_end_at(&key, 5).await.unwrap();
+    assert_eq!(second_end, 5);
+    assert_eq!(
+        dim_agent_runtime::testing::store_events(store.as_ref(), &key, 4..=second_end)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        *store.queries.lock().unwrap(),
+        [("main".into(), 1, 3), ("main".into(), 4, 5)],
         "reading five events must not copy the thousand-event suffix"
     );
-    assert!(store.read_page(&key, 1, 2, 1024).await.is_err());
-    assert!(store.read_page(&key, 0, 2, 1).await.is_err());
 }
 
 /// Decodes a checkpoint whose resume is the sequence held in the snapshot
@@ -494,8 +491,7 @@ async fn unknown_storage_keys_cannot_create_sessions_or_branches() {
     assert_eq!(empty_head, 0);
     let empty_range = 1..=empty_head;
     assert!(
-        store
-            .read(&main, empty_range.clone())
+        dim_agent_runtime::testing::store_events(store.as_ref(), &main, empty_range.clone())
             .await
             .unwrap()
             .is_empty()
@@ -504,7 +500,9 @@ async fn unknown_storage_keys_cannot_create_sessions_or_branches() {
     let ctx = Ctx::root().unwrap();
     let timeline = Timeline::new(ctx.clone(), main.clone(), vec![], store.clone());
     timeline.append(input("known")).unwrap();
-    let record = store.read(&main, 1..=1).await.unwrap();
+    let record = dim_agent_runtime::testing::store_records(store.as_ref(), &main, 1..=1)
+        .await
+        .unwrap();
     for key in [
         TimelineKey {
             session_id: "missing".into(),
@@ -520,11 +518,12 @@ async fn unknown_storage_keys_cannot_create_sessions_or_branches() {
             Err(AgentError::Storage(_))
         ));
         assert!(matches!(
-            store.read(&key, 1..=1).await,
+            dim_agent_runtime::testing::store_events(store.as_ref(), &key, 1..=1).await,
             Err(AgentError::Storage(_))
         ));
         assert!(matches!(
-            store.read(&key, empty_range.clone()).await,
+            dim_agent_runtime::testing::store_events(store.as_ref(), &key, empty_range.clone())
+                .await,
             Err(AgentError::Storage(_))
         ));
         assert!(matches!(
@@ -679,7 +678,6 @@ async fn a_checkpoint_selection_decodes_one_anchor_event() {
         .unwrap();
     let through = reader.committed();
     assert_eq!(through, 1051);
-    store.segments.lock().unwrap().clear();
     store.queries.lock().unwrap().clear();
     let checkpoint = reader
         .checkpoint(through, "test/anchor", checkpoint_resume)
@@ -690,11 +688,6 @@ async fn a_checkpoint_selection_decodes_one_anchor_event() {
         store.queries.lock().unwrap().first().cloned(),
         Some(("main".into(), 51, 51)),
         "the anchor check reads the anchor event"
-    );
-    assert_eq!(
-        *store.segments.lock().unwrap(),
-        [],
-        "the anchor check reads no segment"
     );
 }
 
@@ -744,18 +737,12 @@ async fn a_checkpoint_anchored_in_the_hot_window_is_used() {
         .unwrap();
     let through = branch.committed();
     assert_eq!(through, 1051);
-    store.segments.lock().unwrap().clear();
     store.queries.lock().unwrap().clear();
     let checkpoint = branch
         .checkpoint(through, "test/anchor", checkpoint_resume)
         .await
         .unwrap();
     assert!(checkpoint.is_some(), "the checkpoint is used");
-    assert_eq!(
-        *store.segments.lock().unwrap(),
-        [],
-        "the anchor comes from the hot window: the selection reads no segment"
-    );
     assert!(
         store
             .queries
@@ -805,7 +792,6 @@ async fn a_checkpoint_anchored_inside_an_atomic_batch_is_still_used() {
     let reader = Timeline::restore(Ctx::root().unwrap(), key, vec![], store.clone())
         .await
         .unwrap();
-    store.segments.lock().unwrap().clear();
     store.queries.lock().unwrap().clear();
     let checkpoint = reader
         .checkpoint(52, "test/anchor", checkpoint_resume)
@@ -817,11 +803,6 @@ async fn a_checkpoint_anchored_inside_an_atomic_batch_is_still_used() {
         store.queries.lock().unwrap().first().cloned(),
         Some(("main".into(), 51, 51)),
         "the anchor check reads the anchor event alone"
-    );
-    assert_eq!(
-        *store.segments.lock().unwrap(),
-        [],
-        "the anchor check reads no segment"
     );
 }
 
@@ -893,7 +874,6 @@ async fn a_first_event_anchor_inside_an_atomic_batch_is_read_alone() {
     .unwrap();
     let through = reader.committed();
     assert_eq!((batch[0].sequence, through), (1, 1002));
-    store.segments.lock().unwrap().clear();
     store.queries.lock().unwrap().clear();
     let checkpoint = reader
         .checkpoint(through, "test/anchor", checkpoint_resume)
@@ -908,11 +888,6 @@ async fn a_first_event_anchor_inside_an_atomic_batch_is_read_alone() {
         store.queries.lock().unwrap().first().cloned(),
         Some(("child".into(), 1, 1)),
         "the anchor check reads the anchor event alone"
-    );
-    assert_eq!(
-        *store.segments.lock().unwrap(),
-        [],
-        "the anchor check reads no segment"
     );
 }
 
@@ -1242,13 +1217,6 @@ impl TimelineStore for FailedAppend {
         drop(held);
         self.memory.append(key, events, publish)
     }
-    fn read_segments<'a>(
-        &'a self,
-        id: &'a str,
-        segments: Vec<(String, RangeInclusive<u64>)>,
-    ) -> BoxFuture<'a, Result<Vec<Vec<StoredEvent>>>> {
-        self.memory.read_segments(id, segments)
-    }
     fn trace<'a>(
         &'a self,
         key: &'a TimelineKey,
@@ -1291,7 +1259,9 @@ async fn a_failed_append_cannot_shift_the_stored_sequence_of_the_next_batch() {
     let later = timeline.append(input("later"));
     let head = store.head(&key).await.unwrap();
     if head > 0 {
-        let error = store.read(&key, 1..=head).await.unwrap_err();
+        let error = dim_agent_runtime::testing::store_events(store.as_ref(), &key, 1..=head)
+            .await
+            .unwrap_err();
         panic!(
             "the rejected sequence moved to a lower position: reading 1..={head} failed with {error}"
         );
@@ -1376,13 +1346,6 @@ impl TimelineStore for ControlledFailureStore {
             }
             AppendBehavior::Reject(message) => Err(AgentError::Storage((*message).into())),
         }
-    }
-    fn read_segments<'a>(
-        &'a self,
-        id: &'a str,
-        segments: Vec<(String, RangeInclusive<u64>)>,
-    ) -> BoxFuture<'a, Result<Vec<Vec<StoredEvent>>>> {
-        self.memory.read_segments(id, segments)
     }
     fn trace<'a>(
         &'a self,

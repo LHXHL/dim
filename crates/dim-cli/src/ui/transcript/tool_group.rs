@@ -416,7 +416,7 @@ fn project(
             Tone::Danger,
         ));
     }
-    let title = single_command_title(&roots, &children);
+    let title = single_card_title(&roots, &children);
 
     let id = group_id(rows[0]);
     let cards = items
@@ -470,7 +470,7 @@ fn project(
             }
         }
         let header = match &title {
-            Some(title) => vec![span(title.clone(), Tone::Text)],
+            Some(title) => titled_header(title, &header),
             None => header,
         };
         let mut first = header_line(0, mark, header);
@@ -496,7 +496,7 @@ fn project(
 
     let mut expanded_header = header.clone();
     if let Some(title) = &title {
-        expanded_header = vec![span(title.clone(), Tone::Text)];
+        expanded_header = titled_header(title, &header);
     }
     let mut expanded = vec![header_line(0, mark, expanded_header.clone())];
     for run in section_runs(&roots) {
@@ -1942,17 +1942,24 @@ fn command_program(command: &str) -> Option<String> {
     }
 }
 
-/// The title of a batch that is one command card: one root call, classified as
-/// a command, with no child calls.
-fn single_command_title(roots: &[&Item<'_>], children: &[&Item<'_>]) -> Option<String> {
-    if roots.len() != 1 || !children.is_empty() {
+/// The title that stands for a batch of one card: a command with no child
+/// calls, or a program over the children it collects.
+fn single_card_title(roots: &[&Item<'_>], children: &[&Item<'_>]) -> Option<String> {
+    let [item] = roots else {
         return None;
+    };
+    match item.section() {
+        Section::Command if children.is_empty() => item.call().title(),
+        Section::Program => item.call().title(),
+        _ => None,
     }
-    let item = roots[0];
-    if !matches!(item, Item::Command { .. }) {
-        return None;
-    }
-    item.call().title()
+}
+
+/// The title in place of the phrase, keeping the counts that follow it.
+fn titled_header(title: &str, header: &[Span]) -> Vec<Span> {
+    let mut spans = vec![span(title.to_owned(), Tone::Text)];
+    spans.extend(header.iter().skip(1).cloned());
+    spans
 }
 
 /// Shell words in the roles a highlighter gives them: the program after every

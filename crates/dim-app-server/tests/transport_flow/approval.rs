@@ -1044,16 +1044,18 @@ async fn automatic_admission_waits_for_its_terminal_to_be_stored() {
                 branch_id: "main".into(),
             };
             let head = store.head(&key).await.unwrap();
-            let events = store.read(&key, 1..=head).await.unwrap();
+            let events = dim_agent_runtime::testing::store_events(store.as_ref(), &key, 1..=head)
+                .await
+                .unwrap();
             assert!(
                 events
                     .iter()
-                    .any(|record| matches!(record.event.kind, EventKind::ApprovalRequest(_)))
+                    .any(|event| matches!(event.kind, EventKind::ApprovalRequest(_)))
             );
             assert!(
                 !events
                     .iter()
-                    .any(|record| matches!(record.event.kind, EventKind::ApprovalCancelled(_)))
+                    .any(|event| matches!(event.kind, EventKind::ApprovalCancelled(_)))
             );
             assert!(session.close().await.is_err());
             server.shutdown();
