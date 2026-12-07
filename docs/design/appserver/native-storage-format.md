@@ -1,5 +1,19 @@
 # Rust 会话存储格式
 
+## #2403 v60：顶层内容寻址（`capability-snapshot`、`response-output`）、统一可达性与列头检查点锚点
+
+v60 是一条**纯增量、零旧行改写**的格式决定 `(59, &[])`（对应 [SQLite Timeline 存储格式演进设计（包 ⑥）](sqlite-timeline-format-evolution.md) §8.2 模型 1）：不建表、不改列、不扫业务表、不改写已有业务行、不改 FTS 结构，启动时在既有的原生准入事务里只重写 `agent_store_format` 那一行。
+
+- **新增顶层内容种类（仅 SQLite）**：
+  - `'capability-snapshot'`：`context/prepare`、`model/call` 及其 `before` trace 草稿上的非空 `ModelRequest.capability_snapshot` 按 Session 内容哈希 `SHA-256("capability-snapshot\0" || body)` 存入 `timeline_content`，引用写入 `refs.capability_snapshot`（缺省时不序列化），并从事件正文省略 `data.request.capabilitySnapshot`；写入器沿用请求 `Weak` 备忘跳过重复序列化；历史 v17–v59 行内联的 `capabilitySnapshot` 保持原样可读。
+  - `'response-output'`：`step/model-content`（含 `before` trace 草稿）的 `data.response_output` 与请求消息链表节点 `Node` 内的 `Message.response_output` 共享类型 `ProviderResponseOutput`；当紧凑 UTF-8 JSON 序列化长度超过 1024 字节时按 `SHA-256("response-output\0" || body)` 去重存入 `timeline_content`，引用分别写入 `WireEvent.response_output` / `WireDraft.response_output` 或 `Node.response_output`（缺省时不序列化），未超过阈值的记录保持内联。
+  - 读取时校验 `kind` 与摘要，并拒绝同时出现内联字段与引用的损坏记录；FTS 重建（`text::row_through`）在索引携带 `response_output` 引用的事件前先还原完整 `data`，属性查询同步支持 `data.request.capabilitySnapshot` 与 `data.response_output` 的内联存在性判断与按需投影。
+- **统一可达性与回收**：`reclaim` 与 `fork` 共用同一行根收集（`WireEvent.refs`、`WireEvent.response_output`、`WireEvent.changes` 及全部 `trace` 草稿）、数组定位器解析与递归闭包（沿 `'node'` 行的 `$.parent` 与 `$.response_output`），并沿全部直接边与子边保留预期 `kind`；`reclaim::assert_held` 在删除前校验全部可达内容行存在、预期 `kind` 匹配、摘要完好与 `'node'` 结构合法，离线回收 `CANDIDATE_KINDS` 覆盖 `'node'`、`'message'`、`'tools'`、`'system'`、`'capability-snapshot'`、`'response-output'`（不回收 `'array-element'`）。
+- **列头检查点锚点**：`latest_snapshot` 直接按 `timeline_events` 列头 `(session_id, branch_id, sequence, event_id)` 确认锚点，不再解析 `e.body` 的 JSON 字段。
+- **兼容与降级**：v59 及更早的 daemon 在启动准入时直接拒绝 v60 格式标记并保留原库数据（避免启动接受后在首次解码 `refs.capability_snapshot`、`WireEvent.response_output`、`Node.response_output` 等新字段时因未知字段失败）；降级是单向的。导出信封仍为 v1，头部写 `store_format: 60`。`--import-postgres` 继续只读支持 v57–v60，PostgreSQL 物理格式保持独立不变。
+
+**验证。** `storage_flow` 核对 v59→v60 零改写原地升级与历史内联行可读性、`capability-snapshot` 与 `response-output` 去重及 1024 B 阈值、属性查询与 FTS 召回、统一可达性下的 `vacuum`/`fork`/源删除/损坏拒绝闭环，以及 `latest_snapshot` 列头锚点与 `HistoryRenderer::context` 快照命中；`postgres_import` 同步验收 v57–v60 范围门禁。
+
 ## #2000 v59：`branch/create` 携带可选 title
 
 v59 是一条**只升标记**的格式决定 `(58, &[])`：不建表、不改列、不扫业务表、不迁移数据，启动时在既有的原生准入事务里只重写 `agent_store_format` 那一行。

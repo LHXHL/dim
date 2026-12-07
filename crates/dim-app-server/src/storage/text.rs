@@ -315,7 +315,9 @@ pub(super) fn row_through(
                     .as_str()
                     .ok_or_else(|| error("text event has no name"))?
             );
-            if record.changes.is_some() && indexed(&kind, "data") {
+            if (record.changes.is_some() || record.response_output.is_some())
+                && indexed(&kind, "data")
+            {
                 let mut reader = super::codec::Reader::new(0);
                 loop {
                     match reader.property(connection, session, &record, "data")? {
@@ -323,7 +325,7 @@ pub(super) fn row_through(
                             record.event["data"] = value;
                             break;
                         }
-                        Some(_) => return Err(error("array event has no data object")),
+                        Some(_) => return Err(error("referenced event has no data object")),
                         None => reader.begin_hold(),
                     }
                 }

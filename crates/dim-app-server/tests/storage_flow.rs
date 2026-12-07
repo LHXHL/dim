@@ -63,6 +63,9 @@ mod reclaim;
 #[path = "storage_flow/admission.rs"]
 mod admission;
 
+#[path = "storage_flow/v60_content_addressing.rs"]
+mod v60_content_addressing;
+
 const INTERPRETER: &str = "dim/context-projection/v4";
 fn snapshot(sequence: u64, checkpoint: &ProjectionCheckpoint) -> RecoverySnapshot {
     let mut snapshot = RecoverySnapshot {
@@ -11329,7 +11332,7 @@ async fn a_response_record_survives_fork_and_export() {
     let header: Value = serde_json::from_str(exported.lines().next().unwrap()).unwrap();
     assert_eq!(header["kind"], "header");
     assert_eq!(header["export"], 1);
-    assert_eq!(header["store_format"], 59);
+    assert_eq!(header["store_format"], STORE_FORMAT);
     assert!(
         exported
             .lines()

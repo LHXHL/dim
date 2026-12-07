@@ -179,8 +179,8 @@ session_content_roots(conn, session_id, branch_cut?)
         └── 对闭合到的每个 'node'，收集其内部顶层 response_output_ref（若有）
 ```
 
-- **回收安全不变式**：`dimcode daemon vacuum` 在删除任何行前，对全库每个 Session 通过上述唯一入口计算完整可达闭包并执行 `assert_held`；任一 Session 缺失被引用的内容行则整次回收拒绝执行且不改动数据库。
-- **`CANDIDATE_KINDS` 扩展提案（待 §12.3 Q4 确认）**：在统一可达性覆盖全部顶层种类后，建议允许 `reclaim::obsolete_content` 回收不可达的 `'node'`、`'message'`、`'tools'`、`'system'`、`'capability-snapshot'`、`'response-output'`（不回收 `'array-element'`，其生命周期仍由数组定位器与两阶段 Session 删除负责），避免新增内容种类变成只增不回收的孤立垃圾。
+- **回收安全不变式**：`dimcode daemon vacuum` 在删除任何行前，对全库每个 Session 通过上述唯一入口计算完整可达闭包（沿直接边、数组定位器与 `'node'` 子边保留每条边的预期 `kind`）并执行 `assert_held`；任一 Session 缺失被引用的内容行、目标 `kind` 与边要求不符、摘要不符或 `'node'` 结构损坏，整次回收拒绝执行且不改动数据库。
+- **`CANDIDATE_KINDS` 回收范围**：在统一可达性覆盖全部顶层种类后（对齐 [#2400 评论](https://github.com/arcships/dim/issues/2400#issuecomment-7462046726) 中 fork、导出与 reclaim 共用同一可达性规则的要求），`reclaim::obsolete_content` 回收不可达的 `'node'`、`'message'`、`'tools'`、`'system'`、`'capability-snapshot'`、`'response-output'`（不回收 `'array-element'`，其生命周期仍由数组定位器与两阶段 Session 删除负责），避免新增内容种类变成只增不回收的孤立垃圾。
 
 ---
 
@@ -373,9 +373,7 @@ session_content_roots(conn, session_id, branch_cut?)
 
 ### 12.3 待维护者确认的问题
 
-（注：双后端物理格式独立演进与 `TextCandidate` 维持公开超集合同已在 [#2400 评论](https://github.com/arcships/dim/issues/2400#issuecomment-7462046726) 确认，不再重复列为待决项。）
+（注：双后端物理格式独立演进、`TextCandidate` 维持公开超集合同以及统一可达性下 `CANDIDATE_KINDS` 覆盖新增顶层内容种类已确认，不再列为待决项。）
 
-1. **格式步拆分（§8.2）**：是否拆为两步——先交付**模型 1（纯增量零重写：`'capability-snapshot'`/`'response-output'` 去重 + 统一可达性 + F3 检查点列校验准备，不改 FTS）**，再交付**模型 2（离线写新库迁移：全部 8 个热列替换 + 移除全部 9 个 JSON 表达式索引 + 16B UUID / 32B 哈希 + 完整按 output 与紧凑键的 FTS 重组）**；还是合并为一次模型 2 离线迁移以减少用户升级次数？
-2. **整数代理键（§9）**：若采用模型 2 离线重写，是否仍不引入 `sessions(sid)` / `branches(bid)` / `kinds(kind#)` 整数代理键（保持 15+ 张业务表的 `TEXT` 外键简洁），待二进制 UUID/哈希 + 热列落地后视剩余体积再定？
-3. **关联列紧凑编码（§4.2）**：`request_id`/`turn_id`/`input_id`/`submission_id` 列采用 1 字节标签编码（`0x01 || 16B UUID` / `0x00 || raw UTF-8`）还是直接存原样 UTF-8 `BLOB`（更简单，但索引宽约 20 B）？
-4. **`CANDIDATE_KINDS` 扩展（§5.2）**：确认统一可达性落地后，是否允许 `reclaim::obsolete_content` 回收不可达的 `'tools'`、`'system'`、`'capability-snapshot'`、`'response-output'`。
+1. **模型 2 整数代理键（§9）**：在模型 2 离线重写中，是否仍不引入 `sessions(sid)` / `branches(bid)` / `kinds(kind#)` 整数代理键（保持 15+ 张业务表的 `TEXT` 外键简洁），待二进制 UUID/哈希 + 热列落地后视剩余体积再定？
+2. **模型 2 关联列紧凑编码（§4.2）**：`request_id`/`turn_id`/`input_id`/`submission_id` 列采用 1 字节标签编码（`0x01 || 16B UUID` / `0x00 || raw UTF-8`）还是直接存原样 UTF-8 `BLOB`（更简单，但索引宽约 20 B）？

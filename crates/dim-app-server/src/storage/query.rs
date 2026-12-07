@@ -1586,6 +1586,16 @@ impl<'a> Compiler<'a> {
                         "CASE WHEN json_type({row}.wire,'$.record.changes')='object' THEN 'true' ELSE {value} END"
                     );
                 }
+                if presence && field == "data.response_output" {
+                    return format!(
+                        "CASE WHEN json_type({row}.wire,'$.record.response_output')='text' THEN 'true' ELSE {value} END"
+                    );
+                }
+                if presence && field == "data.request.capabilitySnapshot" {
+                    return format!(
+                        "CASE WHEN json_type({row}.wire,'$.record.refs.capability_snapshot')='text' THEN 'true' ELSE {value} END"
+                    );
+                }
                 if presence && matches!(field, "data.request.tools" | "data.request.system") {
                     let reference = if field.ends_with("tools") {
                         "tools"
@@ -1678,9 +1688,17 @@ fn required_filter<'a>(filter: &'a QueryFilter, fields: &mut BTreeMap<&'a str, R
 
 fn references(field: &str) -> bool {
     request_content_field(field)
-        || field
-            .strip_prefix("data.changes")
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.') || rest.starts_with('['))
+        || [
+            "data.changes",
+            "data.response_output",
+            "data.request.capabilitySnapshot",
+        ]
+        .iter()
+        .any(|prefix| {
+            field.strip_prefix(prefix).is_some_and(|rest| {
+                rest.is_empty() || rest.starts_with('.') || rest.starts_with('[')
+            })
+        })
 }
 
 pub(super) fn request_content_field(field: &str) -> bool {
@@ -1699,10 +1717,12 @@ fn inline_presence(field: &str) -> bool {
         field,
         "data"
             | "data.changes"
+            | "data.response_output"
             | "data.request"
             | "data.request.messages"
             | "data.request.tools"
             | "data.request.system"
+            | "data.request.capabilitySnapshot"
     )
 }
 
@@ -2339,7 +2359,7 @@ fn sources<'a>(
                 .join(" OR ")
         };
         let sql = format!("{inline} SELECT b.ord,b.seq,json_remove(json_extract(b.wire,'$.record'),'$.trace') FROM base b JOIN inline i USING(ord,seq)
-          WHERE (b.kind IN ('context/prepare','model/call') OR json_type(b.wire,'$.record.changes')='object') AND ({candidates})");
+          WHERE (b.kind IN ('context/prepare','model/call') OR json_type(b.wire,'$.record.changes')='object' OR json_type(b.wire,'$.record.response_output')='text') AND ({candidates})");
         let mut statement = connection.prepare(&sql).map_err(error)?;
         let mut rows = statement
             .query(params_from_iter(&compiler.parameters))

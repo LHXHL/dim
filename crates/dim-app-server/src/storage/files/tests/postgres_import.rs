@@ -1922,7 +1922,7 @@ async fn sqlite_other_source_formats_are_rejected_explicitly() {
         .to_string();
     assert!(error.contains("v56"));
     assert!(error.contains("v57"));
-    assert!(error.contains("v59"));
+    assert!(error.contains(&format!("v{}", crate::storage::STORE_FORMAT)));
     assert_eq!(source_hash(&database), before);
     assert_eq!(
         SqliteStorage::open_read_only(database.clone()).unwrap().1,

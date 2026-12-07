@@ -1115,7 +1115,7 @@ impl RoundWriter<'_> {
     fn encode_list(
         &self,
         session: &str,
-        request: &ModelRequest,
+        request: &Arc<ModelRequest>,
         previous: Option<&Previous>,
         round: &mut Round,
         content: &mut Vec<ContentRow>,
@@ -1154,7 +1154,7 @@ impl RoundWriter<'_> {
             }
             _ => None,
         };
-        codec::encode_list(request, keep, parent, previous, content, &mut round.fresh)
+        codec::encode_list_sqlite(request, keep, parent, previous, content, &mut round.fresh)
     }
     /// The previous request of a request on `branch` (§6.1 of the request
     /// storage design): the last request through `through` on `branch`,
@@ -3417,7 +3417,7 @@ pub(super) fn read_sequence(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::
     let value: i64 = row.get(index)?;
     u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, value))
 }
-fn sql_sequence(value: u64) -> Result<i64> {
+pub(super) fn sql_sequence(value: u64) -> Result<i64> {
     i64::try_from(value).map_err(error)
 }
 fn sequence_value(value: i64) -> Result<u64> {
@@ -3538,6 +3538,7 @@ fn write_batch(
             )?;
         }
         wire.externalize_arrays(connection, &batch.key.session_id)?;
+        wire.externalize_response_output(connection, &batch.key.session_id)?;
         match &record.event.kind {
             EventKind::Text(data) | EventKind::Thinking(data) => {
                 if !outputs.contains_key(&batch.key.branch_id) {
@@ -4028,7 +4029,7 @@ impl SqliteTimelineStore {
         let (references, arrays) = fork_references(&self.db, source, at).await?;
         let content: Vec<String> = content_closure(&self.db, source, references)
             .await?
-            .into_iter()
+            .into_keys()
             .collect();
         let (source, fork, config) = (source.to_owned(), fork.to_owned(), config.to_owned());
         let reset = fork.clone();
@@ -4655,13 +4656,14 @@ fn drop_fork_rows(connection: &mut Connection, fork: &str) -> Result<bool> {
 }
 
 /// The content rows the events of `source`'s `main` through `at` reference,
-/// parsed in bounded holds on read connections.
+/// paired with each edge's expected kind, parsed in bounded holds on read
+/// connections.
 async fn fork_references(
     db: &Arc<SqliteStorage>,
     source: &str,
     at: u64,
-) -> Result<(BTreeSet<String>, BTreeMap<String, u64>)> {
-    let mut references = BTreeSet::new();
+) -> Result<(BTreeMap<String, &'static str>, BTreeMap<String, u64>)> {
+    let mut references = BTreeMap::new();
     let mut arrays = BTreeMap::new();
     let mut after = 0;
     loop {
@@ -4689,17 +4691,7 @@ async fn fork_references(
         };
         for (_, body) in &rows {
             let row: Row = serde_json::from_str(body).map_err(error)?;
-            for wire in row.wires() {
-                references.extend(wire.references().map(str::to_owned));
-                for array in wire.array_references() {
-                    if arrays
-                        .insert(array.id.clone(), array.length)
-                        .is_some_and(|length| length != array.length)
-                    {
-                        return Err(error("array references disagree on length"));
-                    }
-                }
-            }
+            super::reclaim::collect_row_roots(&row, &mut references, &mut arrays)?;
         }
         after = *last;
     }
@@ -4717,60 +4709,31 @@ async fn fork_references(
             let (session, id) = (source.to_owned(), id.clone());
             let hashes = db
                 .run_read(move |connection| {
-                    let mut statement = connection
-                        .prepare_cached("SELECT content_ref FROM timeline_array_elements WHERE session_id=?1 AND array_id=?2 AND element_index>=?3 AND element_index<?4 ORDER BY element_index")
-                        .map_err(error)?;
-                    let rows = statement.query_map(
-                        params![session, id, sql_sequence(after)?, sql_sequence(end)?],
-                        |row| row.get::<_, String>(0),
-                    );
-                    rows.map_err(error)?
-                        .collect::<rusqlite::Result<Vec<_>>>()
-                        .map_err(error)
+                    super::reclaim::array_element_refs_chunk(connection, &session, &id, after, end)
                 })
                 .await?;
-            if u64::try_from(hashes.len()).map_err(error)? != end - after {
-                return Err(error("incomplete array during fork"));
+            for hash in hashes {
+                super::reclaim::insert_expected(&mut references, hash, "array-element")?;
             }
-            references.extend(hashes);
             after = end;
         }
     }
     Ok((references, arrays))
 }
 
-/// The content rows the references reach through node parents, read in one
-/// statement on a read connection.
+/// The content rows the references reach through node parents and node
+/// `response_output` links, read in one statement on a read connection.
 async fn content_closure(
     db: &Arc<SqliteStorage>,
     source: &str,
-    roots: BTreeSet<String>,
-) -> Result<BTreeSet<String>> {
+    roots: BTreeMap<String, &'static str>,
+) -> Result<BTreeMap<String, &'static str>> {
     if roots.is_empty() {
         return Ok(roots);
     }
-    let (source, roots) = (
-        source.to_owned(),
-        serde_json::to_string(&roots).map_err(error)?,
-    );
-    db.run_read(move |connection| {
-        let mut query = connection
-            .prepare(
-                "WITH RECURSIVE closure(hash) AS ( \
-                   SELECT value FROM json_each(?2) \
-                   UNION SELECT json_extract(c.body, '$.parent') FROM closure \
-                     CROSS JOIN timeline_content c ON c.session_id=?1 AND c.hash=closure.hash \
-                     WHERE c.kind='node' AND json_valid(c.body) AND json_type(c.body, '$.parent')='text') \
-                 SELECT hash FROM closure",
-            )
-            .map_err(error)?;
-        query
-            .query_map(params![source, roots], |row| row.get::<_, String>(0))
-            .map_err(error)?
-            .collect::<rusqlite::Result<BTreeSet<_>>>()
-            .map_err(error)
-    })
-    .await
+    let source = source.to_owned();
+    db.run_read(move |connection| super::reclaim::closure(connection, &source, &roots))
+        .await
 }
 
 impl TimelineStore for SqliteTimelineStore {
@@ -5005,7 +4968,7 @@ impl TimelineStore for SqliteTimelineStore {
             let interpreter = interpreter.to_owned();
             self.db.run_read(move |connection| {
                 connection.query_row(
-                    "SELECT s.sequence, s.event_id, s.interpreter, s.state FROM timeline_snapshots s JOIN timeline_events e ON e.session_id=s.session_id AND e.branch_id=s.branch_id AND e.sequence=s.sequence AND e.event_id=s.event_id WHERE s.session_id=?1 AND s.branch_id=?2 AND s.sequence<=?3 AND s.interpreter=?4 AND typeof(s.sequence)='integer' AND s.sequence>0 AND typeof(s.event_id)='text' AND typeof(s.state)='text' AND json_valid(e.body) AND json_extract(e.body, '$.record.event.id')=s.event_id AND json_extract(e.body, '$.record.event.sequence')=s.sequence ORDER BY s.sequence DESC LIMIT 1",
+                    "SELECT s.sequence, s.event_id, s.interpreter, s.state FROM timeline_snapshots s JOIN timeline_events e ON e.session_id=s.session_id AND e.branch_id=s.branch_id AND e.sequence=s.sequence AND e.event_id=s.event_id WHERE s.session_id=?1 AND s.branch_id=?2 AND s.sequence<=?3 AND s.interpreter=?4 AND typeof(s.sequence)='integer' AND s.sequence>0 AND typeof(s.event_id)='text' AND typeof(s.state)='text' ORDER BY s.sequence DESC LIMIT 1",
                     params![key.session_id, key.branch_id, sql_sequence(through)?, interpreter],
                     |row| {
                         Ok(RecoverySnapshot {

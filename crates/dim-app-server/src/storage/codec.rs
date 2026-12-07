@@ -2,13 +2,18 @@ use super::{arrays, sqlite::error};
 use dim_agent_runtime::core::TraceStep;
 use dim_agent_runtime::{QueryValue, Result, StoredEvent, TimelineTrace, project_property};
 use dim_agent_types::{
-    AgentEvent, EventDraft, EventKind, Message, ModelRequest, SystemPrompt, ToolDefinition,
+    AgentEvent, EventDraft, EventKind, Message, ModelCapabilitySnapshot, ModelRequest,
+    ProviderResponseOutput, SystemPrompt, ToolDefinition,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, sync::Arc};
+
+/// Serialized UTF-8 JSON byte threshold above which SQLite externalizes a
+/// `ProviderResponseOutput` into `timeline_content` (`kind = 'response-output'`).
+pub(super) const RESPONSE_OUTPUT_THRESHOLD: usize = 1024;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -17,6 +22,8 @@ pub(super) struct WireEvent {
     refs: Option<Refs>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changes: Option<arrays::Reference>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_output: Option<String>,
     trace: Option<WireTrace>,
     pub batch_end: u64,
 }
@@ -44,6 +51,8 @@ pub(super) struct ListReferences {
     pub length: usize,
     pub tools: Option<String>,
     pub system: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability_snapshot: Option<String>,
 }
 /// A `node` content row: one message and the address of the node of the
 /// message before it, `None` for a first message.
@@ -52,6 +61,8 @@ pub(super) struct ListReferences {
 pub(super) struct Node<P = String, M = Arc<Message>> {
     pub parent: Option<P>,
     pub message: M,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_output: Option<String>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -60,6 +71,8 @@ struct WireDraft {
     refs: Option<Refs>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     changes: Option<arrays::Reference>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    response_output: Option<String>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -84,13 +97,14 @@ impl<'de> Deserialize<'de> for Refs {
     ) -> std::result::Result<Self, D::Error> {
         use serde::de::{Error, MapAccess, Visitor};
         #[derive(Deserialize)]
-        #[serde(field_identifier, rename_all = "lowercase")]
+        #[serde(field_identifier, rename_all = "snake_case")]
         enum Field {
             Messages,
             List,
             Length,
             Tools,
             System,
+            CapabilitySnapshot,
         }
         fn set<T, E: Error>(
             slot: &mut Option<T>,
@@ -112,8 +126,14 @@ impl<'de> Deserialize<'de> for Refs {
                 self,
                 mut map: A,
             ) -> std::result::Result<Refs, A::Error> {
-                let (mut messages, mut list, mut length, mut tools, mut system) =
-                    (None, None, None, None, None);
+                let (
+                    mut messages,
+                    mut list,
+                    mut length,
+                    mut tools,
+                    mut system,
+                    mut capability_snapshot,
+                ) = (None, None, None, None, None, None);
                 while let Some(field) = map.next_key()? {
                     match field {
                         Field::Messages => set(&mut messages, map.next_value()?, "messages")?,
@@ -121,21 +141,33 @@ impl<'de> Deserialize<'de> for Refs {
                         Field::Length => set(&mut length, map.next_value()?, "length")?,
                         Field::Tools => set(&mut tools, map.next_value()?, "tools")?,
                         Field::System => set(&mut system, map.next_value()?, "system")?,
+                        Field::CapabilitySnapshot => set(
+                            &mut capability_snapshot,
+                            map.next_value()?,
+                            "capability_snapshot",
+                        )?,
                     }
                 }
-                let (tools, system) = (tools.flatten(), system.flatten());
-                match (messages, list, length) {
-                    (Some(messages), None, None) => Ok(Refs::Messages(References {
+                let (tools, system, capability_snapshot) = (
+                    tools.flatten(),
+                    system.flatten(),
+                    capability_snapshot.flatten(),
+                );
+                match (messages, list, length, capability_snapshot) {
+                    (Some(messages), None, None, None) => Ok(Refs::Messages(References {
                         messages,
                         tools,
                         system,
                     })),
-                    (None, Some(list), Some(length)) => Ok(Refs::List(ListReferences {
-                        list,
-                        length,
-                        tools,
-                        system,
-                    })),
+                    (None, Some(list), Some(length), capability_snapshot) => {
+                        Ok(Refs::List(ListReferences {
+                            list,
+                            length,
+                            tools,
+                            system,
+                            capability_snapshot,
+                        }))
+                    }
                     _ => Err(A::Error::custom(
                         "request references are neither messages nor a list",
                     )),
@@ -147,26 +179,87 @@ impl<'de> Deserialize<'de> for Refs {
 }
 
 impl Refs {
-    /// The content rows these references name directly; a list names its
-    /// last node, which reaches the others.
-    fn hashes(&self) -> Vec<&str> {
-        let (messages, tools, system) = match self {
-            Refs::Messages(refs) => (refs.messages.iter().collect(), &refs.tools, &refs.system),
-            Refs::List(refs) => (
-                refs.list.iter().collect::<Vec<_>>(),
-                &refs.tools,
-                &refs.system,
-            ),
-        };
-        messages
-            .into_iter()
-            .chain(tools)
-            .chain(system)
-            .map(String::as_str)
-            .collect()
+    /// The content rows these references name directly, paired with each edge's
+    /// expected `timeline_content.kind`; a list names its last node, which
+    /// reaches the others.
+    fn hashes(&self) -> Vec<(&'static str, &str)> {
+        let mut out = Vec::new();
+        match self {
+            Refs::Messages(refs) => {
+                out.extend(refs.messages.iter().map(|h| ("message", h.as_str())));
+                if let Some(h) = &refs.tools {
+                    out.push(("tools", h.as_str()));
+                }
+                if let Some(h) = &refs.system {
+                    out.push(("system", h.as_str()));
+                }
+            }
+            Refs::List(refs) => {
+                if let Some(h) = &refs.list {
+                    out.push(("node", h.as_str()));
+                }
+                if let Some(h) = &refs.tools {
+                    out.push(("tools", h.as_str()));
+                }
+                if let Some(h) = &refs.system {
+                    out.push(("system", h.as_str()));
+                }
+                if let Some(h) = &refs.capability_snapshot {
+                    out.push(("capability-snapshot", h.as_str()));
+                }
+            }
+        }
+        out
     }
 }
+fn is_model_content(event: &Value) -> bool {
+    event.get("type").and_then(Value::as_str) == Some("step")
+        && event.get("name").and_then(Value::as_str) == Some("model-content")
+}
+fn encode_response_output(
+    connection: &Connection,
+    session: &str,
+    event: &mut Value,
+) -> Result<Option<String>> {
+    if !is_model_content(event) {
+        return Ok(None);
+    }
+    let Some(output) = event
+        .get("data")
+        .and_then(|data| data.get("response_output"))
+    else {
+        return Ok(None);
+    };
+    let body = serde_json::to_string(output).map_err(error)?;
+    if body.len() <= RESPONSE_OUTPUT_THRESHOLD {
+        return Ok(None);
+    }
+    let reference = hash("response-output", &body);
+    connection
+        .prepare_cached(
+            "INSERT OR IGNORE INTO timeline_content(session_id,hash,kind,body) VALUES(?1,?2,'response-output',?3)",
+        )
+        .map_err(error)?
+        .execute(params![session, reference, body])
+        .map_err(error)?;
+    event["data"]
+        .as_object_mut()
+        .expect("response_output belongs to data")
+        .remove("response_output");
+    Ok(Some(reference))
+}
 impl WireEvent {
+    fn drafts_mut(&mut self) -> impl Iterator<Item = &mut WireDraft> {
+        self.trace.iter_mut().flat_map(|trace| {
+            std::iter::once(&mut trace.original).chain(
+                trace
+                    .steps
+                    .iter_mut()
+                    .filter_map(|step| step.result.as_mut()),
+            )
+        })
+    }
+
     pub(super) fn externalize_arrays(
         &mut self,
         connection: &Connection,
@@ -177,24 +270,37 @@ impl WireEvent {
             self.changes = arrays::encode(connection, session, &mut self.event)?;
             changed |= self.changes.is_some();
         }
-        if let Some(trace) = &mut self.trace {
-            for draft in std::iter::once(&mut trace.original).chain(
-                trace
-                    .steps
-                    .iter_mut()
-                    .filter_map(|step| step.result.as_mut()),
-            ) {
-                if draft.changes.is_none() {
-                    draft.changes = arrays::encode(connection, session, &mut draft.event)?;
-                    changed |= draft.changes.is_some();
-                }
+        for draft in self.drafts_mut() {
+            if draft.changes.is_none() {
+                draft.changes = arrays::encode(connection, session, &mut draft.event)?;
+                changed |= draft.changes.is_some();
+            }
+        }
+        Ok(changed)
+    }
+
+    pub(super) fn externalize_response_output(
+        &mut self,
+        connection: &Connection,
+        session: &str,
+    ) -> Result<bool> {
+        let mut changed = false;
+        if self.response_output.is_none() {
+            self.response_output = encode_response_output(connection, session, &mut self.event)?;
+            changed |= self.response_output.is_some();
+        }
+        for draft in self.drafts_mut() {
+            if draft.response_output.is_none() {
+                draft.response_output =
+                    encode_response_output(connection, session, &mut draft.event)?;
+                changed |= draft.response_output.is_some();
             }
         }
         Ok(changed)
     }
 
     pub(super) fn array_references(&self) -> impl Iterator<Item = &arrays::Reference> {
-        self.parts().filter_map(|(_, _, changes)| changes)
+        self.parts().filter_map(|(_, _, changes, _)| changes)
     }
     /// The list a stored request row references, `None` for a v16 row.
     pub(super) fn list(&self) -> Result<Option<&ListReferences>> {
@@ -204,23 +310,44 @@ impl WireEvent {
             None => Err(error("event request references do not match event kind")),
         }
     }
-    /// The content rows this event and its before trace reference directly.
-    pub(super) fn references(&self) -> impl Iterator<Item = &str> {
-        self.lists().flatten().flat_map(Refs::hashes)
-    }
-    /// The references of the event, then of each draft of its trace, in
-    /// the order `encode` writes and `Reader::decode` rebuilds them.
-    fn lists(&self) -> impl Iterator<Item = Option<&Refs>> {
-        self.parts().map(|(_, refs, _)| refs)
+    /// The content rows this event and its before trace reference directly,
+    /// paired with each edge's expected `timeline_content.kind`.
+    pub(super) fn references(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        self.parts().flat_map(|(_, refs, _, response_output)| {
+            refs.into_iter()
+                .flat_map(Refs::hashes)
+                .chain(response_output.map(|hash| ("response-output", hash)))
+        })
     }
 
-    fn parts(&self) -> impl Iterator<Item = (&Value, Option<&Refs>, Option<&arrays::Reference>)> {
+    fn parts(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            &Value,
+            Option<&Refs>,
+            Option<&arrays::Reference>,
+            Option<&str>,
+        ),
+    > {
         let drafts = self.trace.iter().flat_map(|trace| {
             std::iter::once(&trace.original)
                 .chain(trace.steps.iter().filter_map(|step| step.result.as_ref()))
         });
-        std::iter::once((&self.event, self.refs.as_ref(), self.changes.as_ref()))
-            .chain(drafts.map(|draft| (&draft.event, draft.refs.as_ref(), draft.changes.as_ref())))
+        std::iter::once((
+            &self.event,
+            self.refs.as_ref(),
+            self.changes.as_ref(),
+            self.response_output.as_deref(),
+        ))
+        .chain(drafts.map(|draft| {
+            (
+                &draft.event,
+                draft.refs.as_ref(),
+                draft.changes.as_ref(),
+                draft.response_output.as_deref(),
+            )
+        }))
     }
 }
 
@@ -298,6 +425,12 @@ impl Values {
             Values::Stored(request) => request.system.as_ref(),
         }
     }
+    fn capability_snapshot(&self) -> Option<&ModelCapabilitySnapshot> {
+        match self {
+            Values::Written(request) => request.capability_snapshot.as_ref(),
+            Values::Stored(request) => request.capability_snapshot.as_deref(),
+        }
+    }
 }
 /// The length of the common prefix of the previous request's messages and
 /// `request`'s, by pointer and then by value.
@@ -311,6 +444,40 @@ pub(super) fn prefix(previous: &Previous, request: &ModelRequest) -> usize {
         .take_while(|(kept, message)| Arc::ptr_eq(kept, message) || kept == message)
         .count()
 }
+fn node_body_sqlite(
+    parent: Option<&str>,
+    message: &Message,
+    mut on_output: impl FnMut(String, String),
+) -> Result<(String, String)> {
+    let mut response_output = None;
+    let stripped;
+    let stored_message = if let Some(output) = &message.response_output {
+        let output_body = serde_json::to_string(output).map_err(error)?;
+        if output_body.len() > RESPONSE_OUTPUT_THRESHOLD {
+            let output_hash = hash("response-output", &output_body);
+            on_output(output_hash.clone(), output_body);
+            response_output = Some(output_hash);
+            stripped = Message {
+                role: message.role,
+                content: message.content.clone(),
+                response_output: None,
+            };
+            &stripped
+        } else {
+            message
+        }
+    } else {
+        message
+    };
+    let body = serde_json::to_string(&Node {
+        parent,
+        message: stored_message,
+        response_output,
+    })
+    .map_err(error)?;
+    let node_hash = hash("node", &body);
+    Ok((node_hash, body))
+}
 /// Whether `request` proves the complete stored prefix and fixed values
 /// by their content addresses. A different address still requires value
 /// comparison because serialization order need not define value equality.
@@ -320,12 +487,8 @@ pub(super) fn matches_list(request: &ModelRequest, refs: &ListReferences) -> Res
     }
     let mut parent = None::<String>;
     for message in &request.messages[..refs.length] {
-        let body = serde_json::to_string(&Node {
-            parent: parent.as_deref(),
-            message: &**message,
-        })
-        .map_err(error)?;
-        parent = Some(hash("node", &body));
+        let (node_hash, _) = node_body_sqlite(parent.as_deref(), message, |_, _| {})?;
+        parent = Some(node_hash);
     }
     if parent != refs.list {
         return Ok(false);
@@ -345,13 +508,25 @@ pub(super) fn matches_list(request: &ModelRequest, refs: &ListReferences) -> Res
         .map(|system| serde_json::to_string(system).map(|body| hash("system", &body)))
         .transpose()
         .map_err(error)?;
-    Ok(system == refs.system)
+    if system != refs.system {
+        return Ok(false);
+    }
+    let capability_snapshot = request
+        .capability_snapshot
+        .as_ref()
+        .map(|snapshot| {
+            serde_json::to_string(snapshot).map(|body| hash("capability-snapshot", &body))
+        })
+        .transpose()
+        .map_err(error)?;
+    Ok(capability_snapshot == refs.capability_snapshot)
 }
 /// `value`'s address: the previous request's when equal, without
 /// serializing; otherwise a content row of `kind`.
 fn reuse<T: PartialEq + Serialize>(
-    value: Option<&Arc<T>>,
-    previous: Option<(&Arc<T>, &String)>,
+    value: Option<&T>,
+    previous: Option<(&T, &String)>,
+    same_ptr: bool,
     kind: &'static str,
     content: &mut Vec<ContentRow>,
 ) -> Result<Option<String>> {
@@ -359,7 +534,7 @@ fn reuse<T: PartialEq + Serialize>(
         return Ok(None);
     };
     if let Some((kept, address)) = previous
-        && (Arc::ptr_eq(kept, value) || kept == value)
+        && (same_ptr || kept == value)
     {
         return Ok(Some(address.clone()));
     }
@@ -372,65 +547,123 @@ fn reuse<T: PartialEq + Serialize>(
     });
     Ok(Some(hash))
 }
-/// Encodes `request` as a list that keeps the first `keep` messages of
-/// `previous`, whose node at `keep - 1` is `parent`: a node for each later
-/// message, and `tools` and `system` reused when equal. New rows go to
-/// `content`; each new node's parent also goes to `fresh`, so that a later
-/// record of the round can step back through nodes not committed yet.
-pub(super) fn encode_list(
-    request: &ModelRequest,
+fn encode_list_with(
+    request: &Arc<ModelRequest>,
     keep: usize,
     mut parent: Option<String>,
     previous: Option<&Previous>,
+    externalize_v60: bool,
     content: &mut Vec<ContentRow>,
     fresh: &mut HashMap<String, Option<String>>,
 ) -> Result<ListReferences> {
     for message in &request.messages[keep..] {
-        let body = serde_json::to_string(&Node {
-            parent: parent.as_deref(),
-            message: &**message,
-        })
-        .map_err(error)?;
-        let hash = hash("node", &body);
-        fresh.insert(hash.clone(), parent);
+        let (node_hash, body) = if externalize_v60 {
+            node_body_sqlite(parent.as_deref(), message, |hash, body| {
+                content.push(ContentRow {
+                    hash,
+                    kind: "response-output",
+                    body,
+                });
+            })?
+        } else {
+            let body = serde_json::to_string(&Node {
+                parent: parent.as_deref(),
+                message: &**message,
+                response_output: None,
+            })
+            .map_err(error)?;
+            (hash("node", &body), body)
+        };
+        fresh.insert(node_hash.clone(), parent);
         content.push(ContentRow {
-            hash: hash.clone(),
+            hash: node_hash.clone(),
             kind: "node",
             body,
         });
-        parent = Some(hash);
+        parent = Some(node_hash);
     }
+    let prev_tools =
+        previous.and_then(|previous| previous.values.tools().zip(previous.refs.tools.as_ref()));
+    let prev_system =
+        previous.and_then(|previous| previous.values.system().zip(previous.refs.system.as_ref()));
+    let same_request = previous.is_some_and(
+        |previous| matches!(&previous.values, Values::Written(kept) if Arc::ptr_eq(kept, request)),
+    );
     Ok(ListReferences {
         list: parent,
         length: request.messages.len(),
         tools: reuse(
-            request.tools.as_ref(),
-            previous.and_then(|previous| previous.values.tools().zip(previous.refs.tools.as_ref())),
+            request.tools.as_deref(),
+            prev_tools.map(|(kept, address)| (kept.as_ref(), address)),
+            prev_tools
+                .zip(request.tools.as_ref())
+                .is_some_and(|((kept, _), value)| Arc::ptr_eq(kept, value)),
             "tools",
             content,
         )?,
         system: reuse(
-            request.system.as_ref(),
-            previous
-                .and_then(|previous| previous.values.system().zip(previous.refs.system.as_ref())),
+            request.system.as_deref(),
+            prev_system.map(|(kept, address)| (kept.as_ref(), address)),
+            prev_system
+                .zip(request.system.as_ref())
+                .is_some_and(|((kept, _), value)| Arc::ptr_eq(kept, value)),
             "system",
             content,
         )?,
+        capability_snapshot: if externalize_v60 {
+            reuse(
+                request.capability_snapshot.as_ref(),
+                previous.and_then(|previous| {
+                    previous
+                        .values
+                        .capability_snapshot()
+                        .zip(previous.refs.capability_snapshot.as_ref())
+                }),
+                same_request,
+                "capability-snapshot",
+                content,
+            )?
+        } else {
+            None
+        },
     })
 }
-/// A copy of `kind` whose request carries no content, so that the rest of
-/// its event serializes without copying messages, `tools` or `system`;
-/// `None` for a kind without a request. The copy has no messages, and an
-/// empty `tools` and `system` where the request has them: `strip` removes
-/// those keys from the same places, and `Map::remove` moves the last key
-/// into each, so rows keep the key order they have always had.
-pub(super) fn bare(kind: &EventKind) -> Option<EventKind> {
+/// Encodes `request` as a list that keeps the first `keep` messages of
+/// `previous`, whose node at `keep - 1` is `parent`: a node for each later
+/// message, and `tools` and `system` reused when equal. Used by the PostgreSQL
+/// backend, whose physical format stays independent of SQLite v60.
+pub(super) fn encode_list(
+    request: &Arc<ModelRequest>,
+    keep: usize,
+    parent: Option<String>,
+    previous: Option<&Previous>,
+    content: &mut Vec<ContentRow>,
+    fresh: &mut HashMap<String, Option<String>>,
+) -> Result<ListReferences> {
+    encode_list_with(request, keep, parent, previous, false, content, fresh)
+}
+/// SQLite v60 request encoder: externalizes `capability_snapshot` and any
+/// `Message.response_output` above `RESPONSE_OUTPUT_THRESHOLD` alongside the
+/// message node chain, `tools`, and `system`.
+pub(super) fn encode_list_sqlite(
+    request: &Arc<ModelRequest>,
+    keep: usize,
+    parent: Option<String>,
+    previous: Option<&Previous>,
+    content: &mut Vec<ContentRow>,
+    fresh: &mut HashMap<String, Option<String>>,
+) -> Result<ListReferences> {
+    encode_list_with(request, keep, parent, previous, true, content, fresh)
+}
+fn bare_with_snapshot(kind: &EventKind, keep_snapshot: bool) -> Option<EventKind> {
     let request = request(kind)?;
     let mut kind = kind.clone();
     *request_mut(&mut kind)? = Arc::new(ModelRequest {
         provider_id: request.provider_id.clone(),
         model_id: request.model_id.clone(),
-        capability_snapshot: request.capability_snapshot.clone(),
+        capability_snapshot: keep_snapshot
+            .then(|| request.capability_snapshot.clone())
+            .flatten(),
         messages: vec![],
         tools: request.tools.as_ref().map(|_| Arc::default()),
         system: request
@@ -442,11 +675,25 @@ pub(super) fn bare(kind: &EventKind) -> Option<EventKind> {
     });
     Some(kind)
 }
-/// The stored form of an event or draft, serialized from its `bare` copy:
+/// A copy of `kind` whose request carries no content, so that the rest of
+/// its event serializes without copying messages, `tools` or `system`;
+/// `None` for a kind without a request. Used by the PostgreSQL backend.
+pub(super) fn bare(kind: &EventKind) -> Option<EventKind> {
+    bare_with_snapshot(kind, true)
+}
+fn bare_sqlite(kind: &EventKind) -> Option<EventKind> {
+    bare_with_snapshot(kind, false)
+}
+/// The stored form of an event or draft, serialized from its `bare_sqlite` copy:
 /// its request moves to `refs`.
 fn strip(kind: &EventKind, mut event: Value, refs: Option<ListReferences>) -> Result<WireDraft> {
     let refs = match (request(kind), refs) {
-        (Some(_), Some(refs)) => {
+        (Some(request), Some(refs)) => {
+            if refs.capability_snapshot.is_some() != request.capability_snapshot.is_some() {
+                return Err(error(
+                    "request capability_snapshot reference does not match request",
+                ));
+            }
             let data = event["data"]["request"]
                 .as_object_mut()
                 .ok_or_else(|| error("model request is missing in event encoding"))?;
@@ -461,6 +708,7 @@ fn strip(kind: &EventKind, mut event: Value, refs: Option<ListReferences>) -> Re
         event,
         refs,
         changes: None,
+        response_output: None,
     })
 }
 /// The stored form of `record`, with `lists` holding the list of its event
@@ -472,7 +720,7 @@ pub(super) fn encode(
 ) -> Result<WireEvent> {
     let mut next = |kind: &EventKind, value: Value| strip(kind, value, lists.next().flatten());
     let source = &record.event;
-    let event = match bare(&source.kind) {
+    let event = match bare_sqlite(&source.kind) {
         Some(kind) => serde_json::to_value(AgentEvent {
             id: source.id.clone(),
             sequence: source.sequence,
@@ -486,7 +734,7 @@ pub(super) fn encode(
     .map_err(error)?;
     let event = next(&source.kind, event)?;
     let mut draft = |draft: &EventDraft| {
-        let value = match bare(&draft.kind) {
+        let value = match bare_sqlite(&draft.kind) {
             Some(kind) => serde_json::to_value(EventDraft {
                 id: draft.id.clone(),
                 tags: draft.tags.clone(),
@@ -522,6 +770,7 @@ pub(super) fn encode(
         event: event.event,
         refs: event.refs,
         changes: None,
+        response_output: None,
         trace,
         batch_end: record.batch_end,
     })
@@ -533,6 +782,8 @@ enum Content {
     Node(Arc<Node>),
     Tools(Arc<Vec<ToolDefinition>>),
     System(Arc<SystemPrompt>),
+    CapabilitySnapshot(Arc<ModelCapabilitySnapshot>),
+    ResponseOutput(Arc<ProviderResponseOutput>),
     Element(Arc<arrays::Element>),
 }
 /// Bytes of content bodies one read keeps decoded. Each
@@ -592,6 +843,12 @@ impl ContentCache {
             "node" => Content::Node(Arc::new(serde_json::from_str(&body).map_err(error)?)),
             "tools" => Content::Tools(Arc::new(serde_json::from_str(&body).map_err(error)?)),
             "system" => Content::System(Arc::new(serde_json::from_str(&body).map_err(error)?)),
+            "capability-snapshot" => {
+                Content::CapabilitySnapshot(Arc::new(serde_json::from_str(&body).map_err(error)?))
+            }
+            "response-output" => {
+                Content::ResponseOutput(Arc::new(serde_json::from_str(&body).map_err(error)?))
+            }
             "array-element" => {
                 Content::Element(Arc::new(serde_json::from_str(&body).map_err(error)?))
             }
@@ -638,11 +895,13 @@ impl NodeLoads {
         self.max_per_hold = self.max_per_hold.max(other.max_per_hold);
     }
 }
-/// A request's messages, tools and system prompt, rebuilt from its row.
+/// A request's messages, tools, system prompt and capability snapshot, rebuilt
+/// from its row.
 pub(super) struct Rebuilt {
     messages: Vec<Arc<Message>>,
     tools: Option<Arc<Vec<ToolDefinition>>>,
     system: Option<Arc<SystemPrompt>>,
+    capability_snapshot: Option<Arc<ModelCapabilitySnapshot>>,
 }
 /// A list walk that ran out of node loads in its hold: the list, the next
 /// node to load and its position, and the messages loaded so far, last
@@ -875,15 +1134,30 @@ impl Reader {
                 self.walk = Some(walk);
                 return Ok(None);
             };
+            let message = if let Some(reference) = &node.response_output {
+                if node.message.response_output.is_some() {
+                    return Err(error(
+                        "request node response_output reference also has inline response_output",
+                    ));
+                }
+                let Some(output) = self.response_output(connection, session, reference)? else {
+                    self.walk = Some(walk);
+                    return Ok(None);
+                };
+                let mut message = (*node.message).clone();
+                message.response_output = Some((*output).clone());
+                Arc::new(message)
+            } else {
+                node.message.clone()
+            };
             match (&node.parent, walk.position) {
                 (None, 0) => {
-                    walk.loaded
-                        .push((std::mem::take(&mut walk.next), node.message.clone()));
+                    walk.loaded.push((std::mem::take(&mut walk.next), message));
                     break 0;
                 }
                 (Some(parent), position) if position > 0 => {
                     let address = std::mem::replace(&mut walk.next, parent.clone());
-                    walk.loaded.push((address, node.message.clone()));
+                    walk.loaded.push((address, message));
                     walk.position -= 1;
                 }
                 _ => return Err(error("request list length mismatch")),
@@ -923,6 +1197,33 @@ impl Reader {
         match self.cache.load(connection, session, reference)? {
             Content::System(value) => Ok(value),
             _ => Err(error("request system references wrong content kind")),
+        }
+    }
+    fn capability_snapshot(
+        &mut self,
+        connection: &Connection,
+        session: &str,
+        reference: &str,
+    ) -> Result<Arc<ModelCapabilitySnapshot>> {
+        match self.cache.load(connection, session, reference)? {
+            Content::CapabilitySnapshot(value) => Ok(value),
+            _ => Err(error(
+                "request capability_snapshot references wrong content kind",
+            )),
+        }
+    }
+    fn response_output(
+        &mut self,
+        connection: &Connection,
+        session: &str,
+        reference: &str,
+    ) -> Result<Option<Arc<ProviderResponseOutput>>> {
+        let Some(content) = self.content(connection, session, reference)? else {
+            return Ok(None);
+        };
+        match content {
+            Content::ResponseOutput(value) => Ok(Some(value)),
+            _ => Err(error("response_output references wrong content kind")),
         }
     }
     /// Projects an event property, resolving only the referenced request fields it uses.
@@ -968,24 +1269,66 @@ impl Reader {
                 changes = Some(value);
             }
         }
+        let mut response_output = None;
+        if let Some(reference) = &wire.response_output {
+            if wire.event["data"].get("response_output").is_some() {
+                return Err(error(
+                    "response_output reference also has inline response_output",
+                ));
+            }
+            if let Some(rest) = path.strip_prefix("data.response_output")
+                && (rest.is_empty() || rest.starts_with('.') || rest.starts_with('['))
+            {
+                let Some(output) = self.response_output(connection, session, reference)? else {
+                    return Ok(None);
+                };
+                return project_property(&*output, rest.trim_prefix('.')).map(Some);
+            }
+            if path == "data" {
+                let Some(output) = self.response_output(connection, session, reference)? else {
+                    return Ok(None);
+                };
+                response_output = Some(serde_json::to_value(&*output).map_err(error)?);
+            }
+        }
         let Some(refs) = &wire.refs else {
-            if let Some(changes) = changes {
+            if changes.is_some() || response_output.is_some() {
                 let mut data = wire.event["data"]
                     .as_object()
-                    .ok_or_else(|| error("array has no data object"))?
+                    .ok_or_else(|| error("referenced event has no data object"))?
                     .clone();
-                data.insert("changes".into(), changes);
+                if let Some(changes) = changes {
+                    data.insert("changes".into(), changes);
+                }
+                if let Some(response_output) = response_output {
+                    data.insert("response_output".into(), response_output);
+                }
                 return Ok(Some(QueryValue::Value {
                     value: Value::Object(data),
                 }));
             }
             return project_property(&wire.event, path).map(Some);
         };
-        for field in ["messages", "tools", "system"] {
+        if let Refs::List(list) = refs
+            && list.capability_snapshot.is_some()
+            && wire.event["data"]["request"]
+                .get("capabilitySnapshot")
+                .is_some()
+        {
+            return Err(error(
+                "request capability_snapshot reference also has inline capabilitySnapshot",
+            ));
+        }
+        for field in ["messages", "tools", "system", "capabilitySnapshot"] {
             let prefix = format!("data.request.{field}");
             if let Some(rest) = path.strip_prefix(&prefix)
                 && (rest.is_empty() || rest.starts_with('.') || rest.starts_with('['))
             {
+                if field == "capabilitySnapshot"
+                    && !matches!(refs, Refs::List(list) if list.capability_snapshot.is_some())
+                {
+                    return project_property(&wire.event, path).map(Some);
+                }
                 return self.request_property(
                     connection,
                     session,
@@ -1021,6 +1364,15 @@ impl Reader {
                 }
             }
         }
+        if let Refs::List(list) = refs
+            && let Some(reference) = &list.capability_snapshot
+        {
+            let snapshot = self.capability_snapshot(connection, session, reference)?;
+            request.insert(
+                "capabilitySnapshot".into(),
+                serde_json::to_value(&*snapshot).map_err(error)?,
+            );
+        }
         let value = if path == "data.request" {
             Value::Object(request)
         } else {
@@ -1030,6 +1382,9 @@ impl Reader {
                 .clone();
             if let Some(changes) = changes {
                 data.insert("changes".into(), changes);
+            }
+            if let Some(response_output) = response_output {
+                data.insert("response_output".into(), response_output);
             }
             data.insert("request".into(), Value::Object(request));
             Value::Object(data)
@@ -1068,9 +1423,9 @@ impl Reader {
             };
             return project_property(&messages, path).map(Some);
         }
-        let (tools, system) = match refs {
-            Refs::List(refs) => (&refs.tools, &refs.system),
-            Refs::Messages(refs) => (&refs.tools, &refs.system),
+        let (tools, system, capability_snapshot) = match refs {
+            Refs::List(refs) => (&refs.tools, &refs.system, &refs.capability_snapshot),
+            Refs::Messages(refs) => (&refs.tools, &refs.system, &None),
         };
         let value = match field {
             "tools" => match tools {
@@ -1085,7 +1440,14 @@ impl Reader {
                 }
                 None => QueryValue::Missing,
             },
-            _ => unreachable!("request content is messages, tools or system"),
+            "capabilitySnapshot" => match capability_snapshot {
+                Some(reference) => project_property(
+                    &*self.capability_snapshot(connection, session, reference)?,
+                    path,
+                )?,
+                None => QueryValue::Missing,
+            },
+            _ => unreachable!("request content is messages, tools, system or capabilitySnapshot"),
         };
         Ok(Some(value))
     }
@@ -1099,7 +1461,7 @@ impl Reader {
         refs: &Refs,
         event: bool,
     ) -> Result<Option<Rebuilt>> {
-        let (messages, tools, system) = match refs {
+        let (messages, tools, system, capability_snapshot) = match refs {
             Refs::Messages(refs) => {
                 if event {
                     self.kept.clear();
@@ -1115,11 +1477,16 @@ impl Reader {
                         },
                     )
                     .collect::<Result<_>>()?;
-                (messages, &refs.tools, &refs.system)
+                (messages, &refs.tools, &refs.system, &None)
             }
             Refs::List(refs) => {
                 match self.messages(connection, session, refs.list.as_ref(), refs.length, event)? {
-                    Some(messages) => (messages, &refs.tools, &refs.system),
+                    Some(messages) => (
+                        messages,
+                        &refs.tools,
+                        &refs.system,
+                        &refs.capability_snapshot,
+                    ),
                     None => return Ok(None),
                 }
             }
@@ -1133,6 +1500,10 @@ impl Reader {
             system: system
                 .as_ref()
                 .map(|reference| self.system(connection, session, reference))
+                .transpose()?,
+            capability_snapshot: capability_snapshot
+                .as_ref()
+                .map(|reference| self.capability_snapshot(connection, session, reference))
                 .transpose()?,
         }))
     }
@@ -1164,6 +1535,11 @@ impl Reader {
                     .as_ref()
                     .map(|reference| self.system(connection, session, reference))
                     .transpose()?,
+                capability_snapshot: refs
+                    .capability_snapshot
+                    .as_ref()
+                    .map(|reference| self.capability_snapshot(connection, session, reference))
+                    .transpose()?,
             })),
             refs: refs.clone(),
         }))
@@ -1182,15 +1558,25 @@ impl Reader {
     ) -> Result<std::result::Result<StoredEvent, WireEvent>> {
         loop {
             let index = self.rebuilt.len();
-            let Some((event, refs, array)) = wire.parts().nth(index) else {
+            let Some((event, refs, array, response_output)) = wire.parts().nth(index) else {
                 break;
             };
             let request = match refs {
                 Some(_) if self.request_bodies == RequestBodies::Unused => Request::Unused,
-                Some(refs) => match self.rebuild(connection, session, refs, index == 0)? {
-                    Some(rebuilt) => Request::Rebuilt(rebuilt),
-                    None => return Ok(Err(wire)),
-                },
+                Some(refs) => {
+                    if let Refs::List(list) = refs
+                        && list.capability_snapshot.is_some()
+                        && event["data"]["request"].get("capabilitySnapshot").is_some()
+                    {
+                        return Err(error(
+                            "request capability_snapshot reference also has inline capabilitySnapshot",
+                        ));
+                    }
+                    match self.rebuild(connection, session, refs, index == 0)? {
+                        Some(rebuilt) => Request::Rebuilt(rebuilt),
+                        None => return Ok(Err(wire)),
+                    }
+                }
                 None => Request::None,
             };
             let changes = if let Some(array) = array {
@@ -1204,7 +1590,24 @@ impl Reader {
             } else {
                 None
             };
-            self.rebuilt.push(ResolvedDraft { request, changes });
+            let response_output = if let Some(reference) = response_output {
+                if event["data"].get("response_output").is_some() {
+                    return Err(error(
+                        "response_output reference also has inline response_output",
+                    ));
+                }
+                let Some(output) = self.response_output(connection, session, reference)? else {
+                    return Ok(Err(wire));
+                };
+                Some(output)
+            } else {
+                None
+            };
+            self.rebuilt.push(ResolvedDraft {
+                request,
+                changes,
+                response_output,
+            });
         }
         let rebuilt = std::mem::take(&mut self.rebuilt);
         Ok(Ok(finish(wire, rebuilt.into_iter())?))
@@ -1224,6 +1627,7 @@ enum Request {
 struct ResolvedDraft {
     request: Request,
     changes: Option<Value>,
+    response_output: Option<Arc<ProviderResponseOutput>>,
 }
 /// The record of `wire` with each request settled in order: the event's,
 /// then each draft's of its trace.
@@ -1240,7 +1644,11 @@ fn finish(
             .insert("changes".into(), changes);
     }
     let mut event: AgentEvent = serde_json::from_value(wire.event).map_err(error)?;
-    settle(&mut event.kind, Some(resolved.request))?;
+    settle(
+        &mut event.kind,
+        Some(resolved.request),
+        resolved.response_output,
+    )?;
     let mut draft = |mut wire: WireDraft| {
         let resolved = rebuilt.next().expect("one resolved value per wire part");
         if let Some(changes) = resolved.changes {
@@ -1251,7 +1659,11 @@ fn finish(
                 .insert("changes".into(), changes);
         }
         let mut draft: EventDraft = serde_json::from_value(wire.event).map_err(error)?;
-        settle(&mut draft.kind, Some(resolved.request))?;
+        settle(
+            &mut draft.kind,
+            Some(resolved.request),
+            resolved.response_output,
+        )?;
         Ok::<_, dim_agent_runtime::AgentError>(draft)
     };
     let trace = wire
@@ -1279,16 +1691,36 @@ fn finish(
         batch_end: wire.batch_end,
     })
 }
-fn settle(kind: &mut EventKind, request: Option<Request>) -> Result<()> {
+fn settle(
+    kind: &mut EventKind,
+    request: Option<Request>,
+    response_output: Option<Arc<ProviderResponseOutput>>,
+) -> Result<()> {
     match (request_mut(kind), request) {
         (Some(target), Some(Request::Rebuilt(rebuilt))) => {
             let target = Arc::make_mut(target);
             target.messages = rebuilt.messages;
             target.tools = rebuilt.tools;
             target.system = rebuilt.system;
+            if let Some(capability_snapshot) = rebuilt.capability_snapshot {
+                target.capability_snapshot = Some((*capability_snapshot).clone());
+            }
             Ok(())
         }
         (Some(_), Some(Request::Unused)) | (None, Some(Request::None)) => Ok(()),
         _ => Err(error("event request references do not match event kind")),
+    }?;
+    if let Some(output) = response_output {
+        match kind {
+            EventKind::ModelContent(data) => {
+                data.response_output = Some((*output).clone());
+            }
+            _ => {
+                return Err(error(
+                    "event response_output reference does not match event kind",
+                ));
+            }
+        }
     }
+    Ok(())
 }

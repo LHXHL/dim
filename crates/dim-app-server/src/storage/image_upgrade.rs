@@ -23,7 +23,7 @@ struct Changed {
     rows: BTreeMap<(String, String, u64), String>,
     /// The content addresses the rewritten rows named before the rewrite, by
     /// Session: the roots of what the rewrite may have replaced.
-    replaced: BTreeMap<String, BTreeSet<String>>,
+    replaced: BTreeMap<String, BTreeMap<String, &'static str>>,
 }
 
 /// What one image conversion did beyond rewriting the fact rows: how many
@@ -80,7 +80,10 @@ pub(super) fn upgrade(
             continue;
         };
         let mut wire = *record;
-        let before: BTreeSet<String> = wire.references().map(str::to_owned).collect();
+        let mut before = BTreeMap::new();
+        for (kind, hash) in wire.references() {
+            super::reclaim::insert_expected(&mut before, hash.to_owned(), kind)?;
+        }
         let mut record = loop {
             reader.begin_hold();
             match reader.decode(connection, &session, wire)? {
@@ -103,11 +106,10 @@ pub(super) fn upgrade(
         }
         // Only a row this conversion rewrote can have orphaned the nodes it
         // named, so only its addresses seed the removal below.
-        changed
-            .replaced
-            .entry(session.clone())
-            .or_default()
-            .extend(before);
+        let replaced = changed.replaced.entry(session.clone()).or_default();
+        for (hash, kind) in before {
+            super::reclaim::insert_expected(replaced, hash, kind)?;
+        }
         let mut content = Vec::new();
         let mut fresh = HashMap::new();
         let lists = std::iter::once(&record.event.kind)
@@ -115,7 +117,7 @@ pub(super) fn upgrade(
             .map(|kind| {
                 codec::request(kind)
                     .map(|request| {
-                        codec::encode_list(request, 0, None, None, &mut content, &mut fresh)
+                        codec::encode_list_sqlite(request, 0, None, None, &mut content, &mut fresh)
                     })
                     .transpose()
             })
@@ -126,6 +128,7 @@ pub(super) fn upgrade(
         }
         let mut wire = codec::encode(&record, lists.into_iter())?;
         wire.externalize_arrays(connection, &session)?;
+        wire.externalize_response_output(connection, &session)?;
         let body = serde_json::to_string(&Row::Event {
             record: Box::new(wire),
         })
