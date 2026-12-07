@@ -590,6 +590,7 @@ impl Native {
             parent: None,
             branch_point: None,
             create_anchor: None,
+            title: None,
         };
         tx.execute(
             "INSERT INTO timeline_branches VALUES (?1,'main',?2,?3)",

@@ -4,6 +4,7 @@
 //! product profile's agent loop drives the turns these inputs queue.
 use crate::support;
 
+use dim_agent_runtime::SessionLines;
 use dim_agent_types::{EventKind, InputMode};
 use serde_json::json;
 use support::*;
@@ -140,5 +141,165 @@ async fn a_completed_turn_drives_the_continuation_and_the_limit_pauses_it() {
     );
     let writes = fixture.settled_writes("main").await;
     assert_eq!(writes.len(), 4, "{writes:#?}");
+    fixture.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ended_line_reads_its_committed_goal_and_refuses_changes() {
+    let mut fixture = Fixture::start().await;
+    let id = fixture
+        .new_session(&["goal_update", "wait", "branch"])
+        .await;
+    let session = fixture.agent.get_session(&id).unwrap();
+    let at = session.sequence("main").unwrap();
+    let created = fixture
+        .client
+        .rpc(
+            "session.branch_create",
+            json!({
+                "sessionId": &id,
+                "parentBranchId": "main",
+                "at": at,
+                "prompt": "line work"
+            }),
+        )
+        .await
+        .unwrap();
+    let child = created["branch"]["branchId"].as_str().unwrap().to_owned();
+    fixture
+        .client
+        .rpc(
+            "session.goal.set",
+            json!({
+                "sessionId": &id,
+                "branchId": &child,
+                "objective": "finish the line work"
+            }),
+        )
+        .await
+        .unwrap();
+    fixture
+        .client
+        .rpc(
+            "session.goal.pause",
+            json!({ "sessionId": &id, "branchId": &child }),
+        )
+        .await
+        .unwrap();
+    fixture
+        .client
+        .rpc(
+            "session.branch_end",
+            json!({ "sessionId": &id, "branchId": &child }),
+        )
+        .await
+        .unwrap();
+
+    let read: dim_agent_types::GoalRead = fixture
+        .client
+        .typed(
+            "session.goal.get",
+            json!({ "sessionId": &id, "branchId": &child }),
+        )
+        .await
+        .unwrap();
+    let value = serde_json::to_value(&read).unwrap();
+    assert_eq!(value["branchId"], json!(child));
+    assert_eq!(
+        value["goal"]["objective"],
+        json!("finish the line work"),
+        "the ended line reads its committed goal"
+    );
+    assert_eq!(value["goal"]["status"]["kind"], json!("paused"));
+
+    let error = fixture
+        .client
+        .rpc(
+            "session.goal.set",
+            json!({
+                "sessionId": &id,
+                "branchId": &child,
+                "objective": "another objective"
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(dim_client::app_error(&error), Some("branch_ended"));
+    fixture.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_live_line_reads_its_own_goal() {
+    let mut fixture = Fixture::start().await;
+    let id = fixture
+        .new_session(&["goal_update", "wait", "branch"])
+        .await;
+    let session = fixture.agent.get_session(&id).unwrap();
+    let at = session.sequence("main").unwrap();
+    let created = fixture
+        .client
+        .rpc(
+            "session.branch_create",
+            json!({
+                "sessionId": &id,
+                "parentBranchId": "main",
+                "at": at,
+                "prompt": "line work"
+            }),
+        )
+        .await
+        .unwrap();
+    let child = created["branch"]["branchId"].as_str().unwrap().to_owned();
+    fixture
+        .client
+        .rpc(
+            "session.goal.set",
+            json!({
+                "sessionId": &id,
+                "branchId": "main",
+                "objective": "the main objective"
+            }),
+        )
+        .await
+        .unwrap();
+    fixture
+        .client
+        .rpc(
+            "session.goal.set",
+            json!({
+                "sessionId": &id,
+                "branchId": &child,
+                "objective": "the line objective"
+            }),
+        )
+        .await
+        .unwrap();
+
+    let read: dim_agent_types::GoalRead = fixture
+        .client
+        .typed(
+            "session.goal.get",
+            json!({ "sessionId": &id, "branchId": &child }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&read).unwrap()["goal"]["objective"],
+        json!("the line objective"),
+        "a named live line reads its own goal"
+    );
+    let read: dim_agent_types::GoalRead = fixture
+        .client
+        .typed(
+            "session.goal.get",
+            json!({ "sessionId": &id, "branchId": "main" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&read).unwrap()["goal"]["objective"],
+        json!("the main objective"),
+        "main reads its own goal"
+    );
     fixture.close().await;
 }

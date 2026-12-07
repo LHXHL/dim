@@ -345,6 +345,7 @@ async fn graph() -> std::result::Result<(), Box<dyn std::error::Error>> {
                         source: dim_agent_types::BranchSource::Host {
                             operation_id: "diagram".into(),
                         },
+                        title: None,
                     },
                     open: None,
                 },
@@ -413,6 +414,7 @@ async fn measure() -> std::result::Result<(), Box<dyn std::error::Error>> {
                                 source: dim_agent_types::BranchSource::Host {
                                     operation_id: format!("measure-{index}"),
                                 },
+                                title: None,
                             },
                             open: None,
                         },

@@ -815,7 +815,7 @@ export interface TimelineTrace {
   steps: { handler: string; result?: Omit<import('./client-protocol.js').AgentEvent, 'id' | 'sequence' | 'create_at'> }[];
 }
 export interface StoredTimelineBranch {
-  info: { id: string; parent?: string; branch_point?: number; create_anchor?: number };
+  info: { id: string; parent?: string; branch_point?: number; create_anchor?: number; title?: string };
   sequence: number;
 }
 export interface TimelineRecoverySnapshot {

@@ -65,7 +65,13 @@ export const part = definePlugin({
             await store.saveSnapshot({ ...key, snapshot })
             assert.deepEqual(await store.latestSnapshot({ ...key, through, interpreter: 'store-fixture' }), { snapshot })
             assert.equal((await store.latestSnapshot({ ...key, through, interpreter: 'other-fixture' })).snapshot, null)
-            value = { through, events, branches: await store.branches({ sessionId: p.target }) }
+            const branches = await store.branches({ sessionId: p.target })
+            for (const branch of branches.branches) {
+              assert.ok(branch.info.title === undefined || typeof branch.info.title === 'string')
+            }
+            const branchTitle: string | undefined = branches.branches[0]?.info.title
+            void branchTitle
+            value = { through, events, branches }
             break
           }
           default: throw new Error('unknown fixture method')

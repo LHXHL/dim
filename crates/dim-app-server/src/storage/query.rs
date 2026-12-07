@@ -1273,9 +1273,11 @@ impl<'a> Compiler<'a> {
                 if values.len() > PHYSICAL_MEMBERS {
                     return None;
                 }
+                let single = boolean && values.len() == 1;
                 let values = values
                     .iter()
                     .filter_map(|value| match (boolean, value) {
+                        (true, Value::Bool(value)) if single => Some(i64::from(*value).to_string()),
                         (true, Value::Bool(value)) => Some(self.bind(i64::from(*value))),
                         (false, Value::String(value)) => Some(self.bind(value.clone())),
                         (false, Value::Number(value))
@@ -1294,7 +1296,11 @@ impl<'a> Compiler<'a> {
                 Some(if values.is_empty() {
                     "0".into()
                 } else {
-                    let comparison = format!("{column} IN ({})", values.join(","));
+                    let comparison = if single {
+                        format!("{column}={}", values[0])
+                    } else {
+                        format!("{column} IN ({})", values.join(","))
+                    };
                     if path.starts_with("data.") || path == "parent_call_id" {
                         let numeric = matches!(
                             path.as_str(),

@@ -599,6 +599,7 @@ async fn an_entry_takes_effect_when_its_writer_loads_and_ends_when_it_unloads() 
                 source: BranchSource::Host {
                     operation_id: "child".into(),
                 },
+                title: None,
             },
         )
         .await
@@ -698,6 +699,7 @@ async fn a_branch_scoped_entry_publishes_only_on_its_branch() {
                 source: BranchSource::Host {
                     operation_id: "child".into(),
                 },
+                title: None,
             },
         )
         .await
@@ -925,6 +927,7 @@ async fn a_fork_composes_its_own_entries_at_its_open() {
                 source: BranchSource::Host {
                     operation_id: "child".into(),
                 },
+                title: None,
             },
         )
         .await
@@ -1047,6 +1050,7 @@ async fn a_fork_carries_its_own_entry_in_its_first_request() {
                 source: BranchSource::Host {
                     operation_id: "child".into(),
                 },
+                title: None,
             },
         )
         .await
@@ -1228,6 +1232,7 @@ async fn a_closing_branch_does_not_adopt_its_withdrawn_guide() {
                 source: BranchSource::Host {
                     operation_id: "child".into(),
                 },
+                title: None,
             },
         )
         .await
@@ -2011,6 +2016,7 @@ async fn each_branch_keeps_its_own_entries() {
                 source: BranchSource::Host {
                     operation_id: "child".into(),
                 },
+                title: None,
             },
         )
         .await

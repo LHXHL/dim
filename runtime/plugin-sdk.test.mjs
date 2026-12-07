@@ -352,8 +352,13 @@ const referencedEntry = await branch.timeline.query({
 void referencedEntry;
 void branch.timelineContext.input({ blocks: [{ type: 'raw', text: 'source marker' }], mode: 'queue' });
 void branch.timelineTree.create({ parent: 'main', at: cutoff, options: { prompt: 'child', source: { kind: 'host', operation_id: 'create-id' } }, open: null }, cancelled);
+void branch.timelineTree.create({ parent: 'main', at: cutoff, options: { prompt: 'child', title: 'ci watch', source: { kind: 'host', operation_id: 'create-id' } }, open: null }, cancelled);
+// @ts-expect-error a title is a string; the daemon refuses an explicit null.
+void branch.timelineTree.create({ parent: 'main', at: cutoff, options: { prompt: 'child', title: null, source: { kind: 'host', operation_id: 'create-id' } }, open: null }, cancelled);
 const directoryRecord = await branch.timelineTree.line('main');
 const parentCut: number | bigint | null | undefined = directoryRecord.info.branch_point;
+const lineTitle: string | undefined = directoryRecord.info.title;
+void lineTitle;
 const active: boolean = await branch.branchLifecycle.activated();
 const closing: Promise<void> = branch.branchLifecycle.closing();
 const identity: { sessionId: string; branchId: string } = await branch.timelineContext.identity();

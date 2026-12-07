@@ -753,7 +753,8 @@ async fn product_collaboration_adopts_profile_and_default_capabilities() {
         let child = lead_session.branch("main".into(), cut, dim_agent_runtime::BranchOptions {
             prompt: "Startup inheritance child".into(),
             source: dim_agent_types::BranchSource::Host { operation_id: "startup-inheritance".into() },
-        }).await.unwrap();
+                    title: None,
+}).await.unwrap();
         assert_ok(&client.rpc("session.model.update", json!({"sessionId":lead,"branchId":"main","providerId":PROVIDER,"modelId":"beta"})).await);
         let selection = lead_session.get::<PromptSnapshot>(&child).unwrap().unwrap();
         let child_selection = selection.configuration.unwrap();
@@ -1000,7 +1001,8 @@ async fn large_report_readback_survives_member_close_and_is_branch_local() {
                     source: BranchSource::Host {
                         operation_id: "read-other-branch".into(),
                     },
-                },
+                                    title: None,
+},
             )
             .await
             .unwrap();
@@ -8945,7 +8947,7 @@ async fn member_tool_approval_reviews_the_original_action_and_settles_cancelled_
         assert_ok(&client.rpc("session.attach", json!({"sessionId":lead})).await);
         let unknown = client.rpc("session.collaboration.approval.get", json!({"sessionId":lead,"branchId":"missing","requestId":"missing"})).await;
         assert_eq!(unknown["result"]["state"], "ended");
-        let ended_branch = leader.branch("main".into(), 0, dim_agent_runtime::BranchOptions { prompt: "Ended approval branch".into(), source: dim_agent_types::BranchSource::Host { operation_id: "ended-approval-branch".into() } }).await.unwrap();
+        let ended_branch = leader.branch("main".into(), 0, dim_agent_runtime::BranchOptions { prompt: "Ended approval branch".into(), source: dim_agent_types::BranchSource::Host { operation_id: "ended-approval-branch".into() }, title: None }).await.unwrap();
         leader.idle(&ended_branch).await.unwrap();
         leader.end_branch(&ended_branch, dim_agent_types::BranchSource::Host { operation_id: "end-approval-branch".into() }).await.unwrap();
         let ended = client.rpc("session.collaboration.approval.get", json!({"sessionId":lead,"branchId":ended_branch,"requestId":"missing"})).await;
@@ -9008,7 +9010,7 @@ async fn member_tool_approval_reviews_the_original_action_and_settles_cancelled_
         }
         let (agent_id, member_id) = reused.unwrap();
         let cut = events(&leader).await.last().unwrap().sequence;
-        let child = leader.branch("main".into(), cut, dim_agent_runtime::BranchOptions { prompt: "Review on a separate line".into(), source: dim_agent_types::BranchSource::Host { operation_id: "approval-child".into() } }).await.unwrap();
+        let child = leader.branch("main".into(), cut, dim_agent_runtime::BranchOptions { prompt: "Review on a separate line".into(), source: dim_agent_types::BranchSource::Host { operation_id: "approval-child".into() }, title: None }).await.unwrap();
         leader.idle(&child).await.unwrap();
         leader.service::<dim_agent_capabilities::permission::Permission>("main").unwrap().update(0, serde_json::from_value(json!({"preset":"full-access"})).unwrap()).await.unwrap();
         assert_ok(&client.rpc("session.submit", json!({"sessionId":lead,"branchId":child,"text":tool(json!({"action":"request","agentId":agent_id,"sessionId":member_id,"prompt":"tool:danger {\"command\":\"child action\"}"})),"mode":"queue"})).await);
@@ -9250,7 +9252,7 @@ async fn new_members_sample_requesting_branch_policy_and_reused_members_keep_the
         let policy = json!({"preset":"workspace-write","allowedTools":["agent","echo","wait"],"disallowedTools":["forbidden"]});
         lead_session.service::<dim_agent_capabilities::permission::Permission>("main").unwrap().update(0, serde_json::from_value(policy.clone()).unwrap()).await.unwrap();
         let cut = events(&lead_session).await.last().unwrap().sequence;
-        let branch = lead_session.branch("main".into(), cut, dim_agent_runtime::BranchOptions { prompt: "Permission inheritance child".into(), source: dim_agent_types::BranchSource::Host { operation_id: "permission-inheritance".into() } }).await.unwrap();
+        let branch = lead_session.branch("main".into(), cut, dim_agent_runtime::BranchOptions { prompt: "Permission inheritance child".into(), source: dim_agent_types::BranchSource::Host { operation_id: "permission-inheritance".into() }, title: None }).await.unwrap();
         let state = lead_session.get::<dim_agent_capabilities::permission::PermissionState>("main").unwrap().unwrap();
         lead_session.service::<dim_agent_capabilities::permission::Permission>("main").unwrap().update(state.version, serde_json::from_value(json!({"preset":"full-access"})).unwrap()).await.unwrap();
         let agent_id = client.rpc("agent.list", json!({})).await["result"][0]["agentId"].as_str().unwrap().to_owned();
@@ -9304,7 +9306,7 @@ async fn member_approval_cancellation_and_policy_tightening_never_execute_a_late
         let leader = agent.get_session(lead).unwrap();
         let worker_agent = client.rpc("agent.list", json!({})).await["result"][0]["agentId"].as_str().unwrap().to_owned();
         assert_ok(&client.rpc("session.attach", json!({"sessionId":lead})).await);
-        let control = leader.branch("main".into(), 0, dim_agent_runtime::BranchOptions { prompt: "Control cancellation from another branch".into(), source: dim_agent_types::BranchSource::Host { operation_id: "approval-control".into() } }).await.unwrap();
+        let control = leader.branch("main".into(), 0, dim_agent_runtime::BranchOptions { prompt: "Control cancellation from another branch".into(), source: dim_agent_types::BranchSource::Host { operation_id: "approval-control".into() }, title: None }).await.unwrap();
         leader.idle(&control).await.unwrap();
         leader.service::<dim_agent_capabilities::permission::Permission>(&control).unwrap().update(0, serde_json::from_value(json!({"preset":"full-access"})).unwrap()).await.unwrap();
         for (index, action) in ["leader_stop", "cancel", "close", "leader_readonly", "member_readonly"].into_iter().enumerate() {
@@ -9338,13 +9340,13 @@ async fn member_approval_cancellation_and_policy_tightening_never_execute_a_late
                         let current = client.rpc("session.collaboration.approval.get", json!({"sessionId":lead,"branchId":"main","requestId":request_id})).await;
                         assert_eq!(current["result"]["state"], "pending", "foreign identity cannot retire another member's approval");
                     }
-                    let branch = member.branch("main".into(), 0, dim_agent_runtime::BranchOptions { prompt: "tool:danger {\"command\":\"child must not execute\"}".into(), source: dim_agent_types::BranchSource::Host { operation_id: "member-child-approval".into() } }).await.unwrap();
+                    let branch = member.branch("main".into(), 0, dim_agent_runtime::BranchOptions { prompt: "tool:danger {\"command\":\"child must not execute\"}".into(), source: dim_agent_types::BranchSource::Host { operation_id: "member-child-approval".into() }, title: None }).await.unwrap();
                     poll("member child awaits approval", async || {
                         let approval = member
                             .service::<dim_agent_capabilities::approval::Approval>(&branch)
                             .ok()?;
                         let mut pending = false;
-                        approval.replay(|_| pending = true);
+                        approval.replay(|_, _| pending = true);
                         pending.then_some(())
                     }).await;
                     child = Some(branch);
@@ -9409,7 +9411,7 @@ async fn a_stopped_turn_keeps_a_delivered_members_later_approval_reachable() {
             events(&leader).await.iter().any(|event| matches!(&event.kind, EventKind::ToolCall(data) if data.calls.iter().any(|call| call.name == "wait"))).then_some(())
         }).await;
         assert_ok(&client.rpc("session.stop", json!({"sessionId":lead,"branchId":"main"})).await);
-        let child = member_session.branch("main".into(), 0, dim_agent_runtime::BranchOptions { prompt: "tool:danger {\"command\":\"later\"}".into(), source: dim_agent_types::BranchSource::Host { operation_id: "stopped-leader-child".into() } }).await.unwrap();
+        let child = member_session.branch("main".into(), 0, dim_agent_runtime::BranchOptions { prompt: "tool:danger {\"command\":\"later\"}".into(), source: dim_agent_types::BranchSource::Host { operation_id: "stopped-leader-child".into() }, title: None }).await.unwrap();
         let request = client.notice("approval.request").await;
         let request_id = request["params"]["requestId"].as_str().unwrap();
         let detail = client.rpc("session.collaboration.approval.get", json!({"sessionId":lead,"branchId":"main","requestId":request_id})).await;
@@ -10378,4 +10380,81 @@ async fn recovery_without_the_delivered_input_stops_nothing() {
     server.shutdown();
     server.join().await.unwrap();
     let _ = std::fs::remove_dir_all(directory);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_approval_request_names_its_tool_and_risk() {
+    let (server, _agent) = identity_approval_team().await;
+    let mut client = Client::new_version_offering(
+        &server,
+        false,
+        4,
+        &["session.mcp.identity", "session.approval.tool"],
+    )
+    .await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({"cwd":std::env::temp_dir(),"tools":["agent","echo","wait","danger","member_approval_allow","member_approval_reject"],"permissionPolicy":{"preset":"workspace-write","allowedTools":["agent"]}}),
+        )
+        .await;
+    assert_ok(&created);
+    let lead = created["result"]["sessionId"].as_str().unwrap();
+    assert_ok(
+        &client
+            .rpc("session.attach", json!({"sessionId":lead}))
+            .await,
+    );
+    say(
+        &mut client,
+        lead,
+        tool(json!({
+            "action":"request",
+            "profile":{"name":"identity-worker","description":"fixture","systemPrompt":"work","tools":["danger"]},
+            "prompt":"tool:danger {\"command\":\"cargo test\"}"
+        })),
+        "queue",
+    )
+    .await;
+    let request = client.notice("approval.request").await;
+    assert_eq!(request["params"]["call"]["name"], "member_approval_allow");
+    assert_eq!(
+        request["params"]["tool"],
+        json!({"name":"member_approval_allow","risk":"unclassified"}),
+        "{request}"
+    );
+    let request_id = request["params"]["requestId"].as_str().unwrap();
+    let detail = client
+        .rpc(
+            "session.collaboration.approval.get",
+            json!({"sessionId":lead,"branchId":"main","requestId":request_id}),
+        )
+        .await;
+    assert_ok(&detail);
+    assert_eq!(detail["result"]["state"], "pending", "{detail}");
+    let member = detail["result"]["descriptor"]["member"]["sessionId"]
+        .as_str()
+        .unwrap();
+    assert_ok(
+        &client
+            .rpc(
+                "session.stop",
+                json!({"sessionId":member,"branchId":"main"}),
+            )
+            .await,
+    );
+    poll("member approval ended", async || {
+        let ended = client
+            .rpc(
+                "session.collaboration.approval.get",
+                json!({"sessionId":lead,"branchId":"main","requestId":request_id}),
+            )
+            .await;
+        (ended["result"]["state"] == "ended").then_some(())
+    })
+    .await;
+    let socket = server.unix_path.clone().unwrap();
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(socket.parent().unwrap()).unwrap();
 }

@@ -204,7 +204,7 @@ BranchLine 注入 `B:Dispatcher`、`B:TimelineIdentity`、`B:BranchLifecycle` �
 
 - **重启可能丢掉一条空闲通知。** 如果进程停在一条工具线一轮结束之后、它的空闲通知写出之前，这条通知就永远不会写出，因为 BranchLine 只对加载之后的实时事件作决定。Pursuit §4.2 也留着同样的窗口。开线方的名册上仍有这条线，可以 `read` 它，用户也能看到它处于空闲。
 - **重启可能丢掉结束通知。** `branch/ended` 与名册输入之间同样有窗口，一条线被外部结束时本该写出的结束通知会丢掉。加载时的补写只写名册，所以开线方是从名册的退场得知，而不是从通知。
-- **压缩后的名册很短。** 一条线压缩之后，它的名册只保留每条线的 id 和目的的第一行。开线方告诉过一条线什么，只留在压缩摘要里，或只能经 `read` 看到；而 `read` 会把那条线的原始事件一页一页带进开线方的上下文。
+- **压缩后的名册很短。** 一条线压缩之后，它的名册只保留每条线的 id 和它的名字：title，没有 title 时取目的的第一行（最多 120 个字符）。开线方告诉过一条线什么，只留在压缩摘要里，或只能经 `read` 看到；而 `read` 会把那条线的原始事件一页一页带进开线方的上下文。
 - **成为默认分支的线保留自己的历史。** 把一条对话线选为默认分支，只改变它从此以后被告知什么（§9），不改它已经记下的东西。它早先的身份块和目的都留在自己的历史里，而说它是默认分支的状态说明在同一个 key 下重述了那份身份、也重述了目的（§12.1），所以两者不会互相矛盾，压缩也会重放这条说明。
 - **更早一次移动写下的说明可能过时。** 一条说明只在它是该线最新块时成立。之后的一次移动如果没给这条线写东西，早先那条说明就留在原处，所以说明里不写“别的某条线现在是不是默认分支”：那会变，而这条线并不会被写入。说明里关于角色写下的，是树对这条线自身情形适用的规则：它能不能开线、发不发空闲通知、能不能对自己 `end`。默认分支祖先链的保护则不同：它随另一条线的移动而变，所以在调用 `end` 时从树里判定，不从说明里读（§10）。
 
@@ -226,7 +226,7 @@ BranchLine 注入 `B:Dispatcher`、`B:TimelineIdentity`、`B:BranchLifecycle` �
   - 其中某条线的 `branch/create-failed`；
   - 其中某条线的 `branch/ended`。
 
-  名册列出它用工具开出的每条未结束的线，带线的 id 和目的的第一行；一条都不剩时这个 key 退役。插件线从不在名册上，所以 Goal 的评审者不会出现在任何名册里。用户开出的线也不在名册上：它留在 Session 的分支目录里，用户和客户端在那里看得到它（§14），而它自己开出的工具线写进它自己的名册。
+  名册列出它用工具开出的每条未结束的线，带线的 id 和它的名字：title，没有 title 时取目的的第一行；一条都不剩时这个 key 退役。插件线从不在名册上，所以 Goal 的评审者不会出现在任何名册里。用户开出的线也不在名册上：它留在 Session 的分支目录里，用户和客户端在那里看得到它（§14），而它自己开出的工具线写进它自己的名册。
 - **覆盖。** 两个 key 各自退役，互不影响。子分支在继承的前缀里也带着父分支的名册；它自己写名册时替换的是自己 key 下的那个继承块，它的身份从不碰继承来的名册，继承来的名册也不会让它的身份退役。从子分支的开启输入起，子分支上最新的有效 `branch:line` 块就是它的身份，最新的有效 `branch:roster` 块就是它自己的名册。继承来的名册是被退役，而不是留着顶替它还没写的名册：TimelineTree 用读 `branch:parent` 时同样的方式（§7.1.1），从子分支继承的前缀的带 key 状态里读 `branch:roster` 是否还活着，还活着时就在开启输入里、身份块之后再带一个原始块，key 为 `branch:roster` 且已退役。所以一条不开线的子分支根本不持有名册，而不是持有父线那张它从没开过的线的清单；这条线压缩时重放的是那次退役，不是继承来的块。从 `main` 切出来、而 `main` 当时还没写名册的子分支什么都继承不到，也就没有这个块。
 - **状态说明是同一个 key 的后续块。** 一条线成为默认分支或不再是默认分支时，BranchLine 在这条线上、`branch:line` 这个 key 下写一条带 `default` 的 Append。因为它用的就是身份的 key，它会取代出生块，所以这条说明逐字重述那份身份，只改移动所改变的那几句（§12.1）。根不写说明：它开线和永不结束这两条规则都不随角色改变，所以根的名册独占这个 key，根日后压缩时也只重放名册。说明写在 `branch:line` 下、名册写在 `branch:roster` 下，所以说明永远不会让名册退役，不论名册在哪条线上。
 
@@ -413,12 +413,12 @@ WorkspaceTools 不变。
 
 | 动作 | 输入 | 谁 | 作用 | 结果文本 |
 | --- | --- | --- | --- | --- |
-| `create` | `prompt`、`at?`、`idleNotice?`（`steer` \| `none`） | 根，以及当前的默认分支 | 开一条切在 `at` 的工具线（默认与现在相同：在本次请求的模型开始之前），它向调用方汇报。这次开线会越过 Session 上限时以 `branch_limit_reached` 被拒绝，名额在预留时扣除（§6.1）。空闲通知默认是 `steer` | `Line created: C` |
+| `create` | `prompt`、`title?`、`at?`、`idleNotice?`（`steer` \| `none`） | 根，以及当前的默认分支 | 开一条切在 `at` 的工具线（默认与现在相同：在本次请求的模型开始之前），它向调用方汇报。这次开线会越过 Session 上限时以 `branch_limit_reached` 被拒绝，名额在预留时扣除（§6.1）。空闲通知默认是 `steer`。`title` 是线的短名，必须是非空的一行、不超过 120 个字符；缺省时用 `prompt` 的第一行作名字 | `Line created: C` |
 | `message` | `to`、`content`、`mode?`（`append` \| `steer`） | 一条线，给它开出的工具线，或给它被切出来的那条线 | 在 `to` 上写一条 `input/message` | `Sent to C.` |
 | `read` | `branch`、`after?`、`limit?`（1–200） | 一条线，读被切出来的那条线或它开出的工具线，未结束或已结束都可。用户开出的线按这一条读它被切出来的那条线；那条线不给它发消息、也不读它，因为它是用户开出的 | 从存储读一页；不给 `after` 时从调用方的游标开始（§6） | 这一页的 JSON：items、`nextCursor`、`done` |
 | `end` | `content` | 不是默认分支的工具线，对它自己 | 树锁下的一次 `TimelineTree.end(C, source, final_message)`：先检查守卫，在 C 上写带最终消息的 `branch/end`，再用由 `source` 推出的 submission id 把这条消息（steer）送到父线（§10）。被拒绝的结束不写最终消息 | `Line C is ending; your final message was sent to P.` |
 
-输入 schema 为 `{action, prompt?, at?, idleNotice?, to?, content?, mode?, branch?, after?, limit?}`，`action` 必填，`additionalProperties: false`。`idleNotice` 只对 `create` 有效。
+输入 schema 为 `{action, prompt?, title?, at?, idleNotice?, to?, content?, mode?, branch?, after?, limit?}`，`action` 必填，`additionalProperties: false`。`idleNotice` 与 `title` 只对 `create` 有效，且 `title` 不超过 120 个字符。
 
 拒绝以错误结果返回（代码在 `structuredContent`），什么也不写：
 
@@ -445,7 +445,7 @@ WorkspaceTools 不变。
 | 身份，工具线 | `C`，开启输入的第一个块，`branch:line` | Queue | `<dim-branch-line branch="C" parent="P" source="tool">` / `You are line C of this session. Line P opened you at this point of its history to work in parallel with it. You are the same agent as P: everything above is your own history, and you continue from here on your own line. P keeps working on its line; you can read its work after this point, and it can read yours. Messages above that were addressed to P, such as its list of open lines, are P's, not yours.` / 空行 / `Your purpose, as P wrote it:` / `<prompt>` / 空行 / `How you work with P:` / `- Work on this purpose only. You cannot open lines unless this line is the default branch of the session, and this block does not make it one: a status note would. If more parallel work is needed and you cannot open a line, tell P.` / `- Read P with the branch tool (action read, branch "P") when what P did or decided since your cut changes your work; the parent block reports when P has moved. Message P only for what it must act on: a decision that changes its work, a blocker only the user can settle, a conflict with another line, or a change to your purpose. Use mode "steer" for what P must act on now, "append" for what P should see at its next step. Do not send P a progress report it can read, and do not page through P's whole stream: read the page that answers your question, then act.` / `- You share the workspace with P and its other lines. Change only the files P gave you; before changing any other file, tell P which. If edit or write fails because the file was modified after it was last read, another line may have changed the file: read it again and tell P before you continue.` / `- The user can talk to you directly. Answer the user, and ask with ask_user when only the user can decide.` / `- When your purpose is done, or cannot be done, call the branch tool with action "end" and content saying what you found, did, changed and left undone. If you already told P that in a message, your end content carries only what is new. Read P once more before you end if the parent block says P has moved, so your last word still holds. That is your last action; P receives it.` / `</dim-branch-line>` |
 | 身份，用户线 | `C`，开启输入的第一个块，`branch:line`。用户的 prompt 是这条输入的 `user` | Queue | `<dim-branch-line branch="C" parent="P" source="user">` / `You are line C of this session, opened by the user from line P at this point of its history. You are the same agent as P: everything above is your own history, and you continue from here on your own line, in parallel with P. You can read P's work after this point. You cannot call end on yourself; the user ends this line. Messages above that were addressed to P are P's, not yours. The message after this one is from the user for this line.` / `</dim-branch-line>` |
 | 身份，插件线 | `C`，开启输入的第一个块，`branch:line`。创建者的 prompt 是这条输入的 `user` | Queue | `<dim-branch-line branch="C" parent="P" source="host">` / `You are line C of this session, opened from line P at this point of its history. You are the same agent as P: everything above is your own history, and you continue from here on your own line, in parallel with P. You can read P's work after this point. Messages above that were addressed to P are P's, not yours. The message after this one says what this line is for.` / `</dim-branch-line>` |
-| 名册 | `O`，`branch:roster` | Append | `<dim-branch-lines branch="O">` / `Lines you opened that are still open. Each is you, working in parallel from the point you opened it; it can read your work after that point, and you can read its.` / `- C1: <目的的第一行，最多 120 个字符>` / … / ``They message you when they find something, need you, or end. Use the branch tool to message or read them, and the `wait` tool to wait for them; end the wait when your lines have nothing left to tell you.`` / `</dim-branch-lines>` |
+| 名册 | `O`，`branch:roster` | Append | `<dim-branch-lines branch="O">` / `Lines you opened that are still open. Each is you, working in parallel from the point you opened it; it can read your work after that point, and you can read its.` / `- C1: <title，没有 title 时取目的的第一行，最多 120 个字符>` / … / ``They message you when they find something, need you, or end. Use the branch tool to message or read them, and the `wait` tool to wait for them; end the wait when your lines have nothing left to tell you.`` / `</dim-branch-lines>` |
 | 名册，没有未结束的线 | `O`，`branch:roster` 退役 | Append | `<dim-branch-lines branch="O">` / `All lines you opened have ended.` / `</dim-branch-lines>` |
 | 名册，继承来的，子分支开启时 | `C`，开启输入，身份块之后，`branch:roster` 退役 | Queue | `<dim-branch-lines branch="C">` / `The list above belongs to line P and names the lines it opened. This line has opened none of its own, so it keeps no list.` / `</dim-branch-lines>` |
 | 父线块 | `C`，`branch:parent` | Append | `<dim-branch-parent branch="P" head="H" after="A">` / `Line P has new activity: it was at H when this was written, and you have read it to A. Read what is new with the branch tool (action read, branch "P"); with no after, the read continues from A. Read it when what P did changes what you do, and before your final message; do not page through all of P's work.` / `</dim-branch-parent>` |
@@ -517,7 +517,7 @@ WorkspaceTools 不变。
 
 - **标记名与属性。** `dim-branch-line` 带 `branch`、`parent`、`source`，状态说明上还带 `default`（`true` 或 `false`），key 为 `branch:line`；`dim-branch-lines` 带 `branch`，key 为 `branch:roster`；`dim-branch-parent` 带 `branch`、`head` 和 `after`，key 为 `branch:parent`；`dim-branch-message` 带 `from`、`to`，最终消息再带 `final`；`dim-branch-idle` 带 `branch` 和 `status`（`completed`、`failed` 或 `cancelled`）；`dim-branch-ended` 带 `branch`。模式用的是 InputQueue 的：身份是 Queue，名册、父线块和状态说明是 Append，通知和最终消息是 Steer。
 - **身份块的事实句。** 工具线里，"You are line C of this session" 到 "are P's, not yours."，以及标签 "Your purpose, as P wrote it:"；用户线和插件线里，整句，`source` 属性说明是哪一种。标签后的 purpose 是创建者自己的话，按内容承载。
-- **名册的事实句。** "Lines you opened that are still open. Each is you …" 与 "All lines you opened have ended."；列出的每一条带线的 id 和目的的第一行。
+- **名册的事实句。** "Lines you opened that are still open. Each is you …" 与 "All lines you opened have ended."；列出的每一条带线的 id 和它的名字：title，没有 title 时取目的的第一行。
 - **父线块的事实句。** "Line P has new activity: it was at H when this was written, and you have read it to A."、"Read what is new with the branch tool (action read, branch \"P\")" 中的动作与字段名，以及规则 "with no after, the read continues from A."。
 - **通知的事实句。** "Line C's turn ended (<status>) without a message to you, and C is waiting." 与 "Line C was ended from outside its own line, by the user or a host operation. It no longer receives messages"。
 - **branch 工具的动作与模式。** 动作 `create`、`message`、`read`、`end` 及各自做什么；`mode` 为 `append` 或 `steer` 及它对接收方的作用；每个动作接收的字段，`action` 必填且不接受别的字段；`read` 的目标规则及其游标规则（"With no after, a read continues after your last read of that line"）；以及陈述保证的句子："Returns the line's id"、"Pass after to read from another point"、"It is your last action"、"A line messages and reads the line it was cut from and the lines it opened. The end action ends the calling line and every line below it."。
@@ -567,7 +567,7 @@ WorkspaceTools 不变。
 
 **分支目录。** `session.branches {sessionId}`（v3，按与 `session.history` 相同的准入规则，在 `hello.features` 里与其他会话方法一起列出）为每条线回答一条记录：它的身份（`branchId`，有的话还有 `parentBranchId`、`branchPoint` 和 `createEvent`）、按 `TimelineInfo.source` 给出的 `source`、`state`（`open`、`ending` 或 `ended`）、`head`，处于结束中或已结束的线还有 `endEvent`。`main` 排第一，其余按 `branchId` 顺序。回复不分页：它随线的数量增长，而线的数量由 Session 自己的使用决定，不随历史增长。答案归 `TimelineTree`（`directory()`）；`branches()` 列出尚未结束的线（`open` 和 `ending`），供持有活动线的调用方使用。
 
-目录读取不访问历史，显示字段为空或省略。`session.branch.get {sessionId, branchId}`（v3，在 `hello.features` 单独声明）读取一条线的目录记录和显示详情：`purpose` 为创建提示的首行；`end` 为可用的 `BranchEndData`。`cutMessages` 只是可选的兼容字段，不计算。main 的 `purpose` 为空，没有可读结束事实时 `end` 为空。该读取只读指定的创建与结束事实；未知分支和读取失败在本次详情调用中报错，不阻断目录列举，不写事实，也不重新打开结束的线。CLI 在选中一条线时才读取详情。
+目录读取不访问历史，显示字段为空或省略；每行带 `title`，即线的名字：`branch/create` 记录的 title，没有时取目的的第一行（最多 120 个字符）；名字随目录行在创建事务里落盘，根的行为空。早于目录行带名字的旧行没有名字，恢复时按目录行给出的位置从它的创建事实命名，只读 title 与目的，读取失败报存储错误。事件用同样的名字，但不加宽它的 data：`branch/create` 把 `title` 记进存储的 data；v2 连接的事件投影随其余冻结编码一起丢掉它，v3 和 v4 则把它作为事件信封顶层的可选 `title` 送出。这些客户端用拒绝未知字段的类型解码事件 `data`，所以 title 不能进 `data`；信封上的成员是可加的，不认识它的客户端会忽略它。`session.branch_create` 的回复在线的身份旁带这个可选 `title`，冻结的 v2 回复不带。客户端只在 `hello.features` 宣告 `session.branch_create.title` 时发送该成员：请求类型拒绝未知字段，看不到这个特性的客户端省略它，守护进程按 `prompt` 的第一行为线命名。`session.branch.get {sessionId, branchId}`（v3，在 `hello.features` 单独声明）读取一条线的目录记录和显示详情：`title` 与目录行一致，`purpose` 为创建提示的首行；`end` 为可用的 `BranchEndData`。`cutMessages` 只是可选的兼容字段，不计算。main 的 `title`、`purpose` 为空，没有可读结束事实时 `end` 为空。该读取只读指定的创建与结束事实；未知分支和读取失败在本次详情调用中报错，不阻断目录列举，不写事实，也不重新打开结束的线。CLI 在选中一条线时才读取详情。
 
 `session.model.get {sessionId, branchId, through?}`（v3，与其他 Session 方法一起列在 `hello.features`，准入与 `session.attach` 相同）读取一条线在它自己截止位上的已采纳配置：`{branchId, through, configuration: {model: {providerId, modelId}, catalogProviderId?, capabilitySnapshot?, modelPreferences?} | null}`。返回的 `through` 永远是所请求这条线自己的已提交截止位，绝不是祖先某次采纳的序号，所以客户端只应用这条线上 `sequence > through` 的 `Configuration` 事件，刷新时不传 `through` 再调一次。打开的线先等 Dispatcher 追平已提交的头，所以刚提交的采纳也会包含在内，不会被漏掉；返回的 `through` 是它作答时那个状态的截止位：owner 还停在捕获的头时就是那个头，owner 已经应用了更晚的 source 事件时就是最后那条已应用 source 事件的序号，所以按返回的 `through` 去读，读到的永远是返回的那份配置。作用域正在关闭的线按它已发布的头作答，不再经过 owner：发布还没完成的事实对任何读取都不可见，这条线也不越过它作答；关闭期间这次读取不回放 source，也不写恢复检查点。已结束的线按它固定的头经祖先链读取，不会被重新打开；传入 `through` 时按同一规则读那个截止位，超过这条线头的值按未来序号拒绝。不存在的线报错。旧服务器不宣告这个方法：客户端只对根线继续用 attach 回复（attach 回复里的 model 字段描述的始终是根线，即使它的 `defaultBranch` 指向另一条线），绝不把根线的配置当成另一条线的。
 
@@ -757,7 +757,7 @@ Goal 流程，放在 `crates/dim-goal/tests` 的流程测试中（§7.4）：
 
 14. `TimelineTree.end` 结束守卫允许的任一条未结束的线，不管是谁调用。例如插件部件以 `host` 来源结束一条工具线，开它的那条线就收到结束通知。它拒绝根、默认分支、默认分支的祖先、还在打开的线和已结束的线，什么也不写。
 15. 结束一条有子分支的插件线时，先结束子分支（带 `ancestor`，复制 `source`），再结束这条线。结束任何后代就是默认分支的线时，在写任何东西之前就被拒绝。
-16. `TimelineTree.directory` 和 `info` 对新建和恢复的子分支返回 `source`，对根不返回。已结束的目录条目只在显示详情时读取来源。存储的目录行逐字节不变。
+16. `TimelineTree.directory` 和 `info` 对新建和恢复的子分支返回 `source`，对根不返回。已结束的目录条目只在显示详情时读取来源。存储的目录行在创建事务里带上该行的可选名字，其余不变；早于该改动的行保持原字节。
 
 分支目录：
 
@@ -853,3 +853,7 @@ Goal 流程，放在 `crates/dim-goal/tests` 的流程测试中（§7.4）：
 **没有第三条开线方。** 开线方是根和当前默认分支（§4）。第三类调用方属于另一个决定，而不是一个遗漏的情况：任何线都能开线，正是树比两个开线方所需更深的原因，也正是协调关系会从创建一条线的线那里移走的原因。上限定多少由测量决定（§12.3），在实现改动里给出，不在这里猜。
 
 **迁移升级前的 `host` 行。** 客户端在 `FORMAT` 53 之前开出的线保留它已存的 `host` 行，不可选中（§4）。想让这些线可选，需要一个自己的数据迁移决定，因为不借助新的种类，已存的行分不出客户端的线和插件的线。
+
+### 恢复读取
+
+TimelineTree 按 id 定位每个孩子的终态种类与结束位置，已结束的孩子不解码结束正文。目录行已带名字的线直接取该名字，恢复不为它读创建正文。在目录行带名字之前写下的行，只在恢复保留这条线时，于已知创建位置投影读取 `data.title` 和 `data.prompt`：未结束行、已结束行、由恢复补完结束的行，以及 fork 从切点处仍开放的线复制来的行。被剔除的行什么都不读，包括恢复用 `branch/create-failed` 收尾的中断创建。只有将要挂载的线才在已知位置读它的创建来源。它不逐页读取父线的全部生命周期事实。既有切点在创建时已验收且不可变；恢复直接使用目录里的值，不再渲染继承的上下文重新校验。新切点保留创建时的校验。

@@ -1683,6 +1683,7 @@ mod tests {
             branch_point: Some(at),
             state: "open".into(),
             head: 0,
+            title: None,
         }
     }
 

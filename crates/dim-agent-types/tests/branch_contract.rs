@@ -242,3 +242,58 @@ fn an_end_command_and_its_result_are_internal_branch_facts() {
         );
     }
 }
+
+#[test]
+fn a_branch_title_is_optional_and_never_null() {
+    let titled = AgentEvent {
+        id: "create".into(),
+        sequence: 9,
+        create_at: 1_750_000_000_123,
+        tags: None,
+        parent_call_id: None,
+        kind: EventKind::BranchCreate(BranchCreateData {
+            at: BranchCreateAt::Create {},
+            source: BranchSource::Tool {
+                turn_id: "turn".into(),
+                request_id: "request".into(),
+                call_id: "call".into(),
+            },
+            branch: "child".into(),
+            prompt: "work".into(),
+            title: Some("ci watch".into()),
+        }),
+    };
+    let value = serde_json::to_value(&titled).unwrap();
+    assert_eq!(value["data"]["title"], "ci watch");
+    assert_eq!(
+        serde_json::from_value::<AgentEvent>(value.clone()).unwrap(),
+        titled
+    );
+    let frozen = serde_json::to_value(v1::EventRef::new(&titled).unwrap()).unwrap();
+    assert!(
+        frozen["data"].get("title").is_none(),
+        "the v1 encoding is frozen: {frozen}"
+    );
+    let creation = match titled.kind.clone() {
+        EventKind::BranchCreate(data) => data,
+        _ => unreachable!(),
+    };
+    let untitled = AgentEvent {
+        kind: EventKind::BranchCreate(BranchCreateData {
+            title: None,
+            ..creation
+        }),
+        ..titled.clone()
+    };
+    let value = serde_json::to_value(&untitled).unwrap();
+    assert!(
+        value["data"].get("title").is_none(),
+        "an absent title writes no key: {value}"
+    );
+    let mut null = serde_json::to_value(&titled).unwrap();
+    null["data"]["title"] = serde_json::Value::Null;
+    assert!(
+        serde_json::from_value::<AgentEvent>(null).is_err(),
+        "an explicit null title is not an absent one"
+    );
+}

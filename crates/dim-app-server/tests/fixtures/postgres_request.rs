@@ -103,7 +103,7 @@ pub fn pair(step: u64) -> [StoredEvent; 2] {
 
 /// Restore the storage shape of the v1/v2 parent in a disposable single-branch schema.
 pub async fn legacy_rows(client: &tokio_postgres::Client, version: i32, rows: &[StoredEvent]) {
-    client.batch_execute("ALTER TABLE timeline_events DROP COLUMN request_refs; DROP TABLE timeline_request_content").await.unwrap();
+    client.batch_execute("ALTER TABLE timeline_events DROP COLUMN request_refs; DROP TABLE timeline_request_content; ALTER TABLE timeline_branches DROP COLUMN title").await.unwrap();
     client
         .execute("UPDATE dim_store_format SET version=$1", &[&version])
         .await

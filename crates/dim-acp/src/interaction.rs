@@ -1,7 +1,8 @@
 use crate::projection::tool_id;
 use agent_client_protocol::{Client, ConnectionTo, schema::v1 as acp};
 use dim_agent_types::{
-    ApprovalCallData, MEMBER_APPROVAL_ALLOW, MEMBER_APPROVAL_GET, MemberApprovalDetail,
+    ApprovalCallView, ApprovalToolMeta, MEMBER_APPROVAL_ALLOW, MEMBER_APPROVAL_GET,
+    MemberApprovalDetail,
 };
 use dim_client::question::{self, Answer, Call};
 use serde::Deserialize;
@@ -14,8 +15,19 @@ pub(crate) struct Approval {
     pub session_id: String,
     pub branch_id: String,
     pub request_id: String,
-    pub call: ApprovalCallData,
+    pub call: ApprovalCallView,
     pub reason: String,
+    #[serde(default)]
+    pub tool: Option<ApprovalToolMeta>,
+}
+
+fn permission_meta(name: &str, tool: Option<&ApprovalToolMeta>) -> Map<String, Value> {
+    let tool = tool.cloned().unwrap_or(ApprovalToolMeta {
+        name: name.to_owned(),
+        risk: None,
+        mcp: None,
+    });
+    Map::from_iter([("dim".to_owned(), json!({"tool": tool}))])
 }
 
 pub(crate) fn key(kind: &str, session: &str, branch: &str, request: &str, call: &str) -> String {
@@ -90,7 +102,8 @@ pub(crate) async fn approval(
                 "",
             ),
             fields.raw_input(input),
-        );
+        )
+        .meta(permission_meta(&approval.call.name, approval.tool.as_ref()));
         let mut options = vec![acp::PermissionOption::new(
             "reject_once",
             "Reject once",
@@ -280,4 +293,50 @@ pub(crate) async fn question(
                 .collect()
         });
     Some(question::respond(session, call, answers.as_deref()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_approval_meta_keeps_the_name_and_adds_recorded_identity() {
+        assert_eq!(
+            Value::Object(permission_meta("exec", None)),
+            json!({"dim":{"tool":{"name":"exec"}}})
+        );
+        let tool = ApprovalToolMeta {
+            name: "mcp_ops_disk_usage".into(),
+            risk: Some(dim_agent_types::PermissionRisk::Unclassified),
+            mcp: Some(dim_agent_types::McpToolOrigin {
+                source: dim_agent_types::McpToolSource::Temporary,
+                server: "ops".into(),
+                tool: "disk_usage".into(),
+                owner: Some(dim_agent_types::McpToolOwner::Own),
+            }),
+        };
+        assert_eq!(
+            Value::Object(permission_meta("ignored", Some(&tool))),
+            json!({"dim":{"tool":{
+                "name":"mcp_ops_disk_usage",
+                "risk":"unclassified",
+                "mcp":{"source":"temporary","server":"ops","tool":"disk_usage","owner":"self"}
+            }}})
+        );
+    }
+
+    #[test]
+    fn a_member_approval_meta_names_its_tool_and_risk_for_either_detail_path() {
+        let tool = ApprovalToolMeta {
+            name: "member_approval_allow".into(),
+            risk: Some(dim_agent_types::PermissionRisk::Unclassified),
+            mcp: None,
+        };
+        let meta = Value::Object(permission_meta("member_approval_allow", Some(&tool)));
+        assert_eq!(
+            meta,
+            json!({"dim":{"tool":{"name":"member_approval_allow","risk":"unclassified"}}})
+        );
+        assert!(meta["dim"]["tool"].get("mcp").is_none());
+    }
 }

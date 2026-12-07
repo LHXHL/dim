@@ -319,6 +319,7 @@ pub struct McpConnection {
     service: Arc<McpServer>,
     released: Option<tokio::sync::watch::Sender<()>>,
     withdrawn: Arc<AtomicBool>,
+    source: Option<McpSource>,
 }
 impl McpConnection {
     // Temporary children belong directly to their binding, outside the directory.
@@ -327,7 +328,13 @@ impl McpConnection {
             service,
             released: None,
             withdrawn: Default::default(),
+            source: None,
         }
+    }
+    /// The configured entry's source; `None` for a temporary binding, whose
+    /// client-supplied name is not a configuration entry.
+    pub fn source(&self) -> Option<McpSource> {
+        self.source
     }
     pub fn state(&self) -> server::McpServerState {
         self.service.state()

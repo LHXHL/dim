@@ -2908,6 +2908,7 @@ async fn an_ancestor_fold_continues_without_duplicate_events_at_a_fixed_cutoff()
                 },
                 branch: "child".into(),
                 prompt: "child".into(),
+                title: None,
             })
             .into(),
         )
@@ -4482,6 +4483,7 @@ async fn legacy_prompt_references_migrate_explicitly_and_preserve_domain_task_st
                 source: BranchSource::Host {
                     operation_id: "legacy-reference-fork".into(),
                 },
+                title: None,
             },
         )
         .await
@@ -4577,6 +4579,7 @@ async fn a_restore_asks_for_consumptions_only_for_the_inputs_it_adopts() {
                     source: BranchSource::Host {
                         operation_id: "count".into(),
                     },
+                    title: None,
                 },
             )
             .await
@@ -4813,6 +4816,7 @@ async fn a_change_naming_two_inputs_waits_for_both() {
                     source: BranchSource::Host {
                         operation_id: "two".into(),
                     },
+                    title: None,
                 },
             )
             .await
@@ -5208,6 +5212,7 @@ async fn a_line_starts_before_an_undelivered_removal_under_a_later_system_change
                 source: BranchSource::Host {
                     operation_id: "p2".into(),
                 },
+                title: None,
             },
         )
         .await
@@ -5433,6 +5438,7 @@ async fn a_long_inherited_suffix_keeps_each_consumption_query_bounded() {
                 source: BranchSource::Host {
                     operation_id: "long".into(),
                 },
+                title: None,
             },
         )
         .await
@@ -6264,6 +6270,7 @@ async fn incremental_fold_matches_full_stream_across_child_branches_compaction_a
                 },
                 branch: "child".into(),
                 prompt: "child".into(),
+                title: None,
             })
             .into(),
         )

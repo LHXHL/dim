@@ -1943,6 +1943,7 @@ async fn deferred_conclusion(env: Env, cancelled: bool) -> (Env, u64) {
             },
             branch: "eval".into(),
             prompt: texts::evaluator_prompt("main", end.sequence, "ship it", "all tests pass"),
+            title: None,
         }),
     );
     seed.append(

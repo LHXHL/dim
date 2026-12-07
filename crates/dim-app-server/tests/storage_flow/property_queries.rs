@@ -2251,6 +2251,7 @@ async fn input_relation_pages(store: Arc<dyn TimelineStore>) {
                 },
                 branch: "child".into(),
                 prompt: "child".into(),
+                title: None,
             }),
         ),
     ];
@@ -3680,6 +3681,7 @@ async fn query_cursors_reject_changed_logical_scope_and_queries_in_both_stores()
                     },
                     branch: "child".into(),
                     prompt: String::new(),
+                    title: None,
                 }),
             ),
         ];

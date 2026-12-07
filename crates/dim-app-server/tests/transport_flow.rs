@@ -345,6 +345,56 @@ impl Client {
         this.features = result["result"]["features"].clone();
         this
     }
+
+    async fn new_version_offering(
+        server: &RunningServer,
+        ws: bool,
+        version: u32,
+        offered: &[&str],
+    ) -> Self {
+        let transport = if ws {
+            Transport::Ws(Box::new(
+                tokio_tungstenite::connect_async_with_config(
+                    format!("ws://{}/ws", server.websocket_address.unwrap()),
+                    Some(
+                        tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+                            .max_frame_size(Some(128 * 1024 * 1024))
+                            .max_message_size(Some(128 * 1024 * 1024)),
+                    ),
+                    false,
+                )
+                .await
+                .unwrap()
+                .0,
+            ))
+        } else {
+            Transport::Unix(BufReader::new(
+                UnixStream::connect(server.unix_path.as_ref().unwrap())
+                    .await
+                    .unwrap(),
+            ))
+        };
+        let mut this = Self {
+            transport,
+            id: 0,
+            notices: vec![],
+            instance: Value::Null,
+            features: Value::Null,
+        };
+        let hello = if offered.is_empty() {
+            json!({"protocolVersion":version,"clientKind":"other"})
+        } else {
+            json!({"protocolVersion":version,"clientKind":"other","features":offered})
+        };
+        let result = this.rpc("hello", hello).await;
+        assert_eq!(result["result"]["protocolVersion"], version);
+        if version == 3 {
+            assert!(result["result"]["features"].is_array());
+        }
+        this.instance = result["result"]["instanceId"].clone();
+        this.features = result["result"]["features"].clone();
+        this
+    }
     async fn send(&mut self, method: &str, params: Value) -> u64 {
         self.id += 1;
         let value = json!({"jsonrpc":"2.0","id":self.id,"method":method,"params":params});

@@ -41,6 +41,7 @@ async fn both_transports_encode_the_v1_branch_create_boundary_live() {
                         request_id: "request".into(),
                         call_id: "call".into(),
                     },
+                    title: None,
                 },
             )
             .await

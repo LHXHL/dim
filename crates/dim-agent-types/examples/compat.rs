@@ -210,6 +210,7 @@ fn native_events() -> Vec<AgentEvent> {
             },
             branch: "child".into(),
             prompt: "Inspect".into(),
+            title: None,
         }),
         EventKind::BranchStart(BranchStartData {
             parent: Some("main".into()),

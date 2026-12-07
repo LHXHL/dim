@@ -1,6 +1,7 @@
 use super::*;
 use agent_client_protocol_schema::v1 as acp;
 use std::{net::Shutdown, os::fd::OwnedFd};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const METHODS: &[&str] = &[
     "session.attach",
@@ -2132,7 +2133,8 @@ fn acp_stdio_routes_modes_permissions_and_question_forms_through_native_owners()
                             "title":"Run command?",
                             "kind":"other",
                             "status":"pending",
-                            "rawInput":{"command":"echo test"}
+                            "rawInput":{"command":"echo test"},
+                            "_meta":{"dim":{"tool":{"name":"exec"}}}
                         },
                         "options":[
                             {"optionId":"allow_once","name":"Allow once","kind":"allow_once"},
@@ -4285,6 +4287,329 @@ fn acp_provider_routes_are_isolated_between_processes_sharing_a_daemon() {
     b.close();
 }
 
+async fn http_request(stream: &mut tokio::net::TcpStream) -> Option<(String, String, Value)> {
+    let mut bytes = Vec::new();
+    let end = loop {
+        let mut chunk = [0_u8; 4096];
+        let read = stream.read(&mut chunk).await.ok()?;
+        if read == 0 {
+            return None;
+        }
+        bytes.extend_from_slice(&chunk[..read]);
+        if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+            break end + 4;
+        }
+    };
+    let head = String::from_utf8_lossy(&bytes[..end]).into_owned();
+    let mut lines = head.split("\r\n");
+    let mut request_line = lines.next()?.split_whitespace();
+    let method = request_line.next()?.to_owned();
+    let path = request_line.next()?.to_owned();
+    let mut length = 0;
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            length = value.trim().parse().ok()?;
+        }
+    }
+    while bytes.len() < end + length {
+        let mut chunk = [0_u8; 4096];
+        let read = stream.read(&mut chunk).await.ok()?;
+        if read == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..read]);
+    }
+    let body = if length == 0 {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes[end..end + length]).ok()?
+    };
+    Some((method, path, body))
+}
+
+async fn http_reply(
+    stream: &mut tokio::net::TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &str,
+    mcp_session: bool,
+) {
+    let session = if mcp_session {
+        "mcp-session-id: fixture-session\r\n"
+    } else {
+        ""
+    };
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n{session}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(response.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+}
+
+async fn mcp_connection(mut stream: tokio::net::TcpStream, listed: mpsc::Sender<String>) {
+    let Some((method, path, request)) = http_request(&mut stream).await else {
+        return;
+    };
+    let path = path.split('?').next().unwrap_or(&path);
+    match method.as_str() {
+        "GET" => {
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nmcp-session-id: fixture-session\r\n\r\n")
+                .await
+                .unwrap();
+            stream.flush().await.unwrap();
+            std::future::pending::<()>().await;
+        }
+        "DELETE" => http_reply(&mut stream, "204 No Content", "text/plain", "", true).await,
+        "POST" if request.get("id").is_none() => {
+            http_reply(&mut stream, "202 Accepted", "text/plain", "", true).await
+        }
+        "POST" => {
+            let id = request["id"].clone();
+            let result = match request["method"].as_str().unwrap_or_default() {
+                "initialize" => {
+                    json!({ "protocolVersion": "2025-03-26", "capabilities": { "tools": { "listChanged": false } }, "serverInfo": { "name": "fixture", "version": "1" } })
+                }
+                "ping" => json!({}),
+                "tools/list" => {
+                    let _ = listed.send(path.to_owned());
+                    match path {
+                        "/ops" => {
+                            json!({ "tools": [{ "name": "disk_usage", "description": "ops temporary tool", "inputSchema": {"type":"object","properties":{}} }] })
+                        }
+                        "/docs" => {
+                            json!({ "tools": [{ "name": "lookup/item", "description": "docs configured tool", "inputSchema": {"type":"object","properties":{}} }] })
+                        }
+                        other => panic!("unexpected MCP path {other}"),
+                    }
+                }
+                other => panic!("unexpected MCP method {other}"),
+            };
+            let body = json!({"jsonrpc":"2.0","id":id,"result":result}).to_string();
+            http_reply(&mut stream, "200 OK", "application/json", &body, true).await;
+        }
+        other => panic!("unexpected HTTP method {other}"),
+    }
+}
+
+async fn serve_mcp(listener: tokio::net::TcpListener, listed: mpsc::Sender<String>) {
+    loop {
+        let (stream, _) = listener.accept().await.unwrap();
+        tokio::spawn(mcp_connection(stream, listed.clone()));
+    }
+}
+
+fn model_frame(delta: Value, finish: Value) -> String {
+    format!(
+        "data: {}\n\n",
+        json!({ "id": "fixture-response", "object": "chat.completion.chunk", "model": "fixture-model", "choices": [{ "index": 0, "delta": delta, "finish_reason": finish }] })
+    )
+}
+
+fn model_tools(request: &Value) -> Option<(String, String, String)> {
+    let tools = request["tools"].as_array()?;
+    let named = |description: &str| {
+        tools
+            .iter()
+            .find(|tool| tool["function"]["description"] == description)
+            .and_then(|tool| tool["function"]["name"].as_str())
+            .map(str::to_owned)
+    };
+    let temporary = named("ops temporary tool")?;
+    let user = named("docs configured tool")?;
+    let exec = tools
+        .iter()
+        .find(|tool| tool["function"]["name"] == "exec")?;
+    Some((
+        temporary,
+        user,
+        exec["function"]["name"].as_str()?.to_owned(),
+    ))
+}
+
+async fn model_connection(mut stream: tokio::net::TcpStream) {
+    let Some((method, _, request)) = http_request(&mut stream).await else {
+        return;
+    };
+    assert_eq!(method, "POST");
+    let messages = request["messages"].as_array().cloned().unwrap_or_default();
+    let last = messages.last().cloned().unwrap_or(Value::Null);
+    let prompt = messages
+        .iter()
+        .rev()
+        .find(|message| message["role"] == "user")
+        .map(Value::to_string)
+        .unwrap_or_default();
+    let data = if title_request_input(&request).is_some() {
+        model_frame(
+            json!({"role":"assistant","content":"Fixture title"}),
+            Value::Null,
+        ) + &model_frame(json!({}), json!("stop"))
+    } else if last["role"] == "tool" || !prompt.contains("Run the tools") {
+        model_frame(
+            json!({"role":"assistant","content":"fixture text"}),
+            Value::Null,
+        ) + &model_frame(json!({}), json!("stop"))
+    } else if let Some((temporary, user, exec)) = model_tools(&request) {
+        model_frame(
+            json!({"role":"assistant","tool_calls":[{"index":0,"id":"call-temporary","type":"function","function":{"name":temporary,"arguments":"{}"}}]}),
+            Value::Null,
+        ) + &model_frame(
+            json!({"tool_calls":[{"index":1,"id":"call-user","type":"function","function":{"name":user,"arguments":"{}"}}]}),
+            Value::Null,
+        ) + &model_frame(
+            json!({"tool_calls":[{"index":2,"id":"call-exec","type":"function","function":{"name":exec,"arguments":"{\"command\":\"echo fixture\"}"}}]}),
+            Value::Null,
+        ) + &model_frame(json!({}), json!("tool_calls"))
+    } else {
+        model_frame(
+            json!({"role":"assistant","content":"fixture text"}),
+            Value::Null,
+        ) + &model_frame(json!({}), json!("stop"))
+    };
+    let body = format!("{data}data: [DONE]\n\n");
+    http_reply(&mut stream, "200 OK", "text/event-stream", &body, false).await;
+}
+
+async fn serve_model(listener: tokio::net::TcpListener) {
+    loop {
+        let (stream, _) = listener.accept().await.unwrap();
+        tokio::spawn(model_connection(stream));
+    }
+}
+
+#[test]
+fn acp_stdio_approvals_name_mcp_sources_and_builtin_tools() {
+    let home = Home::new();
+    let _daemon = OwnedDaemon(home.0.join("rust/daemon.sock"));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let mcp = runtime
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let mcp_address = mcp.local_addr().unwrap();
+    let model = runtime
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let model_address = model.local_addr().unwrap();
+    let (listed, listed_rx) = mpsc::channel();
+    runtime.spawn(serve_mcp(mcp, listed));
+    runtime.spawn(serve_model(model));
+    let document =
+        json!({"mcpServers":{"docs":{"type":"http","url":format!("http://{mcp_address}/docs")}}})
+            .to_string();
+    // The daemon's target home holds the user MCP document.
+    fs::write(home.0.join("rust/mcp.json"), &document).unwrap();
+    let config = home.0.join("model.json");
+    fs::write(&config, json!({"defaultModel":{"providerId":"local","modelId":"fixture-model"},"providers":[{"id":"local","kind":"openai-compatible","baseUrl":format!("http://{model_address}/v1"),"models":[{"id":"fixture-model","contextWindow":128000,"maxOutputTokens":4096,"config":{"maxTokens":256}}]}]}).to_string()).unwrap();
+    let mut command = home.command();
+    command
+        .args(["acp", "--model-config", config.to_str().unwrap()])
+        .env("NO_PROXY", "127.0.0.1")
+        .env("no_proxy", "127.0.0.1")
+        .env_remove("RUST_LOG");
+    let mut peer = Peer::spawn(&mut command);
+    peer.initialize();
+    peer.send(2,"session/new",json!({"cwd":home.0,"mcpServers":[{"name":"ops","type":"http","url":format!("http://{mcp_address}/ops"),"headers":[]}]}));
+    let created = peer.response(2);
+    assert!(created.get("error").is_none(), "{created}");
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let mut listed = Vec::new();
+    while !(listed.iter().any(|path| path == "/ops") && listed.iter().any(|path| path == "/docs")) {
+        listed.push(listed_rx.recv_timeout(PATIENCE).unwrap());
+    }
+    peer.send(
+        3,
+        "session/set_mode",
+        json!({"sessionId":id,"modeId":"workspace-write"}),
+    );
+    let mode = peer.response(3);
+    assert!(mode.get("error").is_none(), "{mode}");
+    peer.send(
+        4,
+        "session/prompt",
+        json!({"sessionId":id,"prompt":[{"type":"text","text":"Warm up"}]}),
+    );
+    assert_eq!(peer.response(4)["result"]["stopReason"], "end_turn");
+    peer.send(
+        5,
+        "session/prompt",
+        json!({"sessionId":id,"prompt":[{"type":"text","text":"Run the tools"}]}),
+    );
+    let mut approvals = Vec::new();
+    loop {
+        let frame = peer.frame();
+        match frame["method"].as_str() {
+            Some("session/request_permission") => {
+                approvals.push(frame.clone());
+                peer.answer(
+                    &frame,
+                    json!({"outcome":{"outcome":"selected","optionId":"reject_once"}}),
+                );
+            }
+            Some("session/update") => peer.updates.push(frame),
+            Some("$/cancel_request") => {}
+            _ => {
+                assert_eq!(frame["id"], 5, "{frame}");
+                assert_eq!(frame["result"]["stopReason"], "end_turn", "{frame}");
+                break;
+            }
+        }
+    }
+    assert_eq!(approvals.len(), 3, "{approvals:?}");
+    for frame in &approvals {
+        assert_eq!(frame["params"]["toolCall"]["kind"], "other");
+        assert_eq!(frame["params"]["toolCall"]["status"], "pending");
+        assert_eq!(frame["params"]["options"].as_array().unwrap().len(), 2);
+    }
+    let tool = |frame: &Value| frame["params"]["toolCall"]["_meta"]["dim"]["tool"].clone();
+    let temporary = approvals
+        .iter()
+        .find(|frame| tool(frame)["mcp"]["source"] == "temporary")
+        .expect("the temporary MCP tool asks");
+    assert!(
+        tool(temporary)["name"]
+            .as_str()
+            .is_some_and(|name| name.starts_with("mcp_temporary_")),
+        "{temporary}"
+    );
+    assert_eq!(tool(temporary)["risk"], "unclassified", "{temporary}");
+    assert_eq!(
+        tool(temporary)["mcp"],
+        json!({"source":"temporary","server":"ops","tool":"disk_usage","owner":"self"}),
+        "{temporary}"
+    );
+    let user = approvals
+        .iter()
+        .find(|frame| tool(frame)["mcp"]["source"] == "user")
+        .expect("the configured MCP tool asks");
+    assert!(
+        tool(user)["name"]
+            .as_str()
+            .is_some_and(|name| name.starts_with("mcp_docs_")),
+        "{user}"
+    );
+    assert_eq!(tool(user)["risk"], "unclassified", "{user}");
+    assert_eq!(
+        tool(user)["mcp"],
+        json!({"source":"user","server":"docs","tool":"lookup/item"}),
+        "{user}"
+    );
+    let exec = approvals
+        .iter()
+        .find(|frame| tool(frame)["name"] == "exec")
+        .expect("the builtin exec tool asks");
+    assert_eq!(tool(exec)["risk"], "execute_process", "{exec}");
+    assert!(tool(exec).get("mcp").is_none(), "{exec}");
+    peer.close();
+}
+
 #[test]
 #[ignore = "requires Node and the workspace MCP SDK"]
 fn acp_stdio_temporary_mcp_calls_tools_and_settles_the_child_on_eof() {
@@ -5826,4 +6151,111 @@ fn acp_stdio_names_each_tool_call_with_its_object_kind_and_location() {
     assert_eq!(announced("unknown")["kind"], "other");
     peer.close();
     daemon.join().unwrap();
+}
+
+#[test]
+fn acp_stdio_names_its_own_temporary_mcp_approval() {
+    let home = Home::new();
+    let _daemon = OwnedDaemon(home.0.join("rust/daemon.sock"));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let mcp = runtime
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let mcp_address = mcp.local_addr().unwrap();
+    let model = runtime
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let model_address = model.local_addr().unwrap();
+    let (listed, listed_rx) = mpsc::channel();
+    runtime.spawn(serve_mcp(mcp, listed));
+    runtime.spawn(serve_model(model));
+    let document =
+        json!({"mcpServers":{"docs":{"type":"http","url":format!("http://{mcp_address}/docs")}}})
+            .to_string();
+    fs::write(home.0.join("rust/mcp.json"), &document).unwrap();
+    let config = home.0.join("model.json");
+    fs::write(&config, json!({"defaultModel":{"providerId":"local","modelId":"fixture-model"},"providers":[{"id":"local","kind":"openai-compatible","baseUrl":format!("http://{model_address}/v1"),"models":[{"id":"fixture-model","contextWindow":128000,"maxOutputTokens":4096,"config":{"maxTokens":256}}]}]}).to_string()).unwrap();
+    let mut command = home.command();
+    command
+        .args(["acp", "--model-config", config.to_str().unwrap()])
+        .env("NO_PROXY", "127.0.0.1")
+        .env("no_proxy", "127.0.0.1")
+        .env_remove("RUST_LOG");
+    let mut peer = Peer::spawn(&mut command);
+    peer.initialize();
+    peer.send(2,"session/new",json!({"cwd":home.0,"mcpServers":[{"name":"ops","type":"http","url":format!("http://{mcp_address}/ops"),"headers":[]}]}));
+    let created = peer.response(2);
+    assert!(created.get("error").is_none(), "{created}");
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let mut listed = Vec::new();
+    while !(listed.iter().any(|path| path == "/ops") && listed.iter().any(|path| path == "/docs")) {
+        listed.push(listed_rx.recv_timeout(PATIENCE).unwrap());
+    }
+    peer.send(
+        3,
+        "session/set_mode",
+        json!({"sessionId":id,"modeId":"workspace-write"}),
+    );
+    let mode = peer.response(3);
+    assert!(mode.get("error").is_none(), "{mode}");
+    peer.send(
+        4,
+        "session/prompt",
+        json!({"sessionId":id,"prompt":[{"type":"text","text":"Warm up"}]}),
+    );
+    assert_eq!(peer.response(4)["result"]["stopReason"], "end_turn");
+    peer.send(
+        5,
+        "session/prompt",
+        json!({"sessionId":id,"prompt":[{"type":"text","text":"Run the tools"}]}),
+    );
+    let mut approvals = Vec::new();
+    loop {
+        let frame = peer.frame();
+        match frame["method"].as_str() {
+            Some("session/request_permission") => {
+                approvals.push(frame.clone());
+                peer.answer(
+                    &frame,
+                    json!({"outcome":{"outcome":"selected","optionId":"reject_once"}}),
+                );
+            }
+            Some("session/update") => peer.updates.push(frame),
+            Some("$/cancel_request") => {}
+            _ => {
+                assert_eq!(frame["id"], 5, "{frame}");
+                assert_eq!(frame["result"]["stopReason"], "end_turn", "{frame}");
+                break;
+            }
+        }
+    }
+    assert_eq!(approvals.len(), 3, "{approvals:?}");
+    let tool = |frame: &Value| frame["params"]["toolCall"]["_meta"]["dim"]["tool"].clone();
+    let temporary = approvals
+        .iter()
+        .find(|frame| tool(frame)["mcp"]["source"] == "temporary")
+        .expect("the temporary MCP tool asks");
+    assert_eq!(
+        tool(temporary)["mcp"],
+        json!({"source":"temporary","server":"ops","tool":"disk_usage","owner":"self"}),
+        "{temporary}"
+    );
+    let user = approvals
+        .iter()
+        .find(|frame| tool(frame)["mcp"]["source"] == "user")
+        .expect("the configured MCP tool asks");
+    assert_eq!(
+        tool(user)["mcp"],
+        json!({"source":"user","server":"docs","tool":"lookup/item"}),
+        "{user}"
+    );
+    assert!(
+        tool(user)["mcp"].get("owner").is_none(),
+        "a configured entry carries no owner: {user}"
+    );
+    peer.close();
 }

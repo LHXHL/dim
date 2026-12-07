@@ -227,6 +227,7 @@ async fn node_branch_typescript_part_follows_events_and_writes_input() {
                 source: dim_agent_types::BranchSource::Host {
                     operation_id: "c5-child".into(),
                 },
+                title: None,
             },
         )
         .await

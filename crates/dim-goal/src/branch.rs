@@ -9,7 +9,7 @@ use dim_agent_capabilities::timeline_tree::TimelineTree;
 use dim_agent_runtime::{
     AgentError, BoxFuture, BranchLifecycle, BranchOptions, Dispatcher, Names, QueryComparison,
     QueryFilter, QueryOperand, QueryOrder, QueryOrderKey, QueryOutput, QueryPage, QueryPick,
-    QuerySelect, QuerySpec, QueryValue, SessionLifecycle, Timeline, TimelineKey, TimelineQuery,
+    QuerySelect, QuerySpec, QueryValue, SessionLifecycle, Timeline, TimelineQuery,
     TimelineQueryDirection, TimelineQueryScope,
 };
 use dim_agent_types::{
@@ -19,11 +19,11 @@ use dim_agent_types::{
 use dim_app_server::settings::{Settings, SettingsScope};
 use rutis::Ctx;
 use rutis::host::{CtxHost, DynPlugin, Effect, Key, TypeKey};
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     num::NonZeroU64,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::sync::watch;
@@ -41,9 +41,14 @@ const CLOSING_GRACE: Duration = Duration::from_millis(250);
 
 /// One change Goal's callers ask for (D3). The branch part writes its trigger
 /// and the record that states it as one atomic batch, so the first model
-/// request a change drives already carries its record (R5).
-#[derive(Clone)]
-pub(crate) enum Change {
+/// request a change drives already carries its record (R5). As `goalLine`'s
+/// `change` argument it is data: the branch owner holds every caller to the
+/// command's text contract, so a routed call cannot write text the Session
+/// methods would refuse (ADR 027, #2607). Each variant's `op` names the
+/// command the `session.goal` method of the same name writes.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "camelCase")]
+pub enum Change {
     Set {
         objective: String,
         judge: text::Judge,
@@ -77,58 +82,194 @@ impl Change {
             ),
         }
     }
-}
 
-/// The loaded branch Owners, by Session and branch identity. The process plugin hands the same
-/// table to its Session part and its branch parts, so a `session.goal.*` call
-/// or the `goal_update` tool reaches the branch's Owner, which composes the
-/// record, without a service (ADR 002 D3).
-#[derive(Clone, Default)]
-pub(crate) struct Changes {
-    owners: Arc<Mutex<BTreeMap<TimelineKey, Weak<Owner>>>>,
-}
-
-impl Changes {
-    pub(crate) async fn current(&self, key: &TimelineKey) -> Result<GoalRead, AgentError> {
-        let owner = self
-            .owners
-            .lock()
-            .unwrap()
-            .get(key)
-            .and_then(Weak::upgrade)
-            .ok_or_else(|| AgentError::Reloading("Goal".into()))?;
-        owner.current().await
-    }
-    /// Writes `change` on `branch` through its Owner and returns the
-    /// trigger's sequence.
-    pub(crate) async fn change(
-        &self,
-        key: &TimelineKey,
-        change: Change,
-    ) -> Result<u64, AgentError> {
-        let owner = self
-            .owners
-            .lock()
-            .unwrap()
-            .get(key)
-            .and_then(Weak::upgrade)
-            .ok_or_else(|| AgentError::Reloading("Goal".into()))?;
-        owner.change(change).await
-    }
-    /// Registers `owner` for its branch; the returned handle withdraws it.
-    fn register(&self, key: TimelineKey, owner: &Arc<Owner>) -> Weak<Owner> {
-        let weak = Arc::downgrade(owner);
-        self.owners.lock().unwrap().insert(key, weak.clone());
-        weak
-    }
-    fn withdraw(&self, key: &TimelineKey, owner: &Weak<Owner>) {
-        let mut owners = self.owners.lock().unwrap();
-        if owners
-            .get(key)
-            .is_some_and(|entry| Weak::ptr_eq(entry, owner))
-        {
-            owners.remove(key);
+    /// The text constraint this change breaks, if any. The owner enforces it
+    /// before it writes, so every caller of `goalLine` meets the same rule
+    /// (#2607).
+    pub(crate) fn invalid(&self) -> Option<TextError> {
+        match self {
+            Self::Set { objective, .. } | Self::Edit { objective } => {
+                Self::objective_error(objective)
+            }
+            Self::Report { summary, .. } => Self::summary_error(summary),
+            _ => None,
         }
+    }
+
+    pub(crate) fn objective_error(objective: &str) -> Option<TextError> {
+        (!text::valid(objective, text::OBJECTIVE_LIMIT)).then_some(TextError::Objective)
+    }
+
+    pub(crate) fn summary_error(summary: &str) -> Option<TextError> {
+        (!text::valid(summary, text::SUMMARY_LIMIT)).then_some(TextError::Summary)
+    }
+}
+
+/// The command text constraint a change breaks (#2607). The owner states it as
+/// `InvalidInput`; the Session methods and the tool keep their own parameter
+/// answers for the same rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TextError {
+    Objective,
+    Summary,
+}
+
+impl std::fmt::Display for TextError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Objective => write!(
+                f,
+                "objective must be 1 to {} characters",
+                text::OBJECTIVE_LIMIT
+            ),
+            Self::Summary => {
+                write!(f, "summary must be 1 to {} characters", text::SUMMARY_LIMIT)
+            }
+        }
+    }
+}
+
+/// Goal's branch data face (ADR 027): the Session part and the `goal_update`
+/// tool reach the branch's Owner only through these operations, by `lineCall`,
+/// never through a Rust handle. The face is the plugin's own: its name never
+/// leaves the catalog, so `npm/branch-services.d.ts` declares none of it
+/// (#2033).
+pub struct GoalLine {
+    owner: Arc<Owner>,
+}
+
+/// What `goalLine` answers when the owner refuses a call: the owner's
+/// `AgentError` as data, so the route restores the same error instead of
+/// rebuilding a kind from its text (#2607). `Framework` keeps a wrapped
+/// `AgentError` as data because the RPC unwraps it while `Display` keeps the
+/// `framework:` prefix.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum GoalLineFailure {
+    InvalidInput(String),
+    InUse(String),
+    Closed(String),
+    UnknownBranch(String),
+    InputBlocked(String),
+    BranchEnded(String),
+    BranchRefused {
+        refusal: dim_agent_runtime::BranchRefusal,
+        message: String,
+    },
+    Storage(String),
+    StorageBusy(String),
+    PublicationUnknown(String),
+    Build(String),
+    Cancelled(String),
+    Reloading(String),
+    AmbiguousSubmission(String),
+    PartialSubmission(String),
+    Fault {
+        component: String,
+        message: String,
+    },
+    Framework {
+        message: String,
+        plugin: Option<Box<GoalLineFailure>>,
+    },
+    Multiple(Vec<GoalLineFailure>),
+}
+
+impl GoalLineFailure {
+    fn of(error: AgentError) -> Self {
+        match error {
+            AgentError::InvalidInput(message) => Self::InvalidInput(message),
+            AgentError::InUse(message) => Self::InUse(message),
+            AgentError::Closed(message) => Self::Closed(message),
+            AgentError::UnknownBranch(message) => Self::UnknownBranch(message),
+            AgentError::InputBlocked(message) => Self::InputBlocked(message),
+            AgentError::BranchEnded(message) => Self::BranchEnded(message),
+            AgentError::BranchRefused { refusal, message } => {
+                Self::BranchRefused { refusal, message }
+            }
+            AgentError::Storage(message) => Self::Storage(message),
+            AgentError::StorageBusy(message) => Self::StorageBusy(message),
+            AgentError::PublicationUnknown(message) => Self::PublicationUnknown(message),
+            AgentError::Build(message) => Self::Build(message),
+            AgentError::Cancelled(message) => Self::Cancelled(message),
+            AgentError::Reloading(message) => Self::Reloading(message),
+            AgentError::AmbiguousSubmission(message) => Self::AmbiguousSubmission(message),
+            AgentError::PartialSubmission(message) => Self::PartialSubmission(message),
+            AgentError::Fault { component, message } => Self::Fault { component, message },
+            AgentError::Framework(kind) => match kind.as_ref() {
+                rutis::host::ErrorKind::PluginFailed(source) => {
+                    match source.downcast_ref::<AgentError>() {
+                        Some(error) => Self::Framework {
+                            message: kind.to_string(),
+                            plugin: Some(Box::new(Self::of(error.clone()))),
+                        },
+                        None => Self::Framework {
+                            message: kind.to_string(),
+                            plugin: None,
+                        },
+                    }
+                }
+                _ => Self::Framework {
+                    message: kind.to_string(),
+                    plugin: None,
+                },
+            },
+            AgentError::Multiple(errors) => {
+                Self::Multiple(errors.into_iter().map(Self::of).collect())
+            }
+        }
+    }
+
+    pub(crate) fn into_agent(self) -> AgentError {
+        match self {
+            Self::InvalidInput(message) => AgentError::InvalidInput(message),
+            Self::InUse(message) => AgentError::InUse(message),
+            Self::Closed(message) => AgentError::Closed(message),
+            Self::UnknownBranch(message) => AgentError::UnknownBranch(message),
+            Self::InputBlocked(message) => AgentError::InputBlocked(message),
+            Self::BranchEnded(message) => AgentError::BranchEnded(message),
+            Self::BranchRefused { refusal, message } => {
+                AgentError::BranchRefused { refusal, message }
+            }
+            Self::Storage(message) => AgentError::Storage(message),
+            Self::StorageBusy(message) => AgentError::StorageBusy(message),
+            Self::PublicationUnknown(message) => AgentError::PublicationUnknown(message),
+            Self::Build(message) => AgentError::Build(message),
+            Self::Cancelled(message) => AgentError::Cancelled(message),
+            Self::Reloading(message) => AgentError::Reloading(message),
+            Self::AmbiguousSubmission(message) => AgentError::AmbiguousSubmission(message),
+            Self::PartialSubmission(message) => AgentError::PartialSubmission(message),
+            Self::Fault { component, message } => AgentError::Fault { component, message },
+            Self::Framework { message, plugin } => match plugin {
+                Some(plugin) => AgentError::Framework(Arc::new(
+                    rutis::host::ErrorKind::PluginFailed(Box::new(plugin.into_agent())),
+                )),
+                None => AgentError::fault("framework", message),
+            },
+            Self::Multiple(errors) => {
+                AgentError::Multiple(errors.into_iter().map(Self::into_agent).collect())
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for GoalLineFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.clone().into_agent(), f)
+    }
+}
+
+#[rutis::service]
+impl GoalLine {
+    /// The branch's current Goal, read from the fold after it caught up with
+    /// the committed head: what `session.goal.get` answers for a live line.
+    pub async fn read(&self) -> Result<GoalRead, GoalLineFailure> {
+        self.owner.current().await.map_err(GoalLineFailure::of)
+    }
+    /// Writes `change` as the atomic batch of its record and trigger and
+    /// answers the trigger's sequence. The owner refuses text the command
+    /// contract does not allow before it composes anything.
+    pub async fn change(&self, change: Change) -> Result<u64, GoalLineFailure> {
+        self.owner.change(change).await.map_err(GoalLineFailure::of)
     }
 }
 
@@ -171,6 +312,7 @@ where
 }
 
 pub struct GoalBranch {
+    instance: rutis::host::InstanceId,
     dispatcher: Key<Dispatcher>,
     timeline: Key<Timeline>,
     tree: Key<TimelineTree>,
@@ -180,12 +322,12 @@ pub struct GoalBranch {
     phase: Key<BranchLifecycle>,
     session: Key<SessionLifecycle>,
     texts: Arc<GoalTexts>,
-    changes: Changes,
 }
 
 impl GoalBranch {
-    pub fn new(names: &Names<'_>, texts: Arc<GoalTexts>, changes: Changes) -> rutis::Result<Self> {
+    pub fn new(names: &Names<'_>, texts: Arc<GoalTexts>) -> rutis::Result<Self> {
         Ok(Self {
+            instance: names.instance(dim_agent_runtime::BRANCH_GROUP)?,
             dispatcher: names.key()?,
             timeline: names.key()?,
             tree: names.key()?,
@@ -195,7 +337,6 @@ impl GoalBranch {
             phase: names.key()?,
             session: names.key()?,
             texts,
-            changes,
         })
     }
 }
@@ -229,7 +370,6 @@ impl DynPlugin for GoalBranch {
             let stop = CancellationToken::new();
             let (resolved, _) = watch::channel(false);
             let (stepped, _) = watch::channel(0);
-            let (ready, _) = watch::channel(false);
             let (write_status, _) = watch::channel(Ok(()));
             let owner = Arc::new(Owner {
                 scope,
@@ -248,18 +388,11 @@ impl DynPlugin for GoalBranch {
                 work: TaskTracker::new(),
                 resolved,
                 stepped,
-                ready,
                 write_status,
                 state: Mutex::new(State::default()),
                 write: tokio::sync::Mutex::new(()),
             });
-            let key = TimelineKey {
-                session_id: lifecycle.session_id().clone(),
-                branch_id: lifecycle.branch_id().clone(),
-            };
-            let registered = self.changes.register(key.clone(), &owner);
             let cleanup = owner.clone();
-            let changes = self.changes.clone();
             ctx.effect(move || async move {
                 cleanup.stop.cancel();
                 cleanup.work.close();
@@ -267,7 +400,6 @@ impl DynPlugin for GoalBranch {
                 cleanup.tasks.close();
                 cleanup.tasks.wait().await;
                 cleanup.pause_closing().await?;
-                changes.withdraw(&key, &registered);
                 Ok(())
             })?;
             let closing = owner.clone();
@@ -337,9 +469,12 @@ impl DynPlugin for GoalBranch {
                     }),
                 )
                 .await?;
-            // The rebuild has returned and every fact it held is folded, so a
-            // change can compose from the complete fold (R6.2).
-            owner.ready.send_replace(true);
+            // The face in the instance this copy runs in: the exposer serves a
+            // service type there as its name, which a `lineCall` reaches.
+            ctx.provide_at(
+                rutis::host::Key::<GoalLine>::of().instance(self.instance),
+                Arc::new(GoalLine { owner }),
+            )?;
             Ok(Effect::Done)
         })
     }
@@ -499,9 +634,6 @@ struct Owner {
     /// The sequence of the newest event the fold has stepped, so a change can
     /// wait for the fold's position before composing its record (R5).
     stepped: watch::Sender<u64>,
-    /// Set once the rebuild has returned and the facts it held are folded
-    /// (R6.2): a change composes only from that complete fold.
-    ready: watch::Sender<bool>,
     write_status: watch::Sender<Result<(), AgentError>>,
     state: Mutex<State>,
     /// Serializes state records: each is composed from the fold as it stands
@@ -588,48 +720,6 @@ impl Owner {
         Ok(event)
     }
 
-    /// Waits until this generation's rebuild has returned and folded the facts
-    /// it held (R6.2): before that, the fold is partial and a record composed
-    /// from it would state a state the branch does not have. The batch is
-    /// written through the tree, which resolves a branch only once its build
-    /// returned (`timelineTree.line`,
-    /// crates/dim-agent-capabilities/src/timeline_tree.rs:118); the branch's
-    /// own activation is that signal (R7.2). Bounded by `stop` like every
-    /// wait; a generation that ends first fails the call.
-    async fn await_ready(&self) -> Result<(), AgentError> {
-        let mut ready = self.ready.subscribe();
-        loop {
-            if *ready.borrow_and_update() {
-                break;
-            }
-            tokio::select! {
-                result = ready.changed() => {
-                    if result.is_err() {
-                        return Err(AgentError::Reloading("Goal".into()));
-                    }
-                }
-                _ = self.stop.cancelled() => {
-                    return Err(AgentError::Closed(self.branch_id.clone()));
-                }
-            }
-        }
-        // The batch is written through the tree, which resolves a branch only
-        // once its build returned; the branch's own activation is that signal.
-        // A branch that closes without starting never publishes, so it ends
-        // the call like `stop`.
-        tokio::select! {
-            active = self.phase.activated() => {
-                if !active {
-                    return Err(AgentError::Closed(self.branch_id.clone()));
-                }
-            }
-            _ = self.stop.cancelled() => {
-                return Err(AgentError::Closed(self.branch_id.clone()));
-            }
-        }
-        Ok(())
-    }
-
     /// Waits until the fold has stepped this generation's newest Goal write,
     /// so the record composed next is composed from a fold that holds it (R5).
     /// The fold is stepped by live delivery, never by this wait.
@@ -658,8 +748,13 @@ impl Owner {
 
     /// Writes `change` for the Session part and the `goal_update` tool: the
     /// state record and the trigger as one atomic batch, the record first, so
-    /// the trigger's turn starts with the record already ahead of it (R5).
+    /// the trigger's turn starts with the record already ahead of it (R5). A
+    /// command whose text breaks the contract is refused here, before any
+    /// write, so every caller of `goalLine` meets the same rule (#2607).
     async fn change(self: &Arc<Self>, change: Change) -> Result<u64, AgentError> {
+        if let Some(error) = change.invalid() {
+            return Err(AgentError::InvalidInput(error.to_string()));
+        }
         let (reply, result) = tokio::sync::oneshot::channel();
         let owner = self.clone();
         self.tasks.spawn(async move {
@@ -671,7 +766,9 @@ impl Owner {
     }
 
     async fn change_inner(self: &Arc<Self>, change: Change) -> Result<u64, AgentError> {
-        self.await_ready().await?;
+        if self.stopped() {
+            return Err(AgentError::Closed(self.branch_id.clone()));
+        }
         let _write = self.write_guard().await?;
         let result = async {
             self.settle_decisions().await?;
@@ -984,7 +1081,9 @@ impl Owner {
     }
 
     pub(super) async fn current(&self) -> Result<GoalRead, AgentError> {
-        self.await_ready().await?;
+        if self.stopped() {
+            return Err(AgentError::Closed(self.branch_id.clone()));
+        }
         self.await_fold().await?;
         let through = self.timeline.committed();
         let mut dispatched = self.dispatcher.watch();
@@ -2009,6 +2108,7 @@ impl Owner {
             source: BranchSource::Host {
                 operation_id: fold::evaluation_operation(after),
             },
+            title: None,
         };
         let created = self
             .tree

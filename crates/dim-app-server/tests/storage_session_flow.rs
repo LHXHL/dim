@@ -159,7 +159,8 @@ async fn storage_failure_during_generic_cleanup_supersedes_the_session_fault() {
             .unwrap();
         let idle = session.branch("main".into(), 0, BranchOptions {
             prompt: "idle sibling".into(), source: BranchSource::Host { operation_id: "idle sibling".into() },
-        }).await.unwrap();
+                    title: None,
+}).await.unwrap();
         session.idle(&idle).await.unwrap();
         // The holder closes the idle sibling without ending it, which is the
         // close this test exercises.
@@ -213,7 +214,8 @@ async fn sqlite_session_failure_rejects_writes_on_an_idle_sibling_timeline() {
             let branch = session.branch("main".into(), 0, BranchOptions {
                 prompt: name.into(),
                 source: BranchSource::Host { operation_id: name.into() },
-            }).await.unwrap();
+                            title: None,
+}).await.unwrap();
             session.idle(&branch).await.unwrap();
             siblings.push(branch);
         }

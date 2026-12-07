@@ -3330,6 +3330,7 @@ fn create_session(
         parent: None,
         branch_point: None,
         create_anchor: None,
+        title: None,
     };
     insert_branch(connection, session, &info)?;
     super::catalog::create(connection, session)?;
@@ -3746,6 +3747,10 @@ fn write_batch(
                     BranchCreateAt::Create {} => sequence,
                 }),
                 create_anchor: Some(sequence),
+                title: Some(dim_agent_types::branch_title(
+                    data.title.as_deref(),
+                    &data.prompt,
+                )),
             };
             insert_branch(connection, &batch.key.session_id, &info)?;
         }
@@ -5132,6 +5137,7 @@ pub(super) fn validate_directory(
     if main.info.parent.is_some()
         || main.info.branch_point.is_some()
         || main.info.create_anchor.is_some()
+        || main.info.title.is_some()
     {
         return Err(error("invalid main branch directory"));
     }

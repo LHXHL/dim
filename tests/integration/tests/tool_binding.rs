@@ -1206,6 +1206,7 @@ async fn a_child_branch_binds_the_inherited_tools() {
                 source: BranchSource::Host {
                     operation_id: "child".into(),
                 },
+                title: None,
             },
         )
         .await

@@ -147,7 +147,7 @@ new/load/resume/fork 通过独立的 [TemporaryMcp](plugins/TemporaryMcp.md) Ses
 | 方法 | 首版 | 调用或来源 |
 | --- | --- | --- |
 | `session/update` | 可接 | §7 的有序投影；普通客户端始终能消费标准更新，不要求 Lody |
-| `session/request_permission` | 可接 | `approval.request` → `allow_once` / `reject_once`，分别转 `approval.respond {sessionId,branchId,requestId,decision:"allow"|"deny"}`；不提供 always 选项。client cancelled 不替用户作决定；native resolved/cancelled 后忽略迟到答案 |
+| `session/request_permission` | 可接 | `approval.request` → `allow_once` / `reject_once`，分别转 `approval.respond {sessionId,branchId,requestId,decision:"allow"|"deny"}`；不提供 always 选项。client cancelled 不替用户作决定；native resolved/cancelled 后忽略迟到答案。`toolCall._meta.dim.tool` 带 `{name, risk, mcp?}`：`risk` 为 6 类闭合词表，`mcp` 只对 MCP 工具存在且 `{source, server, tool}`；旧 daemon 不发 `tool` 时只写 `{name}` |
 | `elicitation/create` | 条件可接 | client 明确支持 form 且该 Session 存在 `session.question.respond`；从未结束的 `ask_user` tool-call 生成 form，使用 branchId/requestId/callId 关联。有效 accept → native answers；decline、client cancel、无效或空答案、client RPC error → `declined:true`；turn cancel / EOF 只释放本地等待，不伪造回答。不是 MCP-server elicitation |
 | `elicitation/complete` | 首版不发送 | 不支持 URL elicitation 或 out-of-band completion；form 请求正常响应即结算 |
 | `fs/read_text_file`、`fs/write_text_file` | 首版不调用 | 无现有客户端文件访问/未保存 buffer backend 接线；仍由 Dim 工作区工具访问资源节点 |
@@ -244,6 +244,8 @@ EOF、插件卸载、用户取消或 `$/cancel_request` 结束本地认证等待
 [TemporaryMcp](plugins/TemporaryMcp.md) 是 MCP 所有者的独立 Session 部件，定义完整的 attach/renew/detach、工具隔离、租约和子插件清理合同。Gateway 在 ACP 边界转换 stdio/HTTP/SSE 参数；native Session 建立、cwd 检查及历史准备之后，通过现有 contributed Session methods 完成初始绑定，成功后才响应建立请求。每个 Gateway/Session 持有一个 bindingId，重复建立复用，同一绑定的不同配置明确冲突，空列表不清空既有绑定。
 
 Gateway 每十秒续租；native 重连后用相同 bindingId 幂等恢复资源，prompt 前核验绑定，过期则重建；不重放工具调用或模型输入。EOF/卸载先尽力释放自己的 MCP 绑定，再 detach viewer。强杀或无法恢复连接时，原生三十秒租约结束后卸载资源。新方法属于 MCP 插件，RPC 框架、Agent core 和持久 MCP 配置不变。
+
+审批投影里的 `mcp.owner` 由 daemon 按接收连接计算：提供该绑定的连接读到 `self`，另一个存活连接读到 `other`，没有记录或原连接已断开读到 `unknown`；只有临时来源带这个键。Gateway 原样带出，不自行判断，也不向 client 公开 binding id 或 connection id。断连重连时 `session.attach` 先重放旧挂起审批（此时为 `unknown`），`mcp.ensure` 用同一 bindingId 重挂后恢复 `self`；租约内只有原连接为空或已关闭才换主，存活连接不能被另一个连接夺走。
 
 会话配置读取同时消费 hello 中的内置 permission/model 方法与 session.methods 中的贡献方法，二者不能互相替代。
 

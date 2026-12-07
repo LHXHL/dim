@@ -19,6 +19,7 @@ use dim_agent_capabilities::{
 };
 use dim_agent_runtime::LoopPhase;
 use dim_agent_runtime::testing::MinimalHost;
+use dim_agent_runtime::testing::SessionLines;
 use dim_agent_runtime::{
     AgentBuilder, AgentConfig, AgentError, BoxFuture, BranchLifecycle, BranchOptions, Dispatcher,
     Feature, LoopSnapshot, LoopState, MemoryTimelineStore, Names, PublishCallback, Session,
@@ -1154,6 +1155,16 @@ impl Env {
         self.probe.timeline(branch)
     }
 
+    /// The Session's router: the handle a routed-face case calls a line's
+    /// service through.
+    pub fn scope(&self) -> Arc<dim_agent_runtime::SessionScope> {
+        self.host
+            .routed_session(self.session.id())
+            .expect("the Session's router")
+            .scope()
+            .clone()
+    }
+
     /// Commits one fact on `branch`, as the runtime would.
     pub fn emit(&self, branch: &str, kind: EventKind) -> Arc<AgentEvent> {
         self.timeline(branch)
@@ -1219,6 +1230,7 @@ impl Env {
                 BranchOptions {
                     prompt: prompt.into(),
                     source,
+                    title: None,
                 },
                 dim_agent_capabilities::timeline_tree::never_cancelled(),
             )
@@ -1268,6 +1280,35 @@ impl Env {
     /// The Session id the harness created.
     pub fn session_id(&self) -> &str {
         self.session.id()
+    }
+
+    /// Restarts Goal's row and waits until its Session part and methods are back.
+    pub async fn restart_goal(&self) {
+        self.host
+            .loader()
+            .restart("goal")
+            .await
+            .expect("the Goal row restarts");
+        self.await_parts().await;
+    }
+
+    /// The copy of Goal's branch part `branch` mounts: taken once the next
+    /// generation is mounted, so `active_rows` can wait for its apply to return.
+    pub fn branch_part(&self, branch: &str) -> rutis::host::FiberView {
+        let diagnostics = self
+            .session
+            .branch_diagnostics(branch)
+            .expect("the branch is loaded");
+        let id = diagnostics
+            .plugins
+            .iter()
+            .find(|plugin| {
+                plugin.name == dim_goal::BRANCH_PART
+                    && plugin.state != rutis::host::FiberState::Disposed
+            })
+            .expect("the branch mounts Goal's branch part")
+            .id;
+        self.host.root().view(id).expect("the part's view")
     }
 
     pub async fn restore_failure(&self, id: &str) -> dim_agent_runtime::AgentError {
@@ -1579,6 +1620,23 @@ impl Env {
             .collect()
     }
 
+    /// Every stored fact on `branch`, oldest first, with the batch each ended.
+    pub async fn stored(&self, branch: &str) -> Vec<StoredEvent> {
+        let store = self.probe.store();
+        let key = TimelineKey {
+            session_id: self.session.id().to_owned(),
+            branch_id: branch.to_owned(),
+        };
+        let head = store.head(&key).await.expect("the branch's head");
+        if head == 0 {
+            return Vec::new();
+        }
+        store
+            .read(&key, 1..=head)
+            .await
+            .expect("the branch's facts")
+    }
+
     /// Every fact on `branch`, oldest first, read from the store so an ended
     /// line stays readable at its fixed head.
     pub async fn all_events(&self, branch: &str) -> Vec<Arc<AgentEvent>> {
@@ -1822,6 +1880,13 @@ impl Env {
         self.host.close().await.unwrap();
         let _ = std::fs::remove_dir_all(&self.home);
     }
+
+    /// Closes a harness whose injected owner failure makes the Session close
+    /// report that failure; a case that asserted the failure still cleans up.
+    pub async fn close_failed(self) {
+        let _ = self.host.close().await;
+        let _ = std::fs::remove_dir_all(&self.home);
+    }
 }
 
 /// The `turn/end` fact a case writes.
@@ -1958,4 +2023,117 @@ fn home() -> PathBuf {
 
 pub fn goal_state(objective: Option<&str>, state: Value, evaluator: bool) -> EventKind {
     EventKind::Extension(dim_agent_types::ExtensionEvent::new("goal", "state", serde_json::json!({"schema":"goal-state/v1", "operation":if objective.is_some(){"set"}else{"clear"}, "objective":objective, "state":state, "judge":if evaluator{"evaluator"}else{"model"}, "input_id":null})).unwrap())
+}
+
+/// A store that fails one armed call with the error a case chose, then
+/// delegates to a memory store. A case uses it to put a real owner failure on
+/// a Goal path: the next append, or the next query.
+#[derive(Default)]
+pub struct FailingStore {
+    memory: MemoryTimelineStore,
+    next_append: Mutex<Option<AgentError>>,
+    next_query: Mutex<Option<AgentError>>,
+}
+
+impl FailingStore {
+    /// Makes the next `append` answer `error` and write nothing.
+    pub fn fail_next_append(&self, error: AgentError) {
+        *self.next_append.lock().unwrap() = Some(error);
+    }
+
+    /// Makes the next `query` answer `error`.
+    pub fn fail_next_query(&self, error: AgentError) {
+        *self.next_query.lock().unwrap() = Some(error);
+    }
+}
+
+impl TimelineStore for FailingStore {
+    fn query<'a>(
+        &'a self,
+        scope: &'a dim_agent_runtime::TimelineReadScope,
+        query: &'a dim_agent_runtime::QuerySpec,
+        page: Option<&'a dim_agent_runtime::QueryPage>,
+    ) -> dim_agent_runtime::BoxFuture<'a, dim_agent_runtime::Result<dim_agent_runtime::QueryResult>>
+    {
+        if let Some(error) = self.next_query.lock().unwrap().take() {
+            return Box::pin(async move { Err(error) });
+        }
+        self.memory.query(scope, query, page)
+    }
+
+    fn create_session<'a>(
+        &'a self,
+        session_id: &'a str,
+        config: &'a SessionConfig,
+    ) -> BoxFuture<'a, dim_agent_runtime::Result<()>> {
+        self.memory.create_session(session_id, config)
+    }
+
+    fn rollback_session<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, dim_agent_runtime::Result<()>> {
+        self.memory.rollback_session(session_id)
+    }
+
+    fn release_session<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, dim_agent_runtime::Result<()>> {
+        self.memory.release_session(session_id)
+    }
+
+    fn session_config<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, dim_agent_runtime::Result<Option<SessionConfig>>> {
+        self.memory.session_config(session_id)
+    }
+
+    fn branches<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, dim_agent_runtime::Result<Vec<StoredBranch>>> {
+        self.memory.branches(session_id)
+    }
+
+    fn head<'a>(&'a self, key: &'a TimelineKey) -> BoxFuture<'a, dim_agent_runtime::Result<u64>> {
+        self.memory.head(key)
+    }
+
+    fn append(
+        &self,
+        key: TimelineKey,
+        events: Vec<StoredEvent>,
+        publish: PublishCallback,
+    ) -> dim_agent_runtime::Result<()> {
+        if let Some(error) = self.next_append.lock().unwrap().take() {
+            return Err(error);
+        }
+        self.memory.append(key, events, publish)
+    }
+
+    fn batch_end<'a>(
+        &'a self,
+        key: &'a TimelineKey,
+        sequence: u64,
+    ) -> BoxFuture<'a, dim_agent_runtime::Result<()>> {
+        self.memory.batch_end(key, sequence)
+    }
+
+    fn read_segments<'a>(
+        &'a self,
+        session_id: &'a str,
+        segments: Vec<(String, RangeInclusive<u64>)>,
+    ) -> BoxFuture<'a, dim_agent_runtime::Result<Vec<Vec<StoredEvent>>>> {
+        self.memory.read_segments(session_id, segments)
+    }
+
+    fn trace<'a>(
+        &'a self,
+        key: &'a TimelineKey,
+        sequence: u64,
+    ) -> BoxFuture<'a, dim_agent_runtime::Result<Option<TimelineTrace>>> {
+        self.memory.trace(key, sequence)
+    }
 }

@@ -12,10 +12,10 @@ Goal 属于一条分支。Session 部件注册命令和工具，branch 部件拥
 
 | 部件 | 依赖和职责 |
 | --- | --- |
-| GoalSession | TimelineTree、ToolRegistry、SessionMethods、GuideEntries、SessionIdentity；注册 goal_update、session.goal 和模型 guide。入口按 Session 与 branch 身份路由本插件拥有的 branch 处理句柄，不持有分支业务状态。 |
+| GoalSession | TimelineTree、ToolRegistry、SessionMethods、GuideEntries、SessionScope；注册 goal_update、session.goal 和模型 guide。入口校验自己的参数后经 sessionScope 的 lineCall 把命令交给本线的 goalLine；goalLine 在 owner 接受命令处统一校验 Set/Edit/Report 的文本约束（非空、长度），不持有分支业务状态。 |
 | GoalBranch | Dispatcher、Timeline、BranchLifecycle、SessionLifecycle、TimelineTree、Settings；拥有状态、决定、业务事件和自己的任务。 |
 
-分支内写业务状态用声明的 timeline；普通 continuation 和评估分支操作沿用原输入/TimelineTree 服务。没有新公共分支服务、Store 依赖或恢复协调模块。部件在 apply 注册清理及服务，实际消费和任务遵守 activated/closing；关闭完成必要终态后才移除服务。
+分支内写业务状态用声明的 timeline；普通 continuation 和评估分支操作沿用原输入/TimelineTree 服务。goalLine 是本插件自有的分支数据面（#2033），只为 Session 部件和 goal_update 工具经 lineCall 服务，并在 owner 接受命令处自己校验文本约束，因此共享路由的任何调用方都不依赖入口先校验：它不产生公开 TypeScript 声明，npm/branch-services.d.ts 不变。没有 Store 依赖或恢复协调模块。部件在 apply 注册清理及服务，实际消费和任务遵守 activated/closing；关闭完成必要终态后才移除服务。
 
 maxContinuations 仍是 Settings 的 goal 源中的可选业务字段，范围 1..=1000，缺失表示无限额。每次决定通过 Settings 读取；不增加默认限额、缓存或重载配置机制。
 
@@ -69,7 +69,7 @@ sequenceDiagram
 
 ### 3.2 Completion through goal_update
 
-工具先校验外部参数，再由 Goal branch 组成目标变化。model judge 下，模型状态输入、completed trigger 和完整 completed 业务事件原子提交。evaluator judge 下只登记本次执行的完成申请；创建评估、等待报告不写恢复快照。只有有效评估结果才决定 completed/blocked，见 [Pursuit](Pursuit.md)。
+工具先校验外部参数（branch owner 对同一文本约束再校验一次），再由 Goal branch 组成目标变化。model judge 下，模型状态输入、completed trigger 和完整 completed 业务事件原子提交。evaluator judge 下只登记本次执行的完成申请；创建评估、等待报告不写恢复快照。只有有效评估结果才决定 completed/blocked，见 [Pursuit](Pursuit.md)。
 
 ### 3.3 Interrupt pauses the goal
 
@@ -88,6 +88,8 @@ turn-scope stop/interrupt、执行失败或取消使正在运行的 Goal 停止�
 ### 4.2 Reload
 
 加载行为唯一见 [Goal 状态设计](Goal-state-read.md#4-get-与冷恢复)：最后 active 映射为内存 paused，不写回、不读取旧轮次和次数、不补答旧决定、不恢复旧评估。set/resume 才开始新执行。
+
+分支部分的重建在它下一次 apply 内完成；`goalLine` 在该部件的 apply 返回、部件 Active 之前不对外提供。新建或恢复的分支在重建完成、发布之前，goal 调用看到的是“分支不在”。已发布分支在部件重载期间，`session.goal.*` 与 `goal_update` 答 `service_reloading`（工具文本 `Goal is reloading`），重载完成后照常读写。重建未完成时不组合任何记录；记录与触发器同批提交，且只从完整折叠生成。
 
 Session/branch 部件的可控关闭会结束其正在运行的 Goal：折叠追得上就写 paused；追不平就不写，由加载映射把运行中的 Goal 映射为内存 paused。进程直接崩溃或存储不可写时同样无法保证终态提交，由加载映射覆盖这一情况。客户端 detach、重连和查询不关闭原实例。
 
@@ -170,7 +172,7 @@ namespace 为 session.goal，mutating 方法 interruption=report、progress=fals
 | clear | sessionId、branchId? | {sequence}；清除并终止当前执行。 |
 | get | sessionId、branchId? | 原 GoalRead，见 A.3。 |
 
-Session 入口校验参数和 Session 身份，Goal branch 决定状态并提交原子批次。sequence 仍是命令 trigger 的位置；结构化业务事件不改变它。没有目标时保持原命令的空目标结果，不凭空创建目标；没有生效变化不写伪造的业务状态。
+Session 入口校验参数和 Session 身份，Goal branch 在写入前按同一文本约束校验命令，然后决定状态并提交原子批次。sequence 仍是命令 trigger 的位置；结构化业务事件不改变它。没有目标时保持原命令的空目标结果，不凭空创建目标；没有生效变化不写伪造的业务状态。
 
 ### A.3 Reading the goal
 
@@ -272,4 +274,4 @@ active 协议文本与 guide 的变更必须用产品请求验证：重载后普
 
 ## Appendix G. Rust binding
 
-沿用 GoalSession/GoalBranch、原 Changes 身份路由、TypedPlugin、ctx.effect、TaskTracker、CancellationToken、Settings、Dispatcher::consume 和现有 TimelineQuery。一个 Goal 业务状态定义用于生产与读取；text.rs 负责唯一模型文本转换。append_batch 构造的内部输入在 Goal 边界校验并赋予 submission ID，不新增通用写入包装或数据库能力。具体文件拆分不构成新增需求。
+沿用 GoalSession/GoalBranch、goalLine 数据面路由（#[rutis::service]，[ADR 027](../../adr/027-cross-scope-access-by-id.md)）、TypedPlugin、ctx.effect、TaskTracker、CancellationToken、Settings、Dispatcher::consume 和现有 TimelineQuery。一个 Goal 业务状态定义用于生产与读取；text.rs 负责唯一模型文本转换。append_batch 构造的内部输入在 Goal 边界校验并赋予 submission ID，不新增通用写入包装或数据库能力。具体文件拆分不构成新增需求。

@@ -182,6 +182,32 @@ export type WithdrawResult =
 /** A published MCP tool's entry and server-side name; v3+ projections only. */
 export type McpToolIdentity = { serverId: string; toolName: string }
 
+/** The risk vocabulary a permission decision reports; an unknown value means reject. */
+export type PermissionRisk =
+  | "read_filesystem"
+  | "write_filesystem"
+  | "execute_process"
+  | "network"
+  | "session"
+  | "unclassified"
+
+/** Where an MCP tool's entry came from. */
+export type McpToolSource = "temporary" | "user" | "project" | "plugin"
+
+/**
+ * Which connection supplied a temporary MCP tool, relative to the connection
+ * reading the approval: `self` supplied it, `other` is another live
+ * connection, and `unknown` means no connection is recorded or the recorded
+ * one has closed.
+ */
+export type McpToolOwner = "self" | "other" | "unknown"
+
+/** The entry and server-side tool name an approval's MCP tool came from; `owner` is present only for `temporary`. */
+export type McpToolOrigin = { source: McpToolSource; server: string; tool: string; owner?: McpToolOwner }
+
+/** An approval's structured tool identity; `risk` is absent only from a daemon that predates it. */
+export type ApprovalToolMeta = { name: string; risk?: PermissionRisk; mcp?: McpToolOrigin }
+
 /** One tool declaration in `context/configured`'s lightweight projection. */
 export type ConfiguredTool = { name: string; source: string; mcp?: McpToolIdentity }
 
@@ -194,7 +220,7 @@ export type EventContent =
   | { kind: "permission-changed"; policy: PermissionPolicy }
   | { kind: "branch-start" }
   | { kind: "session-forked" }
-  | { kind: "branch-create"; branchId: string; at: number | undefined; prompt: string; source: BranchSource }
+  | { kind: "branch-create"; branchId: string; at: number | undefined; prompt: string; title?: string; source: BranchSource }
   | { kind: "branch-create-failed"; branchId: string; status: "failed" | "cancelled"; error: string }
   | { kind: "branch-end"; source: BranchSource; ancestor?: string }
   | { kind: "branch-ended"; branchId: string; source: BranchSource; ancestor?: string }
@@ -253,6 +279,8 @@ export type BranchCreateResult = {
   parentBranchId?: string
   branchPoint?: number
   createEvent?: number
+  /** The line's short name; absent on the root and on older servers. */
+  title?: string
   /** Work a submit check did not do; absent when it raised none. */
   warnings?: SubmitWarning[]
 }
@@ -303,6 +331,8 @@ export type ApprovalRequest = {
   callId?: string
   call: { name: string; input: Record<string, unknown>; mcp?: McpToolIdentity }
   reason: string
+  /** Present only when the connection declared "session.approval.tool". */
+  tool?: ApprovalToolMeta
 }
 
 /** One question of an `ask_user` call, as the model wrote it and the boundary checked it. */
@@ -361,6 +391,8 @@ export interface AgentEvent {
   type: string;
   name: string;
   data: JsonObject;
+  /** v3 and later on `branch/create`: the line's title, carried in the envelope because the event data keeps the shape earlier clients decode. */
+  title?: string;
   /** v4 only: the outer call of a child tool batch. */
   parent_call_id?: string;
   /** Extension events only: the producer's reading switches. */

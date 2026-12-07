@@ -1218,6 +1218,7 @@ async fn a_replaced_strategy_is_replayed_by_the_same_rule_and_checked_by_the_pol
                 source: BranchSource::Host {
                     operation_id: "fork-after-compaction".into(),
                 },
+                title: None,
             },
         )
         .await

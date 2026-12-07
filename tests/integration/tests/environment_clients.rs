@@ -290,6 +290,7 @@ async fn a_replaced_part_during_loading_writes_one_presence_snapshot_after_the_i
                         source: BranchSource::Host {
                             operation_id: "part-replaced".into(),
                         },
+                        title: None,
                     },
                 )
                 .await
@@ -343,6 +344,7 @@ async fn a_part_mounted_after_the_opening_event_dispatched_writes_after_the_iden
                         source: BranchSource::Host {
                             operation_id: "opening-dispatched".into(),
                         },
+                        title: None,
                     },
                 )
                 .await
@@ -843,6 +845,7 @@ async fn a_held_opening_fact_read_does_not_hold_a_line_open() {
                 source: BranchSource::Host {
                     operation_id: "held-opening-fact".into(),
                 },
+                title: None,
             },
         )
         .await;

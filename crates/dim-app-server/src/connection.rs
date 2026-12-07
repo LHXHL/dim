@@ -235,6 +235,9 @@ impl CallerConnection for DirectConnection {
             }
         })
     }
+    fn is_closed(&self) -> bool {
+        self.closed.is_cancelled() || self.unloading.is_cancelled()
+    }
 }
 
 /// The calling connection of one admitted call (methods contract A.2):
@@ -305,6 +308,9 @@ impl CallerConnection for CallSink {
     }
     fn closed(&self) -> BoxFuture<'static, ()> {
         self.direct.closed()
+    }
+    fn is_closed(&self) -> bool {
+        self.direct.is_closed()
     }
 }
 impl Connection {

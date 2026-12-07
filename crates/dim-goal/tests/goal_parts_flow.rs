@@ -3,9 +3,9 @@
 //! storage and Settings, with the facts the Loop would write supplied by the
 //! test. Every expectation is a literal text or a written input.
 use crate::support;
-use dim_agent_runtime::SessionLines;
+use dim_agent_runtime::{LineCall, RouteError, SessionLines};
 
-use dim_agent_types::{BranchSource, EventKind, InputMode, ToolContent, ToolResult};
+use dim_agent_types::{BranchSource, EventKind, InputBlock, InputMode, ToolContent, ToolResult};
 use serde_json::json;
 use support::parts::*;
 
@@ -1175,6 +1175,10 @@ async fn a_failed_state_record_takes_up_no_interrupt_it_deferred() {
         Some("session_invalid_input"),
         "the read reports the refused write: {error:?}"
     );
+    assert_eq!(
+        error.message, "invalid input: before changed Goal model state without its business state",
+        "the read states the owner's message once"
+    );
     env.close().await;
 }
 
@@ -1863,4 +1867,674 @@ async fn a_creation_that_folds_while_the_settlement_holds_admission_is_ended() {
     env.dispatched("main", env.timeline("main").committed())
         .await;
     env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_goal_update_tool_on_an_ended_line_answers_branch_ended() {
+    let env = Env::start().await;
+    let line = env
+        .open_branch(
+            "main",
+            "line work",
+            BranchSource::User {
+                operation_id: "test".into(),
+            },
+        )
+        .await;
+    env.goal(
+        "set",
+        json!({ "branchId": &line, "objective": "finish the line work" }),
+    )
+    .await
+    .unwrap();
+    env.end_branch(
+        &line,
+        BranchSource::User {
+            operation_id: "test".into(),
+        },
+    )
+    .await;
+
+    let reported = env
+        .tool(
+            &line,
+            json!({ "status": "blocked", "summary": "the line is done" }),
+        )
+        .await;
+    assert_eq!(
+        tool_text(&reported),
+        format!("branch has ended: {line}"),
+        "a report on an ended line answers branch_ended"
+    );
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_get_caught_by_its_lines_end_reads_the_committed_goal() {
+    let env = Env::start().await;
+    let line = env
+        .open_branch(
+            "main",
+            "line work",
+            BranchSource::User {
+                operation_id: "test".into(),
+            },
+        )
+        .await;
+    env.goal(
+        "set",
+        json!({ "branchId": &line, "objective": "finish the line work" }),
+    )
+    .await
+    .unwrap();
+
+    // The routed lookup of this call's line is held inside published_result:
+    // the call has already read its line as open, and answers the lineEnded it
+    // meets after the end commits with the committed Goal.
+    let mut held = dim_agent_runtime::testing::hold_lifecycle(env.session_id(), &line);
+    let session = env.session.clone();
+    let id = line.clone();
+    let get = tokio::spawn(async move {
+        let methods = session
+            .session_service::<dim_agent_capabilities::methods::SessionMethods>()
+            .expect("session methods mount");
+        let provider = methods.provider("session.goal").expect("the namespace");
+        let accepted = provider
+            .accept(
+                "session.goal.get".into(),
+                json!({ "branchId": &id }),
+                None,
+                tokio_util::sync::CancellationToken::new(),
+                |_| {},
+            )
+            .expect("the method dispatches");
+        accepted.reply.await.expect("the reply sends")
+    });
+    held.arrived().await;
+    env.end_branch(
+        &line,
+        BranchSource::User {
+            operation_id: "test".into(),
+        },
+    )
+    .await;
+    held.release();
+    let read = get.await.expect("the get completes").unwrap();
+    assert_eq!(
+        read["goal"]["objective"],
+        json!("finish the line work"),
+        "a lineEnded lookup answers the committed Goal"
+    );
+    assert_eq!(
+        read["goal"]["status"]["kind"],
+        json!("paused"),
+        "a read with no live owner applies the load mapping"
+    );
+    env.close().await;
+}
+
+/// The routed change boundary enforces the command's text contract: an
+/// invalid Set, Edit or Report is refused by the owner and leaves no record,
+/// trigger or business event; a valid command still writes the three as one
+/// batch (#2607).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_goal_line_refuses_invalid_change_text_and_writes_nothing() {
+    let env = Env::start().await;
+    let scope = env.scope();
+    for change in [
+        json!({"op": "set", "objective": "", "judge": "model"}),
+        json!({"op": "set", "objective": "   ", "judge": "model"}),
+        json!({"op": "set", "objective": "x".repeat(4001), "judge": "model"}),
+        json!({"op": "edit", "objective": ""}),
+        json!({"op": "edit", "objective": "x".repeat(4001)}),
+        json!({"op": "report", "completed": false, "summary": ""}),
+        json!({"op": "report", "completed": true, "summary": "x".repeat(2001)}),
+    ] {
+        let error = scope
+            .line_call(LineCall::new(
+                "main",
+                "goalLine",
+                "change",
+                vec![change.clone()],
+            ))
+            .await
+            .expect_err("the goal line refuses invalid text");
+        let RouteError::Owner { code, .. } = &error else {
+            panic!("the refusal crosses as the owner's failure: {change}: {error:?}");
+        };
+        assert_eq!(
+            code.as_deref(),
+            Some("InvalidInput"),
+            "the owner refuses {change}: {error:?}"
+        );
+    }
+
+    let writes = env.writes("main").await;
+    assert!(
+        !writes
+            .iter()
+            .any(|block| block.marker.starts_with("<dim-goal kind=\"state\"")),
+        "an invalid command writes no Goal record: {writes:#?}"
+    );
+    assert!(
+        !writes
+            .iter()
+            .any(|block| block.marker.starts_with("<dim-goal kind=\"goal\"")),
+        "an invalid command writes no trigger: {writes:#?}"
+    );
+    assert_eq!(
+        env.all_events("main")
+            .await
+            .iter()
+            .filter(|event| matches!(&event.kind, EventKind::Extension(data) if data.key() == "goal/state"))
+            .count(),
+        0,
+        "an invalid command writes no business state"
+    );
+
+    let reply = scope
+        .line_call(LineCall::new(
+            "main",
+            "goalLine",
+            "change",
+            vec![json!({
+                "op": "set",
+                "objective": "make the tests pass",
+                "judge": "model"
+            })],
+        ))
+        .await
+        .expect("the goal line takes a valid command")
+        .expect("the change answers its sequence");
+    let sequence: u64 = serde_json::from_value(reply).expect("the sequence is a number");
+    let stored = env.stored("main").await;
+    let record = stored
+        .iter()
+        .find(|record| {
+            matches!(&record.event.kind, EventKind::InputMessage(data)
+                if data.blocks.iter().any(|block| matches!(block, InputBlock::Raw { key: Some(key), .. } if key == "goal:state")))
+        })
+        .expect("the change writes its record");
+    let trigger = stored
+        .iter()
+        .find(|record| {
+            matches!(&record.event.kind, EventKind::InputMessage(data)
+                if matches!(data.blocks.first(), Some(InputBlock::Raw { text, .. }) if text.starts_with("<dim-goal kind=\"goal\" ")))
+        })
+        .expect("the change writes its trigger");
+    let business = stored
+        .iter()
+        .find(|record| {
+            matches!(&record.event.kind, EventKind::Extension(data) if data.key() == "goal/state")
+        })
+        .expect("the change writes its business state");
+    assert_eq!(
+        sequence, trigger.event.sequence,
+        "the reply names the trigger"
+    );
+    assert_eq!(
+        record.event.sequence + 1,
+        trigger.event.sequence,
+        "the record precedes the trigger"
+    );
+    assert_eq!(
+        trigger.event.sequence + 1,
+        business.event.sequence,
+        "the business state ends the batch"
+    );
+    assert_eq!(
+        record.batch_end, trigger.batch_end,
+        "record and trigger commit in one batch"
+    );
+    assert_eq!(
+        trigger.batch_end, business.batch_end,
+        "business state commits in the same batch"
+    );
+    env.close().await;
+}
+
+/// The Session method keeps its own answers for a changed command: the
+/// objective is checked before the judge, the code stays `invalid_params`, and
+/// a refused command writes nothing (#2607).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_goal_keeps_its_invalid_parameter_answers() {
+    let env = Env::start().await;
+    for (params, message) in [
+        (
+            json!({"objective": ""}),
+            "objective must be 1 to 4000 characters",
+        ),
+        (
+            json!({"objective": "   "}),
+            "objective must be 1 to 4000 characters",
+        ),
+        (
+            json!({"objective": "x".repeat(4001)}),
+            "objective must be 1 to 4000 characters",
+        ),
+        (
+            json!({"objective": "", "judge": "nope"}),
+            "objective must be 1 to 4000 characters",
+        ),
+        (
+            json!({"objective": "ship it", "judge": "nope"}),
+            "judge must be \"model\" or \"evaluator\"",
+        ),
+    ] {
+        let error = env
+            .goal("set", params.clone())
+            .await
+            .expect_err("the method refuses the parameters");
+        assert_eq!(error.code, -32602, "{params}: {error:?}");
+        assert_eq!(
+            error.data.as_ref().map(|data| data.app_error.as_str()),
+            Some("invalid_params"),
+            "{params}: {error:?}"
+        );
+        assert_eq!(error.message, message, "{params}");
+    }
+    assert!(
+        env.writes("main").await.is_empty(),
+        "a refused command writes nothing"
+    );
+    env.close().await;
+}
+
+/// A state record whose append fails is published as the branch's write
+/// failure; a read, a `session.goal.*` write and the `goal_update` tool all
+/// answer the owner's message with one prefix (#2607).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_state_record_answers_its_owner_message_once() {
+    let env = Env::start().await;
+    let set = env.set("make the tests pass").await;
+    let end = env.turn("main", &[&set]);
+    let evaluation = end.sequence;
+    let evaluator = env
+        .open_branch(
+            "main",
+            "check the result",
+            BranchSource::Host {
+                operation_id: format!("goal:evaluate:{evaluation}"),
+            },
+        )
+        .await;
+    env.dispatched("main", env.timeline("main").committed())
+        .await;
+
+    // The failure report's record writer is held where it settled the
+    // decisions, before it composes its record.
+    let mut record = dim_goal::testing::hold_stage(
+        env.session_id(),
+        "main",
+        dim_goal::testing::Stage::Record,
+        evaluation,
+        None,
+    );
+    let conclusion = texts::conclusion(
+        "main",
+        &evaluator,
+        evaluation,
+        "failed",
+        "the evaluator failed",
+    );
+    let conclusion = env
+        .write_message(
+            "main",
+            vec![raw(&conclusion, None, false)],
+            InputMode::Append,
+        )
+        .sequence;
+    let arrived = tokio::time::timeout(std::time::Duration::from_secs(30), record.arrived())
+        .await
+        .expect("the failure report's record stage arrives");
+    assert_eq!(
+        arrived, conclusion,
+        "the failure report's record writer answers the conclusion at {conclusion}"
+    );
+
+    // An operator interrupt commits in that window: task admission is
+    // suspended, so its decision waits in the fold.
+    let interrupt = env.interrupt("main");
+    env.dispatched("main", interrupt.sequence).await;
+
+    // The failure report's append fails. The writer that failed is held after
+    // it released the settlement and before it answers its caller, so the
+    // interrupt's record has every chance to run while nothing says the
+    // writer failed yet.
+    let mut again = dim_goal::testing::hold_stage(
+        env.session_id(),
+        "main",
+        dim_goal::testing::Stage::Record,
+        interrupt.sequence,
+        Some(interrupt.sequence),
+    );
+    let mut released = dim_goal::testing::hold_stage(
+        env.session_id(),
+        "main",
+        dim_goal::testing::Stage::Released,
+        conclusion,
+        Some(conclusion),
+    );
+    let failure = env.probe.fail_next_state();
+    record.release();
+    tokio::time::timeout(std::time::Duration::from_secs(30), failure)
+        .await
+        .expect("the writer refuses the failure report")
+        .expect("the writer refuses the failure report");
+    assert_eq!(
+        env.probe.failed_states(),
+        1,
+        "the writer's own check refuses the failure report at {conclusion}"
+    );
+    let released_at = tokio::time::timeout(std::time::Duration::from_secs(30), released.arrived())
+        .await
+        .expect("the writer's released stage arrives");
+    assert_eq!(
+        released_at, conclusion,
+        "the writer that failed holds its answer after it released the settlement"
+    );
+    let taken = tokio::time::timeout(NEGATIVE, again.arrived()).await;
+    assert!(
+        taken.is_err(),
+        "a failed record takes up the interrupt it deferred, yet it answered {:?}",
+        taken.ok()
+    );
+    let mut published = dim_goal::testing::hold_stage(
+        env.session_id(),
+        "main",
+        dim_goal::testing::Stage::Published,
+        conclusion,
+        Some(conclusion),
+    );
+    released.release();
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(10), published.arrived())
+            .await
+            .expect("the failure publication arrives"),
+        conclusion,
+        "the failure publication answers the conclusion at {conclusion}"
+    );
+    published.release();
+
+    const FAILED: &str =
+        "invalid input: before changed Goal model state without its business state";
+    let error = env
+        .goal("get", json!({}))
+        .await
+        .expect_err("the published write failure answers a read");
+    assert_eq!(
+        error.data.as_ref().map(|data| data.app_error.as_str()),
+        Some("session_invalid_input"),
+        "the read reports the refused write: {error:?}"
+    );
+
+    let error = env
+        .goal("pause", json!({}))
+        .await
+        .expect_err("the published write failure answers a write");
+    assert_eq!(
+        error.data.as_ref().map(|data| data.app_error.as_str()),
+        Some("session_invalid_input"),
+        "the write reports the refused write: {error:?}"
+    );
+    assert_eq!(
+        error.message, FAILED,
+        "the write states the owner's message once"
+    );
+
+    let reported = env
+        .tool(
+            "main",
+            json!({"status": "blocked", "summary": "still blocked"}),
+        )
+        .await;
+    assert_eq!(reported.is_error, Some(true));
+    assert_eq!(
+        tool_text(&reported),
+        FAILED,
+        "the tool states the owner's message once"
+    );
+    env.close().await;
+}
+
+/// A store's one-time append failure reaches the `goal_update` tool as the
+/// owner's storage failure, with the message the owner wrote (#2607).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_storage_failure_keeps_its_owner_message_on_the_tool_path() {
+    let store = std::sync::Arc::new(FailingStore::default());
+    let env =
+        Env::start_store(store.clone() as std::sync::Arc<dyn dim_agent_runtime::TimelineStore>)
+            .await;
+    let set = env.set("make the tests pass").await;
+    env.dispatched("main", set.sequence).await;
+
+    store.fail_next_append(dim_agent_runtime::AgentError::Storage(
+        "fixture write failed".into(),
+    ));
+    let reported = env
+        .tool(
+            "main",
+            json!({"status": "blocked", "summary": "still blocked"}),
+        )
+        .await;
+    assert_eq!(reported.is_error, Some(true));
+    assert_eq!(
+        tool_text(&reported),
+        "storage: fixture write failed",
+        "the tool states the owner's storage failure once"
+    );
+    env.close_failed().await;
+}
+
+/// A write whose current-work read fails with the owner's storage failure
+/// answers the code and message origin/main answers (#2607).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_storage_failure_keeps_its_owner_answer_on_the_write_path() {
+    let store = std::sync::Arc::new(FailingStore::default());
+    let env =
+        Env::start_store(store.clone() as std::sync::Arc<dyn dim_agent_runtime::TimelineStore>)
+            .await;
+    let set = env.set("make the tests pass").await;
+    env.dispatched("main", set.sequence).await;
+
+    store.fail_next_query(dim_agent_runtime::AgentError::Storage(
+        "fixture write failed".into(),
+    ));
+    let error = env
+        .goal("set", json!({"objective": "ship it"}))
+        .await
+        .expect_err("the storage failure answers a write");
+    assert_eq!(
+        error.code, -32603,
+        "the write keeps the storage code: {error:?}"
+    );
+    assert!(
+        error.data.is_none(),
+        "the write keeps the wire answer: {error:?}"
+    );
+    assert_eq!(
+        error.message, "Session operation failed",
+        "the write keeps the storage answer: {error:?}"
+    );
+    env.close().await;
+}
+
+/// A write whose current-work read fails with the owner's fault answers the
+/// code and message origin/main answers (#2607).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fault_keeps_its_owner_answer_on_the_write_path() {
+    let store = std::sync::Arc::new(FailingStore::default());
+    let env =
+        Env::start_store(store.clone() as std::sync::Arc<dyn dim_agent_runtime::TimelineStore>)
+            .await;
+    let set = env.set("make the tests pass").await;
+    env.dispatched("main", set.sequence).await;
+
+    store.fail_next_query(dim_agent_runtime::AgentError::fault(
+        "Goal",
+        "invalid business state",
+    ));
+    let error = env
+        .goal("set", json!({"objective": "ship it"}))
+        .await
+        .expect_err("the fault answers a write");
+    assert_eq!(
+        error.code, -32603,
+        "the write keeps the fault code: {error:?}"
+    );
+    assert!(
+        error.data.is_none(),
+        "the write keeps the wire answer: {error:?}"
+    );
+    assert_eq!(
+        error.message, "Session operation failed",
+        "the write keeps the fault answer: {error:?}"
+    );
+    env.close().await;
+}
+
+/// A store's one-time append failure reaches the `goal_update` tool as the
+/// owner's fault, with the message the owner wrote (#2607).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fault_keeps_its_owner_message_on_the_tool_path() {
+    let store = std::sync::Arc::new(FailingStore::default());
+    let env =
+        Env::start_store(store.clone() as std::sync::Arc<dyn dim_agent_runtime::TimelineStore>)
+            .await;
+    let set = env.set("make the tests pass").await;
+    env.dispatched("main", set.sequence).await;
+
+    store.fail_next_append(dim_agent_runtime::AgentError::fault(
+        "Goal",
+        "invalid business state",
+    ));
+    let reported = env
+        .tool(
+            "main",
+            json!({"status": "blocked", "summary": "still blocked"}),
+        )
+        .await;
+    assert_eq!(reported.is_error, Some(true));
+    assert_eq!(
+        tool_text(&reported),
+        "Goal: invalid business state",
+        "the tool states the owner's fault once"
+    );
+    env.close_failed().await;
+}
+
+/// A write whose current-work read fails with the owner's build failure answers
+/// its RPC with the code and message origin/main answers (#2607).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_build_failure_keeps_its_owner_answer() {
+    let store = std::sync::Arc::new(FailingStore::default());
+    let env =
+        Env::start_store(store.clone() as std::sync::Arc<dyn dim_agent_runtime::TimelineStore>)
+            .await;
+    let set = env.set("make the tests pass").await;
+    env.dispatched("main", set.sequence).await;
+
+    store.fail_next_query(dim_agent_runtime::AgentError::Build(
+        "fixture build failed".into(),
+    ));
+    let error = env
+        .goal("set", json!({"objective": "ship it"}))
+        .await
+        .expect_err("the build failure answers a write");
+    assert_eq!(
+        error.code, -32000,
+        "the write keeps the build code: {error:?}"
+    );
+    assert_eq!(
+        error.data.as_ref().map(|data| data.app_error.as_str()),
+        Some("session_build_failed"),
+        "the write keeps the build code: {error:?}"
+    );
+    assert_eq!(
+        error.message, "Session initialization failed",
+        "the write keeps the build message: {error:?}"
+    );
+    env.close().await;
+}
+
+/// A write whose current-work read fails with a tree refusal answers its RPC
+/// with the refusal's code and message, as origin/main answers (#2607).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_branch_refusal_keeps_its_owner_code_and_message() {
+    let store = std::sync::Arc::new(FailingStore::default());
+    let env =
+        Env::start_store(store.clone() as std::sync::Arc<dyn dim_agent_runtime::TimelineStore>)
+            .await;
+    let set = env.set("make the tests pass").await;
+    env.dispatched("main", set.sequence).await;
+
+    store.fail_next_query(dim_agent_runtime::AgentError::refused(
+        dim_agent_runtime::BranchRefusal::CannotEnd,
+        "fixture refusal",
+    ));
+    let error = env
+        .goal("set", json!({"objective": "ship it"}))
+        .await
+        .expect_err("the refusal answers a write");
+    assert_eq!(
+        error.code, -32000,
+        "the write keeps the refusal code: {error:?}"
+    );
+    assert_eq!(
+        error.data.as_ref().map(|data| data.app_error.as_str()),
+        Some("branch_cannot_end"),
+        "the write keeps the refusal code: {error:?}"
+    );
+    assert_eq!(
+        error.message, "fixture refusal",
+        "the write keeps the refusal message: {error:?}"
+    );
+    env.close().await;
+}
+
+/// A store's one-time in-use failure crosses `goalLine` as data: the write RPC
+/// answers the code and message origin/main answers, and the `goal_update`
+/// tool states the owner's message (#2607).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_in_use_failure_keeps_its_owner_answer_on_both_paths() {
+    let store = std::sync::Arc::new(FailingStore::default());
+    let env =
+        Env::start_store(store.clone() as std::sync::Arc<dyn dim_agent_runtime::TimelineStore>)
+            .await;
+    let set = env.set("make the tests pass").await;
+    env.dispatched("main", set.sequence).await;
+
+    store.fail_next_query(dim_agent_runtime::AgentError::InUse("fixture lease".into()));
+    let error = env
+        .goal("set", json!({"objective": "ship it"}))
+        .await
+        .expect_err("the in-use failure answers a write");
+    assert_eq!(
+        error.code, -32000,
+        "the write keeps the in-use code: {error:?}"
+    );
+    assert_eq!(
+        error.data.as_ref().map(|data| data.app_error.as_str()),
+        Some("session_invalid_input"),
+        "the write keeps the in-use code: {error:?}"
+    );
+    assert!(
+        error.message.contains("fixture lease is in use"),
+        "the write states the owner's in-use message: {error:?}"
+    );
+
+    store.fail_next_append(dim_agent_runtime::AgentError::InUse("fixture lease".into()));
+    let reported = env
+        .tool(
+            "main",
+            json!({"status": "blocked", "summary": "still blocked"}),
+        )
+        .await;
+    assert_eq!(reported.is_error, Some(true));
+    assert!(
+        tool_text(&reported).contains("fixture lease is in use"),
+        "the tool states the owner's in-use message: {}",
+        tool_text(&reported)
+    );
+    env.close_failed().await;
 }

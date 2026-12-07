@@ -75,6 +75,7 @@ impl TimelineStore for MemoryTimelineStore {
                         parent: None,
                         branch_point: None,
                         create_anchor: None,
+                        title: None,
                     },
                     events: vec![],
                     snapshots: BTreeMap::new(),
@@ -206,6 +207,10 @@ impl TimelineStore for MemoryTimelineStore {
                                 BranchCreateAt::Sequence { sequence } => sequence,
                             }),
                             create_anchor: Some(record.event.sequence),
+                            title: Some(dim_agent_types::branch_title(
+                                data.title.as_deref(),
+                                &data.prompt,
+                            )),
                         },
                         events: vec![],
                         snapshots: BTreeMap::new(),

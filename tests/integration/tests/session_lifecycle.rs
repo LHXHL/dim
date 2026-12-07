@@ -283,6 +283,7 @@ async fn a_closed_child_branch_no_longer_refuses_an_idle_release() {
                 source: dim_agent_types::BranchSource::Host {
                     operation_id: "child".into(),
                 },
+                title: None,
             },
         )
         .await

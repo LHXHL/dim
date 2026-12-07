@@ -586,6 +586,7 @@ async fn the_local_execution_assembly_passes_the_assembly_check() {
                 source: BranchSource::Host {
                     operation_id: "check".into(),
                 },
+                title: None,
             },
         )
         .await
@@ -1845,6 +1846,7 @@ async fn closing_a_branch_cancels_only_its_tasks_without_a_wake() {
                 source: BranchSource::Host {
                     operation_id: "fork".into(),
                 },
+                title: None,
             },
         )
         .await

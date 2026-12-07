@@ -603,6 +603,7 @@ async fn prepared_model_call_keeps_its_configuration_while_later_turn_uses_refre
                         source: BranchSource::Host {
                             operation_id: "child".into(),
                         },
+                        title: None,
                     },
                 )
                 .await
@@ -771,6 +772,7 @@ async fn a_line_records_the_system_it_sends_across_a_parent_block() {
                 source: BranchSource::Host {
                     operation_id: "child".into(),
                 },
+                title: None,
             },
         )
         .await
@@ -985,6 +987,7 @@ async fn configuration_is_atomic_failure_safe_and_inherited() {
                     source: BranchSource::Host {
                         operation_id: "prompt".into(),
                     },
+                    title: None,
                 },
             )
             .await
@@ -1826,6 +1829,7 @@ async fn a_refused_child_opening_settles_in_flight_receipts_before_branch_creati
                 source: BranchSource::Host {
                     operation_id: "refused-child".into(),
                 },
+                title: None,
             },
         )
         .await;
@@ -2073,6 +2077,7 @@ async fn child_opening_deadline_or_close_joins_before_recording_failure() {
                         source: BranchSource::Host {
                             operation_id: "startup-child".into(),
                         },
+                        title: None,
                     },
                 )
                 .await
@@ -2501,6 +2506,7 @@ async fn an_undelivered_initial_context_prompt_is_adopted_again_in_a_child() {
                 source: BranchSource::Host {
                     operation_id: "prompt".into(),
                 },
+                title: None,
             },
         )
         .await
@@ -2613,6 +2619,7 @@ async fn a_delivered_initial_context_prompt_is_inherited_and_unchanged_in_a_chil
                 source: BranchSource::Host {
                     operation_id: "prompt".into(),
                 },
+                title: None,
             },
         )
         .await

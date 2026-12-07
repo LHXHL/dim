@@ -1165,6 +1165,7 @@ fn branch_create(turn: &str, request: &str, call: &str, branch: &str, prompt: &s
         },
         branch: branch.into(),
         prompt: prompt.into(),
+        title: None,
     })
 }
 

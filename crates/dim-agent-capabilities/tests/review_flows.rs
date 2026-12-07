@@ -255,6 +255,7 @@ async fn a_branch_failing_after_its_root_is_built_rolls_it_back_before_releasing
                 source: BranchSource::Host {
                     operation_id: "review".into(),
                 },
+                title: None,
             },
         ))
         .await;
@@ -504,7 +505,7 @@ async fn both_calls_of_one_batch_ask_before_either_is_answered() {
     soon(async {
         loop {
             let mut pending = Vec::new();
-            approval.replay(|request| pending.push(request.call.name.clone()));
+            approval.replay(|request, _| pending.push(request.call.name.clone()));
             if pending.len() == 2 {
                 return pending;
             }
@@ -515,7 +516,7 @@ async fn both_calls_of_one_batch_ask_before_either_is_answered() {
     assert!(tools.started().is_empty(), "nothing runs before an answer");
     for _ in 0..2 {
         let mut pending = Vec::new();
-        approval.replay(|request| pending.push(request.approval_id.clone()));
+        approval.replay(|request, _| pending.push(request.approval_id.clone()));
         for id in pending {
             approval.respond(&id, ApprovalDecision::Deny).await.unwrap();
         }
@@ -559,7 +560,7 @@ async fn an_approved_concurrent_call_runs_while_its_sibling_still_waits() {
     let second = soon(async {
         loop {
             let mut pending = Vec::new();
-            approval.replay(|request| pending.push(request.clone()));
+            approval.replay(|request, _| pending.push(request.clone()));
             pending.sort_by(|left, right| left.call.name.cmp(&right.call.name));
             if pending.len() == 2 {
                 return pending[1].approval_id.clone();
@@ -582,7 +583,7 @@ async fn an_approved_concurrent_call_runs_while_its_sibling_still_waits() {
     })
     .await;
     let mut pending = Vec::new();
-    approval.replay(|request| pending.push(request.call.name.clone()));
+    approval.replay(|request, _| pending.push(request.call.name.clone()));
     assert_eq!(
         pending,
         ["ask0"],
@@ -590,7 +591,7 @@ async fn an_approved_concurrent_call_runs_while_its_sibling_still_waits() {
     );
     let first = soon(async {
         let mut pending = Vec::new();
-        approval.replay(|request| pending.push(request.approval_id.clone()));
+        approval.replay(|request, _| pending.push(request.approval_id.clone()));
         pending.remove(0)
     })
     .await;
@@ -722,7 +723,7 @@ async fn a_denied_step_settles_first_without_starting_the_steps_after_it() {
     let denied = soon(async {
         loop {
             let mut asked = None;
-            approval.replay(|request| {
+            approval.replay(|request, _| {
                 if request.call.name == "x2" {
                     asked = Some(request.approval_id.clone());
                 }

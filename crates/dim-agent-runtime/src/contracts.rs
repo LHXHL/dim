@@ -124,6 +124,15 @@ pub struct BranchRecord {
     pub branch_point: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub create_anchor: Option<u64>,
+    /// The line's name as its `branch/create` recorded it: its title, or the
+    /// first line of its prompt. Absent on the root and on a row written before
+    /// the directory carried names.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "dim_agent_types::optional_non_null"
+    )]
+    pub title: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -137,6 +146,16 @@ pub struct TimelineInfo {
     pub create_anchor: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<dim_agent_types::BranchSource>,
+    /// The line's short name: its `branch/create` title, or the first line of
+    /// its prompt. The directory row stores it, so a restore reads no creation
+    /// body; `None` only for the root and for a row written before the row
+    /// carried a name, which a restore names from its creation.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "dim_agent_types::optional_non_null"
+    )]
+    pub title: Option<String>,
 }
 
 /// Whether a line takes input, is finishing a committed end, or has ended.
@@ -173,6 +192,7 @@ impl From<BranchRecord> for TimelineInfo {
             branch_point: record.branch_point,
             create_anchor: record.create_anchor,
             source: None,
+            title: record.title,
         }
     }
 }
@@ -181,6 +201,14 @@ impl From<BranchRecord> for TimelineInfo {
 pub struct BranchOptions {
     pub prompt: String,
     pub source: dim_agent_types::BranchSource,
+    /// The short name the line is shown by; absent means the first line of
+    /// `prompt`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "dim_agent_types::optional_non_null"
+    )]
+    pub title: Option<String>,
 }
 
 /// One Session's branch directory: its default line and every line it holds,

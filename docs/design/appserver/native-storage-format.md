@@ -1,12 +1,22 @@
 # Rust 会话存储格式
 
+## #2000 v59：`branch/create` 携带可选 title
+
+v59 是一条**只升标记**的格式决定 `(58, &[])`：不建表、不改列、不扫业务表、不迁移数据，启动时在既有的原生准入事务里只重写 `agent_store_format` 那一行。
+
+`BranchCreateData` 多出可选 `title`（缺省时不序列化，显式 null 被拒），写出的 `branch/create` 行 v58 的 daemon 解不出来：它拒绝未知字段，而启动不解码已存事件，所以 v58 会先接受一个新库，然后在恢复或实时回放第一次解码时失败；升一次标记让它在打开时就干净拒绝并保留数据。降级是单向的：v58 及更早的程序拒读 v59。`timeline_branches`、`timeline_events`、`timeline_snapshots`、`session_catalog` 的形状都不变，已有业务行一行不改。
+
+**验证。** `storage_flow` 核对 v57 库经 v58 与 v59 两个标记步升到 v59 后结构与标记不变、业务行逐行不变，并核对高于 v59 的标记在准入时拒读；`branch_contract` 钉住无 title 的事件序列化字节不变、显式 null 被拒；`transport_flow` 核对重启后无 title 的历史线由 prompt 首行命名。
+
+PostgreSQL 侧对应 `3→4`：新增 `timeline_branches.title BYTEA` 与约束，按已存的 `branch/create` 分批回填，事务内最后才写版本（[PostgreSQL Session 存储](postgres-session-storage.md)）。
+
 ## #1835 v58：provider web search 的事件与字段
 
 v58 是格式决定 `(57, &[])`：不建表、不改列、不扫业务表、不迁移数据，启动时在既有的原生准入事务里只重写 `agent_store_format` 那一行。
 
 新增两个事件种类 `step/provider-tool`、`step/source`，以及 `input/message` 的 `web_search`、`step/model-content` 的 `response_output` 两个可选字段；`response_output` 也随折叠后的助手消息进入 `context/prepare`、`model/call` 的严格记录。v57 的 daemon 解不出这些形状，而启动不解码已存事件，所以它会接受带这些行的库，然后在恢复或实时回放第一次解码时失败；升一次标记让它在打开时干净拒绝并保留数据。降级是单向的：v57 及更早的程序拒读 v58。
 
-`timeline_events`、`timeline_content`、`timeline_snapshots` 与 `session_catalog` 的形状都不变；已有事件原样保留。导出信封仍为 v1，头部按读取时的格式写 `store_format: 58`。PostgreSQL 对应 `1→2`，同样只重写 `dim_store_format` 的版本列并在事务内保留 `store_id` 与全部行。
+`timeline_events`、`timeline_content`、`timeline_snapshots` 与 `session_catalog` 的形状都不变；已有事件原样保留。导出信封仍为 v1，头部按读取时的格式写 `store_format: 58`。PostgreSQL 侧不再有独立的标记步：#2614 把格式 1 和 2 都送进同一个请求去重迁移并写到 3，保留 `store_id` 与全部行（[PostgreSQL Session 存储](postgres-session-storage.md)）。
 
 ## #2417 v57：sessions.launch 幂等键
 
@@ -494,7 +504,7 @@ fork 与 Session 删除各用一条复制连接，按 256 个逻辑序号（内�
 | `session_owners.protocol_version` | `INTEGER` | 否 | — | `CHECK(protocol_version IN (1, 2, 3, 4))`；Session 所属协议版本 |
 | `timeline_branches.session_id` | `TEXT` | 否 | — | 联合主键第 1 列；外键到 `agent_sessions(session_id)` |
 | `timeline_branches.branch_id` | `TEXT` | 否 | — | 联合主键第 2 列；同 Session 内唯一 |
-| `timeline_branches.info` | `TEXT` | 否 | — | `TimelineInfo` JSON：`id`、可选 `parent`、`branch_point`、`create_anchor` |
+| `timeline_branches.info` | `TEXT` | 否 | — | `TimelineInfo` JSON：`id`、可选 `parent`、`branch_point`、`create_anchor`、可选 `title` |
 | `timeline_branches.sequence` | `INTEGER` | 否 | — | `CHECK(sequence >= 0)`；本分支最新已提交事件序号，派生水位 |
 | `timeline_content.session_id` | `TEXT` | 否 | — | 联合主键第 1 列；外键到 `agent_sessions(session_id)` |
 | `timeline_content.hash` | `TEXT` | 否 | — | 联合主键第 2 列；同 Session 内内容地址 |
@@ -595,7 +605,7 @@ Managed `providers.record` is `{kind:"managed", account, models, modelConfigOver
 
 静态目录的 record 为 `{kind, displayName, driverKind, auth, credentialAuthority, baseUrl, network, headers, credential, models, remoteModels, endpointTypes, modelConfigOverrides, disabledModelIds, enabled, definitionFingerprint, version, userModels?, modelPreferences?, endpointOverrides?}`。可选的 `userModels`、`modelPreferences`、`endpointOverrides` 沿 #329 格式决定保存用户模型、偏好和端点覆盖，缺失表示无对应配置。`kind` 为 `builtin` 或 `custom`；models 和覆盖均为完整 `ModelEntry`；`definitionFingerprint` 是 bundled 定义的 SHA-256，自定义记录为 null。`credentialAuthority` 为 `static`、`openai_codex` 或 `grok`，缺省仅解释为静态来源；后两者只允许对应内置 Provider 的固定非秘密绑定，credential 必须为空。`credential` 可保存静态凭据或不透明秘密引用，但不写回引用解析结果；`network` 保存逐连接代理与超时，只读 `provider.list` 不返回代理 URL；`provider.management` 只返回去除 user info 的 `proxyUrl`，代理认证仍不返回，展示值不得自动写回。`remoteModels` 标记已取得的独立模型快照，避免 bundled 升级覆盖；`endpointTypes` 保存显式协议映射，派生路由不落盘。凭据和 header 值只由 resolver 使用，管理面仅返回非秘密摘要。写入及读取边界校验模型、地址和请求头，外层 SQL 版本须与 record.version 一致；seed、编辑和删除规则见[Provider合同](../../../crates/dim-app-server/README.md)。
 
-`agents.profile` 是 `AgentProfile`：`{name, description, systemPrompt, tools?, model?}`；`model` 若存在为 `{providerId, modelId}`。`agent_sessions.config` 是 `SessionConfig`：`{permissionPolicy, cwd, model, systemPrompt, tools?, collaborationRole, interactive?, language?}`；两者的 `tools` 是字符串数组形式的挂载列表，没有挂载列表时省略（[Session 访问 A.3](../contracts/session-access.md#a3-sessionconfig-fields)，格式决定见 [#364 v19 格式决定](#364-v19-格式决定)）；其中 `model` 是 `ModelSelection {providerId, modelId, config?, metadata?}`，创建时固定完整模型参数，省略参数的身份记录仍可读取。`permissionPolicy` 为 `{preset, allowedTools, disallowedTools}`（兼容规则见下段），`collaborationRole` 为 `leader` 或 `member`。可选字段 `interactive`（布尔，缺省 `true`）由[路线图](../roadmap.md) C2 加入，已实现，格式决定如下：保持 v13，不升级到 v14，这是配置 JSON 中增量的可选字段；缺少它的已存储记录表示 `true`，因为该字段出现之前创建的每个 Session 都是客户端 Session；只写入 `false`，交互式记录不含该字段，与该字段出现之前写入的记录格式相同；这一省略规则写在 `SessionConfig` 的 serde 定义上，原生存储是它唯一的序列化方，在其他地方暴露 `SessionConfig` 须另行决定；旧版守护进程忽略该字段，会把非交互记录读成交互式，这一点可以接受。可选字段 `language`（回复语言代码）同样是配置 JSON 中的成员，缺少它表示操作者没有选择；原生存储保持 v13，并在 `session.language.update` 时就地更新该成员，其余内容不变；旧版守护进程忽略它。字段合同见 [Session 访问 A.3](../contracts/session-access.md#a3-sessionconfig-fields)。`timeline_branches.info` 是 `BranchRecord`：`main` 为 `{id:"main"}`，子分支为 `{id, parent, branch_point, create_anchor}`；后两项是父分支的本地序号。运行时的 `TimelineInfo` 是它加上 `source`，该字段不落盘。JSON 字段名按各类型的 serde 定义，不能由 SQL 列名的拼写推断。
+`agents.profile` 是 `AgentProfile`：`{name, description, systemPrompt, tools?, model?}`；`model` 若存在为 `{providerId, modelId}`。`agent_sessions.config` 是 `SessionConfig`：`{permissionPolicy, cwd, model, systemPrompt, tools?, collaborationRole, interactive?, language?}`；两者的 `tools` 是字符串数组形式的挂载列表，没有挂载列表时省略（[Session 访问 A.3](../contracts/session-access.md#a3-sessionconfig-fields)，格式决定见 [#364 v19 格式决定](#364-v19-格式决定)）；其中 `model` 是 `ModelSelection {providerId, modelId, config?, metadata?}`，创建时固定完整模型参数，省略参数的身份记录仍可读取。`permissionPolicy` 为 `{preset, allowedTools, disallowedTools}`（兼容规则见下段），`collaborationRole` 为 `leader` 或 `member`。可选字段 `interactive`（布尔，缺省 `true`）由[路线图](../roadmap.md) C2 加入，已实现，格式决定如下：保持 v13，不升级到 v14，这是配置 JSON 中增量的可选字段；缺少它的已存储记录表示 `true`，因为该字段出现之前创建的每个 Session 都是客户端 Session；只写入 `false`，交互式记录不含该字段，与该字段出现之前写入的记录格式相同；这一省略规则写在 `SessionConfig` 的 serde 定义上，原生存储是它唯一的序列化方，在其他地方暴露 `SessionConfig` 须另行决定；旧版守护进程忽略该字段，会把非交互记录读成交互式，这一点可以接受。可选字段 `language`（回复语言代码）同样是配置 JSON 中的成员，缺少它表示操作者没有选择；原生存储保持 v13，并在 `session.language.update` 时就地更新该成员，其余内容不变；旧版守护进程忽略它。字段合同见 [Session 访问 A.3](../contracts/session-access.md#a3-sessionconfig-fields)。`timeline_branches.info` 是 `BranchRecord`：`main` 为 `{id:"main"}`，子分支为 `{id, parent, branch_point, create_anchor}`，另有可选 `title`（`branch/create` 记录的线名，缺省时取 prompt 首行，根不带）；`branch_point` 与 `create_anchor` 是父分支的本地序号。运行时的 `TimelineInfo` 是它加上 `source`，该字段不落盘。JSON 字段名按各类型的 serde 定义，不能由 SQL 列名的拼写推断。
 
 `PermissionPolicy` 的格式决定见 [ADR 018](../../adr/018-permission-is-the-preset.md)。
 SQL schema 和格式标记不变，读取不重写记录。策略对象中的未知键被忽略，包括已删除的

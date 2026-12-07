@@ -1166,6 +1166,50 @@ pub struct BranchCreateData {
     pub source: BranchSource,
     pub branch: String,
     pub prompt: String,
+    /// The short name the line is shown by; absent means the first line of
+    /// `prompt`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::optional_non_null"
+    )]
+    pub title: Option<String>,
+}
+
+/// The longest `title` a line may carry, in Unicode scalar values. The
+/// branch tool, `session.branch_create` and `TimelineTree::create_child`
+/// enforce it, and a name derived from a prompt stops at the same length.
+pub const BRANCH_TITLE_LIMIT: usize = 120;
+
+/// Whether `title` names a line: it is not blank, carries no line break and
+/// is at most [`BRANCH_TITLE_LIMIT`] characters long. The branch tool,
+/// `session.branch_create` and `TimelineTree::create_child` reject a title
+/// this refuses before writing any fact.
+pub fn is_valid_branch_title(title: &str) -> bool {
+    !title.trim().is_empty()
+        && title.chars().count() <= BRANCH_TITLE_LIMIT
+        && !title
+            .chars()
+            .any(|c| matches!(c, '\r' | '\n' | '\u{0085}' | '\u{2028}' | '\u{2029}'))
+}
+
+/// The name a line is shown by, from what its `branch/create` recorded: its
+/// `title`, or the first line of `prompt` at most [`BRANCH_TITLE_LIMIT`]
+/// characters long (design §14). Directory writers and restorers call this
+/// one definition, so a stored row and a derived name never disagree.
+pub fn branch_title(title: Option<&str>, prompt: &str) -> String {
+    title.map_or_else(
+        || {
+            prompt
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .chars()
+                .take(BRANCH_TITLE_LIMIT)
+                .collect()
+        },
+        |title| title.to_owned(),
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

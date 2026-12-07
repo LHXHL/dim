@@ -256,6 +256,7 @@ async fn e2_an_inherited_check_skips_unrelated_inputs() {
             },
             branch: "child".into(),
             prompt: "child work".into(),
+            title: None,
         }),
     );
     seed.append(
@@ -446,6 +447,7 @@ async fn e3_a_change_waits_for_the_branch_rebuild() {
                     source: BranchSource::Host {
                         operation_id: "r62-child".into(),
                     },
+                    title: None,
                 },
                 dim_agent_capabilities::timeline_tree::never_cancelled(),
             )
@@ -468,16 +470,14 @@ async fn e3_a_change_waits_for_the_branch_rebuild() {
         .expect("the child's rebuild reached its scan")
         .expect("the gate signals");
 
-    // The change must wait for the rebuild, never compose from the one that
-    // has not run yet.
     let tools = env.probe.tools();
     let handler = tools
         .contributed("goal_update")
         .expect("goal_update is registered")
         .handler
         .clone();
-    let call = dim_agent_types::ToolCall {
-        id: "r62-call".to_owned(),
+    let call = |id: &str| dim_agent_types::ToolCall {
+        id: id.to_owned(),
         name: "goal_update".to_owned(),
         input: serde_json::json!({"status": "blocked", "summary": "wait for the rebuild"})
             .as_object()
@@ -489,20 +489,31 @@ async fn e3_a_change_waits_for_the_branch_rebuild() {
         request_id: "r62-request".to_owned(),
         branch_id: child.clone(),
     };
-    let mut report = Box::pin(handler.execute(call, context, CancellationToken::new()));
-    assert!(
-        tokio::time::timeout(Duration::from_millis(300), &mut report)
-            .await
-            .is_err(),
-        "the change composed before the rebuild finished"
+    // The child is still being established, so the line its change names is
+    // not one the Session holds yet.
+    let early = handler
+        .execute(call("r62-call"), context.clone(), CancellationToken::new())
+        .await
+        .expect("the tool answers");
+    let dim_agent_types::ToolContent::Text(text) = &early.content else {
+        panic!("the change replies with text: {early:?}");
+    };
+    assert_eq!(
+        text,
+        &format!("unknown branch: {child}"),
+        "an unpublished line is not a line the tool can name"
     );
     release.send(()).expect("the gate is armed");
-    let result = report.await.expect("the tool runs");
     let opened = tokio::time::timeout(Duration::from_secs(15), create)
         .await
         .expect("the child opens")
         .expect("the create task");
     assert_eq!(opened.expect("the child branch"), child);
+    // The same change now names the published line and composes it.
+    let result = handler
+        .execute(call("r62-call-2"), context, CancellationToken::new())
+        .await
+        .expect("the tool runs");
     let dim_agent_types::ToolContent::Text(text) = &result.content else {
         panic!("the change replies with text: {result:?}");
     };
@@ -515,6 +526,83 @@ async fn e3_a_change_waits_for_the_branch_rebuild() {
     assert_eq!(
         record.text,
         texts::cleared(&child, &texts::trigger(&trigger)),
+        "the record states the change applied to the complete fold"
+    );
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_published_line_answers_reloading_while_its_goal_part_rebuilds() {
+    let env = Env::start_gated().await;
+    let set = env.set("keep across reload").await;
+    env.dispatched("main", set.sequence).await;
+    let (entered, release) = env.gated().hold_query("goal/state");
+    env.restart_goal().await;
+    tokio::time::timeout(Duration::from_secs(15), entered)
+        .await
+        .expect("the rebuild reaches its state read")
+        .expect("the gate signals");
+    let part = env.branch_part("main");
+
+    let reloading = env
+        .tool(
+            "main",
+            json!({"status": "blocked", "summary": "after the reload"}),
+        )
+        .await;
+    let dim_agent_types::ToolContent::Text(text) = &reloading.content else {
+        panic!("the tool replies with text: {reloading:?}");
+    };
+    assert_eq!(
+        text, "Goal is reloading",
+        "a change during the rebuild answers reloading"
+    );
+    let edit = env
+        .goal("edit", json!({"objective": "while reloading"}))
+        .await
+        .expect_err("a change during the rebuild is refused");
+    assert_eq!(
+        edit.data.as_ref().map(|data| data.app_error.as_str()),
+        Some("service_reloading")
+    );
+    let read = env
+        .goal("get", json!({}))
+        .await
+        .expect_err("a read during the rebuild is refused");
+    assert_eq!(
+        read.data.as_ref().map(|data| data.app_error.as_str()),
+        Some("service_reloading")
+    );
+
+    release.send(()).expect("the gate is armed");
+    dim_agent_runtime::active_rows(std::slice::from_ref(&part), &CancellationToken::new())
+        .await
+        .expect("the branch's next copy becomes active");
+
+    let result = env
+        .tool(
+            "main",
+            json!({"status": "blocked", "summary": "after the reload"}),
+        )
+        .await;
+    let dim_agent_types::ToolContent::Text(text) = &result.content else {
+        panic!("the tool replies with text: {result:?}");
+    };
+    assert_eq!(
+        text, "goal_update recorded: blocked.",
+        "the change runs after the rebuild"
+    );
+    let trigger = env.wait_for("main", r#"op="blocked""#).await;
+    let record = env.wait_for("main", r#"status="blocked""#).await;
+    assert_eq!(
+        record.text,
+        texts::reported(
+            "main",
+            "keep across reload",
+            "blocked",
+            "after the reload",
+            &texts::trigger(&trigger)
+        ),
         "the record states the change applied to the complete fold"
     );
     env.close().await;

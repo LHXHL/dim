@@ -113,7 +113,7 @@ async fn approval_request(session: &Session) -> ApprovalRequestData {
         session
             .service::<Approval>("main")
             .unwrap()
-            .replay(|request| {
+            .replay(|request, _| {
                 pending.get_or_insert_with(|| request.clone());
             });
         if let Some(data) = pending {
@@ -154,6 +154,7 @@ async fn the_product_assembly_passes_the_assembly_check() {
                 source: BranchSource::Host {
                     operation_id: "check".into(),
                 },
+                title: None,
             },
         )
         .await

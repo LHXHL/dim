@@ -25,7 +25,7 @@ use dim_agent_runtime::{
 use dim_agent_types::{
     AgentEvent, ApprovalCallData, BranchSource, COMMAND_SEPARATORS, CommandMatch, CommandRule,
     CommandRuleDecision, EventKind, FileAccess, PermissionChangedData, PermissionPolicy,
-    PermissionPreset, grant::GrantMode,
+    PermissionPreset, PermissionRisk, grant::GrantMode,
 };
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
@@ -323,9 +323,9 @@ impl Permission {
         risk: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<Decision, HostError> {
-        let category = Risk::of(risk);
-        let write = category == Risk::Write;
-        let needs_home = write || category == Risk::Read;
+        let category = PermissionRisk::of(risk);
+        let write = category == PermissionRisk::WriteFilesystem;
+        let needs_home = write || category == PermissionRisk::ReadFilesystem;
         let home = match (needs_home, self.ctx.get_at(&self.platform)) {
             (true, Some(platform)) => Some(PathBuf::from(
                 platform
@@ -336,7 +336,7 @@ impl Permission {
             )),
             _ => None,
         };
-        let read_facts = (category == Risk::Read)
+        let read_facts = (category == PermissionRisk::ReadFilesystem)
             .then(|| self.ctx.get_at(&self.facts))
             .flatten();
         let path = call
@@ -348,7 +348,9 @@ impl Permission {
             .resolve_target(category, path, home, read_facts.is_some(), cancel)
             .await?;
         let command = match (category, call.input.get("command")) {
-            (Risk::Execute, Some(serde_json::Value::String(command))) => Some(command.as_str()),
+            (PermissionRisk::ExecuteProcess, Some(serde_json::Value::String(command))) => {
+                Some(command.as_str())
+            }
             _ => None,
         };
         let rules = match command {
@@ -461,7 +463,7 @@ impl Permission {
                 });
             }
         }
-        if category == Risk::Read
+        if category == PermissionRisk::ReadFilesystem
             && access != FileAccess::Unrestricted
             && path.is_some()
             && let Some(facts) = &read_facts
@@ -566,17 +568,17 @@ impl Permission {
     /// preset is full-access.
     async fn resolve_target(
         &self,
-        category: Risk,
+        category: PermissionRisk,
         path: Option<&str>,
         home: Option<PathBuf>,
         facts: bool,
         cancel: &CancellationToken,
     ) -> Result<Option<Result<(PathBuf, PathBuf), String>>, HostError> {
         let resolvable = match category {
-            Risk::Write => {
+            PermissionRisk::WriteFilesystem => {
                 path.is_some_and(|path| home.is_some() || std::path::Path::new(path).is_absolute())
             }
-            Risk::Read => path.is_some_and(|path| {
+            PermissionRisk::ReadFilesystem => path.is_some_and(|path| {
                 facts && (home.is_some() || std::path::Path::new(path).is_absolute())
             }),
             _ => false,
@@ -758,39 +760,6 @@ async fn withdrawn(
     }
 }
 
-/// Risk categories declared by tool owners in `ToolDefinition.risk`.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Risk {
-    Read,
-    Write,
-    Execute,
-    Network,
-    Session,
-    Unclassified,
-}
-impl Risk {
-    fn of(risk: Option<&str>) -> Self {
-        match risk {
-            Some("read_filesystem") => Self::Read,
-            Some("write_filesystem") => Self::Write,
-            Some("execute_process") => Self::Execute,
-            Some("network") => Self::Network,
-            Some("session") => Self::Session,
-            _ => Self::Unclassified,
-        }
-    }
-    fn describe(self) -> &'static str {
-        match self {
-            Self::Read => "reading files",
-            Self::Write => "writing files",
-            Self::Execute => "starting processes",
-            Self::Network => "network access",
-            Self::Session => "session operations",
-            Self::Unclassified => "unclassified tools",
-        }
-    }
-}
-
 /// Compares words; `prefix` matches whole leading words.
 fn matches(rule: &CommandRule, command: &str) -> bool {
     let expected: Vec<_> = rule.command.split_whitespace().collect();
@@ -806,20 +775,22 @@ fn decide(policy: &PermissionPolicy, name: &str, risk: Option<&str>) -> Decision
     if policy.allowed_tools.iter().any(|item| item == name) {
         return Decision::Allow;
     }
-    let risk = Risk::of(risk);
+    let risk = PermissionRisk::of(risk);
     let (preset, verdict) = match policy.preset {
         PermissionPreset::FullAccess => return Decision::Allow,
         PermissionPreset::ReadOnly => (
             "read-only",
             match risk {
-                Risk::Read | Risk::Session => return Decision::Allow,
+                PermissionRisk::ReadFilesystem | PermissionRisk::Session => return Decision::Allow,
                 _ => false,
             },
         ),
         PermissionPreset::WorkspaceWrite => (
             "workspace-write",
             match risk {
-                Risk::Read | Risk::Write | Risk::Session => return Decision::Allow,
+                PermissionRisk::ReadFilesystem
+                | PermissionRisk::WriteFilesystem
+                | PermissionRisk::Session => return Decision::Allow,
                 _ => true,
             },
         ),

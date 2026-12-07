@@ -4,7 +4,7 @@
 
 需求（[功能列表](../../../feature-list.md)，分支 Agent 行为）：`/goal` 设置、编辑、暂停、恢复和清除目标（"切换 Goal 模式"）；Goal 续跑朝明确的目标继续工作，并记录完成或受阻。
 
-Goal 在分支上保持一个常驻目标，并自动续跑该分支，直到模型报告目标已完成或受阻、用户暂停、清除或中断，或达到显式设置的续跑上限。Goal 是分支上的事件驱动状态机。**Goal 的状态是一条 `goal:state` 块**：一条普通的 `input/message`，带一个带 key 的 raw 块，Append，只由 Goal 的分支部分写入，因此模型、客户端与折叠读到同一个事实（§2、A.5）。**变更是一个触发器，不是状态陈述**：`session.goal.*` 的 `set`、`edit`、`pause`、`resume`、`clear` 与模型 `goal_update` 工具的 `completed` / `blocked` 各经 `timelineContext.inputs`（即 `Branch::inputs`）提交一个原子批次、两条输入：回答它的状态记录，然后是触发器；触发器是一个无 key 的块，说明被要求了什么；Goal 把每个触发器的记录写进同一批次、紧排在其前。记录出现之前写成的历史带旧 key `goal:objective` 与 `goal:status`，按旧规则折叠；其上第一个被回答的触发器写入一条记录。**一个目标只属于一个分支**：Goal 对分支 `B` 的折叠只使用写在 `B` 自身上的事件（从 `B` 的 `branch/start` 起的本地后缀），从不使用继承的前缀，因此子分支和分叉 Session 的 `main` 都从没有目标开始；若新分支继承的前缀中仍有存活的目标 key，它用自己的一次起始 clear 退役它（[§3.4](#34-新分支清除继承的目标)）。续跑不带 key，也不是变更。工具和方法只写触发器；它们不读 Goal 的状态，也不判断变更是否允许。**Goal 的折叠就是最新记录陈述的状态**，按序号顺序，用固定规则计算（[§2](#2-数据与状态)）。**分支部分**拥有这个折叠结果；它的 Dispatcher 处理器消费 `turn/end`、`stop/interrupt`、`input/deleted` 或 cancelled 的 `exec/ended` 时，只依据已消费的状态自己决定是否续跑；决定需要写入（续跑、状态记录或自动暂停）时，处理器把写入登记为自己拥有的工作，然后返回。**Session 部分**把 `goal_update` 工具注册到本 Session 的 `toolRegistry`，并把命名空间 `session.goal` 注册到本 Session 的 `sessionMethods`，以此提供 `session.goal.*` 方法（[session-boundary](../contracts/session-boundary.md)）；每次调用按分支 id 经 `timelineContext.inputs`（即分支的公开多输入入口 `Branch::inputs`）把它的记录与触发器作为一个原子批次提交到调用方分支或指定分支。没有调用读取折叠结果：Session 部分从不向分支部分询问任何东西，Session 部分也不能依赖每个分支各一份的服务（ADR 002 D3）。Goal 不写自己类型的事件，也没有单独的"Goal 模式"：目标的存在与状态可通过分支上存活的 goal 块看到（§6），覆盖了功能列表中"切换 Goal 模式"的说法。本文的每个契约都是语言中立的（服务名、作用域、key、带数据形状的方法、工具注册）；Rust 绑定见[附录 G](#附录-g-rust-绑定)。Goal 通过公开的 Rust 导出使用运行时服务：Session 部分用 `TimelineTree` 和 `ToolRegistry`，分支部分用 `Dispatcher`、`Timeline`、`TimelineIdentity` 和 `TimelineTree`。
+Goal 在分支上保持一个常驻目标，并自动续跑该分支，直到模型报告目标已完成或受阻、用户暂停、清除或中断，或达到显式设置的续跑上限。Goal 是分支上的事件驱动状态机。**Goal 的状态是一条 `goal:state` 块**：一条普通的 `input/message`，带一个带 key 的 raw 块，Append，只由 Goal 的分支部分写入，因此模型、客户端与折叠读到同一个事实（§2、A.5）。**变更是一个触发器，不是状态陈述**：`session.goal.*` 的 `set`、`edit`、`pause`、`resume`、`clear` 与模型 `goal_update` 工具的 `completed` / `blocked` 各经 `SessionScope::line_call` 路由到本线的 `goalLine` 分支数据面；`goalLine` 把变更交给分支 owner，由 owner 提交一个原子批次、两条输入：回答它的状态记录，然后是触发器；触发器是一个无 key 的块，说明被要求了什么；Goal 把每个触发器的记录写进同一批次、紧排在其前。记录出现之前写成的历史带旧 key `goal:objective` 与 `goal:status`，按旧规则折叠；其上第一个被回答的触发器写入一条记录。**一个目标只属于一个分支**：Goal 对分支 `B` 的折叠只使用写在 `B` 自身上的事件（从 `B` 的 `branch/start` 起的本地后缀），从不使用继承的前缀，因此子分支和分叉 Session 的 `main` 都从没有目标开始；若新分支继承的前缀中仍有存活的目标 key，它用自己的一次起始 clear 退役它（[§3.4](#34-新分支清除继承的目标)）。续跑不带 key，也不是变更。工具和方法只写触发器；它们不读 Goal 的状态，也不判断变更是否允许。**Goal 的折叠就是最新记录陈述的状态**，按序号顺序，用固定规则计算（[§2](#2-数据与状态)）。**分支部分**拥有这个折叠结果；它的 Dispatcher 处理器消费 `turn/end`、`stop/interrupt`、`input/deleted` 或 cancelled 的 `exec/ended` 时，只依据已消费的状态自己决定是否续跑；决定需要写入（续跑、状态记录或自动暂停）时，处理器把写入登记为自己拥有的工作，然后返回。**Session 部分**把 `goal_update` 工具注册到本 Session 的 `toolRegistry`，并把命名空间 `session.goal` 注册到本 Session 的 `sessionMethods`，以此提供 `session.goal.*` 方法（[session-boundary](../contracts/session-boundary.md)）；每次调用按分支 id 经 `SessionScope::line_call` 把命令交给调用方分支或指定分支的 `goalLine`，由分支 owner 提交记录与触发器。变更调用不读取折叠结果；Session 部分不持有分支业务状态，也不依赖每个分支各一份的服务（ADR 002 D3）。Goal 不写自己类型的事件，也没有单独的"Goal 模式"：目标的存在与状态可通过分支上存活的 goal 块看到（§6），覆盖了功能列表中"切换 Goal 模式"的说法。本文的每个契约都是语言中立的（服务名、作用域、key、带数据形状的方法、工具注册）；Rust 绑定见[附录 G](#附录-g-rust-绑定)。Goal 通过公开的 Rust 导出使用运行时服务：Session 部分用 `TimelineTree` 和 `ToolRegistry`，分支部分用 `Dispatcher`、`Timeline`、`TimelineIdentity` 和 `TimelineTree`。
 
 ## 1. 结构
 
@@ -26,8 +26,9 @@ flowchart LR
   end
   GS -- "注册 goal_update" --> TR
   Rpc -- "解析 Session，调用 sessionMethods session.goal" --> GS
-  GS -- "每次调用：timelineContext.inputs(branchId, [记录, 触发器])" --> TC
-  TC -- "Branch::inputs：kind=state 记录（goal:state，Append）然后 kind=goal 触发器（无 key），一个原子批次" --> TL
+  GS -- "按 id 解析分支（TimelineTree::line）" --> TC
+  GS -- "每次调用：SessionScope::line_call(branchId, goalLine, 变更)" --> GB
+  GB -- "owner 写入：记录 + 触发器，一个原子批次（Timeline::append_batch_registered）" --> TL
   TL -- "按顺序 branch/start、input/*、turn/*、stop/interrupt" --> GB
   GB -- "自有写入任务：turn end 或删除之后的记录、续跑或起始 clear" --> TL
   GB -- "turn/end 决策：settings.read maxContinuations" --> Settings
@@ -39,10 +40,10 @@ flowchart LR
 
 | 部分 | 作用域 | 依赖 | 提供 |
 | --- | --- | --- | --- |
-| `GoalSession` | Session | `TimelineTree`、`ToolRegistry`、`SessionMethods`、`GuideEntries`（Session 导出） | 把 `goal_update` 注册到 `ToolRegistry`，把 `session.goal` 注册到 `SessionMethods`；经 `timelineContext.inputs` 按分支 id 把每次变更作为一个原子批次提交（记录在前，触发器在后） |
-| `GoalBranch` | 分支 | `Dispatcher`、`Timeline`、`TimelineIdentity`、`BranchLifecycle`（分支导出）、`SessionLifecycle`（Session 导出，用于加载时核对）、`TimelineTree`、用于其来源 `goal` 的进程服务 `Settings`（S8b） | 不提供服务；拥有折叠结果、续跑决策、状态记录和 Goal 自己的写入 |
+| `GoalSession` | Session | `TimelineTree`、`ToolRegistry`、`SessionMethods`、`GuideEntries`（Session 导出）、`SessionScope` | 把 `goal_update` 注册到 `ToolRegistry`，把 `session.goal` 注册到 `SessionMethods`；入口校验自己的参数后经 `SessionScope::line_call` 按分支 id 把命令交给本线的 `goalLine`，由分支 owner 以原子批次写入记录与触发器（记录在前，触发器在后）；`goalLine` 在 owner 接受命令处校验 Set/Edit/Report 的文本约束，不持有分支业务状态 |
+| `GoalBranch` | 分支 | `Dispatcher`、`Timeline`、`TimelineIdentity`、`BranchLifecycle`（分支导出）、`SessionLifecycle`（Session 导出，用于加载时核对）、`TimelineTree`、用于其来源 `goal` 的进程服务 `Settings`（S8b） | 提供本插件自有的 `goalLine` 分支数据面（只为 Session 部分与 `goal_update` 工具经 lineCall 服务）；拥有折叠结果、续跑决策、状态记录和 Goal 自己的写入 |
 
-Session 部分在 apply 中把工具注册到 `ToolRegistry`，把方法命名空间 `session.goal` 注册到 `SessionMethods`。分支部分不提供服务；它作为分支定义注册，因此每个分支都有一份副本（C5）。安装了 Goal 的装配的每个 Session 都运行 Goal 的 Session 部分，因此该部分激活后，每个这样的 Session 都有 `session.goal`（[session-boundary A.1](../contracts/session-boundary.md#a1-方法贡献)）。`maxContinuations` 是 Goal 的 Settings 来源 `goal` 中文档的可选字段，属于业务配置（[ADR 002](../../adr/002-plugin-scope.md) D4）。Goal 只通过 S8b 的进程服务 `settings` 读取它（[Settings 服务](../appserver/settings-service.md)）：每次使用时调用 `Settings::read`，经其公开的 Rust 绑定。Goal 的行在其 `apply` 中按 S8b §3.1 登记该来源：`source: "goal"`，一个用户文件，没有项目文件（只有用户作用域），没有 user-only 字段，JSON Schema 中 `maxContinuations` 为整数，`minimum: 1`、`maximum: 1000`，没有默认值（A4）。字段缺失表示没有上限；`null` 不是合法值。Settings 在写入和读取持久化文件时校验，因此 Goal 按交付的样子使用文档；变更是数据更新，从不重载。Dispatcher 回调登记自有任务后即返回，不等待 Settings。分支发布后，每个 turn/end 任务使用时调用 `settings.read {source: "goal", scope: "user"}`，再在写入前复核其决定轮次及当前已消费的折叠结果（A.6）。不缓存上限，也不监听 `settings.changed`。在该读取前已提交的变更无须重载即生效，包括文件后端 Settings 用户文档的直接编辑。来源不可读时停止该次决策，不产生自动输入，也不使用回退上限（附录 C）。中断暂停与继承目标的起始 clear 不需要读取上限。Goal 的工具都不写它；客户端经 `settings.read`/`settings.update` 写入它。Goal 只读取 `branch/start`、`input/message`、`input/consumed`、`input/deleted`、`turn/start`、`turn/end`、`stop/interrupt`、`exec/started` 和 `exec/ended` 的公开数据契约，并在 turn/end 决策时读取结束回合的一页有界 `step/tool-call`（A.4 C7）；从不读取其他插件的状态。
+Session 部分在 apply 中把工具注册到 `ToolRegistry`，把方法命名空间 `session.goal` 注册到 `SessionMethods`。分支部分提供本插件自有的 `goalLine` 分支数据面；它作为分支定义注册，因此每个分支都有一份副本（C5）。安装了 Goal 的装配的每个 Session 都运行 Goal 的 Session 部分，因此该部分激活后，每个这样的 Session 都有 `session.goal`（[session-boundary A.1](../contracts/session-boundary.md#a1-方法贡献)）。`maxContinuations` 是 Goal 的 Settings 来源 `goal` 中文档的可选字段，属于业务配置（[ADR 002](../../adr/002-plugin-scope.md) D4）。Goal 只通过 S8b 的进程服务 `settings` 读取它（[Settings 服务](../appserver/settings-service.md)）：每次使用时调用 `Settings::read`，经其公开的 Rust 绑定。Goal 的行在其 `apply` 中按 S8b §3.1 登记该来源：`source: "goal"`，一个用户文件，没有项目文件（只有用户作用域），没有 user-only 字段，JSON Schema 中 `maxContinuations` 为整数，`minimum: 1`、`maximum: 1000`，没有默认值（A4）。字段缺失表示没有上限；`null` 不是合法值。Settings 在写入和读取持久化文件时校验，因此 Goal 按交付的样子使用文档；变更是数据更新，从不重载。Dispatcher 回调登记自有任务后即返回，不等待 Settings。分支发布后，每个 turn/end 任务使用时调用 `settings.read {source: "goal", scope: "user"}`，再在写入前复核其决定轮次及当前已消费的折叠结果（A.6）。不缓存上限，也不监听 `settings.changed`。在该读取前已提交的变更无须重载即生效，包括文件后端 Settings 用户文档的直接编辑。来源不可读时停止该次决策，不产生自动输入，也不使用回退上限（附录 C）。中断暂停与继承目标的起始 clear 不需要读取上限。Goal 的工具都不写它；客户端经 `settings.read`/`settings.update` 写入它。Goal 只读取 `branch/start`、`input/message`、`input/consumed`、`input/deleted`、`turn/start`、`turn/end`、`stop/interrupt`、`exec/started` 和 `exec/ended` 的公开数据契约，并在 turn/end 决策时读取结束回合的一页有界 `step/tool-call`（A.4 C7）；从不读取其他插件的状态。
 
 ## 2. 数据与状态
 
@@ -70,7 +71,7 @@ flowchart TB
 
 Goal 不拥有自己类型的持久状态。分支 `B` 的目标是 `B` 本地事件中最新的存活 `goal:state` 块所陈述的状态；在记录出现之前写成的历史上，则是按下面规则折叠的两个旧 key。只有 Goal 的分支部分写这条记录。它是一条普通的 `input/message`，带一个 key 为 `goal:state` 的 raw 块，模式 Append，因此模型、客户端与 Goal 的折叠读到同一个事实：模型经 `render_input`，客户端经分支历史或通用带 key 投影，折叠经其 Dispatcher 订阅。没有为它特判任何规则或 ADR：这个块像其他被采用的输入一样进入模型上下文，压缩也像其他 key 一样经带 key 的基线重放它。
 
-**变更**是触发器，不是状态陈述。`session.goal.set/edit/pause/resume/clear` 与 `goal_update` 经 `timelineContext.inputs`（`Branch::inputs`）提交一个原子批次、两条输入：回答该变更的状态记录，然后是触发器，其唯一的 raw 块 `kind="goal"`，说明被要求了什么（A.5），模式不变。记录排在前面，因此无论调度如何，InputQueue 都先应用记录、再应用触发器：触发器的轮次开始时，记录已经应用。分支部分在自己的写锁下撰写记录，且要等折叠已推进 Goal 自己的上一次写入，因此记录基于它之前的状态陈述该变更。自动状态记录只在折叠已追平分支的已提交截点、且它答复的事实仍然成立时写入：结算期间抵达的驱动输入、更新的轮次或中断让暂停不再成立，暂停就不写，交给随后那轮或该中断自己的暂停答复。状态记录或变更写失败时不接手它在结算期间搁置的 interrupt：那条暂停留在 fold 里，等之后的结算接手；这次结算取消掉的每个决定也不会再决定一次，因为结算在写入之前会等它取消掉的每个 task 收尾。结算期间折叠进来的 evaluator 结论或评估失败不被丢掉：走条件写入的变更在写下自己的记录之前，先把这些决定要写的状态记录写出来；它的记录只在最后一次 drain 看到的已提交截点仍然成立时提交，截点变了就重新 drain，因此不会在一条它必须先写出的已提交事实还没折进来时写自己的记录。带触发器的批次还经过分支的输入准入：行已结束或正在关闭时不写入。这些记录保留它们答复的事实：done 和 blocked 是终态，后台任务仍开着也照常写出（Pursuit §5 的后台等待只针对 continue）；某条记录 append 失败时，它和它之后还没写出的决定留在队列里，由之后的结算写出，或按已被更新事实取代丢掉。记录按 submission id 在 `trigger="goal:<uuid>"` 中写名触发器，而不是 `after`（A.5）；折叠把这样的记录暂留一个事件，当下一个事件正是写名的触发器时，在触发器的序号处先应用变更、再应用记录（A14）。给定 `after` 的快照只写一次。没有记录的触发器——更早版本写成的历史，或批次之外写入的触发器——在加载时被回答一次（§4.2）。被 InputQueue 删除的变更触发器从未生效：折叠去掉它重新计算；只要已有写名该触发器的记录或任何更晚的记录曾被写入或正在被写入，Goal 就写一条补偿记录，其 `after` 是 `input/deleted` 的序号，陈述分支去掉该触发器后的状态。是否存在这样的记录在写锁下决定，因此在删除被折叠期间提交的记录会被补偿记录取代，绝不会成为最新的存活记录。
+**变更**是触发器，不是状态陈述。`session.goal.set/edit/pause/resume/clear` 与 `goal_update` 经 `SessionScope::line_call` 路由到本线的 `goalLine`；分支 owner 经 `Timeline::append_batch_registered` 提交一个原子批次、两条输入：回答该变更的状态记录，然后是触发器，其唯一的 raw 块 `kind="goal"`，说明被要求了什么（A.5），模式不变。记录排在前面，因此无论调度如何，InputQueue 都先应用记录、再应用触发器：触发器的轮次开始时，记录已经应用。分支部分在自己的写锁下撰写记录，且要等折叠已推进 Goal 自己的上一次写入，因此记录基于它之前的状态陈述该变更。自动状态记录只在折叠已追平分支的已提交截点、且它答复的事实仍然成立时写入：结算期间抵达的驱动输入、更新的轮次或中断让暂停不再成立，暂停就不写，交给随后那轮或该中断自己的暂停答复。状态记录或变更写失败时不接手它在结算期间搁置的 interrupt：那条暂停留在 fold 里，等之后的结算接手；这次结算取消掉的每个决定也不会再决定一次，因为结算在写入之前会等它取消掉的每个 task 收尾。结算期间折叠进来的 evaluator 结论或评估失败不被丢掉：走条件写入的变更在写下自己的记录之前，先把这些决定要写的状态记录写出来；它的记录只在最后一次 drain 看到的已提交截点仍然成立时提交，截点变了就重新 drain，因此不会在一条它必须先写出的已提交事实还没折进来时写自己的记录。带触发器的批次还经过分支的输入准入：行已结束或正在关闭时不写入。这些记录保留它们答复的事实：done 和 blocked 是终态，后台任务仍开着也照常写出（Pursuit §5 的后台等待只针对 continue）；某条记录 append 失败时，它和它之后还没写出的决定留在队列里，由之后的结算写出，或按已被更新事实取代丢掉。记录按 submission id 在 `trigger="goal:<uuid>"` 中写名触发器，而不是 `after`（A.5）；折叠把这样的记录暂留一个事件，当下一个事件正是写名的触发器时，在触发器的序号处先应用变更、再应用记录（A14）。给定 `after` 的快照只写一次。没有记录的触发器——更早版本写成的历史，或批次之外写入的触发器——在加载时被回答一次（§4.2）。被 InputQueue 删除的变更触发器从未生效：折叠去掉它重新计算；只要已有写名该触发器的记录或任何更晚的记录曾被写入或正在被写入，Goal 就写一条补偿记录，其 `after` 是 `input/deleted` 的序号，陈述分支去掉该触发器后的状态。是否存在这样的记录在写锁下决定，因此在删除被折叠期间提交的记录会被补偿记录取代，绝不会成为最新的存活记录。
 
 折叠在变更 `input/message` 的序号处应用它，并在同一条序号处应用批次中的记录（A14），因此没有任何决策会看到没有记录的触发器。它忽略三类记录：`after` 写名已被删除的变更的、比已折叠的最新变更更旧的、以及比已应用的最新记录更旧的；Goal 也从不撰写 `after` 低于自己已写记录的记录，因此无论写入任务的提交顺序如何，最新的存活记录总是陈述最新的状态。**模型**在受该变更影响的第一个请求处得知它：记录在同一原子批次中排在触发器之前提交，且 InputQueue 按序号顺序应用输入，因此携带触发器的第一个请求已经带着排在它之前的记录。Queue 命令仍驱动自己的轮次（A14）。之后被 InputQueue 删除（`input/deleted`）的变更被移除，折叠去掉它重新计算（[session access](../contracts/session-access.md)）。
 
@@ -126,7 +127,8 @@ sequenceDiagram
   participant IQ as InputQueue 与 Loop
   CLI->>Rpc: session.goal.set
   Rpc->>GS: sessionMethods call(MethodCall)
-  GS->>TL: Branch::inputs [goal:state 记录（Append）、set 触发器（Queue）]，一次提交，回复 {sequence}
+  GS->>G: SessionScope::line_call(branchId, goalLine, change)，回复 {sequence}
+  G->>TL: Timeline::append_batch_registered [goal:state 记录（Append）、set 触发器（Queue）]，一次提交
   TL-->>G: Dispatcher：input/message 记录，然后触发器（折叠：active）
   TL-->>IQ: input/applied 记录、input/applied 触发器、turn/start、input/consumed
   IQ->>TL: 在 N 处 turn/end completed
@@ -149,7 +151,8 @@ sequenceDiagram
   participant G as goal（分支）
   Model->>TE: goal_update completed，summary
   TE->>GS: 已注册的 execute(ToolCall)
-  GS->>TL: Branch::inputs [goal:state 记录 status="completed"（Append）、completed 触发器（Append）]，一次提交
+  GS->>G: SessionScope::line_call(branchId, goalLine, change)
+  G->>TL: Timeline::append_batch_registered [goal:state 记录 status="completed"（Append）、completed 触发器（Append）]，一次提交
   GS-->>TE: ToolResult "goal_update recorded: completed."
   TL-->>G: Dispatcher：input/message 记录，然后触发器（折叠：completed 请求/状态）
   TE->>TL: 整批完成后写 step/tool-result
@@ -219,7 +222,7 @@ sequenceDiagram
 
 **补写一条从未提交补偿的删除。** 重载可能发现最新的已发布 `goal:state` 块命名了折叠已不再持有的变更：该变更的触发器的删除已提交，而进程在补偿记录提交之前停止。折叠丢弃被删除的触发器及随它的记录，于是分支重新计算出的状态是变更之前的状态，而模型与客户端仍读到已撤回的那一个。因此，重建结束时，Goal 把拥有该 keyed 块的陈述——最新已提交、未被删除且带有该 key 的输入；`retire` 块表示该 key 已退役（keyed-blocks §2.3）——与折叠为其当前状态算出的陈述相比较，比较 objective、state、judge 和 retire，并按记录写入者所用的同一规范化读取。来自更早版本、无法作为记录读取的块，以及折叠持有目标却没有任何块，都算作不同。当两者不同时，重建写一条陈述折叠状态的记录，在 `after` 中命名重建的截止序号，并经过每条记录都要经过的同一高水位与去重守卫；该记录是拥有型工作，等到分支发布后才执行，因为树只在分支的构建返回后才解析该分支。补写命名的是截止序号，而不是某个决策已作答的事实，因此它绝不会替代续跑或结论。补写还会让位于任何记录：它在写入路径与折叠中都不抬高任何顺序标记，因此加载之后做出的决策仍在截止序号以下的序号陈述自己的状态；它只在本次世代做出的每条 Goal 写入都已折叠之后才从折叠组合；并且只有当没有 Goal 记录提交在重建截止序号之上时才写入，因为这样的记录是从重建后的折叠组合的，已经替换了已发布块。该记录提交后，已发布陈述与折叠一致，于是下一次加载什么也不写，发现两者一致的加载也什么也不写。在线删除路径保留它自己的补偿；补写是补偿从未提交时分支所欠的那一条。
 
-**变更要等重建完成。** `session.goal.*` 调用或 `goal_update` 到达分支 Owner，而 Owner 在其部分 apply 开始时、重建运行之前就进入变更表。调用只在重建返回、且它持有的事实都已折叠之后才组合；对于构建尚未完成的分支，还要等到树拥有该分支，因此与记录一同提交的触发器陈述的是施加于完整折叠的变更，而不是施加于尚未读取的折叠。在部分注册之前到达的调用仍像以前一样回答 `Reloading`。
+**重载窗口内的 goal 调用。** 分支部分的重建在它下一次 apply 内完成；`goalLine` 在该部件的 apply 返回、部件 Active 之前不对外提供。新建或恢复的分支在重建完成、发布之前，goal 调用看到的是“分支不在”。已发布分支在部件重载期间，`session.goal.*` 与 `goal_update` 答 `service_reloading`（工具文本 `Goal is reloading`），重载完成后照常读写。重建未完成时不组合任何记录；记录与触发器同批提交，且只从完整折叠生成。
 
 ### 4.3 其他关键行
 
@@ -304,7 +307,7 @@ Rust，位于 `crates/dim-goal`，为一行：其 `install` 注册 Settings 来�
 | `text.rs` | 共享：变更触发器、状态记录与续跑输入（A.5）、标记编码、两句策略文本 | — |
 | `fold.rs` | 共享：已消费事实上的折叠（§2）与决策（A.4） | — |
 | `lib.rs` | 该行：注册 `goal` Settings 来源与两个部分；`install_with` 接收两句策略文本 | 进程行 |
-| `session.rs` | `GoalSession`：把 `<dim-goal>` 引导条目（A.5.1）注册到 `GuideEntries`，把 `goal_update` 注册到 `ToolRegistry`，把 `session.goal` 注册到 `SessionMethods`；经 `timelineContext.inputs` 提交每个变更批次 | Session 部分 |
+| `session.rs` | `GoalSession`：把 `<dim-goal>` 引导条目（A.5.1）注册到 `GuideEntries`，把 `goal_update` 注册到 `ToolRegistry`，把 `session.goal` 注册到 `SessionMethods`；经 `SessionScope::line_call` 按分支 id 把每个命令交给该分支的 `goalLine` 数据面 | Session 部分 |
 | `branch.rs` | `GoalBranch`：用 `Dispatcher::consume` 注册，折叠重建读到的内容（先走便宜路径），对实时事件决策，并以自有任务写入状态记录、续跑与 clear；从 `goal` 来源读取 `maxContinuations`。在 [Pursuit](Pursuit.md) 的评审裁判下它还创建评审分支并担任评审者角色 | 分支部分 |
 
 新分支检查（§3.4）按祖先逐个读取继承前缀，从最近的开始，用 `TimelineTree::read` 查该祖先自己的线：`input/message`，从新到旧，每一页都在上一页之下有界，遇到第一个带 key 的块即停止。分支自己的事件从不参与这次读取，因此只看到继承前缀。嵌入方用
@@ -334,7 +337,7 @@ ToolRegistry 即提供它（[Session 边界 A.5](../contracts/session-boundary.m
 | 结果 | `ToolResult.content`：`goal_update recorded: completed.` 或 `goal_update recorded: blocked.` 结果只确认写入；按折叠规则，该块成为当前状态（A15），[Pursuit](Pursuit.md) 的评审裁判下干活模型的 `completed` 除外，它是请求（A16）。错误只有参数错误 |
 | 风险类别 | `session`（只写分支输入）（A9） |
 | 提供范围 | 安装了 Goal 的装配中的每个 Session，所有角色（A9） |
-| 处理器 | 校验参数，经 `timelineContext.inputs` 在调用方分支（`ToolCall.branchId`）上把该变更的记录与触发器作为一个原子批次提交，等待提交后返回。它不读折叠结果。在追加之前取消则不写任何内容；一旦追加，写入保持有效 |
+| 处理器 | 校验参数，经 `SessionScope::line_call` 在调用方分支（`ToolCall.branchId`）上把该变更交给 `goalLine`，由分支 owner 以记录与触发器的原子批次写入，等待提交后返回；分支 owner 在写入前按同一文本约束再校验一次。它不读折叠结果。在追加之前取消则不写任何内容；一旦追加，写入保持有效 |
 
 ### A.2 Session 方法
 
@@ -348,7 +351,7 @@ ToolRegistry 即提供它（[Session 边界 A.5](../contracts/session-boundary.m
 | `session.goal.resume` | `{sessionId, branchId?}` | `{sequence}` | `resume`，Queue（A12） |
 | `session.goal.clear` | `{sessionId, branchId?}` | `{sequence}` | `clear`（退役 key），Append |
 
-`branchId` 默认为 `main`（A13）。回复中的 `sequence` 是变更触发器的序号，它在同一原子批次中紧跟在记录之后提交；客户端在分支事件的该序号处看到它的效果。写入类方法只校验自己的参数；变更起什么作用由 §2 的折叠规则决定（每个块成为其 key 的当前值），从不由方法决定。Rpc 从参数中读取 `sessionId` 并授权，经 `index.acquire` 解析 Session（若已卸载则恢复），再携带原始参数发送调用；处理器经 `timelineContext.inputs` 按 id 把该批次写入指定分支。
+`branchId` 默认为 `main`（A13）。回复中的 `sequence` 是变更触发器的序号，它在同一原子批次中紧跟在记录之后提交；客户端在分支事件的该序号处看到它的效果。写入类方法只校验自己的参数；分支 owner 在写入前按同一文本约束校验命令（非空、长度），所以共享路由的调用方也不依赖入口先校验。变更起什么作用由 §2 的折叠规则决定（每个块成为其 key 的当前值），从不由方法决定。Rpc 从参数中读取 `sessionId` 并授权，经 `index.acquire` 解析 Session（若已卸载则恢复），再携带原始参数发送调用；处理器经 `SessionScope::line_call` 按 id 把该命令交给指定分支的 `goalLine`，由分支 owner 写入记录与触发器的原子批次。
 
 ### A.3 读取目标
 
@@ -386,7 +389,7 @@ C7 的输入是结束回合的 `turn_id`、该回合是否由续跑驱动（两�
 ### A.5 模型可见文本
 
 每条输入都是一条没有 `user` 内容、带一个 raw 块的 `input/message`：标记
-`<dim-goal kind="..." ...>`、换行、转义后的正文、换行、`</dim-goal>`（A2）；起始 clear 另外带上要退役的旧 key。变更触发器带 `kind="goal"` 且没有 key；状态记录带 `kind="state"` 和 key `goal:state`；续跑不带 key，也不是变更。每次变更经 `Branch::inputs` 把两条这样的输入作为一个原子批次提交：记录在前，触发器在后。一条 `InputWrite` 可携带任意多个 `RawBlock`（[session access A.1](../contracts/session-access.md#a1-sessions-服务)）；除起始 clear 外只有变更批次使用一条以上的输入，记录正是经该批次进入触发器的轮次。
+`<dim-goal kind="..." ...>`、换行、转义后的正文、换行、`</dim-goal>`（A2）；起始 clear 另外带上要退役的旧 key。变更触发器带 `kind="goal"` 且没有 key；状态记录带 `kind="state"` 和 key `goal:state`；续跑不带 key，也不是变更。每次变更经 `SessionScope::line_call` 交给本线的 `goalLine`，由分支 owner 经 `Timeline::append_batch_registered` 把两条这样的输入作为一个原子批次提交：记录在前，触发器在后。一条 `InputWrite` 可携带任意多个 `RawBlock`（[session access A.1](../contracts/session-access.md#a1-sessions-服务)）；除起始 clear 外只有变更批次使用一条以上的输入，记录正是经该批次进入触发器的轮次。
 
 编码：目标文本、summary 与每个属性值中的 `&`、`<`、`>`、`"` 写成 `&amp;`、`&lt;`、`&gt;`、`&quot;`，因此用户或模型的文本无法伪造模型会当作 Goal 的标记。该编码可逆：折叠与客户端依次把 `&quot;`、`&gt;`、`&lt;`、`&amp;` 替换回原字符来解码。每个自由文本字段各占一个元素：目标文本位于 `<objective>` 与 `</objective>` 之间，已完成目标的结果位于 `<result>` 与 `</result>` 之间，受阻目标的阻碍位于 `<blocker>` 与 `</blocker>` 之间。元素内容经过转义，而编码会映射 `<` 与 `>`，因此内容中不可能出现闭合标签，边界是精确的：值里的标题行、闭合标签或空行都能逐字节往返。折叠与两个客户端都读取标签之间的内容再解码；它们都不再按标题行切分正文。模型读到的是编码后的形式。
 
@@ -462,7 +465,7 @@ Goal 消费 `branch/start`、`session/forked`、`branch/create`、`branch/create
 | --- | --- |
 | 加载 | 在 Dispatcher 上注册（`"Goal"`，`consume`），订阅并持有匹配的事件；其重建先用 `timeline.query`（含发布事实）走便宜路径或折叠本分支自己的事实，并以回复的 `through` 作为截点 `S`。在任何实时事件之前：若最新的 `turn/end` 不是 `decided` 且目标为 active，执行其决策一次，包括 C7 的一次有界 `step/tool-call` 读取；若 `branch/start` 已消费、未 `decided` 且继承的 key 存活，执行起始 clear 决策一次；对未回答的变更触发器写一条记录 |
 | 消费 | 对 `S` 之后的每个实时事件，Dispatcher 处理器推进折叠结果，并对 `branch/start`、`turn/end`、`stop/interrupt`、`input/deleted`、变更触发器与 cancelled 的 `exec/ended` 决策（A.4、§2）；需要时登记写入任务，不等待即返回。turn/end 任务在写入前读取 Settings，并在续跑驱动了结束回合时读取其一次有界的 `step/tool-call` 进度页（C7，见复核） |
-| 写入 | 来源为 `goal` 的 `input/message`，`submissionId: "goal:<uuid>"`，带标记和模式，经分支的公开输入入口 `Branch::input` 写入，由它在边界校验并追加 `input/message`（[interrupt](../../../architecture/rust-agent/interrupt.md)）。Session 部分的调用以同样方式写入，从不查询折叠结果 |
+| 写入 | 来源为 `goal` 的 `input/message`，`submissionId: "goal:<uuid>"`，带标记和模式，经分支的公开输入入口 `Branch::input` 写入，由它在边界校验并追加 `input/message`（[interrupt](../../../architecture/rust-agent/interrupt.md)）。Session 部分的调用经 `SessionScope::line_call` 交给本线的 `goalLine`，由分支 owner 经 `Timeline::append_batch_registered` 以原子批次写入（记录在前，触发器在后），变更调用不查询折叠结果 |
 | 消费路径 | InputQueue 追加 `input/applied`；Loop 追加 `input/consumed`。Goal 从不写 Steer |
 | 复核 | turn/end 任务读取 Settings，并在续跑驱动了结束回合时读取其进度，然后基于相同决定轮次的已消费状态复核（[time-bus](../../../architecture/rust-agent/time-bus.md) §4）；之后的事实在序号上先于写入，由 InputQueue、Loop 和折叠结果处理 |
 | 卸载 | 卸载清理函数结束订阅和在途写入任务；在追加前被取消的任务不写任何内容。关闭暂停先追平折叠再写，追不平就不写 |
@@ -543,7 +546,7 @@ Goal 消费 `branch/start`、`session/forked`、`branch/create`、`branch/create
 | `invalid_params`（`-32602`） | 缺少 `sessionId`（Rpc）；目标文本或 summary 为空或超长（A10），分支 id 格式错误 |
 | `session_closed` | Session 或分支正在关闭或已不存在 |
 | `session_invalid_input` | 未知的 `branchId`（运行时的未知分支错误经 `RpcError` 映射） |
-| `service_reloading` | Session 正在重载，或 Goal 的 Session 部分正在启动或处于新旧两代之间；调用未被接纳，什么都没写 |
+| `service_reloading` | Session 正在重载，或 Goal 的 Session 部分或分支部分正在启动或处于新旧两代之间；调用未被接纳，什么都没写 |
 | `service_unavailable` | Goal 的 Session 部分已失败或在修复前无法运行；调用未被接纳，什么都没写 |
 | `operation_interrupted` | 已接纳的调用期间 Goal 的 Session 部分或 Rpc 卸载（`interruption: report`）；写入可能已提交，可在分支事件中看到 |
 | `unknown_method` | 装配未安装 Goal（未记录 `session.goal`），或方法未声明 |
@@ -617,5 +620,5 @@ Goal 以 Rust 实现（§10）；中立契约的绑定如下。
 | 卸载清理函数 | `ctx.effect` |
 | `goal` Settings 来源 | 进程行中调用 `Settings::register`；每次决策用 `Settings::read(SOURCE, SettingsScope::User, &cancel)` 读取 |
 | 写入任务 | `TaskTracker` 上的自有工作，由 `Dispatcher` 处理器的 `consume` 生成，以做出决定的序号为键；`ctx.effect` 的清理关闭并等待它 |
-| 写入 | 每个变更批次经 `timelineContext.inputs`，来自 Session 部分的调用与 `goal_update` 工具；写入任务经 `timelineContext.input` |
+| 写入 | 每个变更批次由分支 owner 经 `Timeline::append_batch_registered` 写入，来自 Session 部分与 `goal_update` 工具经 `goalLine` 的调用；分支 owner 的单条自有输入（续跑、起始 clear、evaluate-again 等）经 `timelineContext.input` / `timelineContext.inputIfHead` |
 | Context 与重建 | 服务经 `ctx.require_at` 取得；分支事实经 `Timeline::query(TimelineQueryScope::Branch, ..)`，来源经 `TimelineTree::line`；角色解析前等待 `SessionLifecycle::activated`；重建先走便宜路径（一次降序输入扫描直到最新的 Goal 块），否则折叠其事实，然后执行 `decide_end`、`settle`、`decide_start`，并在任何实时事件之前回答一个未回答的变更触发器 |

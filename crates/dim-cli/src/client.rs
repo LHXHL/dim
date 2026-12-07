@@ -1714,7 +1714,10 @@ mod hello_fallback_tests {
             let mut read = BufReader::new(read).lines();
             let first: Value =
                 serde_json::from_str(&read.next_line().await.unwrap().unwrap()).unwrap();
-            assert_eq!(first["params"]["features"], json!(["session.mcp.identity"]));
+            assert_eq!(
+                first["params"]["features"],
+                json!(["session.mcp.identity", "session.approval.tool"])
+            );
             let refused = json!({"jsonrpc":"2.0","id":first["id"],"error":{
                 "code":-32602,"message":"Invalid params","data":{"appError":"invalid_params"}
             }});
@@ -1728,7 +1731,7 @@ mod hello_fallback_tests {
             let reply = json!({"jsonrpc":"2.0","id":second["id"],"result":{
                 "instanceId":"fixture","serverVersion":"fixture","protocolVersion":4,
                 "daemonProfile":{"kind":"product"},
-                "features":["session.create","session.history","session.mcp.identity"]
+                "features":["session.create","session.history","session.mcp.identity","session.approval.tool"]
             }});
             write
                 .write_all(format!("{reply}\n").as_bytes())
@@ -1753,6 +1756,7 @@ mod hello_fallback_tests {
             .unwrap()
             .expect("the fixture daemon answers");
         assert!(client.offers("session.mcp.identity"));
+        assert!(client.offers("session.approval.tool"));
         drop(client);
         server.await.unwrap();
     }

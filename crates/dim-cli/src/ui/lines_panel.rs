@@ -629,6 +629,7 @@ mod tests {
             branch_point: Some(at),
             state: "open".into(),
             head: 1,
+            title: None,
         };
         projection.directory(&row("b-02", 9));
         projection.directory(&row("b-7c", 3));

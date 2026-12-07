@@ -364,6 +364,7 @@ async fn grow(
                             source: BranchSource::Host {
                                 operation_id: format!("child-{target}"),
                             },
+                            title: None,
                         },
                         open: None,
                     },

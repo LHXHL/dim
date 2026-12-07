@@ -129,6 +129,7 @@ async fn failed_branch_build_keeps_private_details_off_both_transports() {
                     source: dim_agent_types::BranchSource::Host {
                         operation_id: "internal".into(),
                     },
+                    title: None,
                 },
             )
             .await

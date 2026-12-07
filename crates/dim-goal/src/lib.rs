@@ -37,8 +37,14 @@ pub fn install(builder: &mut AgentBuilder) {
 
 /// Installs Goal with `texts` in place of the shipped policy sentences: a
 /// candidate replaces them at the factory, so the code keeps no copy of
-/// either sentence (model-prompts §8.1).
+/// either sentence (model-prompts §8.1). The branch parts' `goalLine` face is
+/// a shared name in the catalog; it never reaches the TypeScript declarations
+/// (#2033).
 pub fn install_with(builder: &mut AgentBuilder, texts: GoalTexts) {
+    builder.catalog_mut().register_shared_instance(
+        dim_agent_runtime::names::name_of::<branch::GoalLine>(),
+        dim_agent_runtime::BRANCH_GROUP,
+    );
     builder.plugin(move |names| Ok(Box::new(GoalPlugin::new(names, texts.clone())?)));
 }
 
@@ -87,25 +93,17 @@ impl DynPlugin for GoalPlugin {
                 },
             )?;
             let parts = ctx.require_at(&self.parts)?;
-            // One table for this plugin's parts: a change call reaches the
-            // loaded branch's Owner, which composes the record (R5), without
-            // a service (ADR 002 D3).
-            let changes = branch::Changes::default();
-            let session_changes = changes.clone();
             parts.register(ctx, PartScope::Session, SESSION_PART, move |mount| {
-                Ok(Some(Box::new(session::GoalSession::new(
-                    mount.names,
-                    session_changes.clone(),
-                )?) as Box<dyn DynPlugin>))
+                Ok(Some(
+                    Box::new(session::GoalSession::new(mount.names)?) as Box<dyn DynPlugin>
+                ))
             })?;
-            let branch_changes = changes.clone();
             let branch = self.texts.clone();
             parts.register(ctx, PartScope::Branch, BRANCH_PART, move |mount| {
-                Ok(Some(Box::new(branch::GoalBranch::new(
-                    mount.names,
-                    branch.clone(),
-                    branch_changes.clone(),
-                )?) as Box<dyn DynPlugin>))
+                Ok(Some(
+                    Box::new(branch::GoalBranch::new(mount.names, branch.clone())?)
+                        as Box<dyn DynPlugin>,
+                ))
             })?;
             Ok(Effect::Done)
         })

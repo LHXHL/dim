@@ -824,12 +824,70 @@ fn declarations(root: &Path) -> Result<String> {
             "{ branch_id: string; sequence: number | bigint }",
         )
         .declarations(root.join("crates/dim-app-server"))?;
+    let services = present_or_absent(services)?;
     let calls = calls(root, &services)?;
     let mut text = replaced(services);
     if !text.ends_with('\n') {
         text.push('\n');
     }
     Ok(text + "\n" + &calls)
+}
+
+/// The members the wire carries as present or absent and never as `null`:
+/// their serde form refuses an explicit null
+/// (`dim_agent_types::optional_non_null`). `rutis-types` writes every
+/// `Option<T>` as `T | null` and ignores `deserialize_with`, so their
+/// declarations are narrowed to the wire's form here.
+const PRESENT_OR_ABSENT: &[(&str, &str)] = &[("TimelineInfo", "title"), ("BranchOptions", "title")];
+
+/// Writes the [`PRESENT_OR_ABSENT`] members as `T` rather than `T | null`. A
+/// listed member the declarations no longer carry fails: a renamed or retyped
+/// field must not leave a stale `| null` behind.
+fn present_or_absent(services: String) -> Result<String> {
+    let mut text = String::with_capacity(services.len());
+    let mut owner = String::new();
+    let mut narrowed = vec![false; PRESENT_OR_ABSENT.len()];
+    for line in services.lines() {
+        if let Some(rest) = line.strip_prefix("export type ") {
+            owner = rest
+                .split([' ', '<', '{', '='])
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+        } else if line == "}" {
+            owner.clear();
+        }
+        let member =
+            PRESENT_OR_ABSENT
+                .iter()
+                .enumerate()
+                .find_map(|(index, (declaring, field))| {
+                    let prefix = format!("  {field}?: ");
+                    let rest = line.strip_prefix(prefix.as_str())?;
+                    if *declaring != owner {
+                        return None;
+                    }
+                    let ty = rest.strip_suffix(" | null")?;
+                    narrowed[index] = true;
+                    Some(format!("{prefix}{ty}"))
+                });
+        text += member.as_deref().unwrap_or(line);
+        text.push('\n');
+    }
+    let missing: Vec<String> = PRESENT_OR_ABSENT
+        .iter()
+        .zip(&narrowed)
+        .filter(|(_, done)| !**done)
+        .map(|((declaring, field), _)| format!("{declaring}.{field}"))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "the service declarations no longer carry [{}] as an optional member that omits a null; update PRESENT_OR_ABSENT",
+            missing.join(", ")
+        )
+        .into());
+    }
+    Ok(text)
 }
 
 /// Drops the generated `LineCall`/`SessionCall` declarations, which the

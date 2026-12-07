@@ -494,6 +494,7 @@ async fn a_branch_part_mounts_in_each_branch() {
                 source: BranchSource::Host {
                     operation_id: "test-branch".into(),
                 },
+                title: None,
             },
         )
         .await

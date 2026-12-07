@@ -179,6 +179,7 @@ enum Rewrite {
     None,
     Business(BranchCreateAt, String),
     Identity(String),
+    Title(String),
 }
 #[derive(Default)]
 struct Probe {
@@ -345,6 +346,7 @@ impl DynPlugin for ProbePlugin {
                             data.prompt = prompt.clone();
                         }
                         Rewrite::Identity(id) => data.branch = id.clone(),
+                        Rewrite::Title(title) => data.title = Some(title.clone()),
                     }
                     Ok(event)
                 },
@@ -770,6 +772,7 @@ fn options(prompt: &str) -> BranchOptions {
         source: BranchSource::Host {
             operation_id: "test-branch".into(),
         },
+        title: None,
     }
 }
 fn create_event(events: &[Arc<AgentEvent>]) -> Arc<AgentEvent> {
@@ -840,6 +843,7 @@ async fn restore_settles_interrupted_creates_and_keeps_failed_directories_inacti
                 source: options("failed").source,
                 branch: "failed".into(),
                 prompt: "failed".into(),
+                title: None,
             })
             .into(),
         )
@@ -869,6 +873,7 @@ async fn restore_settles_interrupted_creates_and_keeps_failed_directories_inacti
                 source: options("unpublished child").source,
                 branch: "failed-grandchild".into(),
                 prompt: "unpublished child".into(),
+                title: None,
             })
             .into(),
         )
@@ -883,6 +888,7 @@ async fn restore_settles_interrupted_creates_and_keeps_failed_directories_inacti
                 source: options("pending").source,
                 branch: "pending".into(),
                 prompt: "pending".into(),
+                title: None,
             })
             .into(),
         )
@@ -928,6 +934,7 @@ async fn restore_settles_interrupted_creates_and_keeps_failed_directories_inacti
                 source: options("loading").source,
                 branch: "loading".into(),
                 prompt: "loading".into(),
+                title: None,
             })
             .into(),
         )
@@ -963,6 +970,7 @@ async fn restore_settles_interrupted_creates_and_keeps_failed_directories_inacti
                 source: options("orphan").source,
                 branch: "orphan".into(),
                 prompt: "orphan".into(),
+                title: None,
             })
             .into(),
         )
@@ -1043,6 +1051,7 @@ async fn a_restart_completes_an_end_without_its_result() {
                 source: options("ended line").source,
                 branch: "ended".into(),
                 prompt: "ended line".into(),
+                title: None,
             })
             .into(),
         )
@@ -1081,6 +1090,7 @@ async fn a_restart_completes_an_end_without_its_result() {
                 source: options("grandchild").source,
                 branch: "grand".into(),
                 prompt: "grandchild".into(),
+                title: None,
             })
             .into(),
         )
@@ -1238,6 +1248,7 @@ async fn a_restart_completes_an_interrupted_descendants_end_first() {
                 source: options("host line").source,
                 branch: "X".into(),
                 prompt: "host line".into(),
+                title: None,
             })
             .into(),
         )
@@ -1272,6 +1283,7 @@ async fn a_restart_completes_an_interrupted_descendants_end_first() {
                 source: options("child").source,
                 branch: "C".into(),
                 prompt: "child".into(),
+                title: None,
             })
             .into(),
         )
@@ -2115,6 +2127,7 @@ async fn a_restore_reads_a_line_end_in_one_page_and_no_range() {
                 source: source.clone(),
                 branch: "A".into(),
                 prompt: "a".into(),
+                title: None,
             })
             .into(),
         )
@@ -2156,6 +2169,7 @@ async fn a_restore_reads_a_line_end_in_one_page_and_no_range() {
                 source: source.clone(),
                 branch: "B".into(),
                 prompt: "b".into(),
+                title: None,
             })
             .into(),
         )
@@ -2379,6 +2393,7 @@ async fn an_end_at_load_finds_the_restored_line_published() {
                 source: options("evaluate").source,
                 branch: "E".into(),
                 prompt: "evaluate".into(),
+                title: None,
             })
             .into(),
         )
@@ -2787,6 +2802,7 @@ async fn an_ancestors_end_closes_a_descendants_pending_tool_end() {
                 request_id: "request".into(),
                 call_id: "call".into(),
             },
+            title: None,
         },
     ))
     .await
@@ -2943,6 +2959,7 @@ async fn a_line_that_ended_itself_names_itself_on_its_descendants() {
                 request_id: "request".into(),
                 call_id: "call".into(),
             },
+            title: None,
         },
     ))
     .await
@@ -3346,6 +3363,7 @@ async fn a_line_reports_the_source_its_create_recorded_open_or_restored() {
         BranchOptions {
             prompt: "work".into(),
             source: host.clone(),
+            title: None,
         },
     ))
     .await
@@ -3689,6 +3707,69 @@ async fn close_releases_an_unconsumed_create_without_waiting_for_dispatch() {
         BranchCreateFailedData::Cancelled { reason, .. }
             if reason == "branch creation cancelled"
     ));
+    soon(agent.close()).await.unwrap();
+}
+
+/// #2550: a `before` may rewrite a creation's title. The fact and the
+/// directory carry the final value, and a final title that names no single
+/// line is refused before either exists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rewritten_title_is_validated_before_the_fact_and_names_the_line() {
+    let probe = Arc::new(Probe::default());
+    let agent = setup(&probe).await;
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
+        .await
+        .unwrap();
+    let events = branch_events(&session, "main", ..).await.unwrap().len();
+    *probe.rewrite.lock().unwrap() = Rewrite::Title("a\nb".into());
+    let refused = session.branch("main".into(), 0, options("candidate")).await;
+    match refused {
+        Err(AgentError::InvalidInput(message)) => assert_eq!(
+            message,
+            "branch title must be a single non-empty line of at most 120 characters"
+        ),
+        other => panic!("a two-line rewritten title was not refused: {other:?}"),
+    }
+    let after = branch_events(&session, "main", ..).await.unwrap();
+    assert_eq!(
+        after.len(),
+        events,
+        "a refused rewritten title writes no fact: {after:#?}"
+    );
+    assert!(
+        session
+            .branches()
+            .iter()
+            .all(|info| info.parent.as_deref() != Some("main")),
+        "a refused rewritten title reserves no line"
+    );
+    *probe.rewrite.lock().unwrap() = Rewrite::Title("ci watch".into());
+    let child = soon(session.branch("main".into(), 0, options("candidate")))
+        .await
+        .unwrap();
+    let create = create_event(&branch_events(&session, "main", ..).await.unwrap());
+    assert!(
+        matches!(&create.kind, EventKind::BranchCreate(data) if data.title.as_deref() == Some("ci watch")),
+        "the fact carries the rewritten title: {create:#?}"
+    );
+    let info = session
+        .branches()
+        .into_iter()
+        .find(|info| info.id == child)
+        .expect("the created line's directory record");
+    assert_eq!(info.title.as_deref(), Some("ci watch"));
+    let local = branch_events(&session, &child, ..).await.unwrap();
+    let opening = local
+        .iter()
+        .find(|event| matches!(event.kind, EventKind::InputMessage(_)))
+        .expect("the line's first input");
+    assert!(
+        matches!(&opening.kind, EventKind::InputMessage(data) if matches!(
+            data.user.as_ref().map(|user| user.content.as_slice()),
+            Some([ContentBlock::Text { text }]) if text == "candidate"
+        )),
+        "the line opens with the caller's prompt, not the title: {opening:#?}"
+    );
     soon(agent.close()).await.unwrap();
 }
 
@@ -4559,6 +4640,7 @@ async fn a_line_messages_and_reads_its_parent_and_the_lines_it_opened() {
             source: BranchSource::User {
                 operation_id: "client-op".into(),
             },
+            title: None,
         },
     ))
     .await
@@ -4826,6 +4908,7 @@ async fn a_sibling_or_grandparent_is_refused_with_nothing_written() {
                     source: BranchSource::User {
                         operation_id: format!("user:{prompt}"),
                     },
+                    title: None,
                 },
             ))
             .await
@@ -4844,6 +4927,7 @@ async fn a_sibling_or_grandparent_is_refused_with_nothing_written() {
             source: BranchSource::User {
                 operation_id: "user:grandchild".into(),
             },
+            title: None,
         },
     ))
     .await
@@ -5252,6 +5336,7 @@ async fn a_user_lines_default_note_reaches_the_model_request() {
                 source: BranchSource::User {
                     operation_id: "client".into(),
                 },
+                title: None,
             },
         ))
         .await
@@ -5344,6 +5429,7 @@ async fn a_former_default_tool_lines_note_reaches_the_model_request() {
                 source: BranchSource::User {
                     operation_id: "client".into(),
                 },
+                title: None,
             },
         ))
         .await
@@ -5434,6 +5520,7 @@ async fn an_appended_note_does_not_wake_the_idle_former_default() {
             source: BranchSource::User {
                 operation_id: "client".into(),
             },
+            title: None,
         },
     ))
     .await
@@ -5838,9 +5925,10 @@ async fn the_branch_tool_reports_invalid_arguments() {
     soon(agent.close()).await.unwrap();
 }
 
-/// #2000: `title` is no argument of the branch tool, and the refusal says what
-/// names a line; a call that leaves `title` out opens a line named by the
-/// prompt's first line.
+/// #2000: a line takes an optional `title`, one non-empty line, which names
+/// it in the directory and its opener's roster; `prompt` stays the line's own
+/// first input and its purpose, and a call that leaves `title` out names the
+/// line by the prompt's first line.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_title_is_refused_with_what_names_a_line() {
     let probe = Arc::new(Probe::default());
@@ -5848,24 +5936,15 @@ async fn a_title_is_refused_with_what_names_a_line() {
     let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
-    let refused = tool_call(
+    let before = line_ids(&session);
+    let opened = tool_call(
         &session,
         "main",
-        r#"{"action":"create","title":"watch the tests","prompt":"watch the tests\nreport once"}"#,
+        r#"{"action":"create","title":"ci watch","prompt":"watch the tests\nreport once"}"#,
     )
     .await;
-    assert_eq!(refused.is_error, Some(true), "{:?}", refused.content);
-    assert!(
-        matches!(
-            &refused.content,
-            ToolContent::Text(shown)
-                if shown
-                    == "Invalid branch arguments: no `title` parameter; a line's name is the \
-                        first line of `prompt`."
-        ),
-        "{:?}",
-        refused.content
-    );
+    assert_eq!(opened.is_error, None, "{:?}", opened.content);
+    let child = wait_new_line(&session, &before).await;
     let events = chain_events(&session, "main", ..).await.unwrap();
     let tools = events
         .iter()
@@ -5882,10 +5961,11 @@ async fn a_title_is_refused_with_what_names_a_line() {
     let schema = serde_json::to_value(&branch.input_schema).unwrap();
     assert_eq!(
         schema["properties"]["prompt"]["description"],
-        serde_json::json!(
-            "create: the purpose of the new line; its first line is the line's name."
-        )
+        serde_json::json!("create: the purpose of the new line.")
     );
+    assert_eq!(schema["properties"]["title"]["type"], "string");
+    assert_eq!(schema["properties"]["title"]["minLength"], 1);
+    assert_eq!(schema["properties"]["title"]["maxLength"], 120);
     let mut properties: Vec<&str> = schema["properties"]
         .as_object()
         .expect("the schema declares properties")
@@ -5905,11 +5985,10 @@ async fn a_title_is_refused_with_what_names_a_line() {
             "limit",
             "mode",
             "prompt",
+            "title",
             "to"
         ]
     );
-    let child = open_line(&session, "watch the tests\nreport once").await;
-    let events = chain_events(&session, "main", ..).await.unwrap();
     let created: Vec<_> = events
         .iter()
         .filter_map(|event| match &event.kind {
@@ -5917,13 +5996,28 @@ async fn a_title_is_refused_with_what_names_a_line() {
             _ => None,
         })
         .collect();
-    assert_eq!(
-        created.len(),
-        1,
-        "the refused call opened no line: {created:?}"
-    );
+    assert_eq!(created.len(), 1, "the call opened one line: {created:?}");
     assert_eq!(created[0].branch, child);
+    assert_eq!(created[0].title.as_deref(), Some("ci watch"));
     assert_eq!(created[0].prompt, "watch the tests\nreport once");
+    let own = branch_events(&session, &child, ..).await.unwrap();
+    let identity = own
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::InputMessage(data) => data.blocks.iter().find_map(|block| match block {
+                InputBlock::Raw { text, .. } if text.starts_with("<dim-branch-line ") => {
+                    Some(text.clone())
+                }
+                _ => None,
+            }),
+            _ => None,
+        })
+        .expect("the child's opening identity");
+    assert!(
+        identity.contains("Your purpose, as main wrote it:\nwatch the tests\nreport once"),
+        "the child's first input keeps the prompt: {identity}"
+    );
+    assert!(!identity.contains("ci watch"));
     let events = until_events(&session, "main", |events| {
         blocks_with(events, "<dim-branch-lines")
             .last()
@@ -5932,11 +6026,417 @@ async fn a_title_is_refused_with_what_names_a_line() {
     .await;
     let (roster, _) = roster_block(&events).expect("the roster is keyed `branch:roster`");
     assert!(
-        roster.contains(&format!("\n- {child}: watch the tests\n")),
-        "the line is named by the prompt's first line: {roster}"
+        roster.contains(&format!("\n- {child}: ci watch\n")),
+        "the roster names the line by its title: {roster}"
+    );
+    let untitled = open_line(&session, "watch the tests\nreport once").await;
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let created: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::BranchCreate(data) => Some(data),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(created.len(), 2, "the second line opened: {created:?}");
+    assert_eq!(created[1].branch, untitled);
+    assert_eq!(created[1].title, None);
+    assert_eq!(created[1].prompt, "watch the tests\nreport once");
+    let events = until_events(&session, "main", |events| {
+        blocks_with(events, "<dim-branch-lines")
+            .last()
+            .is_some_and(|text| text.contains(&untitled))
+    })
+    .await;
+    let (roster, _) = roster_block(&events).expect("the roster is keyed `branch:roster`");
+    assert!(
+        roster.contains(&format!("\n- {untitled}: watch the tests\n")),
+        "a line without a title is named by the prompt's first line: {roster}"
     );
     assert!(!roster.contains("report once"));
     soon(agent.close()).await.unwrap();
+}
+
+/// #2000: a title outside `create`, or one that is blank or a second line,
+/// is refused by the tool before it writes any fact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_branch_title_must_name_one_line_before_any_fact() {
+    let probe = Arc::new(Probe::default());
+    let agent = setup(&probe).await;
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
+        .await
+        .unwrap();
+    for (arguments, text) in [
+        (
+            r#"{"action":"create","title":"","prompt":"work"}"#,
+            "Invalid branch arguments: title must be a single non-empty line of at most 120 characters",
+        ),
+        (
+            r#"{"action":"create","title":"   ","prompt":"work"}"#,
+            "Invalid branch arguments: title must be a single non-empty line of at most 120 characters",
+        ),
+        (
+            r#"{"action":"create","title":"a\nb","prompt":"work"}"#,
+            "Invalid branch arguments: title must be a single non-empty line of at most 120 characters",
+        ),
+        (
+            r#"{"action":"create","title":"a\rb","prompt":"work"}"#,
+            "Invalid branch arguments: title must be a single non-empty line of at most 120 characters",
+        ),
+        (
+            r#"{"action":"create","title":"a\u0085b","prompt":"work"}"#,
+            "Invalid branch arguments: title must be a single non-empty line of at most 120 characters",
+        ),
+        (
+            r#"{"action":"create","title":"a\u2028b","prompt":"work"}"#,
+            "Invalid branch arguments: title must be a single non-empty line of at most 120 characters",
+        ),
+        (
+            r#"{"action":"create","title":"a\u2029b","prompt":"work"}"#,
+            "Invalid branch arguments: title must be a single non-empty line of at most 120 characters",
+        ),
+        (
+            r#"{"action":"message","title":"ci watch","to":"main","content":"x"}"#,
+            "Invalid branch arguments: title is only available for create",
+        ),
+    ] {
+        let result = tool_call(&session, "main", arguments).await;
+        assert_eq!(
+            result.is_error,
+            Some(true),
+            "{arguments}: {:?}",
+            result.content
+        );
+        assert!(
+            matches!(&result.content, ToolContent::Text(shown) if shown == text),
+            "{arguments}: {:?}",
+            result.content
+        );
+    }
+    let null = tool_call(
+        &session,
+        "main",
+        r#"{"action":"create","title":null,"prompt":"work"}"#,
+    )
+    .await;
+    assert_eq!(null.is_error, Some(true), "{:?}", null.content);
+    assert!(
+        matches!(&null.content, ToolContent::Text(shown) if shown.starts_with("Invalid branch arguments: ")),
+        "{:?}",
+        null.content
+    );
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::BranchCreate(_))),
+        "a refused title writes no fact: {events:#?}"
+    );
+    soon(agent.close()).await.unwrap();
+}
+
+/// #2000: the tree refuses a title no boundary earlier rejected, before its
+/// creation event is appended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_tree_refuses_a_title_that_names_no_single_line() {
+    let probe = Arc::new(Probe::default());
+    let agent = setup(&probe).await;
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
+        .await
+        .unwrap();
+    for title in [
+        "",
+        "   ",
+        "a\nb",
+        "a\rb",
+        "a\u{0085}b",
+        "a\u{2028}b",
+        "a\u{2029}b",
+    ] {
+        let refused = session
+            .branch(
+                "main".into(),
+                0,
+                BranchOptions {
+                    prompt: "work".into(),
+                    source: BranchSource::Host {
+                        operation_id: "tree-title".into(),
+                    },
+                    title: Some(title.into()),
+                },
+            )
+            .await;
+        match refused {
+            Err(AgentError::InvalidInput(message)) => {
+                assert_eq!(
+                    message,
+                    "branch title must be a single non-empty line of at most 120 characters"
+                );
+            }
+            other => panic!("{title:?} was not refused: {other:?}"),
+        }
+    }
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::BranchCreate(_))),
+        "a refused title writes no fact: {events:#?}"
+    );
+    soon(agent.close()).await.unwrap();
+}
+
+/// A title of exactly `characters` Unicode scalar values, mixing multibyte
+/// characters with ASCII.
+fn bounded_title(characters: usize) -> String {
+    ["中", "🙂", "a"]
+        .into_iter()
+        .cycle()
+        .take(characters)
+        .collect()
+}
+
+/// #2550: a title at the 120-character bound names the line, and one
+/// character more is refused before any fact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_branch_title_at_the_limit_passes_and_one_more_character_is_refused() {
+    let probe = Arc::new(Probe::default());
+    let agent = setup(&probe).await;
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
+        .await
+        .unwrap();
+    let title = bounded_title(120);
+    assert_eq!(title.chars().count(), 120);
+    let call = serde_json::json!({"action": "create", "title": title.clone(), "prompt": "work"})
+        .to_string();
+    let opened = tool_call(&session, "main", &call).await;
+    assert_eq!(opened.is_error, None, "{:?}", opened.content);
+    let events = local_events(&session, "main").await;
+    let created: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::BranchCreate(data) => Some(data),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(created.len(), 1, "the call opened one line: {created:?}");
+    assert_eq!(created[0].title.as_deref(), Some(title.as_str()));
+
+    let long = bounded_title(121);
+    let call = serde_json::json!({"action": "create", "title": long, "prompt": "work"}).to_string();
+    let refused = tool_call(&session, "main", &call).await;
+    assert_eq!(refused.is_error, Some(true), "{:?}", refused.content);
+    assert!(
+        matches!(&refused.content, ToolContent::Text(shown) if shown.contains("120")),
+        "{:?}",
+        refused.content
+    );
+    let events = local_events(&session, "main").await;
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event.kind, EventKind::BranchCreate(_)))
+            .count(),
+        1,
+        "a refused title writes no fact: {events:#?}"
+    );
+    soon(agent.close()).await.unwrap();
+}
+
+/// #2550: the tree takes a title at the 120-character bound and refuses one
+/// character more before its creation event is appended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_tree_takes_a_title_at_the_limit_and_refuses_one_more() {
+    let probe = Arc::new(Probe::default());
+    let agent = setup(&probe).await;
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
+        .await
+        .unwrap();
+    let title = bounded_title(120);
+    soon(session.branch(
+        "main".into(),
+        0,
+        BranchOptions {
+            prompt: "work".into(),
+            source: BranchSource::Host {
+                operation_id: "tree-title-at-limit".into(),
+            },
+            title: Some(title.clone()),
+        },
+    ))
+    .await
+    .unwrap();
+    let events = local_events(&session, "main").await;
+    let created: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::BranchCreate(data) => Some(data),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(created.len(), 1, "the tree opened one line: {created:?}");
+    assert_eq!(created[0].title.as_deref(), Some(title.as_str()));
+
+    let refused = session
+        .branch(
+            "main".into(),
+            0,
+            BranchOptions {
+                prompt: "work".into(),
+                source: BranchSource::Host {
+                    operation_id: "tree-title-over-limit".into(),
+                },
+                title: Some(bounded_title(121)),
+            },
+        )
+        .await;
+    match refused {
+        Err(AgentError::InvalidInput(message)) => assert!(message.contains("120"), "{message}"),
+        other => panic!("a title over the bound was not refused: {other:?}"),
+    }
+    let events = local_events(&session, "main").await;
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event.kind, EventKind::BranchCreate(_)))
+            .count(),
+        1,
+        "a refused title writes no fact: {events:#?}"
+    );
+    soon(agent.close()).await.unwrap();
+}
+
+/// #2000: a load reconciles the roster from the stored `branch/create` facts:
+/// a line whose event carries no title keeps the name its prompt's first line
+/// gives, and a stored name that disagrees is rewritten.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_load_names_a_titleless_line_by_its_prompts_first_line_in_the_roster() {
+    let first = Arc::new(MemoryTimelineStore::default());
+    let agent = MinimalHost::start(&compacting_builder(first.clone()))
+        .await
+        .unwrap();
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
+        .await
+        .unwrap();
+    let before = line_ids(&session);
+    let opened = tool_call(
+        &session,
+        "main",
+        r#"{"action":"create","title":"ci watch","prompt":"watch the tests\nreport once"}"#,
+    )
+    .await;
+    assert_eq!(opened.is_error, None, "{:?}", opened.content);
+    let line = wait_new_line(&session, &before).await;
+    let id = session.id().to_owned();
+    soon(session.close()).await.unwrap();
+    soon(agent.close()).await.unwrap();
+
+    // The stored Session as a pre-title daemon left it: no title in the
+    // creation fact, and a stale roster the load must replace.
+    let second = Arc::new(MemoryTimelineStore::default());
+    copy_session(&first, &second, &id, |branch, mut records| {
+        for record in &mut records {
+            let event = Arc::make_mut(&mut record.event);
+            match &mut event.kind {
+                EventKind::BranchCreate(data) => data.title = None,
+                EventKind::InputMessage(data) if branch == "main" => {
+                    for block in &mut data.blocks {
+                        if let InputBlock::Raw {
+                            text,
+                            key: Some(key),
+                            retire,
+                        } = block
+                            && key == "branch:roster"
+                            && !*retire
+                        {
+                            *text = format!(
+                                "<dim-branch-lines branch=\"main\">\n- {line}: stale name\n</dim-branch-lines>"
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        records
+    })
+    .await;
+
+    let mut held = dim_agent_capabilities::timeline_tree::testing::hold_writers(&id);
+    let agent = MinimalHost::start(&compacting_builder(second.clone()))
+        .await
+        .unwrap();
+    let session = soon(agent.restore_session(id.clone(), Default::default()))
+        .await
+        .unwrap();
+    loop {
+        if held.arrived().await == "main" {
+            break;
+        }
+    }
+    let mut published = session.publication("main").unwrap().watch();
+    let through = session.sequence("main").unwrap();
+    held.release();
+    while published.borrow_and_update().0 <= through {
+        published.changed().await.unwrap();
+    }
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let (roster, _) = roster_block(&events).expect("the roster is keyed `branch:roster`");
+    assert!(
+        roster.contains(&format!("\n- {line}: watch the tests\n")),
+        "the load names the line by the prompt's first line: {roster}"
+    );
+    assert!(!roster.contains("stale name"), "{roster}");
+    assert!(!roster.contains("ci watch"), "{roster}");
+    soon(session.close()).await.unwrap();
+    soon(agent.close()).await.unwrap();
+}
+/// #2000: the TypeScript binding and the Rust side share one creation payload:
+/// `title` is optional camelCase beside `prompt`, and absent when the line has
+/// none.
+#[test]
+fn the_timeline_tree_create_wire_carries_a_short_title() {
+    let titled = dim_agent_capabilities::timeline_tree::CreateLine {
+        parent: "main".into(),
+        at: 7,
+        options: BranchOptions {
+            prompt: "watch the tests\nreport once".into(),
+            source: BranchSource::Host {
+                operation_id: "script".into(),
+            },
+            title: Some("ci watch".into()),
+        },
+        open: None,
+    };
+    let value = serde_json::to_value(&titled).unwrap();
+    assert_eq!(
+        value,
+        serde_json::json!({
+            "parent": "main",
+            "at": 7,
+            "options": {
+                "prompt": "watch the tests\nreport once",
+                "source": {"kind": "host", "operation_id": "script"},
+                "title": "ci watch",
+            },
+            "open": null,
+        })
+    );
+    let decoded: dim_agent_capabilities::timeline_tree::CreateLine =
+        serde_json::from_value(value).unwrap();
+    assert_eq!(decoded.options.title.as_deref(), Some("ci watch"));
+    let untitled = dim_agent_capabilities::timeline_tree::CreateLine {
+        options: BranchOptions {
+            title: None,
+            ..titled.options
+        },
+        ..titled
+    };
+    let value = serde_json::to_value(&untitled).unwrap();
+    assert!(
+        value["options"].get("title").is_none(),
+        "an absent title writes no key: {value}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7259,6 +7759,7 @@ async fn a_restore_writes_a_due_parent_block_once_and_none_without_movement() {
                 source: options("watch the tests").source,
                 branch: "line".into(),
                 prompt: "watch the tests".into(),
+                title: None,
             })
             .into(),
         )
@@ -7342,6 +7843,7 @@ async fn a_restore_writes_a_due_parent_block_once_and_none_without_movement() {
                 source: options("watch the tests").source,
                 branch: "line".into(),
                 prompt: "watch the tests".into(),
+                title: None,
             })
             .into(),
         )
@@ -7452,6 +7954,7 @@ async fn an_ending_line_and_main_get_no_parent_block() {
                 source: options("watch the tests").source,
                 branch: "line".into(),
                 prompt: "watch the tests".into(),
+                title: None,
             })
             .into(),
         )
@@ -9859,6 +10362,7 @@ async fn an_ancestors_end_closes_a_pending_end_whose_delivery_was_held() {
                 request_id: "request".into(),
                 call_id: "call".into(),
             },
+            title: None,
         },
     ))
     .await
@@ -10374,6 +10878,7 @@ async fn the_directory_reports_a_line_whose_end_is_pending_as_ending() {
                 request_id: "request".into(),
                 call_id: "call".into(),
             },
+            title: None,
         },
     ))
     .await
@@ -11001,6 +11506,7 @@ async fn a_restore_of_a_fork_that_opened_a_line_keeps_the_root_default() {
                 source: source.clone(),
                 branch: "A".into(),
                 prompt: "copied line".into(),
+                title: None,
             })
             .into(),
         )
@@ -11252,6 +11758,7 @@ async fn ending_the_parent_of_a_line_with_an_undelivered_message_answers() {
             source: BranchSource::User {
                 operation_id: "nested".into(),
             },
+            title: None,
         },
     ))
     .await
@@ -11314,6 +11821,7 @@ async fn ending_the_root_the_default_branch_or_an_ancestor_is_refused() {
             source: BranchSource::User {
                 operation_id: "nested".into(),
             },
+            title: None,
         },
     ))
     .await
@@ -11378,6 +11886,7 @@ async fn a_user_opened_line_records_its_own_source() {
             source: BranchSource::User {
                 operation_id: "client-op".into(),
             },
+            title: None,
         },
     ))
     .await
@@ -11424,6 +11933,7 @@ async fn a_user_opened_line_states_the_end_rule_that_never_changes() {
             source: BranchSource::User {
                 operation_id: "client-op".into(),
             },
+            title: None,
         },
     ))
     .await
@@ -11628,6 +12138,7 @@ async fn a_switched_line_keeps_its_identity_after_a_compaction() {
             source: BranchSource::User {
                 operation_id: "client".into(),
             },
+            title: None,
         },
     ))
     .await
@@ -12330,6 +12841,7 @@ async fn a_restore_falls_back_to_the_root_for_a_target_it_cannot_select() {
             BranchOptions {
                 prompt: "a line".into(),
                 source: source.clone(),
+                title: None,
             },
         ))
         .await
@@ -12417,6 +12929,7 @@ async fn a_restore_falls_back_to_the_root_for_a_target_that_has_ended() {
                 source: options("a line").source,
                 branch: "line".into(),
                 prompt: "a line".into(),
+                title: None,
             })
             .into(),
         )
@@ -12611,6 +13124,7 @@ async fn a_former_default_branch_keeps_no_stale_instruction_and_ends_after_a_mov
             source: BranchSource::User {
                 operation_id: "nested".into(),
             },
+            title: None,
         },
     ))
     .await
@@ -12766,6 +13280,7 @@ async fn a_switch_and_an_end_admit_in_one_order_and_the_refusal_writes_nothing()
                 source: BranchSource::User {
                     operation_id: "b".into(),
                 },
+                title: None,
             },
         ))
         .await
@@ -12848,6 +13363,7 @@ async fn a_pre_upgrade_host_line_is_refused_and_a_user_line_is_accepted() {
             source: BranchSource::User {
                 operation_id: "client".into(),
             },
+            title: None,
         },
     ))
     .await
@@ -13000,6 +13516,7 @@ async fn a_restart_delivers_a_tool_ends_final_message_exactly_once() {
                 source: options("watch the tests").source,
                 branch: "child".into(),
                 prompt: "watch the tests".into(),
+                title: None,
             })
             .into(),
         )
@@ -13265,6 +13782,7 @@ async fn a_stale_note_is_replaced_once(old: &str, user: bool) {
                 source: BranchSource::User {
                     operation_id: "client".into(),
                 },
+                title: None,
             },
         ))
         .await
@@ -13886,6 +14404,7 @@ async fn a_move_committed_before_its_writer_starts_still_owes_its_note() {
                     source: BranchSource::User {
                         operation_id: operation_id.into(),
                     },
+                    title: None,
                 },
             ))
             .await
@@ -15150,6 +15669,7 @@ async fn a_user_opened_default_branch_coordinates_the_line_it_opens() {
             source: BranchSource::User {
                 operation_id: "client".into(),
             },
+            title: None,
         },
     ))
     .await
@@ -15269,6 +15789,7 @@ async fn measure_e3_cold_restore_with_two_openers() {
                     request_id: format!("request-{purpose}"),
                     call_id: format!("call-{purpose}"),
                 },
+                title: None,
             },
         ))
         .await
@@ -15565,6 +16086,7 @@ async fn seed_interrupted_create(store: Arc<dyn TimelineStore>, source: BranchSo
                 source,
                 branch: "interrupted".into(),
                 prompt: "interrupted".into(),
+                title: None,
             })
             .into(),
         )

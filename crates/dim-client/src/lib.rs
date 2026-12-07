@@ -396,7 +396,15 @@ impl Client {
     async fn greet_with(&mut self, features: bool) -> Result<u64> {
         let version = self.config.protocol_version;
         let params = if features {
-            json!({"protocolVersion":version,"clientKind":self.config.client_kind,"clientName":self.config.client_name,"features":[dim_agent_types::MCP_IDENTITY_FEATURE]})
+            json!({
+                "protocolVersion": version,
+                "clientKind": self.config.client_kind,
+                "clientName": self.config.client_name,
+                "features": [
+                    dim_agent_types::MCP_IDENTITY_FEATURE,
+                    dim_agent_types::APPROVAL_TOOL_FEATURE
+                ]
+            })
         } else {
             json!({"protocolVersion":version,"clientKind":self.config.client_kind,"clientName":self.config.client_name})
         };

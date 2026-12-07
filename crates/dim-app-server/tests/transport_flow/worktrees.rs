@@ -344,6 +344,7 @@ async fn ordinary_exec_worktrees_admit_files_and_share_current_branch_policy() {
                 source: dim_agent_types::BranchSource::Host {
                     operation_id: "worktree-flow".into(),
                 },
+                title: None,
             },
         )
         .await

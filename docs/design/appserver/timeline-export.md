@@ -116,7 +116,7 @@ they carry. Export version 1:
 | Line | Fields |
 | --- | --- |
 | `header`, first | `export` (1), `session_id`, `store_format` (the format of the database read), `sensitive` (always `true`) |
-| `branch`, one per branch | `info`: the branch's stored directory row (`BranchRecord`: `id`, and for a child `parent`, `branch_point`, `create_anchor`, never `source`); `head`: the branch's last sequence in the snapshot |
+| `branch`, one per branch | `info`: the branch's stored directory row (`BranchRecord`: `id`, and for a child `parent`, `branch_point`, `create_anchor` and an optional `title`, never `source`); `head`: the branch's last sequence in the snapshot |
 | `event`, every event | `branch_id`; `event`: the `AgentEvent` serialization; `trace`: the before trace (`TimelineTrace`) or `null`; `batch_end`: the last sequence of the atomic batch the event was committed in |
 | `end`, last | `branches` and `events`: the counts written |
 

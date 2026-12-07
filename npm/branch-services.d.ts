@@ -1396,6 +1396,13 @@ export type TimelineInfo = {
   branch_point?: number | bigint | null
   create_anchor?: number | bigint | null
   source?: BranchSource | null
+  /**
+   * The line's short name: its `branch/create` title, or the first line of
+   * its prompt. The directory row stores it, so a restore reads no creation
+   * body; `None` only for the root and for a row written before the row
+   * carried a name, which a restore names from its creation.
+   */
+  title?: string
 }
 
 /** Whether a line takes input, is finishing a committed end, or has ended. */
@@ -1537,6 +1544,11 @@ export type TimelineQueryReply = {
 export type BranchOptions = {
   prompt: string
   source: BranchSource
+  /**
+   * The short name the line is shown by; absent means the first line of
+   * `prompt`.
+   */
+  title?: string
 }
 
 /**

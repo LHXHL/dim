@@ -163,6 +163,7 @@ async fn node_cordis_plugin_registered_as_a_branch_part_gets_its_own_branch() {
                 source: dim_agent_types::BranchSource::Host {
                     operation_id: "cordis-child".into(),
                 },
+                title: None,
             },
         )
         .await

@@ -764,6 +764,7 @@ async fn a_child_branch_regrows_from_its_own_history() {
                 source: BranchSource::Host {
                     operation_id: "test-branch".into(),
                 },
+                title: None,
             },
         )
         .await

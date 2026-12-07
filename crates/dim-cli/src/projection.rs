@@ -4950,6 +4950,7 @@ mod tests {
             branch_point: Some(2),
             state: "open".into(),
             head: 3,
+            title: None,
         });
         assert_eq!(
             main.line_views()[0].cut,
@@ -4973,6 +4974,7 @@ mod tests {
             branch_point: Some(2),
             state: "open".into(),
             head: 3,
+            title: None,
         });
         assert_eq!(main.line_views()[0].cut, None);
         for event in [
@@ -5071,6 +5073,7 @@ mod tests {
             branch_point: Some(5),
             state: "open".into(),
             head: 6,
+            title: None,
         });
         main.missing_history("main");
         apply(&mut main, &[user_says(6, "carry on")]);

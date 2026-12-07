@@ -822,7 +822,7 @@ async fn interrupt_releases_native_request_and_keeps_other_branches_usable() {
         while !session.get::<dim_agent_runtime::ModelProgress>("main").unwrap().is_some_and(|progress| !progress.text.is_empty()) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        let branch = session.branch("main".into(), 0, BranchOptions { prompt: "text".into(), source: BranchSource::Host { operation_id: "branch".into() } }).await.unwrap();
+        let branch = session.branch("main".into(), 0, BranchOptions { prompt: "text".into(), source: BranchSource::Host { operation_id: "branch".into() }, title: None }).await.unwrap();
         session.stop("main", "user stop".into()).await.unwrap();
         session.idle(&branch).await.unwrap();
         assert!(chain_events(&session, "main", ..).await.unwrap().iter().any(|e| matches!(&e.kind, EventKind::ModelOutputEnd(data) if matches!(data.outcome, ModelOutputOutcome::Cancelled { .. }))));

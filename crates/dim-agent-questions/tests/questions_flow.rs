@@ -1046,6 +1046,7 @@ async fn branches_answer_their_own_questions_by_branch_id() {
                 source: BranchSource::Host {
                     operation_id: "questions-test".into(),
                 },
+                title: None,
             },
         )
         .await

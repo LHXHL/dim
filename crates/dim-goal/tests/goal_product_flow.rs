@@ -418,6 +418,7 @@ async fn goal_continues_to_the_limit_and_stops_on_completion() {
                 source: BranchSource::Host {
                     operation_id: "goal-child".into(),
                 },
+                title: None,
             },
         )
         .await

@@ -318,6 +318,7 @@ export function readBranchCreate(value: unknown): BranchCreateResult {
     ...(branch.parentBranchId === undefined || branch.parentBranchId === null ? {} : { parentBranchId: str(branch, "parentBranchId", at) }),
     ...(branch.branchPoint === undefined || branch.branchPoint === null ? {} : { branchPoint: num(branch, "branchPoint", at) }),
     ...(branch.createEvent === undefined || branch.createEvent === null ? {} : { createEvent: num(branch, "createEvent", at) }),
+    ...(branch.title === undefined || branch.title === null ? {} : { title: str(branch, "title", at) }),
   }
 }
 
@@ -681,7 +682,7 @@ function branchCut(value: unknown, at: string): number | undefined {
   }
 }
 
-function content(type: string, name: string, data: Json, at: string): EventContent {
+function content(type: string, name: string, data: Json, at: string, envelopeTitle?: string): EventContent {
   switch (`${type}/${name}`) {
     case "input/message": {
       const blocks = rawBlocks(data.blocks, `${at}.blocks`)
@@ -707,14 +708,18 @@ function content(type: string, name: string, data: Json, at: string): EventConte
       return { kind: "branch-start" }
     case "session/forked":
       return { kind: "session-forked" }
-    case "branch/create":
+    case "branch/create": {
+      const dataTitle = data.title === undefined || data.title === null ? undefined : str(data, "title", at)
+      const title = envelopeTitle ?? dataTitle
       return {
         kind: "branch-create",
         branchId: str(data, "branch", at),
         at: branchCut(data.at, `${at}.at`),
         prompt: str(data, "prompt", at),
+        ...(title === undefined ? {} : { title }),
         source: branchSource(data.source, `${at}.source`),
       }
+    }
     case "branch/create-failed": {
       const status = str(data, "status", at)
       if (status !== "failed" && status !== "cancelled") fail(`${at}.status`, "a creation outcome")
@@ -880,12 +885,15 @@ function readEvent(value: unknown, at: string): SessionEvent {
   const parent = source.parent_call_id === undefined || source.parent_call_id === null
     ? undefined
     : str(source, "parent_call_id", at)
+  const envelopeTitle = source.title === undefined || source.title === null
+    ? undefined
+    : str(source, "title", at)
   return {
     id: str(source, "id", at),
     sequence: num(source, "sequence", at),
     createAt: num(source, "create_at", at),
     ...(parent === undefined ? {} : { parentCallId: parent }),
-    content: content(type, name, obj(source.data, `${at}.data`), `${at}.data`),
+    content: content(type, name, obj(source.data, `${at}.data`), `${at}.data`, envelopeTitle),
   }
 }
 
@@ -1089,6 +1097,7 @@ export type BranchEntry = {
   branchId: string
   parentBranchId?: string
   branchPoint?: number
+  title?: string
   state: string
   head: number
   purpose?: string
@@ -1106,6 +1115,7 @@ export function readBranchEntry(value: unknown): BranchEntry {
     parentBranchId: branchId === ROOT_BRANCH_ID ? undefined : str(source, "parentBranchId", at),
     branchPoint: branchId === ROOT_BRANCH_ID ? undefined : num(source, "branchPoint", at),
     state: str(source, "state", at), head: num(source, "head", at),
+    title: optStr(source, "title", at),
     purpose: optStr(source, "purpose", at),
     cutMessages: source.cutMessages === undefined || source.cutMessages === null ? undefined : num(source, "cutMessages", at),
     end: end === undefined ? undefined : {

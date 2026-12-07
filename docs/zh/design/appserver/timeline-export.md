@@ -76,7 +76,7 @@ UTF-8 JSONL，每行一个对象，各带一个 `kind`。外层字段用 snake_c
 | 行 | 字段 |
 | --- | --- |
 | `header`，第一行 | `export`（1）、`session_id`、`store_format`（所读数据库的格式）、`sensitive`（恒为 `true`） |
-| `branch`，每个分支一行 | `info`：存储中该分支的目录行（`BranchRecord`：`id`，子分支另有 `parent`、`branch_point`、`create_anchor`，从不含 `source`）；`head`：快照中该分支的最后序号 |
+| `branch`，每个分支一行 | `info`：存储中该分支的目录行（`BranchRecord`：`id`，子分支另有 `parent`、`branch_point`、`create_anchor` 与可选的 `title`，从不含 `source`）；`head`：快照中该分支的最后序号 |
 | `event`，每个事件一行 | `branch_id`；`event`：`AgentEvent` 的序列化；`trace`：before 轨迹（`TimelineTrace`）或 `null`；`batch_end`：该事件提交时所在原子批次的最后序号 |
 | `end`，最后一行 | `branches` 与 `events`：写出的数量 |
 

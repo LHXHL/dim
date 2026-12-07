@@ -730,6 +730,7 @@ async fn run_connection(
                                             "session.model.progress",
                                             "session.methods",
                                             "session.branch_create",
+                                            BRANCH_CREATE_TITLE_FEATURE,
                                             "session.branch_end",
                                             "session.branch_set_default",
                                             "session.create.origin",
@@ -755,6 +756,7 @@ async fn run_connection(
                                                 "session.history.display",
                                                 "session.history.detail",
                                                 dim_agent_types::MCP_IDENTITY_FEATURE,
+                                                dim_agent_types::APPROVAL_TOOL_FEATURE,
                                             ]);
                                         }
                                         if trusted {

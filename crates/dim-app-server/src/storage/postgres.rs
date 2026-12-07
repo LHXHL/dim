@@ -2,6 +2,7 @@
 //! of its transaction. Connection errors never include connection parameters.
 use deadpool_postgres::{Manager, Pool};
 use dim_agent_runtime::{AgentError, Result};
+use dim_agent_types::EventKind;
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -22,6 +23,20 @@ mod timeline;
 mod writer;
 pub use timeline::PostgresTimelineStore;
 pub(crate) use timeline::{append_batch, fork_timeline, insert_root, save_snapshot};
+
+/// The PostgreSQL Session store format this daemon creates and opens. Opening
+/// a format 1 or 2 store first runs the request-content migration that writes
+/// format 3; then any store below format 4 adds the branch title column and
+/// fills it from the stored creations. Both steps run in the opening
+/// transaction, before the marker moves to this format.
+const FORMAT: i32 = 4;
+
+/// Adds the branch title column and its root-only constraint. A new store and
+/// every store below format 4 run this same step, so a fresh and an upgraded
+/// store have the same column order.
+const ADD_BRANCH_TITLE: &str = "ALTER TABLE timeline_branches ADD COLUMN title BYTEA;
+     ALTER TABLE timeline_branches ADD CONSTRAINT timeline_branches_title
+         CHECK (branch_id <> 'main' OR title IS NULL)";
 
 pub struct PostgresStorage {
     pool: Pool,
@@ -62,10 +77,10 @@ async fn target_format(tx: &Transaction<'_>) -> Result<Option<(i32, String)>> {
             .await
             .map_err(db_error)?;
         let version = row.try_get(0).map_err(db_error)?;
-        if !matches!(version, 1..=3) {
-            return Err(AgentError::Storage(
-                "unsupported PostgreSQL Session store format".into(),
-            ));
+        if !matches!(version, 1..=4) {
+            return Err(AgentError::Storage(format!(
+                "unsupported PostgreSQL Session store format v{version}; supported formats are 1, 2 and 3 (upgraded on open) and {FORMAT}"
+            )));
         }
         return Ok(Some((version, row.try_get(1).map_err(db_error)?)));
     }
@@ -76,6 +91,99 @@ async fn target_format(tx: &Transaction<'_>) -> Result<Option<(i32, String)>> {
         ));
     }
     Ok(None)
+}
+
+/// Fills every child's directory title from its stored `branch/create` while a
+/// format 3 store opens, inside the caller's startup transaction. Bodies are
+/// read a page at a time and written back as arrays, so the upgrade spends
+/// bounded memory and one round trip per page instead of one per child.
+async fn backfill_branch_titles(tx: &tokio_postgres::Transaction<'_>) -> Result<u64> {
+    const PAGE: usize = 64;
+    const FIRST_PAGE: &str = "SELECT b.session_id,b.branch_id,p.body FROM timeline_branches b
+         LEFT JOIN timeline_events e ON e.session_id=b.session_id AND e.branch_id=b.parent
+             AND e.sequence=b.create_anchor AND e.kind='branch/create'
+         LEFT JOIN timeline_payloads p ON p.session_id=e.session_id AND p.branch_id=e.branch_id
+             AND p.sequence=e.sequence
+         WHERE b.branch_id<>'main'
+         ORDER BY b.session_id,b.branch_id
+         LIMIT 64";
+    const NEXT_PAGE: &str = "SELECT b.session_id,b.branch_id,p.body FROM timeline_branches b
+         LEFT JOIN timeline_events e ON e.session_id=b.session_id AND e.branch_id=b.parent
+             AND e.sequence=b.create_anchor AND e.kind='branch/create'
+         LEFT JOIN timeline_payloads p ON p.session_id=e.session_id AND p.branch_id=e.branch_id
+             AND p.sequence=e.sequence
+         WHERE b.branch_id<>'main' AND (b.session_id,b.branch_id)>($1,$2)
+         ORDER BY b.session_id,b.branch_id
+         LIMIT 64";
+    const WRITE_PAGE: &str = "UPDATE timeline_branches AS b SET title=u.title
+         FROM UNNEST($1::text[],$2::text[],$3::bytea[]) AS u(session_id,branch_id,title)
+         WHERE b.session_id=u.session_id AND b.branch_id=u.branch_id";
+    let mut cursor: Option<(String, String)> = None;
+    let mut written = 0u64;
+    loop {
+        let rows = match &cursor {
+            None => tx.query(FIRST_PAGE, &[]).await,
+            Some((session, branch)) => tx.query(NEXT_PAGE, &[session, branch]).await,
+        }
+        .map_err(db_error)?;
+        let page = rows.len();
+        let mut sessions = Vec::with_capacity(page);
+        let mut branches = Vec::with_capacity(page);
+        let mut titles = Vec::with_capacity(page);
+        for row in rows {
+            let session: String = row.get(0);
+            let branch: String = row.get(1);
+            let body: Option<&[u8]> = row.get(2);
+            let Some(body) = body else {
+                return Err(AgentError::Storage(
+                    "PostgreSQL branch directory has a child without its branch/create fact".into(),
+                ));
+            };
+            let kind: EventKind = serde_json::from_slice(body).map_err(|error| {
+                AgentError::Storage(format!("invalid stored Timeline JSON: {error}"))
+            })?;
+            let EventKind::BranchCreate(data) = kind else {
+                return Err(AgentError::Storage(
+                    "PostgreSQL branch/create payload is not a creation".into(),
+                ));
+            };
+            cursor = Some((session.clone(), branch.clone()));
+            sessions.push(session);
+            branches.push(branch);
+            titles.push(
+                dim_agent_types::branch_title(data.title.as_deref(), &data.prompt).into_bytes(),
+            );
+        }
+        if page > 0 {
+            let updated = tx
+                .execute(WRITE_PAGE, &[&sessions, &branches, &titles])
+                .await
+                .map_err(db_error)?;
+            if updated as usize != page {
+                return Err(AgentError::Storage(
+                    "PostgreSQL branch title backfill missed its directory rows".into(),
+                ));
+            }
+            written += updated;
+        }
+        if page < PAGE {
+            break;
+        }
+    }
+    let children: i64 = tx
+        .query_one(
+            "SELECT count(*) FROM timeline_branches WHERE branch_id<>'main'",
+            &[],
+        )
+        .await
+        .map_err(db_error)?
+        .get(0);
+    if children as u64 != written {
+        return Err(AgentError::Storage(
+            "PostgreSQL branch directory has a child without its branch/create fact".into(),
+        ));
+    }
+    Ok(written)
 }
 
 impl PostgresStorage {
@@ -167,6 +275,7 @@ impl PostgresStorage {
             tx.batch_execute(include_str!("postgres/schema.sql"))
                 .await
                 .map_err(db_error)?;
+            tx.batch_execute(ADD_BRANCH_TITLE).await.map_err(db_error)?;
             tx.batch_execute(include_str!("postgres/request.sql"))
                 .await
                 .map_err(db_error)?;
@@ -186,13 +295,25 @@ impl PostgresStorage {
                 .await
                 .map_err(db_error)?;
             tx.execute(
-                "INSERT INTO dim_store_format VALUES (true,3,$1)",
-                &[&self.store_id],
+                "INSERT INTO dim_store_format VALUES (true,$1,$2)",
+                &[&FORMAT, &self.store_id],
             )
             .await
             .map_err(db_error)?;
-        } else if matches!(version, Some(1 | 2)) {
-            request::upgrade(tx).await?;
+        } else {
+            if matches!(version, Some(1 | 2)) {
+                request::upgrade(tx).await?;
+            }
+            if matches!(version, Some(1..=3)) {
+                tx.batch_execute(ADD_BRANCH_TITLE).await.map_err(db_error)?;
+                backfill_branch_titles(tx).await?;
+                tx.execute(
+                    "UPDATE dim_store_format SET version=$1 WHERE singleton",
+                    &[&FORMAT],
+                )
+                .await
+                .map_err(db_error)?;
+            }
         }
         Ok(())
     }

@@ -957,6 +957,14 @@ impl Connection {
         if params.prompt.trim().is_empty() {
             return Err(RpcError::invalid("Branch prompt must not be empty"));
         }
+        if let Some(title) = params.title.as_deref()
+            && !dim_agent_types::is_valid_branch_title(title)
+        {
+            return Err(RpcError::invalid(format!(
+                "Branch title must be a single non-empty line of at most {} characters",
+                dim_agent_types::BRANCH_TITLE_LIMIT
+            )));
+        }
         if !session
             .config()
             .tools
@@ -1034,6 +1042,7 @@ impl Connection {
                         source: BranchSource::User {
                             operation_id: uuid::Uuid::new_v4().to_string(),
                         },
+                        title: params.title,
                     },
                     open: None,
                 },
@@ -1045,10 +1054,13 @@ impl Connection {
             .line(id)
             .map(|entry| entry.info)
             .map_err(RpcError::from)?;
-        Ok(Reply::BranchCreate(wire::CreateResult {
-            branch: branch.into(),
-            warnings,
-        }))
+        let mut branch: wire::BranchInfo = branch.into();
+        // `session.branch_create` is served from v2 on, and the v2 reply
+        // encoding is frozen: only v3 and later carry a title.
+        if self.protocol_version() < 3 {
+            branch.title = None;
+        }
+        Ok(Reply::BranchCreate(wire::CreateResult { branch, warnings }))
     }
 }
 

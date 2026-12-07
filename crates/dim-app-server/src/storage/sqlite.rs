@@ -19,7 +19,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 /// The native store format this daemon creates and opens.
-pub const FORMAT: u32 = 58;
+pub const FORMAT: u32 = 59;
 /// The oldest schema the startup transaction upgrades: the first step of
 /// `UPGRADES`, which is ordered oldest first.
 const MIN_FORMAT: u32 = UPGRADES[0].0;
@@ -95,7 +95,7 @@ const PROVIDER_V51: &[(&str, &str)] = &[
 pub(super) const SCHEMA: &[(&str, &str)] = &[
     (
         "agent_store_format",
-        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 58))",
+        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 59))",
     ),
     (
         "settings_documents",
@@ -373,7 +373,7 @@ const V55_COLUMNS: &str = "ALTER TABLE session_worktrees ADD COLUMN source_cwd T
 /// The one-way upgrade steps, oldest first: the format a step starts from
 /// and the `SCHEMA` entries it adds, which are created in `SCHEMA` order,
 /// tables before their indexes. An upgrade also replaces the marker table.
-const UPGRADES: [(u32, &[&str]); 44] = [
+const UPGRADES: [(u32, &[&str]); 45] = [
     (
         13,
         &[
@@ -555,6 +555,9 @@ const UPGRADES: [(u32, &[&str]); 44] = [
     // only. Startup decodes no stored event, so without this a v57 daemon
     // would accept the store and fail on the first such row it decodes.
     (57, &[]),
+    // #2000: the optional `title` on `branch/create`, which a v58 daemon
+    // cannot decode; the marker only.
+    (58, &[]),
 ];
 
 fn format_table(version: u32) -> String {

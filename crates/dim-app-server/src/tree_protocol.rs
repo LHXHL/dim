@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use crate::mcp_identity::{self, ToolIdentities};
 use dim_agent_types::{
-    ApprovalCallView, McpToolIdentity, ToolCall, ToolCallBatchView, ToolCallView, ToolDefinition,
-    ToolUseStartView, ToolUseView,
+    ApprovalCallView, ApprovalToolMeta, McpToolIdentity, ToolCall, ToolCallBatchView, ToolCallView,
+    ToolDefinition, ToolUseStartView, ToolUseView,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -21,6 +21,10 @@ pub struct BranchInfo {
     pub branch_point: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub create_event: Option<u64>,
+    /// The line's short name; absent for the root. The reply is v3 and later,
+    /// and `session.branch_create` clears it for a frozen v2 connection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 impl From<TimelineInfo> for BranchInfo {
     fn from(info: TimelineInfo) -> Self {
@@ -29,6 +33,7 @@ impl From<TimelineInfo> for BranchInfo {
             parent_branch_id: info.parent,
             branch_point: info.branch_point,
             create_event: info.create_anchor,
+            title: info.title,
         }
     }
 }
@@ -90,6 +95,9 @@ pub struct SetDefaultResult {
 #[derive(Debug)]
 pub struct ProductEvent {
     event: Arc<AgentEvent>,
+    /// The line's title a v3 or later envelope carries; `None` for every other
+    /// event and for a v2 connection, whose encoding is frozen.
+    title: Option<String>,
     version: u32,
     identities: Option<Arc<ToolIdentities>>,
     mcp_identity: bool,
@@ -155,6 +163,7 @@ impl ProductEvent {
     pub fn input_message(event: Arc<AgentEvent>, version: u32, web_search: bool) -> Self {
         Self {
             event,
+            title: None,
             version,
             identities: None,
             mcp_identity: false,
@@ -181,8 +190,28 @@ impl ProductEvent {
                 &event.kind,
                 EventKind::ToolResult(data) if version >= 3 || data.call_event_id.is_some()
             );
-        visible.then_some(Self {
+        if !visible {
+            return None;
+        }
+        let mut event = event;
+        // The `data` shape of `branch/create` predates the line's title, and
+        // the v3 and v4 clients this event reaches decode it with a type that
+        // refuses unknown fields. Those versions carry the title in the
+        // envelope instead; v2 keeps its frozen shape and carries none.
+        let title = match &event.kind {
+            EventKind::BranchCreate(data) => data.title.clone(),
+            _ => None,
+        };
+        if title.is_some() {
+            let projected = Arc::make_mut(&mut event);
+            if let EventKind::BranchCreate(data) = &mut projected.kind {
+                data.title = None;
+            }
+        }
+        let title = if version >= 3 { title } else { None };
+        Some(Self {
             event,
+            title,
             version,
             identities,
             mcp_identity,
@@ -313,7 +342,18 @@ impl Serialize for ProductEvent {
                 }
                 value.serialize(serializer)
             }
-            _ => self.event.serialize(serializer),
+            _ => match &self.title {
+                // `title` is an additive envelope member: a client that does not
+                // know it ignores it, and an untitled event keeps the encoding it
+                // had.
+                Some(title) => {
+                    let mut view =
+                        serde_json::to_value(&*self.event).map_err(serde::ser::Error::custom)?;
+                    view["title"] = title.clone().into();
+                    view.serialize(serializer)
+                }
+                None => self.event.serialize(serializer),
+            },
         }
     }
 }
@@ -620,6 +660,8 @@ pub struct ApprovalRequest {
     pub source: BranchSource,
     pub call: ApprovalCallView,
     pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool: Option<ApprovalToolMeta>,
 }
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -671,6 +713,79 @@ mod tests {
         assert!(ProductEvent::new(event.clone(), 3).is_none());
         let v4 = serde_json::to_value(ProductEvent::new(event, 4).unwrap()).unwrap();
         assert_eq!(v4["parent_call_id"], "c1");
+    }
+
+    /// The v1 and v2 event encodings are frozen: a v2 connection reads the
+    /// `branch/create` shape that predates the line's title.
+    #[test]
+    fn a_v2_branch_create_carries_no_title() {
+        let event = Arc::new(AgentEvent {
+            id: "create".into(),
+            sequence: 9,
+            create_at: 1,
+            tags: None,
+            parent_call_id: None,
+            kind: EventKind::BranchCreate(BranchCreateData {
+                at: BranchCreateAt::Create {},
+                source: BranchSource::Host {
+                    operation_id: "host".into(),
+                },
+                branch: "child".into(),
+                prompt: "work".into(),
+                title: Some("ci watch".into()),
+            }),
+        });
+        let v2 = serde_json::to_value(ProductEvent::new(event, 2).unwrap()).unwrap();
+        assert!(
+            v2["data"].get("title").is_none(),
+            "the frozen v2 event carries no title: {v2}"
+        );
+        assert!(
+            v2.get("title").is_none(),
+            "the frozen v2 envelope carries no title: {v2}"
+        );
+    }
+
+    /// A v3 or v4 connection reads the legacy event data and finds the title in
+    /// the envelope; an untitled event keeps the encoding it had.
+    #[test]
+    fn a_v3_branch_create_carries_its_title_in_the_envelope() {
+        let titled = Arc::new(AgentEvent {
+            id: "create".into(),
+            sequence: 9,
+            create_at: 1,
+            tags: None,
+            parent_call_id: None,
+            kind: EventKind::BranchCreate(BranchCreateData {
+                at: BranchCreateAt::Create {},
+                source: BranchSource::Host {
+                    operation_id: "host".into(),
+                },
+                branch: "child".into(),
+                prompt: "work".into(),
+                title: Some("ci watch".into()),
+            }),
+        });
+        for version in [3, 4] {
+            let view =
+                serde_json::to_value(ProductEvent::new(titled.clone(), version).unwrap()).unwrap();
+            assert!(
+                view["data"].get("title").is_none(),
+                "v{version} keeps the legacy data shape: {view}"
+            );
+            assert_eq!(view["title"], "ci watch", "v{version}: {view}");
+        }
+
+        let mut untitled = (*titled).clone();
+        if let EventKind::BranchCreate(data) = &mut untitled.kind {
+            data.title = None;
+        }
+        let untitled = Arc::new(untitled);
+        assert_eq!(
+            serde_json::to_vec(&ProductEvent::new(untitled.clone(), 3).unwrap()).unwrap(),
+            serde_json::to_vec(&*untitled).unwrap(),
+            "an untitled event keeps the bytes it had"
+        );
     }
 
     #[test]

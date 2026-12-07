@@ -1,5 +1,44 @@
 use serde::{Deserialize, Serialize};
 
+/// The closed risk vocabulary a tool declaration or handler names, and the
+/// category a permission decision reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionRisk {
+    ReadFilesystem,
+    WriteFilesystem,
+    ExecuteProcess,
+    Network,
+    Session,
+    Unclassified,
+}
+impl PermissionRisk {
+    /// The category of a declaration's risk string; any unknown string is
+    /// `Unclassified`.
+    pub fn of(risk: Option<&str>) -> Self {
+        match risk {
+            Some("read_filesystem") => Self::ReadFilesystem,
+            Some("write_filesystem") => Self::WriteFilesystem,
+            Some("execute_process") => Self::ExecuteProcess,
+            Some("network") => Self::Network,
+            Some("session") => Self::Session,
+            _ => Self::Unclassified,
+        }
+    }
+
+    /// The phrase a decision names this category by.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::ReadFilesystem => "reading files",
+            Self::WriteFilesystem => "writing files",
+            Self::ExecuteProcess => "starting processes",
+            Self::Network => "network access",
+            Self::Session => "session operations",
+            Self::Unclassified => "unclassified tools",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PermissionPreset {

@@ -235,6 +235,7 @@ async fn a_held_settings_read_never_holds_a_branch_open() {
                 source: BranchSource::Host {
                     operation_id: "held-settings".into(),
                 },
+                title: None,
             },
         )
         .await

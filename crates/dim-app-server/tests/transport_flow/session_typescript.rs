@@ -528,6 +528,7 @@ async fn node_session_typescript_broadcast_isolation_fences_and_cleanup() {
                 source: dim_agent_types::BranchSource::Host {
                     operation_id: "observation".into(),
                 },
+                title: None,
             },
         )
         .await

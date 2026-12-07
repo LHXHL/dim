@@ -12,6 +12,7 @@ use crate::{
     host::HostError,
     permission::{Decision, Permission, PermissionState},
     session_broadcast::AttentionSource,
+    tool_registry::McpBindingOwner,
 };
 use dim_agent_runtime::{
     AgentError, CAPABILITY_RELOADING, Dispatcher, Names, QueryComparison, QueryFilter,
@@ -20,12 +21,13 @@ use dim_agent_runtime::{
 };
 use dim_agent_types::{
     AgentEvent, ApprovalCallData, ApprovalCancelledData, ApprovalDecision, ApprovalRequestData,
-    ApprovalRespondData, BranchSource, EventKind, PendingRequestSummary,
+    ApprovalRespondData, ApprovalToolMeta, BranchSource, EventKind, McpToolOrigin, McpToolOwner,
+    McpToolSource, PendingRequestSummary, PermissionRisk,
 };
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap, VecDeque},
     num::NonZeroU64,
     sync::{Arc, Mutex},
 };
@@ -34,9 +36,64 @@ use tokio_util::sync::CancellationToken;
 
 const CANCELLED: &str = "Tool execution cancelled";
 
+/// How many settled approvals keep their tool identity for a broadcast that
+/// reads them after settlement. Pending approvals are never evicted.
+const SETTLED_TOOL_META: usize = 64;
+
 pub struct AdmitCall {
     pub source: BranchSource,
     pub call: ApprovalCallData,
+    pub mcp_origin: Option<McpToolOrigin>,
+    /// The temporary binding's supplying connection, when the origin is a
+    /// temporary entry.
+    pub mcp_owner: Option<McpBindingOwner>,
+}
+
+/// One approval's structured tool identity and, for a temporary MCP entry,
+/// the binding connection that supplied it. The meta records what the tool is;
+/// the owner answers who supplied it, which depends on the connection reading
+/// the approval.
+#[derive(Clone)]
+pub struct ApprovalToolIdentity {
+    meta: ApprovalToolMeta,
+    owner: Option<McpBindingOwner>,
+}
+impl ApprovalToolIdentity {
+    /// The identity as `recipient` reads it: a temporary entry carries the
+    /// owner relative to that connection; every other entry carries none.
+    pub fn for_reader(&self, recipient: &str) -> ApprovalToolMeta {
+        let mut meta = self.meta.clone();
+        if let Some(mcp) = meta.mcp.as_mut()
+            && mcp.source == McpToolSource::Temporary
+        {
+            mcp.owner = Some(
+                self.owner
+                    .as_ref()
+                    .map_or(McpToolOwner::Unknown, |owner| owner.resolve(recipient)),
+            );
+        }
+        meta
+    }
+    /// The recorded identity, without a reading connection.
+    pub fn meta(&self) -> &ApprovalToolMeta {
+        &self.meta
+    }
+}
+
+/// The tool identity recorded for each approval: still present while the
+/// request is pending, and for a bounded recent history after it settled.
+#[derive(Clone, Default)]
+pub struct ApprovalToolMetas(BTreeMap<String, ApprovalToolIdentity>);
+impl ApprovalToolMetas {
+    pub fn get(&self, approval_id: &str) -> Option<&ApprovalToolIdentity> {
+        self.0.get(approval_id)
+    }
+    fn insert(&mut self, approval_id: String, identity: ApprovalToolIdentity) {
+        self.0.insert(approval_id, identity);
+    }
+    fn remove(&mut self, approval_id: &str) {
+        self.0.remove(approval_id);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -66,6 +123,9 @@ struct Inner {
     pending: Vec<Pending>,
     /// `respond` waiters by event id, released when the event is dispatched.
     responses: HashMap<String, oneshot::Sender<Result<(), ApprovalRespondError>>>,
+    /// Settled approval ids in settlement order; the oldest leaves the
+    /// published tool identities once `SETTLED_TOOL_META` is exceeded.
+    settled: VecDeque<String>,
 }
 
 pub struct Approval {
@@ -74,6 +134,7 @@ pub struct Approval {
     dispatcher: Arc<Dispatcher>,
     permission: Arc<Permission>,
     policy: Arc<StateCell<PermissionState>>,
+    metas: Arc<StateCell<ApprovalToolMetas>>,
     inner: Mutex<Inner>,
 }
 #[rutis::service]
@@ -111,12 +172,18 @@ impl Approval {
     ) -> std::result::Result<(), ApprovalRespondError> {
         self.respond(&request_id, decision).await
     }
-    /// Calls `notify` with each pending request, in request order, under the
-    /// Approval lock; see the module documentation for the ordering.
+    /// Calls `notify` with each pending request and its tool identity, in
+    /// request order, under the Approval lock; see the module documentation
+    /// for the ordering.
     #[service(skip)]
-    pub fn replay(&self, mut notify: impl FnMut(&ApprovalRequestData)) {
-        for item in &self.inner.lock().unwrap().pending {
-            notify(&item.request);
+    pub fn replay(
+        &self,
+        mut notify: impl FnMut(&ApprovalRequestData, Option<&ApprovalToolIdentity>),
+    ) {
+        let inner = self.inner.lock().unwrap();
+        let metas = self.metas.get();
+        for item in &inner.pending {
+            notify(&item.request, metas.get(&item.request.approval_id));
         }
     }
     /// `Ok` means the call may start. `cancel` is the caller's batch token;
@@ -148,6 +215,14 @@ impl Approval {
             return Err(HostError::Cancelled(CANCELLED.into()));
         }
         let checked = call.call.clone();
+        let tool = ApprovalToolIdentity {
+            meta: ApprovalToolMeta {
+                name: call.call.name.clone(),
+                risk: Some(PermissionRisk::of(risk)),
+                mcp: call.mcp_origin,
+            },
+            owner: call.mcp_owner,
+        };
         let (response, mut received) = oneshot::channel();
         let registered = cancel.clone();
         let mut registered_id = None;
@@ -174,6 +249,9 @@ impl Approval {
                     cancel: registered,
                     response,
                 });
+                let mut metas = self.metas.get();
+                metas.insert(data.approval_id.clone(), tool);
+                self.metas.set(metas);
                 registered_id = Some(data.approval_id.clone());
                 Ok(())
             },
@@ -182,7 +260,12 @@ impl Approval {
             Ok(event) => event,
             Err(error) => {
                 if let Some(id) = registered_id {
-                    take(&mut self.inner.lock().unwrap(), &id);
+                    let mut inner = self.inner.lock().unwrap();
+                    settle(&mut inner, &self.metas, &id);
+                    inner.settled.retain(|queued| queued != &id);
+                    let mut metas = self.metas.get();
+                    metas.remove(&id);
+                    self.metas.set(metas);
                 }
                 return Err(match error {
                     AgentError::Closed(_) | AgentError::Cancelled(_) => {
@@ -270,7 +353,12 @@ impl Approval {
                                 return Err(error);
                             }
                             if through + 1 != event.sequence
-                                || take(&mut self.inner.lock().unwrap(), approval_id).is_none()
+                                || settle(
+                                    &mut self.inner.lock().unwrap(),
+                                    &self.metas,
+                                    approval_id,
+                                )
+                                .is_none()
                             {
                                 deferred = true;
                                 return Err(AgentError::Cancelled("Approval settlement deferred".into()));
@@ -501,7 +589,7 @@ impl Approval {
         };
         let mut inner = self.inner.lock().unwrap();
         let mut cancelled = false;
-        let result = match take(&mut inner, &data.approval_id) {
+        let result = match settle(&mut inner, &self.metas, &data.approval_id) {
             Some(item) if item.cancel.is_cancelled() => {
                 let _ = item.response.send(None);
                 cancelled = true;
@@ -526,7 +614,7 @@ impl Approval {
         }
     }
     fn cancel_pending(&self, approval_id: &str) {
-        let pending = take(&mut self.inner.lock().unwrap(), approval_id);
+        let pending = settle(&mut self.inner.lock().unwrap(), &self.metas, approval_id);
         if let Some(request) = pending {
             if request.sequence <= self.timeline.sequence() {
                 self.attention.changed();
@@ -552,6 +640,8 @@ impl Approval {
             let mut inner = self.inner.lock().unwrap();
             inner.closed = true;
             inner.responses.clear();
+            inner.settled.clear();
+            self.metas.set(ApprovalToolMetas::default());
             std::mem::take(&mut inner.pending)
         };
         let published = self.timeline.sequence();
@@ -584,12 +674,31 @@ impl Drop for PendingDrop<'_> {
     }
 }
 
-fn take(inner: &mut Inner, approval_id: &str) -> Option<Pending> {
+fn settle(
+    inner: &mut Inner,
+    identities: &StateCell<ApprovalToolMetas>,
+    approval_id: &str,
+) -> Option<Pending> {
     let index = inner
         .pending
         .iter()
         .position(|item| item.request.approval_id == approval_id)?;
-    Some(inner.pending.remove(index))
+    let pending = inner.pending.remove(index);
+    inner.settled.push_back(approval_id.to_owned());
+    let mut evicted = Vec::new();
+    while inner.settled.len() > SETTLED_TOOL_META {
+        if let Some(settled) = inner.settled.pop_front() {
+            evicted.push(settled);
+        }
+    }
+    if !evicted.is_empty() {
+        let mut metas = identities.get();
+        for approval_id in evicted {
+            metas.remove(&approval_id);
+        }
+        identities.set(metas);
+    }
+    Some(pending)
 }
 
 pub struct ApprovalPlugin {
@@ -599,6 +708,7 @@ pub struct ApprovalPlugin {
     dispatcher: Key<Dispatcher>,
     permission: Key<Permission>,
     policy: Key<StateCell<PermissionState>>,
+    metas: Key<StateCell<ApprovalToolMetas>>,
 }
 impl ApprovalPlugin {
     pub fn new(names: &Names<'_>) -> Result<Self, Error> {
@@ -609,6 +719,7 @@ impl ApprovalPlugin {
             dispatcher: names.key()?,
             permission: names.key()?,
             policy: names.state_cell()?,
+            metas: names.state_cell()?,
         })
     }
 }
@@ -631,12 +742,14 @@ impl DynPlugin for ApprovalPlugin {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let permission = ctx.require_at(&self.permission)?;
             let policy = ctx.require_at(&self.policy)?;
+            let metas = Arc::new(StateCell::new(ApprovalToolMetas::default()));
             let service = Arc::new(Approval {
                 attention: AttentionSource::new(ctx, &ctx.require_at(&self.identity)?.session_id()),
                 timeline,
                 dispatcher: dispatcher.clone(),
                 permission,
                 policy,
+                metas,
                 inner: Mutex::new(Inner::default()),
             });
             let closing = service.clone();
@@ -661,6 +774,7 @@ impl DynPlugin for ApprovalPlugin {
                     }),
                 )
                 .await?;
+            ctx.provide_at(self.metas.clone(), service.metas.clone())?;
             ctx.provide_at(self.approval.clone(), service)?;
             Ok(Effect::Done)
         })

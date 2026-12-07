@@ -236,6 +236,7 @@ async fn a_dispatched_wait_settles_when_the_line_ends() {
                     request_id: "wait-ends".into(),
                     call_id: "wait-ends".into(),
                 },
+                title: None,
             },
         )
         .await
@@ -404,6 +405,7 @@ async fn a_closed_line_answers_line_ended_and_the_sessions_other_calls_still_arr
             BranchOptions {
                 prompt: "a line the route reaches".into(),
                 source: source(),
+                title: None,
             },
         )
         .await
@@ -943,6 +945,7 @@ async fn an_input_racing_a_close_is_refused_by_the_line() {
             BranchOptions {
                 prompt: "a line that closes".into(),
                 source: source(),
+                title: None,
             },
         )
         .await
@@ -1002,6 +1005,7 @@ async fn a_wait_reached_by_the_close_drain_succeeds_when_the_close_finishes_firs
             BranchOptions {
                 prompt: "a line that ends".into(),
                 source: source(),
+                title: None,
             },
         )
         .await
@@ -1058,6 +1062,7 @@ async fn a_wait_for_a_committed_input_succeeds_across_the_close() {
                 BranchOptions {
                     prompt: "a line that ends".into(),
                     source: source(),
+                    title: None,
                 },
             )
             .await
