@@ -186,9 +186,6 @@ impl AgentLoop {
 
 #[cfg(feature = "testing")]
 impl AgentLoop {
-    /// Re-runs the load-time rebuild and answers the ending flag and the
-    /// durable interrupt sequence it selected, for tests that pin restore
-    /// filtering.
     pub async fn rebuild_for_test(&self) -> Result<(bool, u64)> {
         self.rebuild().await?;
         Ok((

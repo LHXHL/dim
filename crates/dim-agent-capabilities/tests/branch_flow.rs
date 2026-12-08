@@ -1595,9 +1595,6 @@ async fn a_close_settles_an_applied_input_before_the_line_records_its_end() {
     soon(agent.close()).await.unwrap();
 }
 
-/// #2146: a close writes a branch-scope interrupt; a reloaded Loop must not
-/// take it as the durable interrupt, so an ending line starts nothing and the
-/// inputs the close settled are never driven again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_reloaded_ending_line_ignores_the_branch_scope_interrupt_of_its_close() {
     let probe = Arc::new(Probe::default());
@@ -1709,8 +1706,20 @@ async fn a_reloaded_ending_line_ignores_the_branch_scope_interrupt_of_its_close(
                 && matches!(event.kind, EventKind::TurnStart(_))),
         "rebuilding the loop starts no turn from the settled inputs"
     );
-    assert!(consumed_at(&applied_input.id).is_none());
-    assert!(consumed_at(&held_input.id).is_none());
+    assert!(
+        !after.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::InputConsumed(data) if data.input_id == applied_input.id
+        )),
+        "reloading the loop does not consume the applied input the close settled"
+    );
+    assert!(
+        !after.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::InputConsumed(data) if data.input_id == held_input.id
+        )),
+        "reloading the loop does not consume the held input the close settled"
+    );
     soon(agent.close()).await.unwrap();
 }
 
