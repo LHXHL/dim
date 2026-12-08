@@ -800,6 +800,8 @@ impl AgentLoop {
                     .expect("interrupt sequences are unsigned integers"),
                 Ordering::Release,
             );
+        } else {
+            self.interrupted_at.store(0, Ordering::Release);
         }
         let mut ending = query.clone();
         ending.query.pick = Some(QueryPick::Last);
