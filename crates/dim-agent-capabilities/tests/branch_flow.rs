@@ -1595,6 +1595,125 @@ async fn a_close_settles_an_applied_input_before_the_line_records_its_end() {
     soon(agent.close()).await.unwrap();
 }
 
+/// #2146: a close writes a branch-scope interrupt; a reloaded Loop must not
+/// take it as the durable interrupt, so an ending line starts nothing and the
+/// inputs the close settled are never driven again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reloaded_ending_line_ignores_the_branch_scope_interrupt_of_its_close() {
+    let probe = Arc::new(Probe::default());
+    let gates = Arc::new(GateModel::default());
+    let agent = MinimalHost::start(&builder_with_gates(&probe, &gates))
+        .await
+        .unwrap();
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
+        .await
+        .unwrap();
+    let line = open_host_line(&session, "main", "watch the tests").await;
+    patient(session.submit("GATE-LINE".into(), InputMode::Queue, &line))
+        .await
+        .unwrap();
+    patient(gates.line_entered.notified()).await;
+    let applied_input = patient(session.submit("applied at close".into(), InputMode::Queue, &line))
+        .await
+        .unwrap();
+    let held_input = patient(session.submit("held at close".into(), InputMode::Queue, &line))
+        .await
+        .unwrap();
+    let loop_service = session
+        .service::<dim_agent_capabilities::agent_loop::AgentLoop>(&line)
+        .unwrap();
+    let source = BranchSource::Host {
+        operation_id: "test-end".into(),
+    };
+    let ending = tokio::spawn({
+        let session = session.clone();
+        let line = line.clone();
+        async move { session.end_branch(&line, source).await }
+    });
+    patient_for("the close's interrupt", async {
+        loop {
+            if local_events(&session, &line).await.iter().any(|event| {
+                matches!(&event.kind, EventKind::StopInterrupt(data)
+                    if data.scope == InterruptScope::Branch)
+            }) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    gates.line_release.notify_one();
+    patient(ending).await.unwrap().unwrap();
+
+    let events = line_events(&session, &line).await.unwrap();
+    let applied_at = |input: &str| {
+        events.iter().find(
+            |event| matches!(&event.kind, EventKind::InputApplied(data) if data.input_id == input),
+        )
+    };
+    let consumed_at = |input: &str| {
+        events.iter().find(
+            |event| matches!(&event.kind, EventKind::InputConsumed(data) if data.input_id == input),
+        )
+    };
+    let deleted_at = |input: &str| {
+        events.iter().find(
+            |event| matches!(&event.kind, EventKind::InputDeleted(data) if data.input_id == input),
+        )
+    };
+    assert!(
+        applied_at(&applied_input.id).is_some(),
+        "the released input was applied before the close settled it"
+    );
+    assert!(
+        applied_at(&held_input.id).is_none(),
+        "the held input was never applied"
+    );
+    let applied_deleted =
+        deleted_at(&applied_input.id).expect("the close settles the applied input as deleted");
+    let held_deleted =
+        deleted_at(&held_input.id).expect("the close settles the held input as deleted");
+    assert!(
+        consumed_at(&applied_input.id).is_none(),
+        "a settled applied input is never consumed"
+    );
+    assert!(
+        consumed_at(&held_input.id).is_none(),
+        "a settled held input is never consumed"
+    );
+    let end = events
+        .iter()
+        .find(|event| matches!(event.kind, EventKind::BranchEnd(_)))
+        .expect("the line ended");
+    assert!(end.sequence < applied_deleted.sequence);
+    assert!(end.sequence < held_deleted.sequence);
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.sequence > end.sequence
+                && matches!(event.kind, EventKind::TurnStart(_))),
+        "a settled input starts no turn after the end"
+    );
+
+    let (ending, interrupted_at) = loop_service.rebuild_for_test().await.unwrap();
+    assert!(ending, "a reloaded ending line starts nothing");
+    assert_eq!(
+        interrupted_at, 0,
+        "a close's branch-scope interrupt is not a durable interrupt"
+    );
+    let after = line_events(&session, &line).await.unwrap();
+    assert!(
+        !after
+            .iter()
+            .any(|event| event.sequence > end.sequence
+                && matches!(event.kind, EventKind::TurnStart(_))),
+        "rebuilding the loop starts no turn from the settled inputs"
+    );
+    assert!(consumed_at(&applied_input.id).is_none());
+    assert!(consumed_at(&held_input.id).is_none());
+    soon(agent.close()).await.unwrap();
+}
+
 /// #2146: a restore completes an interrupted end by settling the line's
 /// unconsumed inputs first, so its fixed head includes that settlement.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
