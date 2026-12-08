@@ -753,12 +753,14 @@ impl AgentLoop {
             .as_mut()
             .expect("control queries are paged")
             .after = None;
+        let branch_scope = serde_json::to_value(InterruptScope::Branch)
+            .map_err(|error| AgentError::fault("Loop", error.to_string()))?;
         query.query.pick = Some(QueryPick::Last);
         query.query.filter = Some(QueryFilter::And {
             conditions: vec![
                 equal("kind", "stop/interrupt".into()),
                 QueryFilter::Not {
-                    condition: Box::new(equal("data.scope", "Branch".into())),
+                    condition: Box::new(equal("data.scope", branch_scope)),
                 },
             ],
         });
