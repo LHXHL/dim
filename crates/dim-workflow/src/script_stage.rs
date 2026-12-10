@@ -48,43 +48,46 @@ pub(crate) async fn sessions(
     method: &str,
     args: Value,
 ) -> Result<Result<Option<Value>, ReplyError>, String> {
-    let call = service
-        .invoke(method, json!([args]).into())
-        .map_err(|error| error.to_string())?;
+    let call = match service.invoke(method, json!([args]).into()) {
+        Ok(call) => call,
+        Err(error) => return Ok(Err(reply_error(&error))),
+    };
     match settle(call).await {
         Ok(value) => {
             let value = value.json().map_err(|error| error.to_string())?;
             Ok(Ok((!value.is_null()).then_some(value)))
         }
-        Err(error) => {
-            let code = error.code().unwrap_or("unknown").to_owned();
-            let data = error.data();
-            let message = data
-                .as_ref()
-                .and_then(|data| data.get("message"))
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .unwrap_or_else(|| error.to_string());
-            let retryable = data
-                .as_ref()
-                .and_then(|data| data.get("retryable"))
-                .and_then(Value::as_bool)
-                .unwrap_or(matches!(
-                    code.as_str(),
-                    "reloading" | "publication_unknown" | "session_reloading"
-                ));
-            let owner_code = data
-                .as_ref()
-                .and_then(|data| data.get("owner_code"))
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            Ok(Err(ReplyError {
-                code,
-                message,
-                retryable,
-                owner_code,
-            }))
-        }
+        Err(error) => Ok(Err(reply_error(&error))),
+    }
+}
+
+fn reply_error(error: &rutis_bridge::session::Error) -> ReplyError {
+    let code = error.code().unwrap_or("unknown").to_owned();
+    let data = error.data();
+    let message = data
+        .as_ref()
+        .and_then(|data| data.get("message"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| error.to_string());
+    let retryable = data
+        .as_ref()
+        .and_then(|data| data.get("retryable"))
+        .and_then(Value::as_bool)
+        .unwrap_or(matches!(
+            code.as_str(),
+            "reloading" | "publication_unknown" | "session_reloading"
+        ));
+    let owner_code = data
+        .as_ref()
+        .and_then(|data| data.get("owner_code"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    ReplyError {
+        code,
+        message,
+        retryable,
+        owner_code,
     }
 }
 
