@@ -31,6 +31,11 @@ pub(super) const SCHEMA: &[(&str, &str)] = &[
     ),
 ];
 
+pub(super) const INDEXES: &[(&str, &str)] = &[(
+    "timeline_member_nodes_by_session",
+    "CREATE INDEX timeline_member_nodes_by_session ON timeline_member_nodes(session_id)",
+)];
+
 struct Terminal {
     kind: &'static str,
     key: &'static [&'static str],

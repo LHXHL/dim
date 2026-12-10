@@ -18,14 +18,27 @@ In the Rust alpha, you can ask Dim to write a TypeScript tool for itself in a se
 
 ## Install
 
-Install the **Rust alpha** from `dimcode-alpha` and launch it with `dima`. We plan to ship the Rust implementation through the existing `dimcode` npm package and its `dim` command. Today that package distributes the earlier TypeScript CLI.
+Once the **Rust beta** (`0.6.0-beta.0` or later) is published, install it from the `dimcode` package and launch it with `dim` or `dimcode`. The `latest` tag still installs the legacy TypeScript CLI.
 
 With Node.js `^22.19.0 || >=23.11.0` and npm optional dependencies enabled, run this from a repository you want to explore:
+
+```sh
+npm install -g dimcode@beta
+dim
+```
+
+If you used the legacy v2 CLI, beta shows a one-time notice when it finds a legacy database. You can keep using beta and postpone the import indefinitely. When ready, close the legacy CLI and Desktop, then run `dimcode migration`. Use `dimcode migration list` to check progress or `dimcode migration retry TASK` to resume an interrupted import.
+
+When Dim starts its bundled App Server and the native store needs an offline rewrite, it asks before starting the rewrite. Press Ctrl+C to leave the store unchanged. In a noninteractive environment, startup stops and asks you to run `dimcode daemon migrate` separately. An App Server selected explicitly or started separately keeps its own migration behavior.
+
+To stay on the **Rust alpha**, install `dimcode-alpha` and launch it with `dima`:
 
 ```sh
 npm install -g dimcode-alpha@alpha
 dima
 ```
+
+Alpha keeps its data under `~/.dimcode-alpha`; beta uses `~/.dimcode`. `dima` stays on alpha when it updates, and beta does not move alpha sessions or account files.
 
 For the independent nightly build on macOS or GNU/Linux, run the curl installer (see [nightly release rules](docs/rules/release.md#2-nightly-channel-curl)) and launch `dim-nightly` (or `dimn` if the shortcut is available). Rerun the same command to upgrade without changing your npm alpha installation:
 
@@ -87,7 +100,7 @@ In `.dev/model.json`, set the provider endpoint and credential environment-varia
 dima --model-config "$PWD/.dev/model.json" --permission read-only
 ```
 
-The alpha keeps its state in `~/.dimcode-alpha` and can coexist with the earlier CLI. Non-alpha Rust builds use `~/.dimcode` by default. Sessions and account files are not automatically migrated. API-key providers work independently of the account plugin. [Alpha package and platform details](npm/README.alpha.md) · [App Server](crates/dim-app-server)
+API-key providers work independently of the account plugin. [Alpha package and platform details](npm/README.alpha.md) · [App Server](crates/dim-app-server)
 
 ## Daily development
 

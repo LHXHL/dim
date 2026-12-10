@@ -377,6 +377,15 @@ pub fn run_with(
                 )
             }
             "--no-ws" => config.websocket_address = None,
+            "--offline-migration-from" => {
+                let from = args
+                    .next()
+                    .ok_or("--offline-migration-from needs a value")?;
+                config.offline_migration = match from.as_str() {
+                    "unconfirmed" => crate::storage::OfflineMigration::RequireConfirmation,
+                    _ => crate::storage::OfflineMigration::ConfirmedFrom(from.parse()?),
+                };
+            }
             "--sharing-helper" => {
                 sharing_helper = Some(PathBuf::from(
                     args.next().ok_or("--sharing-helper needs a path")?,

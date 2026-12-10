@@ -480,3 +480,44 @@ async fn the_default_factory_configuration_keeps_the_built_in_base_prompt() {
         "the default configuration composes the built-in base prompt, byte for byte"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_base_prompt_requires_computed_deliverable_numbers_and_marks_limited_output_partial() {
+    let dirs = Dirs::new();
+    let cwd = dirs.dir("root");
+    for config in [None, Some(PromptSourcesConfig::default())] {
+        let env = env(
+            &dirs,
+            Options {
+                prompt_sources: config,
+                ..Options::default()
+            },
+        )
+        .await;
+        let session = env.session(&cwd, "SESSION-S").await.unwrap();
+        run(&session, "hello").await;
+        let system = last_system(&requests(&session).await);
+        let objectivity = system
+            .split_once("Objectivity:")
+            .and_then(|(_, rest)| rest.split_once("Engineering:"))
+            .map(|(section, _)| section)
+            .unwrap_or_else(|| panic!("Objectivity is missing or out of place in:\n{system}"));
+        for rule in [
+            "Accuracy over agreement; disagree when warranted",
+            "Never fabricate facts, capabilities, results, or test outcomes",
+            "verify if unsure",
+            "Tool-compute delivered numbers, not by hand",
+            "source-limited output is partial, not a total",
+        ] {
+            assert!(
+                objectivity.contains(rule),
+                "{rule:?} missing from Objectivity:\n{system}"
+            );
+        }
+        in_order(
+            &system,
+            &["Progress updates:", "Objectivity:", "Engineering:"],
+        );
+        env.agent.close().await.unwrap();
+    }
+}

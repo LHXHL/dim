@@ -31,6 +31,62 @@ impl Drop for Daemon<'_> {
 }
 
 #[test]
+fn beta_notices_legacy_databases_once_without_importing_them() {
+    let home = Home::new();
+    let model = home.0.join("model.json");
+    fs::write(
+        &model,
+        include_str!("../../../dim-agent-aimux/examples/offline.json"),
+    )
+    .unwrap();
+    let beta = env!("CARGO_PKG_VERSION").contains("-beta.");
+    let daemon_home = Home::at(
+        home.0
+            .join(if beta { ".dimcode" } else { ".dimcode-alpha" }),
+    );
+    let sources = [(".dim", "dimglobal.sqlite"), (".dimcode", "dimcode.sqlite")].map(
+        |(directory, database)| {
+            let source = home.0.join(directory).join("v2");
+            legacy_home(&source, database, "leave this message in v2");
+            let bytes = fs::read(source.join(database)).unwrap();
+            (source, database, bytes)
+        },
+    );
+    for first_start in [true, false].into_iter().take(if beta { 2 } else { 1 }) {
+        let output = Command::new(env!("CARGO_BIN_EXE_dimcode"))
+            .env("HOME", &home.0)
+            .env_remove("DIMCODE_HOME")
+            .env("DIMCODE_UPDATE_CHECK", "0")
+            .arg("--model-config")
+            .arg(&model)
+            .args(["settings", "list"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert_eq!(
+            stderr.contains("Legacy v2 data detected"),
+            beta && first_start,
+            "{stderr}"
+        );
+        if beta && first_start {
+            assert!(
+                stderr.contains("postpone importing it indefinitely"),
+                "{stderr}"
+            );
+            assert!(stderr.contains("migration retry TASK"), "{stderr}");
+            for (source, _, _) in &sources {
+                assert!(stderr.contains(source.to_str().unwrap()), "{stderr}");
+            }
+        }
+        for (source, database, bytes) in &sources {
+            assert!(fs::read(source.join(database)).unwrap() == *bytes);
+        }
+        assert!(!daemon_home.0.join("migration").exists());
+    }
+}
+
+#[test]
 fn migration_commands_load_on_demand_and_reconcile_retries_without_a_live_plugin() {
     let home = Home::new();
     let source = Home::new();

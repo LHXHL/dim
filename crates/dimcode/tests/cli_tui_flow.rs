@@ -8208,11 +8208,12 @@ fn daemon_vacuum_reclaims_an_offline_store() {
 }
 
 #[test]
-fn daemon_migrate_migrates_an_offline_store() {
+fn offline_store_rewrite_requires_confirmation_or_an_explicit_migrate_command() {
     use dim_app_server::storage::{STORE_FORMAT, SqliteStorage};
     let home = Home::new();
-    let database = home.0.join("rust/dimcode.sqlite");
+    let database = home.0.join("native.sqlite");
     let held = SqliteStorage::open(database.clone()).unwrap();
+    std::os::unix::fs::symlink(&database, home.0.join("rust/dimcode.sqlite")).unwrap();
     let busy = home.command().args(["daemon", "migrate"]).output().unwrap();
     assert!(
         !busy.status.success(),
@@ -8257,6 +8258,7 @@ fn daemon_migrate_migrates_an_offline_store() {
              CREATE VIRTUAL TABLE timeline_text_fts USING fts5(text, content='', contentless_delete=1, detail=none, tokenize='trigram case_sensitive 1');
              CREATE TRIGGER timeline_text_delete AFTER DELETE ON timeline_text BEGIN DELETE FROM timeline_text_fts WHERE rowid=old.id; END;
              CREATE TABLE timeline_text_tails (session_id TEXT NOT NULL, branch_id TEXT NOT NULL, request_id TEXT NOT NULL, tail TEXT NOT NULL, PRIMARY KEY(session_id, branch_id, request_id));
+             DROP INDEX IF EXISTS timeline_member_nodes_by_session;
              DROP TABLE agent_store_format;
              CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 61));
              INSERT INTO agent_store_format VALUES (61);
@@ -8269,6 +8271,58 @@ fn daemon_migrate_migrates_an_offline_store() {
         )
         .unwrap();
     drop(connection);
+
+    let before = fs::read(&database).unwrap();
+    let model = home.0.join("model.json");
+    fs::write(
+        &model,
+        include_str!("../../dim-agent-aimux/examples/offline.json"),
+    )
+    .unwrap();
+    let settings = |home: &Home| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_dimcode"));
+        command
+            .env_remove("TMUX")
+            .env("DIMCODE_HOME", &home.0)
+            .env("DIMCODE_UPDATE_CHECK", "0")
+            .arg("--model-config")
+            .arg(&model)
+            .args(["settings", "list"]);
+        command
+    };
+    let blocked = settings(&home).output().unwrap();
+    assert!(!blocked.status.success());
+    let reason = String::from_utf8_lossy(&blocked.stderr);
+    let migrate = format!("--home {} daemon migrate", home.0.display());
+    assert!(reason.contains(&migrate), "{reason}");
+    assert!(!reason.contains("[y/N]"), "{reason}");
+    assert!(fs::read(&database).unwrap() == before);
+
+    let mut cancelled = Terminal::launch_tui(settings(&home));
+    cancelled.until("Store size:");
+    cancelled.until("Free space needed:");
+    cancelled.until("Rewrite the store now? [y/N]");
+    let concurrent = settings(&home)
+        .env("DIM_TEST_START_LOCK_TIMEOUT_MS", "250")
+        .output()
+        .unwrap();
+    assert!(!concurrent.status.success());
+    let reason = String::from_utf8_lossy(&concurrent.stderr);
+    assert!(reason.contains(&migrate), "{reason}");
+    assert!(fs::read(&database).unwrap() == before);
+    cancelled.write(b"\x03");
+    assert!(!cancelled.wait().success());
+    assert!(fs::read(&database).unwrap() == before);
+    assert!(!database.with_extension("sqlite.v61.bak").exists());
+
+    let accepted_home = Home::new();
+    let accepted_db = accepted_home.0.join("rust/dimcode.sqlite");
+    fs::write(&accepted_db, &before).unwrap();
+    let mut accepted = Terminal::launch_tui(settings(&accepted_home));
+    accepted.until("Rewrite the store now? [y/N]");
+    accepted.write(b"y\n");
+    assert!(accepted.wait().success(), "{}", accepted.transcript);
+    assert!(accepted_db.with_extension("sqlite.v61.bak").is_file());
 
     let output = home.command().args(["daemon", "migrate"]).output().unwrap();
     assert!(
@@ -8283,7 +8337,7 @@ fn daemon_migrate_migrates_an_offline_store() {
     );
     assert!(stdout.contains("Backup saved at "), "{stdout}");
     assert!(
-        home.0.join("rust/dimcode.sqlite.v61.bak").is_file(),
+        database.with_extension("sqlite.v61.bak").is_file(),
         "backup file must be saved beside the database"
     );
 

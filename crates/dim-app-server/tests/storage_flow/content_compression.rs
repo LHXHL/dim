@@ -509,7 +509,8 @@ async fn a_v62_store_upgrades_in_place_and_keeps_mixed_rows_reachable() {
         content_encoding::without_content_encoding(&connection);
         connection
             .execute_batch(
-                "DROP TABLE agent_store_format;
+                "DROP INDEX IF EXISTS timeline_member_nodes_by_session;
+                 DROP TABLE agent_store_format;
                  CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 62));
                  INSERT INTO agent_store_format VALUES (62);",
             )
