@@ -6,7 +6,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, BufReader},
-    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
+    process::{Child, ChildStdin, ChildStdout, Command},
     task::JoinHandle,
 };
 
@@ -21,7 +21,9 @@ pub(crate) struct Bridge {
     drain: Option<JoinHandle<()>>,
 }
 impl Bridge {
-    pub(crate) fn connect(mut command: Command) -> io::Result<(ChildStdout, ChildStdin, Self)> {
+    pub(crate) async fn connect(
+        mut command: Command,
+    ) -> io::Result<(ChildStdout, ChildStdin, Self)> {
         command
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -69,7 +71,15 @@ impl Bridge {
                 }
             }
         });
-        Ok((stdout, stdin, Self { child, tail, drain }))
+        Ok((
+            stdout,
+            stdin,
+            Self {
+                child,
+                tail,
+                drain: Some(drain),
+            },
+        ))
     }
 
     pub(crate) async fn close_error(&mut self, error: Error) -> Error {
@@ -200,7 +210,9 @@ mod tests {
         let script = r#"printf '{"status":"ready"}\n' >&2"#;
         #[cfg(windows)]
         let script = r#"echo {"status":"ready"} 1>&2"#;
-        let (_, _, mut bridge) = Bridge::connect(command(script)).expect("a ready bridge");
+        let (_, _, mut bridge) = Bridge::connect(command(script))
+            .await
+            .expect("a ready bridge");
         bridge.wait_closed().await.expect("a clean bridge");
         assert_eq!(
             bridge.close_error(closed()).await.to_string(),
@@ -215,7 +227,9 @@ mod tests {
             r#"printf '{"status":"ready"}\n' >&2; printf 'bridge panicked\n' >&2; exit 101"#;
         #[cfg(windows)]
         let script = r#"echo {"status":"ready"} 1>&2 & echo bridge panicked 1>&2 & exit /b 101"#;
-        let (_, _, mut bridge) = Bridge::connect(command(script)).expect("a ready bridge");
+        let (_, _, mut bridge) = Bridge::connect(command(script))
+            .await
+            .expect("a ready bridge");
         let described = bridge.close_error(closed()).await.to_string();
         assert!(
             described.starts_with("App Server connection closed"),
@@ -231,7 +245,9 @@ mod tests {
         let script = r#"printf '{"status":"ready"}\n' >&2; exit 2"#;
         #[cfg(windows)]
         let script = r#"echo {"status":"ready"} 1>&2 & exit /b 2"#;
-        let (_, _, mut bridge) = Bridge::connect(command(script)).expect("a ready bridge");
+        let (_, _, mut bridge) = Bridge::connect(command(script))
+            .await
+            .expect("a ready bridge");
         let described = bridge.close_error(closed()).await.to_string();
         assert!(
             described.starts_with("App Server connection closed"),
@@ -247,7 +263,9 @@ mod tests {
         let script = r#"printf '{"status":"ready"}\n' >&2; exec 1>&-; exec sleep 30"#;
         #[cfg(windows)]
         let script = r#"echo {"status":"ready"} 1>&2 & ping -n 6 127.0.0.1 >nul"#;
-        let (_, _, mut bridge) = Bridge::connect(command(script)).expect("a ready bridge");
+        let (_, _, mut bridge) = Bridge::connect(command(script))
+            .await
+            .expect("a ready bridge");
         let started = Instant::now();
         let described = bridge.close_error(closed()).await.to_string();
         assert!(started.elapsed() < EXIT_TIMEOUT + Duration::from_secs(5));

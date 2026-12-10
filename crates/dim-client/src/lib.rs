@@ -183,7 +183,7 @@ impl Client {
                 .args(_server.subcommand())
                 .arg("--connect-pipe")
                 .arg(endpoint);
-            let (stdout, stdin, bridge) = bridge::Bridge::connect(command)?;
+            let (stdout, stdin, bridge) = bridge::Bridge::connect(command).await?;
             (stdout, stdin, bridge)
         };
         #[cfg(unix)]
