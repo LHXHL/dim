@@ -298,9 +298,11 @@ impl SettingsEngine {
             .map(|(path, index)| (*index, path.to_string_lossy().into_owned()))
             .collect()
     }
+    pub(crate) fn project_root(&self, cwd: &Path) -> Option<usize> {
+        self.projects.lock().unwrap().get(cwd).copied()
+    }
     pub(crate) fn release_project(&self, cwd: &Path) {
-        let root = self.projects.lock().unwrap().get(cwd).copied();
-        if let Some(root) = root {
+        if let Some(root) = self.project_root(cwd) {
             dim_agent_capabilities::file_storage::release_root(&self.files, root);
         }
     }
@@ -646,6 +648,10 @@ pub async fn change_typed<D: BusinessDocument>(
 
 pub(crate) fn release_project(settings: &Settings, cwd: &Path) {
     settings.0.release_project(cwd);
+}
+
+pub(crate) fn project_root(settings: &Settings, cwd: &Path) -> Option<usize> {
+    settings.0.project_root(cwd)
 }
 
 fn validate_namespace(value: &str) -> Result<()> {

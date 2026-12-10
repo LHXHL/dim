@@ -175,6 +175,7 @@ jobs:
       - name: Verify provenance and align the nightly latest and alpha tags
         run: node scripts/check-alpha-registry.mjs npm-publication.json promote --apply
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && hashFiles('npm-publication.json') != ''
         with:
           name: npm-publication
           overwrite: true

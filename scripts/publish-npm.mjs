@@ -137,6 +137,15 @@ async function registryField(spec, field, deadline) {
   }
 }
 
+/**
+ * The dist-tag a package publishes under. A CI alpha keeps `dimcode-alpha` off
+ * `alpha` and `latest` until `check-alpha-registry.mjs promote` has verified all
+ * eight packages, so a partial registry state cannot raise the install pointer;
+ * the staging tag that holds the published version is removed there.
+ */
+const stagingTag = 'alpha-staging';
+const publishTag = (name) => (fromRelease && tag === 'alpha' && name === wrapper ? stagingTag : tag);
+
 console.log(`Validated ${archives.length} npm packages for ${version} (${sourceCommit}).`);
 if (mode) {
   const deadline = Date.now() + settleMilliseconds;
@@ -155,7 +164,7 @@ if (mode) {
   for (const [index, archive] of archives.entries()) {
     const name = names[index];
     if (fromRelease && tag === 'alpha') {
-      for (const label of name === wrapper ? ['alpha', 'latest'] : ['alpha']) {
+      for (const label of name === wrapper ? ['alpha', 'latest', stagingTag] : ['alpha']) {
         const current = await registryField(name + '@' + label, 'version', deadline);
         if (current !== undefined) {
           assert(/^\d+\.\d+\.\d+-alpha\.\d+$/.test(current), `Unexpected ${label} tag on ${name}: ${current}`);
@@ -169,12 +178,13 @@ if (mode) {
       assert.equal(metadata.integrity, integrity, `Existing version has different content: ${name}`);
       console.log(`Already published with matching integrity: ${name}@${version}`);
     } else {
-      pending.push(archive);
+      pending.push(name);
     }
   }
   if (mode !== '--check-release') {
-    for (const archive of pending) {
-      const published = spawnSync('npm', ['publish', archive, '--access', 'public', '--tag', tag,
+    for (const name of pending) {
+      const archive = archives[names.indexOf(name)];
+      const published = spawnSync('npm', ['publish', archive, '--access', 'public', '--tag', publishTag(name),
         '--ignore-scripts', '--registry', 'https://registry.npmjs.org'], { stdio: fromRelease ? ['ignore', 'inherit', 'inherit'] : 'inherit' });
       assert.ifError(published.error);
       assert.equal(published.status, 0, `npm publish failed: ${path.basename(archive)}`);

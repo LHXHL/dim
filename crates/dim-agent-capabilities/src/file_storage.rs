@@ -563,8 +563,13 @@ impl FileStorage {
     ) -> Result<Vec<DirectoryEntry>> {
         let relative = path.relative.clone();
         self.run(path, cancel, move |root, _, _, _| {
-            let (parent, name) = native::parent(root, &relative)?;
-            let mut entries = business_entries(&native::open_directory(&parent, &name)?)?;
+            let directory = if relative.as_os_str().is_empty() {
+                root
+            } else {
+                let (parent, name) = native::parent(root, &relative)?;
+                native::open_directory(&parent, &name)?
+            };
+            let mut entries = business_entries(&directory)?;
             entries.sort_by(|a, b| a.name.cmp(&b.name));
             Ok(entries)
         })
@@ -1228,6 +1233,24 @@ fn absent_is_removed(result: std::result::Result<(), impl Into<FileStorageError>
         Err(FileStorageError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,
     }
+}
+
+pub(crate) async fn list_root_relative(
+    files: &FileStorage,
+    root: usize,
+    relative: &Path,
+    cancel: &CancellationToken,
+) -> Result<Vec<DirectoryEntry>> {
+    let path = if relative.as_os_str().is_empty() {
+        FilePath {
+            generation: files.generation,
+            root,
+            relative: PathBuf::new(),
+        }
+    } else {
+        files.path(root, relative)?
+    };
+    files.list_path(&path, cancel).await
 }
 
 pub fn release_root(files: &FileStorage, root: usize) {

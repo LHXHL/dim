@@ -100,8 +100,6 @@ libc = "0.2.189"
 [features]
 # Hooks that race flow tests use to hold an operation open.
 testing = []
-# Build `web/` with npm and compile it into the binary (web-workspace.md §2.4);
-# off, the Web workspace is the separate dimcode-web artifact.
 embedded-web = []
 
 [dev-dependencies]

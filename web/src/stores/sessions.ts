@@ -1,5 +1,5 @@
-import { computed, ref } from "vue"
-import { defineStore } from "pinia"
+import { computed, ref } from "@vue/reactivity"
+import { defineStore } from "#workspace-store"
 import { readCreate, readSummaries } from "../rpc/read"
 import type { ModelId, SessionSummary, SessionTitle } from "../rpc/protocol"
 import { useConnectionStore } from "./connection"
@@ -14,6 +14,8 @@ export const useSessionsStore = defineStore("sessions", () => {
   const loaded = ref(false)
   const error = ref("")
   let refreshing: Promise<void> | undefined
+  /** A caller asked for a read while one was out. */
+  let refreshPending = false
   const pendingTitles = new Map<string, SessionTitle>()
 
   const byId = computed(() => new Map(summaries.value.map((session) => [session.sessionId, session])))
@@ -21,9 +23,17 @@ export const useSessionsStore = defineStore("sessions", () => {
   /** Workspaces by latest activity; sessions in each by latest activity. */
   const workspaces = computed<Workspace[]>(() => groupWorkspaces(summaries.value))
 
-  /** Reloads the directory; concurrent callers share one request. */
+  /**
+   * Reloads the directory; concurrent callers share one request, and a caller
+   * that arrives while one is out gets one more read after it, so a Session
+   * created in that interval is not missing from the sidebar.
+   */
   function refresh(): Promise<void> {
-    refreshing ??= useConnectionStore().client.call("session.summaries", {}, readSummaries)
+    if (refreshing !== undefined) {
+      refreshPending = true
+      return refreshing
+    }
+    refreshing = useConnectionStore().client.call("session.summaries", {}, readSummaries)
       .then((list) => {
         for (const session of list) {
           const current = byId.value.get(session.sessionId) ?? pendingTitles.get(session.sessionId)
@@ -41,7 +51,12 @@ export const useSessionsStore = defineStore("sessions", () => {
       .catch((cause: unknown) => {
         error.value = cause instanceof Error ? cause.message : String(cause)
       })
-      .finally(() => { refreshing = undefined })
+      .finally(() => {
+        refreshing = undefined
+        if (!refreshPending) return
+        refreshPending = false
+        void refresh()
+      })
     return refreshing
   }
 

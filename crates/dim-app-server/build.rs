@@ -30,11 +30,13 @@ fn main() {
     let web = manifest.join("../../web").canonicalize().unwrap();
     for input in [
         "src",
+        "deps",
         "licenses",
         "../NOTICE",
         "index.html",
         "vite.config.ts",
         "tsconfig.json",
+        "tsconfig.react.json",
         "package.json",
         "package-lock.json",
     ] {

@@ -56,17 +56,28 @@ export class RpcClient {
   private attempt = 0
   private connectedOnce = false
   private stopped = false
+  /** Whether a refusal is being classified, during which a new socket would race it. */
+  private diagnosing = false
+  /** A reconnect asked for while that classification was out. */
+  private reopenRequested = false
 
   constructor(private readonly handlers: ClientHandlers) {}
 
   start(): void {
     this.stopped = false
+    clearTimeout(this.retry)
+    this.retry = undefined
+    if (this.socket !== undefined) return
     this.open()
   }
 
   stop(): void {
     this.stopped = true
+    this.reopenRequested = false
     clearTimeout(this.retry)
+    this.retry = undefined
+    clearInterval(this.heartbeat)
+    this.heartbeat = undefined
     this.socket?.close()
   }
 
@@ -74,6 +85,9 @@ export class RpcClient {
   retryNow(): void {
     if (this.socket !== undefined || this.stopped) return
     clearTimeout(this.retry)
+    // A classification that is out would open its own socket when it returns:
+    // the request waits for it rather than racing it.
+    if (this.diagnosing) { this.reopenRequested = true; return }
     this.open()
   }
 
@@ -88,7 +102,13 @@ export class RpcClient {
         reject(new Error(`${method} timed out; the outcome is unknown`))
       }, timeoutMs)
       this.pending.set(id, { resolve, reject, timer })
-      socket.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }))
+      try {
+        socket.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }))
+      } catch (error) {
+        clearTimeout(timer)
+        this.pending.delete(id)
+        reject(error instanceof Error ? error : new ConnectionLost("Failed to send frame"))
+      }
     }).then(read)
   }
 
@@ -119,21 +139,25 @@ export class RpcClient {
   }
 
   private async handshake(): Promise<void> {
+    const socket = this.socket
     let hello: HelloResult
     try {
       hello = await this.call("hello", helloParams(true), readHello)
     } catch (error) {
       if (!isHelloInvalidParams(error)) {
-        this.failHandshake(error)
+        this.failHandshake(error, socket)
         return
       }
       try {
         hello = await this.call("hello", helloParams(false), readHello)
       } catch (retry) {
-        this.failHandshake(retry)
+        this.failHandshake(retry, socket)
         return
       }
     }
+    // A stop or a newer socket owns the connection by now: this reply describes
+    // one that is gone, and reporting it connected would resurrect it.
+    if (this.stopped || this.socket !== socket) return
     if (hello.protocolVersion !== PROTOCOL_VERSION) {
       this.stopped = true
       this.handlers.phase("version-mismatch")
@@ -144,18 +168,20 @@ export class RpcClient {
     this.connectedOnce = true
     this.attempt = 0
     this.heartbeat = setInterval(() => {
-      this.call("daemon.ping", {}, () => undefined, HEARTBEAT_TIMEOUT_MS).catch(() => this.socket?.close())
+      this.call("daemon.ping", {}, () => undefined, HEARTBEAT_TIMEOUT_MS).catch(() => {
+        if (this.socket === socket) socket?.close()
+      })
     }, HEARTBEAT_INTERVAL_MS)
     this.handlers.phase("connected")
     this.handlers.ready(hello, reconnected)
   }
 
-  private failHandshake(error: unknown): void {
+  private failHandshake(error: unknown, socket?: WebSocket): void {
     if (error instanceof RpcError && error.appError === "protocol_version") {
       this.stopped = true
       this.handlers.phase("version-mismatch")
     }
-    this.socket?.close()
+    if (socket === undefined || this.socket === socket) (socket ?? this.socket)?.close()
   }
 
   /**
@@ -164,13 +190,21 @@ export class RpcClient {
    * is retried.
    */
   private async diagnoseRefusal(): Promise<void> {
+    this.diagnosing = true
     let signedOut = false
     try {
       signedOut = (await fetch("/api/auth/session", { cache: "no-store" })).status === 401
     } catch {
       signedOut = false
+    } finally {
+      this.diagnosing = false
     }
     if (this.stopped) return
+    if (this.reopenRequested) {
+      this.reopenRequested = false
+      this.open()
+      return
+    }
     if (signedOut) {
       this.stopped = true
       this.handlers.phase("unauthenticated")
@@ -240,22 +274,29 @@ function rpcError(value: unknown): RpcError {
   )
 }
 
-/**
- * Trades a `#bootstrap=<token>` fragment for the access cookie. The fragment
- * is removed from the address bar first, so the token never stays in history.
- * A refused token needs no handling of its own: a cookie from an earlier
- * exchange may still be valid, and the socket reports when none is.
- */
-export async function exchangeBootstrapToken(): Promise<void> {
-  const token = new URLSearchParams(location.hash.slice(1)).get("bootstrap")
-  if (token === null) return
-  history.replaceState(history.state, "", `${location.pathname}${location.search}`)
-  try {
-    await fetch("/api/auth/exchange", {
+type BootstrapFailure = "invalid" | "throttled" | "unavailable"
+
+/** Trades the current link for a cookie. A failed link stays available for reload. */
+export async function exchangeBootstrapToken(onFailure: (failure: BootstrapFailure) => void, onRecovered: () => void): Promise<void> {
+  let latest = 0
+  const exchange = async (replacement: boolean): Promise<void> => {
+    const attempt = ++latest
+    const hash = location.hash
+    const token = new URLSearchParams(hash.slice(1)).get("bootstrap")
+    if (token === null) return
+    const response = await fetch("/api/auth/exchange", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ token }),
-    })
-  } catch {
+    }).catch(() => undefined)
+    if (attempt !== latest || hash !== location.hash) return
+    if (!response?.ok) {
+      onFailure(response?.status === 401 ? "invalid" : response?.status === 429 ? "throttled" : "unavailable")
+    } else {
+      history.replaceState(history.state, "", `${location.pathname}${location.search}`)
+      if (replacement) onRecovered()
+    }
   }
+  window.addEventListener("hashchange", () => { void exchange(true) })
+  await exchange(false)
 }

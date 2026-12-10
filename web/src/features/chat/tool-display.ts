@@ -1,4 +1,4 @@
-import type { TranslationKey } from "../../i18n"
+import type { TranslationKey } from "../../i18n/en"
 
 /**
  * Which input panel a tool call shows (in an approval prompt or an expanded
@@ -17,6 +17,8 @@ const NAME_LABELS: Record<string, TranslationKey> = {
   grep: "tool.grep",
   rg: "tool.grep",
   glob: "tool.glob",
+  ls: "tool.listFiles",
+  list_files: "tool.listFiles",
 }
 
 function normalize(toolName: string): string {

@@ -209,14 +209,18 @@ test('an alpha wrapper installs only dima, so it never replaces dim', (t) => {
   assert.notEqual(release.run().status, 0);
 });
 
-test('each channel publishes to its own dist-tag', (t) => {
+test('each channel publishes to its own dist-tag, holding the alpha wrapper until promotion', (t) => {
   for (const [version, tag] of [['1.2.3-beta.1', 'beta'], ['1.2.3-alpha.1', 'alpha']]) {
     const release = fixture(t, version);
     const published = release.run({ publish: true });
     assert.equal(published.status, 0, published.stderr);
     const calls = readFileSync(release.log, 'utf8').trim().split('\n');
     assert.equal(calls.length, 8);
-    for (const call of calls) assert(call.endsWith(`--tag ${tag} --ignore-scripts --registry https://registry.npmjs.org`));
+    for (const [index, call] of calls.entries()) {
+      const held = tag === 'alpha' && index === calls.length - 1;
+      assert(call.endsWith(`--tag ${held ? 'alpha-staging' : tag} --ignore-scripts --registry https://registry.npmjs.org`),
+        held ? 'the wrapper publishes under a staging tag, so a partial registry state cannot raise alpha' : call);
+    }
   }
   assert.notEqual(fixture(t, '1.2.3-rc.1').run().status, 0);
 });
@@ -300,13 +304,14 @@ test('keeps a 404 and an authentication failure final on the npm view read', (t)
   assert.doesNotMatch(denied.stderr, /reading again/, 'a rejection is not waited out');
 });
 
-function nightlyRegistry(t, shipped = platforms) {
+function nightlyRegistry(t, shipped = platforms, { staged = false } = {}) {
   const { root, manifest, names } = fixture(t, '1.2.3-alpha.10', shipped);
   const receipt = path.join(root, 'npm-publication.json');
   writeFileSync(receipt, JSON.stringify(manifest));
   const remote = path.join(root, 'registry.json');
   const initialTags = Object.fromEntries(['dimcode', ...names].map(name => [name, name === 'dimcode-alpha'
-    ? { latest: '1.2.3-alpha.9', alpha: manifest.version, canary: '1.2.3-alpha.8' }
+    ? { latest: '1.2.3-alpha.9', alpha: staged ? '1.2.3-alpha.9' : manifest.version, canary: '1.2.3-alpha.8',
+      ...(staged ? { 'alpha-staging': manifest.version } : {}) }
     : { latest: '1.2.2', beta: '1.2.3-beta.1', alpha: manifest.version }]));
   writeFileSync(remote, JSON.stringify({ tags: initialTags, installs: [], syncs: [] }));
   const preload = path.join(root, 'registry.mjs');
@@ -409,6 +414,12 @@ function nightlyRegistry(t, shipped = platforms) {
     const lagFile = ${JSON.stringify(path.join(root, 'tag-lag'))};
     const state = JSON.parse(readFileSync(remote));
     if (args[0] === 'dist-tag') {
+      if (args[1] === 'rm' && args[2] === 'dimcode-alpha' && args[3] === 'alpha-staging') {
+        if (!('alpha-staging' in state.tags['dimcode-alpha'])) process.exit(1);
+        delete state.tags['dimcode-alpha']['alpha-staging'];
+        writeFileSync(remote, JSON.stringify(state));
+        process.exit(0);
+      }
       if (args[1] !== 'add' || args[2] !== 'dimcode-alpha@1.2.3-alpha.10' || !['latest', 'alpha'].includes(args[3])) process.exit(1);
       state.tags['dimcode-alpha'][args[3]] = '1.2.3-alpha.10';
       writeFileSync(lagFile, process.env.TAG_LAG ?? '0');
@@ -481,6 +492,46 @@ test('reuses a complete nightly, repairs only its wrapper tags and verifies both
   const repairedAlpha = registry.run('promote', '--apply');
   assert.equal(repairedAlpha.status, 0, repairedAlpha.stderr);
   assert.deepEqual(registry.read().tags, expected);
+});
+
+test('moves a staged wrapper onto alpha and latest only once every package is verified', (t) => {
+  const registry = nightlyRegistry(t, platforms, { staged: true });
+  assert.equal(registry.run('snapshot').status, 0);
+  const dry = registry.run('promote', '--dry-run');
+  assert.equal(dry.status, 0, dry.stderr);
+  assert.deepEqual(registry.read().tags, registry.initialTags, 'a preview never raises the install pointers or drops the staging tag');
+  const promoted = registry.run('promote', '--apply');
+  assert.equal(promoted.status, 0, promoted.stderr);
+  const { 'alpha-staging': staging, ...wrapper } = registry.initialTags['dimcode-alpha'];
+  assert.equal(staging, '1.2.3-alpha.10');
+  assert.deepEqual(registry.read().tags['dimcode-alpha'], { ...wrapper, alpha: '1.2.3-alpha.10', latest: '1.2.3-alpha.10' });
+  for (const mode of ['npm', 'mirror']) assert.equal(registry.run(mode).status, 0);
+});
+
+test('a repair reuses a staged complete publication and can promote it afterwards', (t) => {
+  const registry = nightlyRegistry(t, platforms, { staged: true });
+  writeFileSync(registry.receipt, JSON.stringify({ sourceCommit }));
+  const source = registry.run('source', '--dry-run');
+  assert.equal(source.status, 0, source.stderr);
+  assert.equal(JSON.parse(readFileSync(registry.receipt)).version, '1.2.3-alpha.10',
+    'a publication whose verification failed is still reusable from its staging tag');
+  const promoted = registry.run('promote', '--apply');
+  assert.equal(promoted.status, 0, promoted.stderr);
+  const { 'alpha-staging': staging, ...wrapper } = registry.initialTags['dimcode-alpha'];
+  assert.equal(staging, '1.2.3-alpha.10');
+  assert.deepEqual(registry.read().tags['dimcode-alpha'], { ...wrapper, alpha: '1.2.3-alpha.10', latest: '1.2.3-alpha.10' });
+});
+
+test('fails a wrapper whose staging tag names another version than the receipt', (t) => {
+  const registry = nightlyRegistry(t, platforms, { staged: true });
+  assert.equal(registry.run('snapshot').status, 0);
+  const remote = registry.read();
+  remote.tags['dimcode-alpha']['alpha-staging'] = '1.2.3-alpha.9';
+  writeFileSync(registry.remote, JSON.stringify(remote));
+  const promoted = registry.run('promote', '--apply');
+  assert.notEqual(promoted.status, 0);
+  assert.match(promoted.stderr, /Concurrent publication changed alpha-staging/);
+  assert.deepEqual(registry.read().tags, remote.tags, 'nothing is written when the staging tag is not this publication');
 });
 
 test('fails closed on registry errors, incomplete builds, concurrent promotion and stale installations', (t) => {

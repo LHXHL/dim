@@ -179,6 +179,98 @@ async fn workspace_search_matches_the_session_search_and_shares_its_index() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_changes_lists_only_modified_and_added_paths_inside_its_workspace() {
+    let home = home();
+    let server = launch(&home).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let root = tree();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(&root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+    };
+    let cwd = root.join("src");
+    let created = client.rpc("session.create", json!({"cwd": cwd})).await;
+    assert_ok(&created);
+    let session = &created["result"]["sessionId"];
+    let method = "session.files.changes";
+    let params = json!({"sessionId": session});
+    let outside_git = client.rpc(method, params.clone()).await;
+    assert_eq!(
+        outside_git["result"],
+        json!({"kind": "not_repository"}),
+        "{outside_git}"
+    );
+
+    git(&["init"]);
+    std::fs::write(root.join(".gitignore"), "ignored.txt\n").unwrap();
+    std::fs::write(root.join(".gitattributes"), "*.rs filter=test\n").unwrap();
+    std::fs::write(cwd.join("deleted.txt"), "to delete").unwrap();
+    git(&["add", "."]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "commit",
+        "-m",
+        "Initial",
+    ]);
+    let clean = client.rpc(method, params.clone()).await;
+    assert_eq!(
+        clean["result"],
+        json!({"kind": "repository", "files": []}),
+        "{clean}"
+    );
+
+    std::fs::write(cwd.join("notes/main.rs"), "unstaged").unwrap();
+    std::fs::write(cwd.join("notes_helper.rs"), "staged").unwrap();
+    std::fs::write(cwd.join("notes/new file.rs"), "staged new").unwrap();
+    git(&["add", "src/notes_helper.rs", "src/notes/new file.rs"]);
+    std::fs::write(cwd.join("scratch.rs"), "untracked").unwrap();
+    std::fs::write(cwd.join("ignored.txt"), "ignored").unwrap();
+    std::fs::write(root.join("notes.txt"), "outside workspace").unwrap();
+    std::fs::remove_file(cwd.join("deleted.txt")).unwrap();
+    git(&["config", "filter.test.clean", "touch git-filter-ran; cat"]);
+
+    let changes = client.rpc(method, params).await;
+    assert_ok(&changes);
+    assert!(!root.join("git-filter-ran").exists());
+    assert!(!cwd.join("git-filter-ran").exists());
+    assert_eq!(changes["result"]["kind"], "repository");
+    let mut files = changes["result"]["files"].as_array().unwrap().clone();
+    files.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
+    assert_eq!(
+        files,
+        vec![
+            json!({"path":"notes/main.rs", "status":"modified"}),
+            json!({"path":"notes/new file.rs", "status":"added"}),
+            json!({"path":"notes_helper.rs", "status":"modified"}),
+            json!({"path":"scratch.rs", "status":"added"}),
+        ]
+    );
+    let refused = client
+        .rpc(method, json!({"sessionId": session, "cwd": root}))
+        .await;
+    assert_eq!(
+        refused["error"]["data"]["appError"], "invalid_params",
+        "{refused}"
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn search_limit_defaults_clamps_and_refuses_a_negative() {
     let home = home();
     let server = launch(&home).await;
@@ -298,9 +390,21 @@ async fn workspace_search_requires_an_absolute_existing_directory() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn workspace_search_is_local_only() {
+async fn web_can_search_only_an_authorized_project_without_starting_a_session() {
     let home = home();
     let assets = super::web_entry::frontend_fixture();
+    let root = tree().canonicalize().unwrap();
+    let other = tree().canonicalize().unwrap();
+    let previous = launch_server(&home, Some(assets.clone())).await;
+    let mut previous_client = Client::new_version(&previous, false, 3).await;
+    let created = previous_client
+        .rpc("session.create", json!({"cwd": root}))
+        .await;
+    assert_ok(&created);
+    let session_id = created["result"]["sessionId"].as_str().unwrap();
+    previous.shutdown();
+    previous.join().await.unwrap();
+
     let server = launch_server(&home, Some(assets.clone())).await;
     let mut local = Client::new_version(&server, false, 3).await;
     assert!(
@@ -378,8 +482,51 @@ async fn workspace_search_is_local_only() {
         "{refused}"
     );
 
+    std::fs::write(root.join(".env"), "private").unwrap();
+    std::fs::write(other.join("outside-only.txt"), "outside").unwrap();
+    std::os::unix::fs::symlink(&other, root.join("outside")).unwrap();
+    std::os::unix::fs::symlink(other.join("outside-only.txt"), root.join("linked.txt")).unwrap();
+    let search = "workspace.files.search_project";
+    assert!(web.features.as_array().unwrap().contains(&json!(search)));
+    let before = local.rpc("settings.projects", json!({})).await;
+    assert_eq!(before["result"], json!({"projects": []}));
+    let summaries = web.rpc("session.summaries", json!({})).await;
+    assert_ok(&summaries);
+    assert_eq!(summaries["result"][0]["sessionId"], session_id);
+    let nested = web
+        .rpc(search, json!({"cwd": root, "query": "main.rs"}))
+        .await;
+    assert_eq!(
+        candidates(&nested),
+        &vec![json!({
+            "relativePath": "src/notes/main.rs", "absolutePath": root.join("src/notes/main.rs"), "dir": false
+        })]
+    );
+    for query in ["outside", "linked.txt", ".env", "../", "outside/"] {
+        let excluded = web.rpc(search, json!({"cwd": root, "query": query})).await;
+        assert!(candidates(&excluded).is_empty(), "{excluded}");
+    }
+    let projects = local.rpc("settings.projects", json!({})).await["result"].clone();
+    for cwd in [other.clone(), root.join("docs"), root.join("outside")] {
+        let denied = web.rpc(search, json!({"cwd": cwd, "query": "notes"})).await;
+        assert_eq!(
+            denied["error"]["data"]["appError"], "project_not_authorized",
+            "{denied}"
+        );
+    }
+    assert_eq!(
+        web.rpc("session.summaries", json!({})).await["result"],
+        summaries["result"]
+    );
+    assert_eq!(
+        local.rpc("settings.projects", json!({})).await["result"],
+        projects
+    );
+
     server.shutdown();
     server.join().await.unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&other);
     let _ = std::fs::remove_dir_all(&home);
     let _ = std::fs::remove_dir_all(&assets);
 }

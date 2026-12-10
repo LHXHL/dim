@@ -4036,7 +4036,7 @@ fn web_prints_the_entry_and_holds_it_until_interrupted() {
         wire.reply(&hello,json!({"instanceId":"server","serverVersion":env!("CARGO_PKG_VERSION"),"protocolVersion":4,"daemonProfile":{"kind":"product"},"features":["session.create","session.history","session.history.latestTurn","session.methods","web.open"]}));
         let open = wire.read("web.open");
         assert_eq!(open["params"], json!({"port": 4567}));
-        wire.reply(&open, json!({"url":"http://127.0.0.1:4567/#token=fixture-token","address":"127.0.0.1:4567"}));
+        wire.reply(&open, json!({"url":"http://127.0.0.1:4567/#bootstrap=fixture-token","address":"127.0.0.1:4567"}));
         let mut line = String::new();
         while wire.0.read_line(&mut line).is_ok_and(|read| read > 0) {
             line.clear();
@@ -4055,7 +4055,7 @@ fn web_prints_the_entry_and_holds_it_until_interrupted() {
     }
     assert_eq!(
         panel,
-        "Web workspace  http://127.0.0.1:4567/\nOpen this link to sign in: http://127.0.0.1:4567/#token=fixture-token\nPress Ctrl+C to stop the Web workspace.\n"
+        "Web workspace  http://127.0.0.1:4567/chat/new\nOpen this link to sign in: http://127.0.0.1:4567/chat/new#bootstrap=fixture-token\nPress Ctrl+C to stop the Web workspace.\n"
     );
     assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
     let mut rest = String::new();

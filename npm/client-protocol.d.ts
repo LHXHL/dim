@@ -145,7 +145,7 @@ export type RestoredBlock = RestoredImage | { at: number; attachment: Attachment
  * Local files and pasted text held until the message is accepted, plus the
  * stored files a withdrawn queue message carried, which retain their identities.
  */
-export type DraftAttachments = { images: File[]; pastes: string[]; restored?: RestoredBlock[]; onProgress?: (percent: number) => void }
+export type DraftAttachments = { images: File[]; files?: File[]; pastes: string[]; restored?: RestoredBlock[]; onProgress?: (percent: number) => void }
 
 /** `session.submit.mode`: held for the next turn, or steered into the running one. */
 export type SubmitMode = "queue" | "steer"
@@ -220,7 +220,8 @@ export type ApprovalToolMeta = { name: string; risk?: PermissionRisk; mcp?: McpT
 export type ConfiguredTool = { name: string; source: string; mcp?: McpToolIdentity }
 
 export type EventContent =
-  | { kind: "input"; text?: string; user?: UserInput; content: OperatorBlock[]; skills?: string[]; hooks?: number; blocks: RawBlock[] }
+  | { kind: "delegation-changed"; delivered: boolean }
+  | { kind: "input"; text?: string; user?: UserInput; mode?: SubmitMode | "append"; content: OperatorBlock[]; skills?: string[]; hooks?: number; blocks: RawBlock[] }
   | { kind: "source-input"; text: string; mode?: string; blocks: RawBlock[] }
   | { kind: "input-consumed"; inputId: string }
   | { kind: "input-applied"; inputId: string }
@@ -229,10 +230,12 @@ export type EventContent =
   | { kind: "branch-start" }
   | { kind: "session-forked" }
   | { kind: "branch-create"; branchId: string; at: number | undefined; prompt: string; title?: string; source: BranchSource }
+  | { kind: "branch-default"; branchId: string }
   | { kind: "branch-create-failed"; branchId: string; status: "failed" | "cancelled"; error: string }
   | { kind: "branch-end"; source: BranchSource; ancestor?: string }
   | { kind: "branch-ended"; branchId: string; source: BranchSource; ancestor?: string }
-  | { kind: "turn-end"; outcome: "completed" | "failed" | "cancelled"; error?: string }
+  | { kind: "turn-start"; turnId: string }
+  | { kind: "turn-end"; turnId?: string; outcome: "completed" | "failed" | "cancelled"; error?: string }
   | { kind: "model-start"; requestId: string }
   | { kind: "thinking"; requestId: string; delta: string }
   | { kind: "text"; requestId: string; delta: string }
