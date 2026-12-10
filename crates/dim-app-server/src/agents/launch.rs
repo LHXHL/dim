@@ -175,3 +175,6 @@ pub(crate) fn unix_millis() -> i64 {
         .map(|elapsed| elapsed.as_millis().min(i64::MAX as u128) as i64)
         .unwrap_or(0)
 }
+
+#[cfg(test)]
+mod tests;
