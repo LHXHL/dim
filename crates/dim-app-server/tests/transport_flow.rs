@@ -1341,7 +1341,10 @@ async fn stop_defaults_to_the_cli_interrupt_reason_and_keeps_an_explicit_one() {
 
     let defaulted = client.rpc("session.create", create(json!([]))).await;
     assert_ok(&defaulted);
-    let defaulted_id = defaulted["result"]["sessionId"].as_str().unwrap().to_owned();
+    let defaulted_id = defaulted["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     assert_ok(
         &client
             .rpc("session.stop", json!({"sessionId": &defaulted_id}))
