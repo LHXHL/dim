@@ -922,6 +922,9 @@ impl AgentIndex {
     }
 
     pub(crate) async fn session_exists(&self, id: &str) -> dim_agent_runtime::Result<bool> {
+        if self.stopping.is_cancelled() {
+            return Err(AgentError::Reloading("the Agents index".into()));
+        }
         let (deleted, owned) = {
             let inner = self.directory.inner.lock().expect("agent index");
             (
