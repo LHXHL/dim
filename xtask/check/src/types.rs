@@ -103,7 +103,7 @@ fn calls(root: &Path, services: &str) -> Result<String> {
     text += "\nexport interface CodeModeSlots {\n  run<T extends import('./plugin.js').BridgeJsonValue>(work: () => T | Promise<T>, cancelled: () => void | Promise<void>): Promise<T>\n  run(work: () => void | Promise<void>, cancelled: () => void | Promise<void>): Promise<null>\n}\n";
     text += "\nexport interface ManagementMethods {\n  register<T extends import('./plugin.js').MethodReply<unknown>>(namespace: string, declarations: MethodDecl[], call: (call: ForeignMethodCall) => Promise<T & import('./plugin.js').CheckedData<T>> | (T & import('./plugin.js').CheckedData<T>)): Promise<void>\n  progress<T>(callId: string, data: T & import('./plugin.js').CheckedData<T>): Promise<void>\n}\n";
     text += "\nexport interface SessionMethods {\n  register<T extends import('./plugin.js').SessionMethodReply<unknown>>(namespace: string, declarations: MethodDecl[], call: (call: import('./plugin.js').SessionMethodCall) => Promise<T & import('./plugin.js').CheckedData<T>> | (T & import('./plugin.js').CheckedData<T>)): Promise<void>\n  progress<T>(callId: string, data: T & import('./plugin.js').CheckedData<T>): Promise<void>\n}\n";
-    text += "\nexport interface Sessions {\n  call<C extends SessionsCall>(request: C): Promise<RoutedReply<C> | null>\n}\n";
+    text += "\nexport interface Sessions {\n  call<C extends SessionsCall>(request: C): Promise<RoutedReply<C>>\n}\n";
     Ok(text)
 }
 
@@ -1453,6 +1453,10 @@ export interface Sessions {
             "{widened}"
         );
         let rewritten = replaced(widened).unwrap();
+        assert!(
+            rewritten.contains("launch(request: LaunchRequest): Promise<LaunchReply>"),
+            "{rewritten}"
+        );
         assert!(
             rewritten.contains(
                 "register(declaration: import('./plugin.js').ToolDefinition, execute: import('./plugin.js').ToolExecute, options?: ToolRegistrationOptions | null): Promise<void>"

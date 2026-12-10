@@ -56,9 +56,6 @@ export default definePlugin({
       } catch (error) {
         return { ok: false as const, error: failure(error as SessionsErrorThrown) }
       }
-      if (written === null) {
-        return { ok: false as const, error: { code: 'failed', message: 'the input reply has no committed event', retryable: false } }
-      }
       const event = written.event
       for (;;) {
         try {
