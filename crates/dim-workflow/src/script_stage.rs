@@ -69,12 +69,10 @@ pub(crate) async fn sessions(
                 .as_ref()
                 .and_then(|data| data.get("retryable"))
                 .and_then(Value::as_bool)
-                .unwrap_or_else(|| {
-                    matches!(
-                        code.as_str(),
-                        "reloading" | "publication_unknown" | "session_reloading"
-                    )
-                });
+                .unwrap_or(matches!(
+                    code.as_str(),
+                    "reloading" | "publication_unknown" | "session_reloading"
+                ));
             let owner_code = data
                 .as_ref()
                 .and_then(|data| data.get("owner_code"))

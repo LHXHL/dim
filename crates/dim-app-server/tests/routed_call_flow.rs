@@ -121,12 +121,10 @@ fn failure(error: &rutis_bridge::session::Error) -> serde_json::Value {
     let retryable = data
         .get("retryable")
         .and_then(serde_json::Value::as_bool)
-        .unwrap_or_else(|| {
-            matches!(
-                code,
-                "reloading" | "publication_unknown" | "session_reloading"
-            )
-        });
+        .unwrap_or(matches!(
+            code,
+            "reloading" | "publication_unknown" | "session_reloading"
+        ));
     data["retryable"] = json!(retryable);
     data
 }

@@ -188,12 +188,10 @@ fn failure(error: &rutis_bridge::session::Error) -> Value {
         .as_ref()
         .and_then(|data| data.get("retryable"))
         .and_then(Value::as_bool)
-        .unwrap_or_else(|| {
-            matches!(
-                code,
-                "reloading" | "publication_unknown" | "session_reloading"
-            )
-        });
+        .unwrap_or(matches!(
+            code,
+            "reloading" | "publication_unknown" | "session_reloading"
+        ));
     json!({"ok": false, "error": {"code": code, "message": message, "retryable": retryable}})
 }
 pub(super) fn lookup(session: &str) -> Value {
