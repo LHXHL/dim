@@ -429,7 +429,7 @@ export type TimelinePage = Omit<HistoryPage, "events"> & { events: AgentEvent[] 
 export type SubmitWarning = { check: string; message: string }
 /** `warnings` is absent when no check raised one, and on protocol v1 and v2. */
 export type SubmitResult = { event: AgentEvent; warnings?: SubmitWarning[] }
-export type InterruptResult = { sequence: number }
+export type StopResult = { sequence: number }
 
 export type Notification =
   | ({ method: "session.attention.changed" } & SessionAttentionChanged)

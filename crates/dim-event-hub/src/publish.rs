@@ -497,8 +497,7 @@ async fn lookup_branch(
             "lookup",
             vec![Value::String(submission)],
         ))
-        .await
-        .into_option();
+        .await;
     match answer {
         Ok(Some(Value::Null)) => Lookup::NotHeld,
         Ok(Some(value)) => match serde_json::from_value::<AgentEvent>(value) {
@@ -805,7 +804,6 @@ async fn session_exists(shared: &Shared, session_id: &str) -> SessionPresence {
             session_id: session_id.to_owned(),
         })
         .await
-        .into_result()
     {
         Ok(reply) if reply.exists => SessionPresence::Exists,
         Ok(_) => SessionPresence::Missing,
@@ -877,8 +875,10 @@ pub(crate) async fn write_published(
             "input",
             vec![serde_json::to_value(&input).expect("input message serializes")],
         ))
-        .await
-        .into_result()?;
+        .await?
+        .ok_or_else(|| SessionsError::Failed {
+            message: "sessions call succeeded without a reply value".into(),
+        })?;
     let written: InputWrite =
         serde_json::from_value(value).map_err(|error| SessionsError::Failed {
             message: format!("input reply has no committed event: {error}"),
@@ -894,7 +894,6 @@ pub(crate) async fn write_published(
             vec![Value::from(sequence)],
         ))
         .await
-        .into_option()
         .map_err(|error| SessionsError::PublicationUnknown {
             message: format!("the input's publication was not confirmed: {error}"),
         })?;

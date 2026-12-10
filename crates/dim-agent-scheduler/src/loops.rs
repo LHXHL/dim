@@ -691,7 +691,6 @@ async fn pending(service: &Sessions, record: &Loop, input_id: &str) -> Pending {
             vec![serde_json::to_value(&request).expect("pending request serializes")],
         ))
         .await
-        .into_option()
     {
         Ok(Some(value)) => match serde_json::from_value::<PendingReply>(value) {
             Ok(reply) if reply.pending => Pending::Held,

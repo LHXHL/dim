@@ -61,7 +61,6 @@ impl Shared {
                 session_id: session_id.to_owned(),
             })
             .await
-            .into_result()
             .map(|reply| reply.default_branch_id)
             .map_err(EventHubError::from_sessions)
     }

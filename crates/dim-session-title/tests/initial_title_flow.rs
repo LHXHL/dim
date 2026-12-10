@@ -192,8 +192,10 @@ async fn a_requested_title_is_written_once_and_a_later_rename_wins() {
     let launched = sessions
         .launch(json!({"cwd":store.0,"origin":"automation","title":"Nightly build"}))
         .await;
-    assert_eq!(launched["ok"], true, "{launched}");
-    let id = launched["value"]["sessionId"].as_str().unwrap().to_owned();
+    let id = launched["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("launch answers a session: {launched}"))
+        .to_owned();
     client
         .rpc("session.attach", json!({"sessionId":id}))
         .await
@@ -245,8 +247,10 @@ async fn a_requested_title_is_bounded_by_max_length() {
     let launched = sessions
         .launch(json!({"cwd":store.0,"title":"A name much longer than the bound."}))
         .await;
-    assert_eq!(launched["ok"], true, "{launched}");
-    let id = launched["value"]["sessionId"].as_str().unwrap().to_owned();
+    let id = launched["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("launch answers a session: {launched}"))
+        .to_owned();
     client
         .rpc("session.attach", json!({"sessionId":id}))
         .await
@@ -264,8 +268,10 @@ async fn a_requested_title_with_a_control_character_writes_nothing() {
     let launched = sessions
         .launch(json!({"cwd":store.0,"title":"Nightly\u{7}build"}))
         .await;
-    assert_eq!(launched["ok"], true, "{launched}");
-    let id = launched["value"]["sessionId"].as_str().unwrap().to_owned();
+    let id = launched["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("launch answers a session: {launched}"))
+        .to_owned();
     client
         .rpc("session.attach", json!({"sessionId":id}))
         .await
@@ -309,8 +315,10 @@ async fn a_fork_of_a_renamed_launch_stays_untitled_across_a_restart() {
     let launched = sessions
         .launch(json!({"cwd":store.0,"origin":"automation","title":"Nightly build"}))
         .await;
-    assert_eq!(launched["ok"], true, "{launched}");
-    let source = launched["value"]["sessionId"].as_str().unwrap().to_owned();
+    let source = launched["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("launch answers a session: {launched}"))
+        .to_owned();
     initial_title(&mut client, &source, "Nightly build").await;
     client
         .rpc("session.attach", json!({"sessionId":source}))
@@ -362,8 +370,10 @@ async fn a_fork_of_an_untouched_launch_stays_untitled_across_a_restart() {
     let launched = sessions
         .launch(json!({"cwd":store.0,"origin":"automation","title":"Nightly build"}))
         .await;
-    assert_eq!(launched["ok"], true, "{launched}");
-    let source = launched["value"]["sessionId"].as_str().unwrap().to_owned();
+    let source = launched["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("launch answers a session: {launched}"))
+        .to_owned();
     client
         .rpc("session.attach", json!({"sessionId":source}))
         .await

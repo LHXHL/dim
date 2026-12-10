@@ -1245,7 +1245,7 @@ function uploadReason(body: string): string {
   }
 
   async function stop(sessionId: string, branchId: string): Promise<void> {
-    await client().call("session.stop", { sessionId, branchId, reason: "Stopped from the web workspace" }, readAck)
+    await client().call("session.stop", { sessionId, branchId }, readAck)
   }
 
   async function createLine(sessionId: string, parentBranchId: string, at: number, prompt: string): Promise<string> {

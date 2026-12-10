@@ -224,7 +224,6 @@ impl Shared {
         self.sessions_service
             .permission_defaults(Empty {})
             .await
-            .into_result()
             .map_err(|error| WorkflowError::new("service_reloading", error.to_string()))
     }
 

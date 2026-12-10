@@ -12,7 +12,7 @@ use dim_agent_runtime::{AgentBuilder, AgentConfig, InputWrite, Names, PartRegist
 use dim_agent_types::{AgentEvent, EventKind, InputMessageData, InputMode};
 use dim_app_server::{
     CallRequest, DefaultBranchReply, ExistsReply, SessionRequest, Sessions, SessionsError,
-    SessionsReply, SessionsTestBackend, plugin_files::PluginFilesPlugin,
+    SessionsTestBackend, plugin_files::PluginFilesPlugin,
 };
 use dim_event_hub::{
     DeclareRequest, EventHub, EventHubError, EventHubPlugin, InstanceState, TypeDeclaration,
@@ -215,20 +215,20 @@ fn fixture_event(id: String, sequence: u64) -> AgentEvent {
 }
 
 impl SessionsTestBackend for FakeSessions {
-    fn exists(&self, request: SessionRequest) -> BoxFuture<'_, SessionsReply<ExistsReply>> {
+    fn exists(&self, request: SessionRequest) -> BoxFuture<'_, Result<ExistsReply, SessionsError>> {
         let exists = !self
             .inner
             .missing
             .lock()
             .unwrap()
             .contains(&request.session_id);
-        Box::pin(async move { SessionsReply::value(ExistsReply { exists }) })
+        Box::pin(async move { Ok(ExistsReply { exists }) })
     }
 
     fn default_branch_id(
         &self,
         request: SessionRequest,
-    ) -> BoxFuture<'_, SessionsReply<DefaultBranchReply>> {
+    ) -> BoxFuture<'_, Result<DefaultBranchReply, SessionsError>> {
         self.inner.defaults.fetch_add(1, Ordering::SeqCst);
         let session = request.session_id;
         let failure = self
@@ -255,23 +255,23 @@ impl SessionsTestBackend for FakeSessions {
             });
         Box::pin(async move {
             if let Some(code) = failure {
-                SessionsReply::err(fixture_error(
+                Err(fixture_error(
                     code,
                     "the Session's default branch was not read",
                 ))
             } else {
-                SessionsReply::value(DefaultBranchReply {
+                Ok(DefaultBranchReply {
                     default_branch_id: "main".into(),
                 })
             }
         })
     }
 
-    fn call(&self, request: CallRequest) -> BoxFuture<'_, SessionsReply<Json>> {
+    fn call(&self, request: CallRequest) -> BoxFuture<'_, Result<Option<Json>, SessionsError>> {
         if request.service != "timelineContext" {
             let service = request.service;
             return Box::pin(async move {
-                SessionsReply::err(SessionsError::NoService {
+                Err(SessionsError::NoService {
                     message: format!("the fixture sessions service does not route {service}"),
                     service,
                 })
@@ -280,7 +280,7 @@ impl SessionsTestBackend for FakeSessions {
         let line_id = request.line_id.unwrap_or_default();
         let first = request.args.into_iter().next().unwrap_or(Json::Null);
         match request.method.as_str() {
-            "waitPublished" => Box::pin(async move { SessionsReply::done() }),
+            "waitPublished" => Box::pin(async move { Ok(None) }),
             "lookup" => {
                 self.inner.lookups.fetch_add(1, Ordering::SeqCst);
                 let key = format!(
@@ -291,12 +291,12 @@ impl SessionsTestBackend for FakeSessions {
                 );
                 let held = self.inner.accepted.lock().unwrap().get(&key).cloned();
                 Box::pin(async move {
-                    SessionsReply::value(match held {
+                    Ok(Some(match held {
                         Some((input_id, sequence)) => {
                             serde_json::to_value(fixture_event(input_id, sequence)).unwrap()
                         }
                         None => Json::Null,
-                    })
+                    }))
                 })
             }
             "input" => {
@@ -341,7 +341,7 @@ impl SessionsTestBackend for FakeSessions {
                     .any(|needle| call.submission_id.contains(needle.as_str()))
                 {
                     return Box::pin(async move {
-                        SessionsReply::err(SessionsError::Routed {
+                        Err(SessionsError::Routed {
                             name: "BridgeError".into(),
                             owner_code: None,
                             message: "the fixture sessions link dropped".into(),
@@ -374,18 +374,16 @@ impl SessionsTestBackend for FakeSessions {
                                 event: Arc::new(fixture_event(input_id, sequence)),
                                 written: true,
                             };
-                            SessionsReply::value(serde_json::to_value(&reply).unwrap())
+                            Ok(Some(serde_json::to_value(&reply).unwrap()))
                         }
-                        Some(code) => {
-                            SessionsReply::err(fixture_error(code, "refused by the fixture"))
-                        }
+                        Some(code) => Err(fixture_error(code, "refused by the fixture")),
                     }
                 })
             }
             other => {
                 let method = other.to_owned();
                 Box::pin(async move {
-                    SessionsReply::err(SessionsError::Failed {
+                    Err(SessionsError::Failed {
                         message: format!("the fixture sessions service has no operation {method}"),
                     })
                 })

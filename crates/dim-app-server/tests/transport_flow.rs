@@ -1334,6 +1334,55 @@ async fn both_transports_filter_controls_and_keep_real_timeline_sequences() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_defaults_to_the_cli_interrupt_reason_and_keeps_an_explicit_one() {
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), ServerConfig::default()).await;
+    let mut client = Client::new(&server, false).await;
+
+    let defaulted = client.rpc("session.create", create(json!([]))).await;
+    assert_ok(&defaulted);
+    let defaulted_id = defaulted["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ok(
+        &client
+            .rpc("session.stop", json!({"sessionId": &defaulted_id}))
+            .await,
+    );
+
+    let explicit = client.rpc("session.create", create(json!([]))).await;
+    assert_ok(&explicit);
+    let explicit_id = explicit["result"]["sessionId"].as_str().unwrap().to_owned();
+    assert_ok(
+        &client
+            .rpc(
+                "session.stop",
+                json!({"sessionId": &explicit_id, "reason": "Stopped by the operator"}),
+            )
+            .await,
+    );
+
+    for (id, expected) in [
+        (&defaulted_id, "User interrupted the run."),
+        (&explicit_id, "Stopped by the operator"),
+    ] {
+        let session = agent.get_session(id).unwrap();
+        let events = chain_events(&session, "main", ..).await.unwrap();
+        let reasons: Vec<_> = events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                EventKind::StopInterrupt(data) => Some(data.reason.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reasons, vec![expected], "{id}");
+    }
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
 struct FailInterrupt {
     dispatcher: rutis::host::Key<dim_agent_runtime::Dispatcher>,
 }

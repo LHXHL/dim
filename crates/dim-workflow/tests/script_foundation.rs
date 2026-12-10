@@ -985,13 +985,13 @@ impl HostDispatch for Deletes {
         let session_id = call[0]["sessionId"].as_str().unwrap().to_string();
         self.calls.lock().unwrap().push(session_id);
         if self.refuse {
-            return Ok(json!({
-                "ok": false,
-                "error": {"code": "rejected", "message": "refused", "retryable": false}
-            })
-            .into());
+            return Err(rutis_bridge::session::Error::binding(
+                "rejected",
+                "refused".into(),
+                Some(json!({"code": "rejected", "message": "refused", "retryable": false})),
+            ));
         }
-        Ok(json!({"ok": true, "value": {}}).into())
+        Ok(json!({}).into())
     }
 }
 

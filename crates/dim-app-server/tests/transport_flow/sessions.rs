@@ -63,6 +63,33 @@ impl rutis::host::DynPlugin for SessionsConsumer {
         })
     }
 }
+fn bridge_failure(error: &rutis_bridge::session::Error) -> Value {
+    let code = error.code().unwrap_or("binding");
+    let data = error.data();
+    let message = data
+        .as_ref()
+        .and_then(|data| data.get("message"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| error.to_string());
+    let retryable = data
+        .as_ref()
+        .and_then(|data| data.get("retryable"))
+        .and_then(Value::as_bool)
+        .unwrap_or(matches!(
+            code,
+            "reloading" | "publication_unknown" | "session_reloading"
+        ));
+    let owner_code = data
+        .as_ref()
+        .and_then(|data| data.get("owner_code"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    json!({"ok": false, "error": {
+        "code": code, "message": message, "retryable": retryable, "owner_code": owner_code,
+    }})
+}
+
 impl Sessions {
     pub(super) fn install(&self, builder: &mut AgentBuilder) {
         let consumer = self.clone();
@@ -79,13 +106,13 @@ impl Sessions {
         let service = self.service.get().expect("a Session injected sessions");
         match service.invoke(method, args.into()) {
             Ok(rutis_bridge::session::Value::Reference(reply)) if reply.is_future() => {
-                reply.wait_async().await.unwrap().json().unwrap()
+                match reply.wait_async().await {
+                    Ok(value) => json!({"ok": true, "value": value.json().unwrap()}),
+                    Err(error) => bridge_failure(&error),
+                }
             }
             Ok(reply) => panic!("sessions replies asynchronously: {:?}", reply.json()),
-            Err(error) => json!({"ok": false, "error": {
-                "code": error.code().unwrap_or("binding"), "message": error.to_string(),
-                "retryable": false,
-            }}),
+            Err(error) => bridge_failure(&error),
         }
     }
     pub(super) async fn ok(&self, method: &str, request: Value) -> Value {
@@ -2490,8 +2517,8 @@ async fn node_session_permissions_reads_live_policy_and_survives_index_reload() 
         assert_eq!(data, json!({"code":code,"message":error["message"]}));
         let legacy = client.rpc("permissions.legacy", request).await;
         assert_ok(&legacy);
-        let legacy: Value = serde_json::from_str(legacy["result"].as_str().unwrap()).unwrap();
-        assert_eq!(legacy["ok"], false);
+        let legacy = &legacy["result"];
+        assert!(legacy.get("ok").is_none(), "{legacy}");
         assert_eq!(legacy["error"]["code"], routed, "{legacy}");
         assert_eq!(legacy["error"]["retryable"], false);
     }

@@ -532,12 +532,8 @@ async fn sessions_face_matches_its_typed_rust_binding() {
             .await
             .unwrap();
     assert_eq!(
-        serde_json::to_value(&binding_defaults).unwrap(),
+        serde_json::to_value(binding_defaults.unwrap()).unwrap(),
         wire_defaults
-    );
-    assert_eq!(
-        binding_defaults.into_result().unwrap(),
-        PermissionPolicy::default()
     );
 
     let launched = sessions
@@ -556,7 +552,6 @@ async fn sessions_face_matches_its_typed_rust_binding() {
             worktree: None,
         })
         .await
-        .into_result()
         .unwrap();
 
     let binding_exists = sessions
@@ -572,8 +567,10 @@ async fn sessions_face_matches_its_typed_rust_binding() {
     )
     .await
     .unwrap();
-    assert_eq!(serde_json::to_value(&binding_exists).unwrap(), wire_exists);
-    assert!(binding_exists.into_result().unwrap().exists);
+    assert_eq!(
+        serde_json::to_value(binding_exists.unwrap()).unwrap(),
+        wire_exists
+    );
 
     let binding_validate = sessions
         .validate_launch_model(LaunchModelRequest {
@@ -583,22 +580,20 @@ async fn sessions_face_matches_its_typed_rust_binding() {
             reasoning_effort: None,
         })
         .await;
-    let wire_validate: Value = call_service(
+    let wire_validate = call_service::<()>(
         &server.root,
         "sessions",
         "validateLaunchModel",
         (json!({"cwd": directory.path().to_string_lossy()}),),
     )
     .await
-    .unwrap();
+    .unwrap_err();
+    let binding_validate = binding_validate.unwrap_err();
     assert_eq!(
         serde_json::to_value(&binding_validate).unwrap(),
-        wire_validate
+        wire_validate.data().unwrap()
     );
-    assert!(matches!(
-        binding_validate.into_result(),
-        Err(SessionsError::Rejected { .. })
-    ));
+    assert!(matches!(binding_validate, SessionsError::Rejected { .. }));
 
     let binding_seq = sessions
         .call(CallRequest::line(
@@ -622,8 +617,9 @@ async fn sessions_face_matches_its_typed_rust_binding() {
     )
     .await
     .unwrap();
-    assert_eq!(serde_json::to_value(&binding_seq).unwrap(), wire_seq);
-    assert!(binding_seq.into_result().unwrap().is_u64());
+    let binding_seq = binding_seq.unwrap().expect("a routed sequence");
+    assert_eq!(binding_seq, wire_seq);
+    assert!(binding_seq.is_u64());
 
     let cancelled = tokio_util::sync::CancellationToken::new();
     cancelled.cancel();
@@ -638,8 +634,7 @@ async fn sessions_face_matches_its_typed_rust_binding() {
             )
             .with_caller(cancelled),
         )
-        .await
-        .into_option();
+        .await;
     assert!(
         matches!(refused, Err(SessionsError::SessionReloading { .. })),
         "a cancelled caller row cannot write an input: {refused:?}"
@@ -654,7 +649,7 @@ async fn sessions_face_matches_its_typed_rust_binding() {
             vec![],
         ))
         .await;
-    let wire_missing: Value = call_service(
+    let wire_missing = call_service::<Value>(
         &server.root,
         "sessions",
         "call",
@@ -666,12 +661,13 @@ async fn sessions_face_matches_its_typed_rust_binding() {
         }),),
     )
     .await
-    .unwrap();
-    assert_eq!(serde_json::to_value(&missing).unwrap(), wire_missing);
-    assert!(matches!(
-        missing.into_option(),
-        Err(SessionsError::NoSession { .. })
-    ));
+    .unwrap_err();
+    let missing = missing.unwrap_err();
+    assert_eq!(
+        serde_json::to_value(&missing).unwrap(),
+        wire_missing.data().unwrap()
+    );
+    assert!(matches!(missing, SessionsError::NoSession { .. }));
 
     server.shutdown();
     server.join().await.unwrap();

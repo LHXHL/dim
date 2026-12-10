@@ -1,6 +1,6 @@
 import { definePlugin } from '@arcships/rutis'
 import type { InputMessageData } from '../../npm/branch-services.js'
-import type { ManagementMethods, MethodReply, Sessions } from '../../npm/plugin.js'
+import type { ManagementMethods, MethodReply, Sessions, SessionsErrorThrown } from '../../npm/plugin.js'
 
 /** One input the fixture writes, as the tests send it: the line it targets,
  * and the write in the request shape the tests build. */
@@ -25,6 +25,19 @@ let generation = 0
 let cleanup: unknown = null
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
 
+const retryable = (error: SessionsErrorThrown): boolean => {
+  switch (error.data.code) {
+    case 'routed': return error.data.retryable
+    case 'reloading':
+    case 'session_reloading':
+    case 'publication_unknown': return true
+    default: return false
+  }
+}
+const failure = (error: SessionsErrorThrown) => ({
+  code: error.code, message: error.message, data: error.data, retryable: retryable(error),
+})
+
 export default definePlugin({
   name: 'InputSettlementFixture',
   inject: ['sessions', 'managementMethods'],
@@ -36,16 +49,24 @@ export default definePlugin({
     // on the same line: a caller that must not outrun the store waits for it,
     // retrying while the answer says it may.
     const settle = async (request: Write) => {
-      const written = await sessions.call({ sessionId: request.sessionId, lineId: request.branchId,
-        service: 'timelineContext', method: 'input', args: [message(request)] })
-      if (!written.ok) return written
-      const event = written.value.event
+      let written
+      try {
+        written = await sessions.call({ sessionId: request.sessionId, lineId: request.branchId,
+          service: 'timelineContext', method: 'input', args: [message(request)] })
+      } catch (error) {
+        return { ok: false as const, error: failure(error as SessionsErrorThrown) }
+      }
+      const event = written.event
       for (;;) {
-        const published = await sessions.call({ sessionId: request.sessionId, lineId: request.branchId,
-          service: 'timelineContext', method: 'waitPublished', args: [event.sequence] })
-        if (published.ok) return { ok: true as const, value: event }
-        if (published.error.retryable !== true) return published
-        await sleep(10)
+        try {
+          await sessions.call({ sessionId: request.sessionId, lineId: request.branchId,
+            service: 'timelineContext', method: 'waitPublished', args: [event.sequence] })
+          return { ok: true as const, value: event }
+        } catch (error) {
+          const failed = failure(error as SessionsErrorThrown)
+          if (!failed.retryable) return { ok: false as const, error: failed }
+          await sleep(10)
+        }
       }
     }
     let late: Write | null = null

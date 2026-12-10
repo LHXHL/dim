@@ -167,10 +167,32 @@ pub(super) async fn call(root: &Ctx, method: &str, request: Value) -> Value {
         .expect("the sessions service");
     match service.invoke(method, json!([request]).into()).unwrap() {
         rutis_bridge::session::Value::Reference(reply) if reply.is_future() => {
-            reply.wait_async().await.unwrap().json().unwrap()
+            match reply.wait_async().await {
+                Ok(value) => json!({"ok": true, "value": value.json().unwrap()}),
+                Err(error) => failure(&error),
+            }
         }
         reply => panic!("sessions replies asynchronously: {:?}", reply.json()),
     }
+}
+fn failure(error: &rutis_bridge::session::Error) -> Value {
+    let code = error.code().unwrap_or("binding");
+    let data = error.data();
+    let message = data
+        .as_ref()
+        .and_then(|data| data.get("message"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| error.to_string());
+    let retryable = data
+        .as_ref()
+        .and_then(|data| data.get("retryable"))
+        .and_then(Value::as_bool)
+        .unwrap_or(matches!(
+            code,
+            "reloading" | "publication_unknown" | "session_reloading"
+        ));
+    json!({"ok": false, "error": {"code": code, "message": message, "retryable": retryable}})
 }
 pub(super) fn lookup(session: &str) -> Value {
     json!({

@@ -2338,50 +2338,33 @@ impl HostDispatch for Reloading {
             .and_then(|args| args.first())
             .cloned()
             .unwrap_or_default();
-        let reply = match call["method"].as_str().unwrap_or("launch") {
-            "launch" => json!({
-                "ok": true,
-                "value": {
-                    "sessionId": "stage-1",
-                    "policy": {
-                        "preset": "full-access",
-                        "allowedTools": [],
-                        "disallowedTools": []
-                    }
+        match call["method"].as_str().unwrap_or("launch") {
+            "launch" => Ok(json!({
+                "sessionId": "stage-1",
+                "policy": {
+                    "preset": "full-access",
+                    "allowedTools": [],
+                    "disallowedTools": []
                 }
-            }),
-            "lookup" => json!({"ok": true, "value": null}),
-            "input" => json!({"ok": true, "value": {"event": {"sequence": 1}}}),
+            })
+            .into()),
+            "lookup" => Ok(json!(null).into()),
+            "input" => Ok(json!({"event": {"sequence": 1}}).into()),
             "waitPublished" => {
                 *self.attempts.lock().unwrap() += 1;
-                json!({
-                    "ok": false,
-                    "error": {
-                        "code": "reloading",
-                        "message": "the line is reloading",
-                        "retryable": true
-                    }
-                })
+                Err(dispatch_error("reloading", "the line is reloading", true))
             }
-            "withdraw" => json!({"ok": true, "value": {"status": "deleted"}}),
+            "withdraw" => Ok(json!({"status": "deleted"}).into()),
             "stop" => {
                 if self.refuse_stop {
-                    json!({
-                        "ok": false,
-                        "error": {
-                            "code": "reloading",
-                            "message": "the line is reloading",
-                            "retryable": false
-                        }
-                    })
+                    Err(dispatch_error("reloading", "the line is reloading", false))
                 } else {
                     *self.stopped.lock().unwrap() += 1;
-                    json!({"ok": true, "value": 1})
+                    Ok(json!(1).into())
                 }
             }
             other => panic!("a stage launch does not call {other}"),
-        };
-        Ok(reply.into())
+        }
     }
 }
 
@@ -2448,18 +2431,16 @@ impl HostDispatch for LookupHangs {
             .unwrap_or_default();
         let method = call["method"].as_str().unwrap_or("launch").to_string();
         self.methods.lock().unwrap().push(method.clone());
-        let reply = match method.as_str() {
-            "launch" => json!({
-                "ok": true,
-                "value": {
-                    "sessionId": "stage-1",
-                    "policy": {
-                        "preset": "full-access",
-                        "allowedTools": [],
-                        "disallowedTools": []
-                    }
+        match method.as_str() {
+            "launch" => Ok(json!({
+                "sessionId": "stage-1",
+                "policy": {
+                    "preset": "full-access",
+                    "allowedTools": [],
+                    "disallowedTools": []
                 }
-            }),
+            })
+            .into()),
             "lookup" => {
                 let mut lookups = self.lookups.lock().unwrap();
                 *lookups += 1;
@@ -2469,16 +2450,15 @@ impl HostDispatch for LookupHangs {
                         unreachable!()
                     }));
                 }
-                json!({"ok": true, "value": {"id": "input-1"}})
+                Ok(json!({"id": "input-1"}).into())
             }
-            "withdraw" => json!({"ok": true, "value": {"status": "deleted"}}),
+            "withdraw" => Ok(json!({"status": "deleted"}).into()),
             "stop" => {
                 *self.stopped.lock().unwrap() += 1;
-                json!({"ok": true, "value": 1})
+                Ok(json!(1).into())
             }
             other => panic!("a stage launch does not call {other}"),
-        };
-        Ok(reply.into())
+        }
     }
 }
 
@@ -2597,27 +2577,23 @@ impl HostDispatch for Children {
             .and_then(|args| args.first())
             .cloned()
             .unwrap_or_default();
-        let reply = match call["method"].as_str().unwrap_or(method) {
+        match call["method"].as_str().unwrap_or(method) {
             "exists" => match self.answer {
-                ChildAnswer::Present => json!({"ok": true, "value": {"exists": true}}),
-                ChildAnswer::Absent => json!({"ok": true, "value": {"exists": false}}),
-                ChildAnswer::Reloading => json!({
-                    "ok": false,
-                    "error": {
-                        "code": "reloading",
-                        "message": "the Session is reloading",
-                        "retryable": true
-                    }
-                }),
-                ChildAnswer::Missing => json!({"ok": true, "value": {}}),
+                ChildAnswer::Present => Ok(json!({"exists": true}).into()),
+                ChildAnswer::Absent => Ok(json!({"exists": false}).into()),
+                ChildAnswer::Reloading => Err(dispatch_error(
+                    "reloading",
+                    "the Session is reloading",
+                    true,
+                )),
+                ChildAnswer::Missing => Ok(json!({}).into()),
             },
             "launch" => {
                 *self.launches.lock().unwrap() += 1;
-                json!({"ok": true, "value": {"sessionId": "stage-2"}})
+                Ok(json!({"sessionId": "stage-2"}).into())
             }
             other => panic!("the existence check does not call {other}"),
-        };
-        Ok(reply.into())
+        }
     }
 }
 
@@ -2732,49 +2708,43 @@ impl HostDispatch for UnknownPublication {
             .and_then(|args| args.first())
             .cloned()
             .unwrap_or_default();
-        let reply = match call["method"].as_str().unwrap_or(method) {
+        match call["method"].as_str().unwrap_or(method) {
             "launch" => {
                 *self.launches.lock().unwrap() += 1;
-                json!({
-                    "ok": true,
-                    "value": {
-                        "sessionId": "stage-1",
-                        "policy": {
-                            "preset": "full-access",
-                            "allowedTools": [],
-                            "disallowedTools": []
-                        }
+                Ok(json!({
+                    "sessionId": "stage-1",
+                    "policy": {
+                        "preset": "full-access",
+                        "allowedTools": [],
+                        "disallowedTools": []
                     }
                 })
+                .into())
             }
-            "exists" => json!({"ok": true, "value": {"exists": true}}),
+            "exists" => Ok(json!({"exists": true}).into()),
             "lookup" => {
                 if *self.reconciled.lock().unwrap() {
-                    json!({"ok": true, "value": {"id": "input-1"}})
+                    Ok(json!({"id": "input-1"}).into())
                 } else {
-                    json!({"ok": true, "value": null})
+                    Ok(json!(null).into())
                 }
             }
-            "input" => json!({"ok": true, "value": {"event": {"sequence": 1}}}),
-            "waitPublished" => json!({
-                "ok": false,
-                "error": {
-                    "code": "failed",
-                    "message": "the line failed before it published",
-                    "retryable": false
-                }
-            }),
+            "input" => Ok(json!({"event": {"sequence": 1}}).into()),
+            "waitPublished" => Err(dispatch_error(
+                "failed",
+                "the line failed before it published",
+                false,
+            )),
             "withdraw" => {
                 *self.withdrawn.lock().unwrap() += 1;
-                json!({"ok": true, "value": {"status": "deleted"}})
+                Ok(json!({"status": "deleted"}).into())
             }
             "stop" => {
                 *self.stopped.lock().unwrap() += 1;
-                json!({"ok": true, "value": 1})
+                Ok(json!(1).into())
             }
             other => panic!("a stage delivery does not call {other}"),
-        };
-        Ok(reply.into())
+        }
     }
 }
 
@@ -2824,17 +2794,26 @@ async fn an_accepted_input_with_unknown_publication_is_reconciled_not_failed() {
     );
 }
 
-fn routed(owner_code: &str) -> Value {
-    json!({
-        "ok": false,
-        "error": {
-            "code": "routed",
-            "name": "AgentError",
-            "owner_code": owner_code,
-            "message": format!("the line refused the call: {owner_code}"),
-            "retryable": owner_code == "Reloading",
-        }
-    })
+fn dispatch_error(
+    code: &'static str,
+    message: impl Into<String>,
+    retryable: bool,
+) -> rutis_bridge::session::Error {
+    let message = message.into();
+    let data = json!({"code": code, "message": &message, "retryable": retryable});
+    rutis_bridge::session::Error::binding(code, message, Some(data))
+}
+
+fn routed(owner_code: &str) -> rutis_bridge::session::Error {
+    let message = format!("the line refused the call: {owner_code}");
+    let data = json!({
+        "code": "routed",
+        "name": "AgentError",
+        "owner_code": owner_code,
+        "message": &message,
+        "retryable": owner_code == "Reloading",
+    });
+    rutis_bridge::session::Error::binding("routed", message, Some(data))
 }
 
 #[derive(Default)]
@@ -2853,38 +2832,35 @@ impl HostDispatch for OwnerRefuses {
             .and_then(|args| args.first())
             .cloned()
             .unwrap_or_default();
-        let reply = match call["method"].as_str().unwrap_or(method) {
-            "launch" => json!({
-                "ok": true,
-                "value": {
-                    "sessionId": "stage-1",
-                    "policy": {
-                        "preset": "full-access",
-                        "allowedTools": [],
-                        "disallowedTools": []
-                    }
+        match call["method"].as_str().unwrap_or(method) {
+            "launch" => Ok(json!({
+                "sessionId": "stage-1",
+                "policy": {
+                    "preset": "full-access",
+                    "allowedTools": [],
+                    "disallowedTools": []
                 }
-            }),
+            })
+            .into()),
             "lookup" => match self.lookup {
-                Some(code) => routed(code),
-                None => json!({"ok": true, "value": null}),
+                Some(code) => Err(routed(code)),
+                None => Ok(json!(null).into()),
             },
             "input" => match self.input {
-                Some(code) => routed(code),
-                None => json!({"ok": true, "value": {"event": {"sequence": 1}}}),
+                Some(code) => Err(routed(code)),
+                None => Ok(json!({"event": {"sequence": 1}}).into()),
             },
-            "waitPublished" => json!({"ok": true, "value": null}),
+            "waitPublished" => Ok(json!(null).into()),
             "withdraw" => {
                 *self.withdrawn.lock().unwrap() += 1;
-                json!({"ok": true, "value": {"status": "deleted"}})
+                Ok(json!({"status": "deleted"}).into())
             }
             "stop" => {
                 *self.stopped.lock().unwrap() += 1;
-                json!({"ok": true, "value": 1})
+                Ok(json!(1).into())
             }
             other => panic!("a stage delivery does not call {other}"),
-        };
-        Ok(reply.into())
+        }
     }
 }
 

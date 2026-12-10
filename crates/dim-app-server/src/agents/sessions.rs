@@ -1146,12 +1146,15 @@ impl AgentIndex {
 
 #[cfg(feature = "testing")]
 pub trait SessionsTestBackend: Send + Sync {
-    fn exists(&self, request: SessionRequest) -> BoxFuture<'_, SessionsReply<ExistsReply>>;
+    fn exists(&self, request: SessionRequest) -> BoxFuture<'_, Result<ExistsReply, SessionsError>>;
     fn default_branch_id(
         &self,
         request: SessionRequest,
-    ) -> BoxFuture<'_, SessionsReply<DefaultBranchReply>>;
-    fn call(&self, request: CallRequest) -> BoxFuture<'_, SessionsReply<serde_json::Value>>;
+    ) -> BoxFuture<'_, Result<DefaultBranchReply, SessionsError>>;
+    fn call(
+        &self,
+        request: CallRequest,
+    ) -> BoxFuture<'_, Result<Option<serde_json::Value>, SessionsError>>;
 }
 
 enum SessionsBackend {
@@ -1194,153 +1197,70 @@ impl Sessions {
     }
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionsReply<T> {
-    ok: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    value: Option<T>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<SessionsFailure>,
-}
-impl<T> SessionsReply<T> {
-    pub fn value(value: T) -> Self {
-        Self {
-            ok: true,
-            value: Some(value),
-            error: None,
-        }
-    }
-    pub fn done() -> Self {
-        Self {
-            ok: true,
-            value: None,
-            error: None,
-        }
-    }
-    pub fn err(error: SessionsError) -> Self {
-        Self {
-            ok: false,
-            value: None,
-            error: Some(SessionsFailure::new(error)),
-        }
-    }
-    pub fn result(result: Result<T, SessionsError>) -> Self {
-        match result {
-            Ok(value) => Self::value(value),
-            Err(error) => Self::err(error),
-        }
-    }
-
-    pub fn into_option(self) -> Result<Option<T>, SessionsError> {
-        match (self.ok, self.value, self.error) {
-            (true, value, _) => Ok(value),
-            (false, _, Some(failure)) => Err(failure.error),
-            (false, _, None) => Err(SessionsError::Failed {
-                message: "sessions call failed without an error payload".into(),
-            }),
-        }
-    }
-
-    pub fn into_result(self) -> Result<T, SessionsError> {
-        self.into_option()?.ok_or_else(|| SessionsError::Failed {
-            message: "sessions call succeeded without a reply value".into(),
-        })
-    }
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct SessionsFailure {
-    pub retryable: bool,
-    #[serde(flatten)]
-    pub error: SessionsError,
-}
-impl SessionsFailure {
-    fn new(error: SessionsError) -> Self {
-        Self {
-            retryable: error.retryable(),
-            error,
-        }
-    }
-}
-
 #[rutis::service(name = "sessions")]
 impl Sessions {
-    pub async fn launch(&self, request: LaunchRequest) -> SessionsReply<LaunchReply> {
-        SessionsReply::result(match self.index() {
-            Ok(index) => index.launch(request).await,
-            Err(error) => Err(error),
-        })
+    pub async fn launch(&self, request: LaunchRequest) -> Result<LaunchReply, SessionsError> {
+        self.index()?.launch(request).await
     }
 
-    pub async fn validate_launch_model(&self, request: LaunchModelRequest) -> SessionsReply<()> {
-        SessionsReply::result(match self.index() {
-            Ok(index) => index.validate_launch_model(request).await,
-            Err(error) => Err(error),
-        })
+    pub async fn validate_launch_model(
+        &self,
+        request: LaunchModelRequest,
+    ) -> Result<(), SessionsError> {
+        self.index()?.validate_launch_model(request).await
     }
 
-    pub async fn exists(&self, request: SessionRequest) -> SessionsReply<ExistsReply> {
+    pub async fn exists(&self, request: SessionRequest) -> Result<ExistsReply, SessionsError> {
         #[cfg(feature = "testing")]
         if let SessionsBackend::Mock(backend) = &self.backend {
             return backend.exists(request).await;
         }
-        SessionsReply::result(match self.index() {
-            Ok(index) => index.exists(request).await,
-            Err(error) => Err(error),
-        })
+        self.index()?.exists(request).await
     }
 
-    pub async fn delete(&self, request: SessionRequest) -> SessionsReply<Empty> {
-        SessionsReply::result(match self.index() {
-            Ok(index) => index
-                .delete(&request.session_id)
-                .await
-                .map(|_| Empty {})
-                .map_err(SessionsError::from),
-            Err(error) => Err(error),
-        })
+    pub async fn delete(&self, request: SessionRequest) -> Result<Empty, SessionsError> {
+        self.index()?
+            .delete(&request.session_id)
+            .await
+            .map(|_| Empty {})
+            .map_err(SessionsError::from)
     }
 
-    pub async fn permission_defaults(&self, _request: Empty) -> SessionsReply<PermissionPolicy> {
-        SessionsReply::result(match self.index() {
-            Ok(index) => {
-                index
-                    .until_unloaded(async { Ok(index.session_defaults.permission_policy.clone()) })
-                    .await
-            }
-            Err(error) => Err(error),
-        })
+    pub async fn permission_defaults(
+        &self,
+        _request: Empty,
+    ) -> Result<PermissionPolicy, SessionsError> {
+        let index = self.index()?;
+        index
+            .until_unloaded(async { Ok(index.session_defaults.permission_policy.clone()) })
+            .await
     }
 
     pub async fn default_branch_id(
         &self,
         request: SessionRequest,
-    ) -> SessionsReply<DefaultBranchReply> {
+    ) -> Result<DefaultBranchReply, SessionsError> {
         #[cfg(feature = "testing")]
         if let SessionsBackend::Mock(backend) = &self.backend {
             return backend.default_branch_id(request).await;
         }
-        SessionsReply::result(match self.index() {
-            Ok(index) => index.default_branch_id(request).await,
-            Err(error) => Err(error),
-        })
+        self.index()?.default_branch_id(request).await
     }
 
-    pub async fn history(&self, request: HistoryRequest) -> SessionsReply<HistoryPage> {
-        SessionsReply::result(match self.index() {
-            Ok(index) => index.history(request).await,
-            Err(error) => Err(error),
-        })
+    pub async fn history(&self, request: HistoryRequest) -> Result<HistoryPage, SessionsError> {
+        self.index()?.history(request).await
     }
 
-    pub async fn call(&self, request: CallRequest) -> SessionsReply<serde_json::Value> {
+    pub async fn call(
+        &self,
+        request: CallRequest,
+    ) -> Result<Option<serde_json::Value>, SessionsError> {
         #[cfg(feature = "testing")]
         if let SessionsBackend::Mock(backend) = &self.backend {
             return backend.call(request).await;
         }
         let row = request.caller.0.clone();
-        let result = match self.index() {
+        match self.index() {
             Ok(index) => {
                 let migrated = request.service == "inputQueue";
                 let operation = async {
@@ -1359,11 +1279,6 @@ impl Sessions {
                 Ok(ctx) => held_read(&ctx.get::<crate::agents::AgentDirectory>(), request).await,
                 Err(error) => Err(error),
             },
-        };
-        match result {
-            Ok(Some(value)) => SessionsReply::value(value),
-            Ok(None) => SessionsReply::done(),
-            Err(error) => SessionsReply::err(error),
         }
     }
 }

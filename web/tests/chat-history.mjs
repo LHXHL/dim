@@ -2490,3 +2490,12 @@ test("thinking deltas coalesce cleanly while syncing and keep prefix across queu
   const rows = chat.views.session.rows
   assert.deepEqual(rows.filter(row => row.kind === "thinking").map(row => [row.text, row.streaming]), [["思考🚀第一段第二段", true]], JSON.stringify(rows))
 })
+
+test("stopping from the web leaves the reason to the server", async t => {
+  let stopped
+  const chat = session(t, () => page([], 0), {
+    "session.stop": params => { stopped = params; return { sequence: 1 } },
+  })
+  await chat.stop("session", "worker")
+  assert.deepEqual(stopped, { sessionId: "session", branchId: "worker" })
+})
