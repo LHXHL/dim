@@ -11,7 +11,7 @@ dima
 
 The alpha installs only `dima` and uses `~/.dimcode-alpha`. It can coexist with the earlier CLI; sessions and account files are not automatically migrated.
 
-The `dimcode` package and `dim` command distribute the beta Rust CLI on `dimcode@beta` (`~/.dimcode`), while `dimcode@latest` remains on the earlier v2 TypeScript CLI until stable:
+Once a Rust beta (`0.6.0-beta.0` or later) is published to `dimcode@beta`, install it with the commands below. Until then, `dimcode@beta` still installs the earlier v2 TypeScript CLI. `dimcode@latest` stays on v2 until the Rust CLI reaches stable.
 
 ```sh
 npm install -g dimcode@beta

@@ -677,6 +677,67 @@ async fn codemode_declares_only_its_entry_and_skill() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codemode_description_names_the_only_top_level_entry_and_computed_aggregates() {
+    let home = Home::new();
+    let server = launch(&home, true).await;
+    let mut client = Client::connect(&server).await;
+    let session = client
+        .create(
+            &home,
+            json!({"toolMode": "codemode", "tools": ["codemode", "echo", "write"]}),
+        )
+        .await;
+    let submitted = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId": session, "branchId": "main", "text": "hello"}),
+        )
+        .await;
+    assert!(submitted.get("error").is_none(), "{submitted}");
+    let idle = client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": session, "branchId": "main"}),
+        )
+        .await;
+    assert!(idle.get("error").is_none(), "{idle}");
+    let request = last_request(&live_session(&server, &session)).await;
+    let tools = request
+        .tools
+        .as_ref()
+        .expect("a codemode request declares tools");
+    let mut names = tools
+        .iter()
+        .map(|tool| tool.name.clone())
+        .collect::<Vec<_>>();
+    names.sort();
+    assert_eq!(
+        names,
+        ["codemode"],
+        "the top level offers only the entry tool: {names:?}"
+    );
+    let description = &tools[0].description;
+    for rule in [
+        "This request declares only `codemode` at the top level",
+        "plus `skill` when that tool is available",
+        "call it inside the program with tools.call(name, args)",
+        "fails with `Unknown tool`",
+        "compute the result in JavaScript",
+        "named object whose fields keep each value with its source",
+        "do not return a positional array of raw child results",
+    ] {
+        assert!(
+            description.contains(rule),
+            "{rule:?} missing from the codemode description:\n{description}"
+        );
+    }
+    assert!(
+        !description.contains("Only the request's tools are callable"),
+        "the ambiguous top-level sentence is gone:\n{description}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_top_level_call_outside_the_mode_is_refused() {
     let home = Home::new();
     let server = launch_with(

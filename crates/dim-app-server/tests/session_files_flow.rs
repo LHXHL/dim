@@ -770,6 +770,7 @@ async fn native_upgrade_externalizes_retained_images_and_preserves_shared_owners
              DROP TABLE provider_models;
              DROP TABLE provider_catalog_revision;
              DROP TABLE provider_bundle;
+             DROP INDEX IF EXISTS timeline_member_nodes_by_session;
              DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
              CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 49));
              INSERT INTO agent_store_format VALUES(49);

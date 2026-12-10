@@ -106,6 +106,7 @@ pub struct ServerConfig {
     pub pipe_name: Option<String>,
     pub websocket_address: Option<SocketAddr>,
     pub database_path: Option<PathBuf>,
+    pub offline_migration: storage::OfflineMigration,
     pub session_postgres_url_file: Option<PathBuf>,
     pub output_root: Option<PathBuf>,
     pub target_home: Option<PathBuf>,
@@ -145,6 +146,7 @@ impl Default for ServerConfig {
             pipe_name: None,
             websocket_address: Some(([127, 0, 0, 1], 0).into()),
             database_path: None,
+            offline_migration: storage::OfflineMigration::default(),
             session_postgres_url_file: None,
             output_root: None,
             target_home: None,
@@ -919,6 +921,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         let path = path.clone();
         let assembly_progress = assembly_progress.clone();
         let output_root = config.output_root.clone();
+        let offline_migration = config.offline_migration;
         rows.push(register_part(
             &mut builtins,
             builder.catalog(),
@@ -928,6 +931,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                         .with_output_root(output_root.clone()),
                     None => storage::SqliteStoragePlugin::new(path.clone()),
                 };
+                let plugin = plugin.with_offline_migration(offline_migration);
                 let plugin = match &session_postgres {
                     Some(pg) => plugin.with_session_postgres_store(pg.clone()),
                     None => plugin,

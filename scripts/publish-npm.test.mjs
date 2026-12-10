@@ -203,20 +203,26 @@ test('rejects wrong source commits, missing platforms and mismatched packed vers
   assert.equal(readFileSync(release.log, 'utf8'), '');
 });
 
-test('an alpha wrapper installs only dima, so it never replaces dim', (t) => {
-  const release = fixture(t, '1.2.3-alpha.1');
-  assert.equal(release.manifest.npmPackages.at(-1).name, 'dimcode-alpha');
-  assert.equal(release.run().status, 0);
-  const packageDirectory = path.join(release.root, 'dimcode-alpha');
-  const metadataPath = path.join(packageDirectory, 'package/package.json');
-  const metadata = JSON.parse(readFileSync(metadataPath, 'utf8'));
-  metadata.bin.dim = metadata.bin.dima;
-  writeFileSync(metadataPath, JSON.stringify(metadata));
-  const wrapper = release.manifest.npmPackages.at(-1);
-  const archive = path.join(release.root, wrapper.file);
-  assert.equal(spawnSync('tar', ['-czf', archive, '-C', packageDirectory, 'package']).status, 0);
-  wrapper.sha256 = createHash('sha256').update(readFileSync(archive)).digest('hex');
-  assert.notEqual(release.run().status, 0);
+test('rejects alpha and beta wrappers that install a command from the other channel', (t) => {
+  for (const [version, name, foreignBin] of [
+    ['1.2.3-alpha.1', 'dimcode-alpha', 'dim'],
+    ['0.6.0-beta.0', 'dimcode', 'dima'],
+  ]) {
+    const release = fixture(t, version);
+    const wrapper = release.manifest.npmPackages.at(-1);
+    assert.equal(wrapper.name, name);
+    const valid = release.run();
+    assert.equal(valid.status, 0, valid.stderr);
+    const packageDirectory = path.join(release.root, name);
+    const metadataPath = path.join(packageDirectory, 'package/package.json');
+    const metadata = JSON.parse(readFileSync(metadataPath, 'utf8'));
+    metadata.bin[foreignBin] = 'bin/dim.mjs';
+    writeFileSync(metadataPath, JSON.stringify(metadata));
+    const archive = path.join(release.root, wrapper.file);
+    assert.equal(spawnSync('tar', ['-czf', archive, '-C', packageDirectory, 'package']).status, 0);
+    wrapper.sha256 = createHash('sha256').update(readFileSync(archive)).digest('hex');
+    assert.notEqual(release.run().status, 0, `${name} must reject the extra ${foreignBin} command`);
+  }
 });
 
 test('each channel publishes to its own dist-tag, holding prerelease wrappers until promotion', (t) => {

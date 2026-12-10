@@ -18,7 +18,7 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-pub const FORMAT: u32 = 63;
+pub const FORMAT: u32 = 64;
 pub const FORMAT_BEFORE_CONTENT_COMPRESSION: u32 = 62;
 pub(super) const LEGACY_V61_FORMAT: u32 = 61;
 const MIN_FORMAT: u32 = UPGRADES[0].0;
@@ -99,7 +99,7 @@ const PROVIDER_V51: &[(&str, &str)] = &[
 pub(super) const SCHEMA: &[(&str, &str)] = &[
     (
         "agent_store_format",
-        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 63))",
+        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 64))",
     ),
     (
         "settings_documents",
@@ -516,6 +516,9 @@ pub(super) fn upgrade_additive_format_in_place(connection: &Connection, from: u3
     {
         connection.execute_batch(V63_COLUMNS).map_err(storage)?;
     }
+    for (_, sql) in super::members::INDEXES {
+        connection.execute_batch(sql).map_err(storage)?;
+    }
     connection
         .execute_batch("DROP TABLE agent_store_format")
         .map_err(storage)?;
@@ -544,11 +547,12 @@ fn legacy_v61_sql(name: &str, current: &'static str) -> &'static str {
         .map_or(current, |(_, sql)| *sql)
 }
 fn schema_of(version: u32) -> Vec<(&'static str, String)> {
-    if version == FORMAT || version == FORMAT_BEFORE_CONTENT_COMPRESSION {
+    if (FORMAT_BEFORE_CONTENT_COMPRESSION..=FORMAT).contains(&version) {
         return SCHEMA
             .iter()
             .chain(super::text::SCHEMA)
             .chain(super::members::SCHEMA)
+            .chain(super::members::INDEXES.iter().filter(|_| version >= FORMAT))
             .chain(super::arrays::SCHEMA)
             .chain(super::identities::SCHEMA)
             .map(|(name, sql)| {
@@ -731,8 +735,8 @@ pub(super) fn known_format(actual: &[(String, String)], marker: Option<i64>) -> 
     {
         return Some(marker);
     }
-    [FORMAT, FORMAT_BEFORE_CONTENT_COMPRESSION, LEGACY_V61_FORMAT]
-        .into_iter()
+    (FORMAT_BEFORE_CONTENT_COMPRESSION..=FORMAT)
+        .chain([LEGACY_V61_FORMAT])
         .chain(UPGRADES.iter().map(|(from, _)| *from))
         .find(|version| matches(*version))
         .or_else(|| {
@@ -800,6 +804,11 @@ pub(super) enum StartupFailure {
     Newer {
         marker: i64,
     },
+    MigrationRequired {
+        from: u32,
+        bytes: u64,
+        free_bytes_needed: u64,
+    },
     MigrationFailed {
         detail: String,
         from: Option<u32>,
@@ -825,6 +834,13 @@ impl StartupFailure {
         let body = match self {
             Self::Newer { marker } => format!(
                 "Cannot open native store {path}.\n  Store format: v{marker}\n  Daemon format: v{FORMAT}\n  This daemon cannot read the store. Existing data was preserved.\n  Run a build supporting v{marker}, or use --home PATH for a separate environment."
+            ),
+            Self::MigrationRequired {
+                from,
+                bytes,
+                free_bytes_needed,
+            } => format!(
+                "The native store needs an offline upgrade from v{from} to v{FORMAT}.\n  Store: {path}\n  Store size: {bytes} bytes (database and WAL).\n  Free space needed: about {free_bytes_needed} bytes for the rewrite and backup.\n  Large stores can take several minutes or longer, depending on disk speed."
             ),
             Self::MigrationFailed {
                 detail,
@@ -879,9 +895,15 @@ impl StartupFailure {
             "dimcode-startup-failure v1 pid={}\n{body}",
             std::process::id()
         );
-        if let Self::Newer { marker } = self {
-            use std::fmt::Write as _;
-            let _ = write!(note, "\nstore-newer found={marker} supported={FORMAT}");
+        use std::fmt::Write as _;
+        match self {
+            Self::Newer { marker } => {
+                let _ = write!(note, "\nstore-newer found={marker} supported={FORMAT}");
+            }
+            Self::MigrationRequired { from, .. } => {
+                let _ = write!(note, "\nstore-migration-required from={from}");
+            }
+            _ => {}
         }
         note
     }
@@ -992,6 +1014,8 @@ pub fn assembly_report_interval() -> Duration {
 
 impl AssemblyProgress {
     pub(crate) fn new(database: &Path, handle: tokio::runtime::Handle) -> Self {
+        let resolved = database.canonicalize();
+        let database = resolved.as_deref().unwrap_or(database);
         Self {
             note: startup_note_path(database),
             handle,
@@ -1625,13 +1649,20 @@ impl SqliteStorage {
         output_root: Option<PathBuf>,
         session_postgres_store: Option<&str>,
     ) -> Result<Arc<Self>> {
-        Self::open_admitting(path, output_root, session_postgres_store, || Ok(()))
+        Self::open_admitting(
+            path,
+            output_root,
+            session_postgres_store,
+            super::OfflineMigration::Allow,
+            || Ok(()),
+        )
     }
 
     fn open_admitting(
         path: PathBuf,
         output_root: Option<PathBuf>,
         session_postgres_store: Option<&str>,
+        offline_migration: super::OfflineMigration,
         admit_target: impl FnOnce() -> Result<()>,
     ) -> Result<Arc<Self>> {
         let parent = path
@@ -1663,7 +1694,7 @@ impl SqliteStorage {
             }
         };
         let needs_binding = super::binding::needs_binding(&path, session_postgres_store)?;
-        if let Err(failure) = super::migrate::prepare_store(&path, None) {
+        if let Err(failure) = super::migrate::prepare_store(&path, offline_migration, None) {
             return Err(storage(format!(
                 "native store at {} could not be migrated to v{FORMAT}: {failure}",
                 path.display()
@@ -1690,6 +1721,7 @@ impl SqliteStorage {
                 .iter()
                 .chain(super::text::SCHEMA)
                 .chain(super::members::SCHEMA)
+                .chain(super::members::INDEXES)
                 .chain(super::arrays::SCHEMA)
                 .chain(super::identities::SCHEMA)
             {
@@ -2714,6 +2746,7 @@ pub struct SqliteStoragePlugin {
     path: PathBuf,
     session_postgres_store: Option<Arc<super::PostgresStorage>>,
     output_root: Option<PathBuf>,
+    offline_migration: super::OfflineMigration,
     assembly: Option<Arc<AssemblyProgress>>,
 }
 impl SqliteStoragePlugin {
@@ -2722,8 +2755,16 @@ impl SqliteStoragePlugin {
             path,
             session_postgres_store: None,
             output_root: None,
+            offline_migration: super::OfflineMigration::Allow,
             assembly: None,
         }
+    }
+    pub(crate) fn with_offline_migration(
+        mut self,
+        offline_migration: super::OfflineMigration,
+    ) -> Self {
+        self.offline_migration = offline_migration;
+        self
     }
     pub(crate) fn with_session_postgres_store(
         mut self,
@@ -2750,12 +2791,14 @@ impl Plugin for SqliteStoragePlugin {
         let path = self.path.clone();
         let output_root = self.output_root.clone();
         let session_postgres_store = self.session_postgres_store.clone();
+        let offline_migration = self.offline_migration;
         let storage = tokio::task::spawn_blocking(move || {
             let pg = session_postgres_store.as_deref();
             SqliteStorage::open_admitting(
                 path,
                 output_root,
                 pg.map(super::PostgresStorage::store_id),
+                offline_migration,
                 || match pg {
                     Some(pg) => tokio::runtime::Handle::current().block_on(pg.admit()),
                     None => Ok(()),
