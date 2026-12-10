@@ -1895,6 +1895,204 @@ async fn a_restore_keeps_pending_facts_on_a_line_its_parent_already_ended() {
     soon(agent.close()).await.unwrap();
 }
 
+const END_WHILE_HOLDING: &str = "END-WHILE-HOLDING";
+
+#[derive(Default)]
+struct EndThenGateModel {
+    before_end: Notify,
+    release_end: Notify,
+    after_end: Notify,
+    release_after: Notify,
+}
+impl ModelDriver for EndThenGateModel {
+    fn invoke(
+        &self,
+        request: Arc<ModelRequest>,
+        connection: ModelConnection,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        let drive = request
+            .messages
+            .iter()
+            .rev()
+            .map(|message| said(message))
+            .find(|text| !text.starts_with("<dim-branch-"))
+            .is_some_and(|text| text == END_WHILE_HOLDING);
+        if drive {
+            return Box::pin(async move {
+                self.before_end.notify_one();
+                tokio::select! {
+                    _ = self.release_end.notified() => {}
+                    _ = cancel.cancelled() => {
+                        return Err(HostError::Cancelled("gated model cancelled".into()));
+                    }
+                }
+                let input = serde_json::json!({"action": "end", "content": "done"});
+                Ok(calls_model(vec![(
+                    "branch",
+                    input.as_object().cloned().unwrap_or_default(),
+                )]) as ModelStream)
+            });
+        }
+        let after_end = request.messages.last().is_some_and(|message| {
+            message.role == Role::ToolResult && said(message).contains("is ending")
+        });
+        if after_end {
+            return Box::pin(async move {
+                self.after_end.notify_one();
+                tokio::select! {
+                    _ = self.release_after.notified() => {}
+                    _ = cancel.cancelled() => {
+                        return Err(HostError::Cancelled("gated model cancelled".into()));
+                    }
+                }
+                let message_id = uuid::Uuid::new_v4().to_string();
+                let chunks = vec![
+                    Ok(ModelChunk::MessageStart {
+                        message_id: message_id.clone(),
+                    }),
+                    Ok(ModelChunk::Text("the end is done".into())),
+                    Ok(ModelChunk::TextEnd),
+                    Ok(ModelChunk::MessageStop {
+                        message_id,
+                        reason: ModelStopReason::EndTurn,
+                    }),
+                ];
+                Ok(Box::pin(futures_util::stream::iter(chunks)) as ModelStream)
+            });
+        }
+        FlowModel.invoke(request, connection, cancel)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ending_line_refuses_updates_and_steer_replacements_while_its_turn_is_open() {
+    let probe = Arc::new(Probe::default());
+    let model = Arc::new(EndThenGateModel::default());
+    let agent = MinimalHost::start(&builder_with_model(&probe, model.clone()))
+        .await
+        .unwrap();
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
+        .await
+        .unwrap();
+    let line = open_line(&session, "hold replacements while ending").await;
+    soon(session.idle(&line)).await.unwrap();
+    patient(session.submit(END_WHILE_HOLDING.into(), InputMode::Queue, &line))
+        .await
+        .unwrap();
+    patient(model.before_end.notified()).await;
+    let turn_start = until_events(&session, &line, |events| {
+        events
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::TurnStart(_)))
+    })
+    .await
+    .into_iter()
+    .rev()
+    .find(|event| matches!(event.kind, EventKind::TurnStart(_)))
+    .expect("the driving input started a turn");
+    patient(session.reached(&line, turn_start.sequence))
+        .await
+        .unwrap();
+    let updated = patient(session.submit("held for update".into(), InputMode::Queue, &line))
+        .await
+        .unwrap();
+    let withdrawn = patient(session.submit("held for withdraw".into(), InputMode::Queue, &line))
+        .await
+        .unwrap();
+    model.release_end.notify_one();
+    patient(model.after_end.notified()).await;
+    let end = until_events(&session, &line, |events| {
+        events
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::BranchEnd(_)))
+    })
+    .await
+    .into_iter()
+    .find(|event| matches!(event.kind, EventKind::BranchEnd(_)))
+    .expect("the tool ended the line");
+    patient(session.reached(&line, end.sequence)).await.unwrap();
+
+    let methods = session.session_service::<SessionMethods>().unwrap();
+    let update = SessionMethods::call(
+        &methods,
+        "session.input.update".into(),
+        serde_json::json!({
+            "sessionId": session.id(),
+            "branchId": line,
+            "inputId": updated.id,
+            "user": {"content": [{"type": "text", "text": "replacement"}]},
+        }),
+        None,
+        CancellationToken::new(),
+        |_| {},
+    )
+    .unwrap()
+    .reply
+    .await
+    .expect("the update answers")
+    .expect("the update succeeds");
+    assert_eq!(
+        update["status"], "notHeld",
+        "an ending line refuses the update: {update}"
+    );
+    let withdrawal = SessionMethods::call(
+        &methods,
+        "session.input.withdraw".into(),
+        serde_json::json!({
+            "sessionId": session.id(),
+            "branchId": line,
+            "inputId": withdrawn.id,
+            "steer": {"content": [{"type": "text", "text": "replacement"}]},
+        }),
+        None,
+        CancellationToken::new(),
+        |_| {},
+    )
+    .unwrap()
+    .reply
+    .await
+    .expect("the withdrawal answers")
+    .expect("the withdrawal succeeds");
+    assert_eq!(
+        withdrawal["status"], "notHeld",
+        "an ending line refuses the steer replacement: {withdrawal}"
+    );
+
+    model.release_after.notify_one();
+    patient_for("the line's end", async {
+        loop {
+            if session.ended_head(&line).is_some() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let events = line_events(&session, &line).await.unwrap();
+    let after_end: Vec<_> = events
+        .iter()
+        .filter(|event| event.sequence > end.sequence)
+        .collect();
+    assert!(
+        !after_end
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::InputMessage(_))),
+        "a refused replacement writes no input after the end: {after_end:?}"
+    );
+    for input in [&updated, &withdrawn] {
+        assert!(
+            events.iter().any(|event| matches!(
+                &event.kind,
+                EventKind::InputDeleted(data) if data.input_id == input.id
+            )),
+            "the close settlement deletes the held input {}",
+            input.id
+        );
+    }
+    soon(agent.close()).await.unwrap();
+}
+
 #[derive(Default)]
 struct TestStore {
     memory: Arc<MemoryTimelineStore>,
