@@ -989,6 +989,13 @@ fn replaced(services: String) -> Result<String> {
             interface = "";
         } else if interface == "Sessions" && line.trim_start().starts_with("call(") {
             dropped_sessions_call = true;
+            let start = text
+                .trim_end_matches('\n')
+                .rfind('\n')
+                .map_or(0, |index| index + 1);
+            if text[start..].trim() == "/** @throws {SessionsErrorThrown} */" {
+                text.truncate(start);
+            }
             continue;
         } else if interface == "ToolRegistry" && line.trim_start().starts_with("register(") {
             rewrote_tool_register = true;
