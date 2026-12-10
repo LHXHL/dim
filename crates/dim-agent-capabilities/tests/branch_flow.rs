@@ -1566,7 +1566,8 @@ async fn a_reloaded_ending_line_ignores_the_branch_scope_interrupt_of_its_close(
         .await
         .unwrap();
     let loop_service = session
-        .service::<dim_agent_capabilities::agent_loop::AgentLoop>(&line)
+        .line(&line)
+        .and_then(|owner| owner.service::<dim_agent_capabilities::agent_loop::AgentLoop>())
         .unwrap();
     let source = BranchSource::Host {
         operation_id: "test-end".into(),
@@ -1876,7 +1877,8 @@ async fn a_restore_keeps_pending_facts_on_a_line_its_parent_already_ended() {
     .unwrap()
     .reply
     .await
-    .unwrap();
+    .expect("the pending read answers")
+    .expect("the pending read succeeds");
     let inputs = reply["inputs"].as_array().expect("pending inputs");
     assert_eq!(inputs.len(), 1, "{reply}");
     assert_eq!(inputs[0]["inputId"], input.id);
